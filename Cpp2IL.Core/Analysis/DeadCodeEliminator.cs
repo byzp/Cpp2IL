@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -35,7 +36,7 @@ public static class DeadCodeEliminator
             {
                 foreach (var instruction in block.Instructions)
                 {
-                    if (!IsRemovable(instruction.OpCode))
+                    if (!IsRemovable(instruction.OpCode) || instruction.Operands.Any(MayFault))
                         continue;
 
                     // Only definitions of a register local are candidates. Stores have a memory or
@@ -123,6 +124,15 @@ public static class DeadCodeEliminator
             yield return index;
     }
 
+    // Loads and managed addresses can throw even if their result is unused.
+    // Static field loads can also run a type initializer. Keep them in order.
+    internal static bool MayFault(IOperand operand) => operand switch
+    {
+        MemoryOperand or FieldReference or ArrayAccess or ArrayLength => true,
+        AddressOf address => MayFault(address.Target),
+        _ => false,
+    };
+
     /// <summary>
     /// Opcodes with no side effects, so removing a never-read result is safe. Calls, stores,
     /// returns and branches are intentionally excluded.
@@ -131,7 +141,7 @@ public static class DeadCodeEliminator
         opCode switch
         {
             OpCode.Move or OpCode.Phi
-                or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned or OpCode.Divide or OpCode.Modulo
+                or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 or OpCode.Not or OpCode.Negate=> true,

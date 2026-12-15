@@ -31,7 +31,8 @@ public static class InjectedCheckRemover
 
             if (terminator.Operands[1] is not LocalVariable condition
                 || !defOf.TryGetValue(condition, out var definition)
-                || !IsInjectedCheck(definition, thrownType))
+                || !IsInjectedCheck(definition, thrownType)
+                || !HasImmediateEquivalentAccess(block, target, definition, thrownType))
                 continue;
 
             terminator.OpCode = OpCode.Nop;
@@ -58,6 +59,37 @@ public static class InjectedCheckRemover
             "System.IndexOutOfRangeException" => definition.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual,
             _ => false
         };
+
+    // Removing a guard is safe only if the very next operation performs the
+    // same check. A later dereference, or an unrelated comparison before a
+    // bounds throw, is insufficient: side effects and exceptions have an order.
+    private static bool HasImmediateEquivalentAccess(Block guard, Block throwBlock, Instruction comparison, string exception)
+    {
+        if (guard.Successors.Count != 2 || guard.Successors.FirstOrDefault(b => b != throwBlock) is not { } continuation)
+            return false;
+        var next = continuation.Instructions.FirstOrDefault(i => i.OpCode != OpCode.Nop);
+        if (next is not { OpCode: OpCode.Move, Operands: [var destination, var source] })
+            return false;
+
+        if (exception == "System.NullReferenceException" && comparison.Operands[1] is LocalVariable receiver)
+        {
+            if (source is FieldReference { Field.IsStatic: false } field && ReferenceEquals(field.Local, receiver)
+                || source is ArrayLength length && ReferenceEquals(length.Array, receiver)
+                || source is ArrayAccess access && ReferenceEquals(access.Array, receiver) && !DeadCodeEliminator.MayFault(access.Index))
+                return true;
+            return !DeadCodeEliminator.MayFault(source) && (destination is FieldReference { Field.IsStatic: false } store && ReferenceEquals(store.Local, receiver)
+                || destination is ArrayAccess element && ReferenceEquals(element.Array, receiver) && !DeadCodeEliminator.MayFault(element.Index));
+        }
+
+        if (exception != "System.IndexOutOfRangeException" || comparison.OpCode != OpCode.CheckGreaterOrEqual
+            || comparison.Operands[2] is not ArrayLength bound)
+            return false;
+        var checkedIndex = comparison.Operands[1];
+        var elementAccess = source as ArrayAccess ?? destination as ArrayAccess;
+        return elementAccess != null && ReferenceEquals(elementAccess.Array, bound.Array)
+            && ReferenceEquals(elementAccess.Index, checkedIndex)
+            && (source is ArrayAccess || !DeadCodeEliminator.MayFault(source));
+    }
 
     // The full name of the exception if this block does nothing but throw an injected check's exception, else null.
     private static string? GetInjectedThrowType(Block block)

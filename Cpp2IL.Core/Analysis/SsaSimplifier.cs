@@ -148,8 +148,7 @@ public static class SsaSimplifier
         value switch
         {
             LocalVariable => true,
-            MemoryOperand => false,
-            FieldReference => false,
-            _ => true
+            Immediate or FloatLiteral or DoubleLiteral or StringLiteral or TypeAnalysisContext => true,
+            _ => false
         };
 }

@@ -275,6 +275,12 @@ public static class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
+                // A checked array helper can return normally. Its bounds-failure
+                // call must not cause the entire helper to be classified as a throw.
+                // ArrayRecovery rewrites it once its receiver is known to be an array.
+                if (NativeArrayHelperRecovery.Find(method.AppContext, target) != null)
+                    continue;
+
                 // Not a managed method at all. It may be one of the runtime helpers built around an exception
                 // type, which either throw it themselves or build it and hand it back for the caller to raise.
                 if (ThrowHelperRecovery.GetThrownException(method.AppContext, target) is { } thrown)

@@ -1,0 +1,221 @@
+using System;
+using System.Collections.Concurrent;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL.PE;
+
+namespace Cpp2IL.Core.Analysis;
+
+// MSVC emits small shared functions for checked array accesses. Match the complete
+// function, including its failure edge, before replacing a call with a managed access.
+public static class NativeArrayHelperRecovery
+{
+    internal sealed record Helper(bool Store, int Width, bool References, ulong BoundsRaiser);
+
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, Helper?>> Cache = new();
+    private static readonly byte[] Prefix = Hex("48 83 ec 28 3b 51 18 73");
+    private static readonly byte[] Epilogue = Hex("48 83 c4 28 c3");
+    private static readonly (byte[] Access, bool Store, int Width)[] Accesses =
+    [
+        (Hex("66 44 89 44 51 20"), true, 16),
+        (Hex("48 8b 44 d1 20"), false, 64),
+        (Hex("0f b6 44 0a 20"), false, 8),
+        (Hex("44 88 44 0a 20"), true, 8),
+        (Hex("4c 89 44 d1 20"), true, 64),
+        (Hex("8b 44 91 20"), false, 32),
+        (Hex("44 89 44 91 20"), true, 32),
+    ];
+
+    // Only the two RIP-relative data addresses and the exception call displacement
+    // vary. The bounds branch, element store and entire atomic GC card update match.
+    private static readonly int[] ReferenceStore = Pattern(
+        "48 83 ec 28 49 8b c0 3b 51 18 73 5a 83 3d ?? ?? ?? ?? 00 " +
+        "4c 8d 42 04 4e 8d 04 c1 49 89 00 74 41 49 c1 e8 0c " +
+        "48 8d 0d ?? ?? ?? ?? 41 81 e0 ff ff 1f 00 41 8b c0 " +
+        "48 c1 e8 06 41 83 e0 3f 48 8d 14 c1 0f 0d 0a " +
+        "0f 1f 40 00 0f 1f 84 00 00 00 00 00 48 8b 02 48 8b c8 " +
+        "4c 0f ab c1 f0 48 0f b1 0a 75 ef 48 83 c4 28 c3 e8 ?? ?? ?? ?? cc");
+
+    internal static Helper? MatchBody(ReadOnlySpan<byte> body, ulong address)
+    {
+        if (body.Length >= ReferenceStore.Length && Matches(body, ReferenceStore))
+            return new Helper(true, 64, true, CallTarget(body, address, ReferenceStore.Length - 6));
+
+        if (body.Length < Prefix.Length + 1 || !body.Slice(0, Prefix.Length).SequenceEqual(Prefix))
+            return null;
+
+        foreach (var (access, store, width) in Accesses)
+        {
+            var accessOffset = Prefix.Length + 1;
+            var callOffset = accessOffset + access.Length + Epilogue.Length;
+            if (body.Length < callOffset + 6
+                || body[Prefix.Length] != access.Length + Epilogue.Length
+                || !body.Slice(accessOffset, access.Length).SequenceEqual(access)
+                || !body.Slice(accessOffset + access.Length, Epilogue.Length).SequenceEqual(Epilogue)
+                || body[callOffset] != 0xe8 || body[callOffset + 5] != 0xcc)
+                continue;
+
+            return new Helper(store, width, false, CallTarget(body, address, callOffset));
+        }
+
+        return null;
+    }
+
+    internal static Helper? Find(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE || app.Binary.is32Bit || app.InstructionSet is not X86InstructionSet)
+            return null;
+
+        return Cache.GetValue(app, _ => new()).GetOrAdd(address, target =>
+        {
+            var offset = app.Binary.MapVirtualAddressToRaw(target, false);
+            var binary = app.Binary.GetRawBinaryContent();
+            if (offset <= 0 || offset >= binary.Length)
+                return null;
+            var helper = MatchBody(binary.Slice((int)offset, (int)Math.Min(128, binary.Length - offset)), target);
+            // An arbitrary error call is not necessarily the CLR's array-bounds exception.
+            return helper != null && ThrowHelperRecovery.GetThrownException(app, helper.BoundsRaiser)?.FullName == "System.IndexOutOfRangeException"
+                ? helper : null;
+        });
+    }
+
+    public static void Run(MethodAnalysisContext method)
+    {
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction.IsCall && instruction.Operands[0] is Immediate target && Find(method.AppContext, target.UnsignedValue) is { } helper)
+                RecoverCall(method, instruction, helper);
+    }
+
+    internal static bool RecoverCall(MethodAnalysisContext method, Instruction instruction, Helper helper)
+    {
+        var first = instruction.OpCode == OpCode.Call ? 2 : 1;
+        if (instruction.Operands.Count < first + (helper.Store ? 3 : 2)
+            || instruction.Operands[first] is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array
+            || !CompatibleElement(arrayType.ElementType, helper)
+            || !Is32BitIndex(instruction.Operands[first + 1]))
+            return false;
+
+        var index = instruction.Operands[first + 1];
+        // The native bounds test consumes EDX, including for a uint literal.
+        if (index is Immediate literal)
+            index = new Immediate(unchecked((int)literal.Value));
+        var access = new ArrayAccess(array, index);
+        if (helper.Store)
+        {
+            // A void native helper's scratch RAX is not its result. Preserve an
+            // unresolved call if any analysis still depends on that scratch value.
+            if (instruction.Destination is LocalVariable result && IsRead(method, result))
+                return false;
+            var value = instruction.Operands[first + 2];
+            if (!helper.References && helper.Width == 64
+                && value is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" }
+                && value is not FieldReference { Field.FieldType.FullName: "System.Int64" or "System.UInt64" })
+                return false;
+            if (arrayType.ElementType.FullName == "System.Boolean"
+                && value is not LocalVariable { Type.FullName: "System.Boolean" })
+                return false;
+            // stelem.ref checks covariance, while this native store does not. A
+            // null value or a proven exact allocation cannot introduce that check.
+            if (helper.References && value is not Immediate { Value: 0 }
+                && (!IsExactAllocation(method, array) || !AssignableValue(arrayType.ElementType, value)))
+                return false;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(access, value);
+        }
+        else
+        {
+            if (instruction.OpCode != OpCode.Call || instruction.Destination is not LocalVariable result)
+                return false;
+            if (result.Type != null && result.Type.IsValueType && result.Type.FullName != arrayType.ElementType.FullName)
+                return false;
+            result.Type ??= arrayType.ElementType;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(result, access);
+        }
+
+        return true;
+    }
+
+    private static bool CompatibleElement(TypeAnalysisContext element, Helper helper)
+    {
+        if (!element.IsValueType)
+            return helper.Width == 64 && (!helper.Store || helper.References);
+        if (helper.References)
+            return false;
+        return (helper.Width, element.FullName) switch
+        {
+            (8, "System.Byte") => true,
+            (8, "System.SByte" or "System.Boolean") => helper.Store,
+            (16, "System.Int16" or "System.UInt16" or "System.Char") => helper.Store,
+            (32, "System.Int32" or "System.UInt32") => true,
+            (64, "System.Int64" or "System.UInt64") => true,
+            _ => false,
+        };
+    }
+
+    private static bool Is32BitIndex(IOperand index) => index is Immediate { Value: >= int.MinValue and <= uint.MaxValue }
+        or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" };
+
+    private static bool IsExactAllocation(MethodAnalysisContext method, LocalVariable array)
+    {
+        if (method.ControlFlowGraph!.Instructions.Any(i => i.Operands.Any(o => o is AddressOf address && Reads(address, array))))
+            return false;
+        var definitions = method.ControlFlowGraph!.Instructions.Where(i =>
+            ReferenceEquals(i.Destination, array) || i.OpCode == OpCode.NewArr && ReferenceEquals(i.Operands[0], array)).ToList();
+        return definitions is [{ OpCode: OpCode.NewArr }];
+    }
+
+    private static bool AssignableValue(TypeAnalysisContext element, IOperand value)
+    {
+        var type = value switch
+        {
+            LocalVariable local => local.Type,
+            FieldReference field => field.Field.FieldType,
+            StringLiteral => element.AppContext.SystemTypes.SystemStringType,
+            _ => null,
+        };
+        if (type == null || type.IsValueType)
+            return false;
+        if (element.FullName == "System.Object")
+            return true;
+        for (; type != null; type = type.BaseType)
+            if (ReferenceEquals(type, element) || type.FullName == element.FullName)
+                return true;
+        return false;
+    }
+
+    private static bool IsRead(MethodAnalysisContext method, LocalVariable local) =>
+        method.ControlFlowGraph!.Instructions.Any(i => i.Sources.Any(s => Reads(s, local))
+            || i.Operands.Any(o => o is not LocalVariable && Reads(o, local)));
+
+    private static bool Reads(IOperand? operand, LocalVariable local) => operand switch
+    {
+        LocalVariable value => ReferenceEquals(value, local),
+        MemoryOperand memory => Reads(memory.Base, local) || Reads(memory.Index, local),
+        FieldReference field => ReferenceEquals(field.Local, local),
+        ArrayAccess access => ReferenceEquals(access.Array, local) || Reads(access.Index, local),
+        ArrayLength length => ReferenceEquals(length.Array, local),
+        AddressOf address => Reads(address.Target, local),
+        _ => false,
+    };
+
+    private static ulong CallTarget(ReadOnlySpan<byte> body, ulong address, int callOffset)
+    {
+        var p = callOffset + 1;
+        var displacement = body[p] | body[p + 1] << 8 | body[p + 2] << 16 | body[p + 3] << 24;
+        return unchecked(address + (ulong)(callOffset + 5) + (ulong)(long)displacement);
+    }
+
+    private static byte[] Hex(string text) => text.Split(' ').Select(s => Convert.ToByte(s, 16)).ToArray();
+    private static int[] Pattern(string text) => text.Split(' ').Select(s => s == "??" ? -1 : Convert.ToInt32(s, 16)).ToArray();
+    private static bool Matches(ReadOnlySpan<byte> body, int[] pattern)
+    {
+        for (var i = 0; i < pattern.Length; i++)
+            if (pattern[i] >= 0 && body[i] != pattern[i])
+                return false;
+        return true;
+    }
+}

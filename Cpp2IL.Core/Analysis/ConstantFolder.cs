@@ -1,3 +1,4 @@
+using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -21,6 +22,12 @@ public static class ConstantFolder
 
     private static bool TryFold(Instruction instruction)
     {
+        // Integer algebraic identities cannot discard a faulting load, and do
+        // not apply to IEEE floating-point arithmetic (e.g. -0.0 + 0.0).
+        if (instruction.Operands.Any(DeadCodeEliminator.MayFault)
+            || instruction.Operands.Any(IsFloatingPoint))
+            return false;
+
         // Unary constant folds.
         if (instruction is { OpCode: OpCode.Not, Operands: [_, Immediate n] })
             return ToConstant(instruction, ~n.Value);
@@ -70,6 +77,9 @@ public static class ConstantFolder
 
         return false;
     }
+
+    private static bool IsFloatingPoint(IOperand operand) => operand is FloatLiteral or DoubleLiteral
+        or LocalVariable { Type.FullName: "System.Single" or "System.Double" };
 
     // For a commutative op, if one operand is the identity constant, the result is the other operand.
     private static bool Identity(Instruction instruction, long identity)

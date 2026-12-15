@@ -70,8 +70,8 @@ public class SimplifierTests
         var aLocal = new LocalVariable("a", new Register(null, "a"));
         var bLocal = new LocalVariable("b", new Register(null, "b"));
 
-        // a := [0xAAAA]; f(a); b := [0xBBBB]; g(b).  Inlining a's constant load must not touch the
-        // unrelated constant address [0xBBBB] - they are distinct absolute addresses.
+        // a := [0xAAAA]; f(a); b := [0xBBBB]; g(b). Keep each load at its
+        // original position and preserve the two distinct absolute addresses.
         var instructions = new List<Instruction>
         {
             new(0, OpCode.Move, aLocal, new MemoryOperand(null, null, 0xAAAA, 0)),
@@ -89,14 +89,15 @@ public class SimplifierTests
         var live = graph.Blocks.SelectMany(b => b.Instructions).ToList();
 
         var gCall = live.Single(i => i.OpCode == OpCode.CallVoid && i.Operands[0] is StringLiteral { Value: "g" });
-        Assert.That(gCall.Operands[1], Is.InstanceOf<MemoryOperand>());
-        Assert.That(((MemoryOperand)gCall.Operands[1]).Addend, Is.EqualTo(0xBBBBL),
-            "an unrelated constant address must not be rewritten by another inline");
+        Assert.That(gCall.Operands[1], Is.SameAs(bLocal));
+        Assert.That(live[2].Operands[1], Is.InstanceOf<MemoryOperand>());
+        Assert.That(((MemoryOperand)live[2].Operands[1]).Addend, Is.EqualTo(0xBBBBL));
 
-        // The intended inline still happens.
         var fCall = live.Single(i => i.OpCode == OpCode.CallVoid && i.Operands[0] is StringLiteral { Value: "f" });
-        Assert.That(fCall.Operands[1], Is.InstanceOf<MemoryOperand>());
-        Assert.That(((MemoryOperand)fCall.Operands[1]).Addend, Is.EqualTo(0xAAAAL));
+        Assert.That(fCall.Operands[1], Is.SameAs(aLocal));
+        Assert.That(live[0].Operands[1], Is.InstanceOf<MemoryOperand>());
+        Assert.That(((MemoryOperand)live[0].Operands[1]).Addend, Is.EqualTo(0xAAAAL));
+        Assert.That(live.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.Move, OpCode.CallVoid, OpCode.Move, OpCode.CallVoid, OpCode.Return }));
     }
 
     [Test]

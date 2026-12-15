@@ -93,7 +93,8 @@ public static class Simplifier
                     var instruction = block.Instructions[i];
 
                     // If it's move and it moves something to local, replace and remove it
-                    if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable local)
+                    if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable local
+                        && !DeadCodeEliminator.MayFault(instruction.Operands[1]))
                     {
                         if (IsLocalUsedAfterInstruction(block, i + 1, local, out var usedByMemory))
                         {
