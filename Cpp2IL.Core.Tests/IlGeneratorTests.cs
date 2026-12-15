@@ -17,6 +17,36 @@ namespace Cpp2IL.Core.Tests;
 
 public class IlGeneratorTests
 {
+    [TestCase(true)]
+    [TestCase(false)]
+    public void TypeMetadataReturnsHandleOrTypeAccordingToSignature(bool returnsHandle)
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var owner = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "TokenOwner",
+            app.SystemTypes.SystemObjectType, System.Reflection.TypeAttributes.Public);
+        var returnType = app.AssembliesByName["mscorlib"].GetTypeByFullName(returnsHandle ? "System.RuntimeTypeHandle" : "System.Type")!;
+        var context = new InjectedMethodAnalysisContext(owner, "Run", returnType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Return, owner)]),
+        };
+        var assembly = new AssemblyDefinition("TypeHandleTest" + Guid.NewGuid().ToString("N"), new Version(1, 0));
+        var module = new ModuleDefinition("Test.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var type = new TypeDefinition("Tests", "TokenOwner", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type);
+        owner.PutExtraData("AsmResolverType", type);
+        var method = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", returnType.Name).ToTypeSignature(returnsHandle)));
+        type.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        using var output = new MemoryStream();
+        assembly.WriteManifest(output);
+        var loadedType = Assembly.Load(output.ToArray()).GetType("Tests.TokenOwner")!;
+        var result = loadedType.GetMethod("Run")!.Invoke(null, null);
+        Assert.That(result, Is.EqualTo(returnsHandle ? (object)loadedType.TypeHandle : loadedType));
+    }
+
     [Test]
     public void RecoveredConstantReturnHasExecutableStackHeader()
     {
