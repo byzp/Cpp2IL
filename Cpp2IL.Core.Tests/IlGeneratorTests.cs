@@ -17,6 +17,36 @@ namespace Cpp2IL.Core.Tests;
 
 public class IlGeneratorTests
 {
+    [TestCase(0, 42)]
+    [TestCase(1, 17)]
+    public void InstanceParametersExcludeImplicitThis(int parameterIndex, int expected)
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var owner = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "Arguments",
+            app.SystemTypes.SystemObjectType, System.Reflection.TypeAttributes.Public);
+        var value = new LocalVariable("_", new Register(null, parameterIndex == 0 ? "rdx" : "r8")) { ParameterIndex = parameterIndex };
+        var context = new InjectedMethodAnalysisContext(owner, "Run", app.SystemTypes.SystemInt32Type, ReflectionMethodAttributes.Public,
+            [app.SystemTypes.SystemInt32Type, app.SystemTypes.SystemInt32Type])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Return, value)]),
+            Locals = [value], ParameterLocals = [value],
+        };
+        var assembly = new AssemblyDefinition("InstanceArgumentsTest" + Guid.NewGuid().ToString("N"), new Version(1, 0));
+        var module = new ModuleDefinition("Test.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var type = new TypeDefinition("Tests", "Arguments", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type);
+        var method = new MethodDefinition("Run", MethodAttributes.Public,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Int32, [module.CorLibTypeFactory.Int32, module.CorLibTypeFactory.Int32]));
+        type.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        using var output = new MemoryStream();
+        assembly.WriteManifest(output);
+        var loadedType = Assembly.Load(output.ToArray()).GetType("Tests.Arguments")!;
+        var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(loadedType);
+        Assert.That(loadedType.GetMethod("Run")!.Invoke(instance, [42, 17]), Is.EqualTo(expected));
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public void TypeMetadataReturnsHandleOrTypeAccordingToSignature(bool returnsHandle)

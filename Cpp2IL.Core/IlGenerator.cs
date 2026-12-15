@@ -882,7 +882,7 @@ public static class IlGenerator
 
         if (local.ParameterIndex is { } index)
         {
-            instructions.Add(CilOpCodes.Ldarg, method.Parameters.GetBySignatureIndex(index));
+            instructions.Add(CilOpCodes.Ldarg, method.Parameters.GetBySignatureIndex(index + method.Parameters.MethodSignatureIndexBase));
             return;
         }
 
