@@ -72,6 +72,120 @@ public class StreamedAssemblyOutputTests
     }
 
     [Test]
+    public void MethodsAreReleasedBeforeNextFillWithForwardGenericCallsAndExceptionHandlersIntact()
+    {
+        var first = Assembly("MethodStreamFirst" + Guid.NewGuid().ToString("N"));
+        var second = Assembly("MethodStreamSecond" + Guid.NewGuid().ToString("N"));
+        var module = first.ManifestModule!;
+        var otherModule = second.ManifestModule!;
+        var type = new TypeDefinition("Tests", "Caller", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        var otherType = new TypeDefinition("Tests", "GenericIdentity", TypeAttributes.Public, otherModule.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type); otherModule.TopLevelTypes.Add(otherType);
+        var get = new MethodDefinition("Get", MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(module.CorLibTypeFactory.String));
+        var caught = new MethodDefinition("Catch", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.String, [module.CorLibTypeFactory.Int32]));
+        var argument = new GenericParameterSignature(GenericParameterType.Method, 0);
+        var identity = new MethodDefinition("Identity", MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(argument, 1, [argument]));
+        identity.GenericParameters.Add(new GenericParameter("T"));
+        type.Methods.Add(get); type.Methods.Add(caught); otherType.Methods.Add(identity);
+        var methods = new[] { get, caught, identity };
+        var outputRoot = Path.Combine(Path.GetTempPath(), "Cpp2IL-Method-Stream-" + Guid.NewGuid().ToString("N"));
+        const string original = "原始行为 🧩\nforward generic call";
+        const string handled = "原异常处理";
+        var fills = 0;
+        try
+        {
+            AsmResolverDllOutputFormat.WriteAssemblyImages([first, second], outputRoot, releaseMethodBodies: true, fillOneMethod: method =>
+            {
+                Assert.That(methods.All(m => m.CilMethodBody == null), Is.True, "the prior method's CIL must be gone before this method is recovered");
+                fills++;
+                method.CilMethodBody = new CilMethodBody();
+                var il = method.CilMethodBody.Instructions;
+                if (ReferenceEquals(method, get))
+                {
+                    Assert.That(caught.Signature!.ParameterTypes.Count, Is.EqualTo(1));
+                    Assert.That(identity.GenericParameters, Has.Count.EqualTo(1));
+                    il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Call, caught);
+                    il.Add(CilOpCodes.Call, new MethodSpecification(identity, new GenericInstanceMethodSignature([module.CorLibTypeFactory.String])));
+                    il.Add(CilOpCodes.Ret);
+                }
+                else if (ReferenceEquals(method, caught))
+                {
+                    var result = new CilLocalVariable(module.CorLibTypeFactory.String); method.CilMethodBody.LocalVariables.Add(result);
+                    var success = new CilInstruction(CilOpCodes.Ldstr, original);
+                    var handler = new CilInstruction(CilOpCodes.Pop);
+                    var finish = new CilInstruction(CilOpCodes.Ldloc, result);
+                    var exceptionType = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "InvalidOperationException");
+                    var constructor = exceptionType.CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+                    il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Brtrue, success.CreateLabel());
+                    il.Add(CilOpCodes.Newobj, constructor); il.Add(CilOpCodes.Throw);
+                    il.Add(success); il.Add(CilOpCodes.Stloc, result); il.Add(CilOpCodes.Leave, finish.CreateLabel());
+                    il.Add(handler); il.Add(CilOpCodes.Ldstr, handled); il.Add(CilOpCodes.Stloc, result); il.Add(CilOpCodes.Leave, finish.CreateLabel());
+                    il.Add(finish); il.Add(CilOpCodes.Ret);
+                    method.CilMethodBody.ExceptionHandlers.Add(new CilExceptionHandler
+                    {
+                        HandlerType = CilExceptionHandlerType.Exception,
+                        ExceptionType = exceptionType,
+                        TryStart = il[0].CreateLabel(), TryEnd = handler.CreateLabel(),
+                        HandlerStart = handler.CreateLabel(), HandlerEnd = finish.CreateLabel(),
+                    });
+                }
+                else
+                {
+                    Assert.That(File.Exists(Path.Combine(outputRoot, module.Name!)), Is.True);
+                    il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ret);
+                }
+            });
+            Assert.That(fills, Is.EqualTo(3));
+            Assert.That(methods.All(m => m.CilMethodBody == null), Is.True);
+            var loadedModule = ModuleDefinition.FromFile(Path.Combine(outputRoot, module.Name!));
+            var loadedMethods = loadedModule.GetAllTypes().SelectMany(t => t.Methods).ToList();
+            Assert.That(loadedMethods.Single(m => m.Name == "Catch").CilMethodBody!.ExceptionHandlers, Has.Count.EqualTo(1));
+            Assert.That(loadedMethods.Single(m => m.Name == "Get").CilMethodBody!.Instructions.Any(i => i.Operand is MethodSpecification), Is.True);
+            var loadContext = new AssemblyLoadContext("method-stream-test", isCollectible: true);
+            try
+            {
+                loadContext.LoadFromAssemblyPath(Path.Combine(outputRoot, otherModule.Name!));
+                var loaded = loadContext.LoadFromAssemblyPath(Path.Combine(outputRoot, module.Name!)).GetType("Tests.Caller")!;
+                Assert.That(loaded.GetMethod("Get")!.Invoke(null, null), Is.EqualTo(original));
+                Assert.That(loaded.GetMethod("Catch")!.Invoke(null, [0]), Is.EqualTo(handled));
+                Assert.That(loaded.GetMethod("Catch")!.Invoke(null, [1]), Is.EqualTo(original));
+            }
+            finally { loadContext.Unload(); }
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot)) Directory.Delete(outputRoot, true);
+        }
+    }
+
+    [Test]
+    public void FailedLazyRecoveryReleasesBodiesAndDoesNotPublishAnInvalidAssembly()
+    {
+        var assembly = Assembly("FailedMethodStream" + Guid.NewGuid().ToString("N"));
+        var module = assembly.ManifestModule!;
+        var type = new TypeDefinition("Tests", "Failure", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(type);
+        var method = new MethodDefinition("Get", MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(module.CorLibTypeFactory.Void)); type.Methods.Add(method);
+        var outputRoot = Path.Combine(Path.GetTempPath(), "Cpp2IL-Method-Failure-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var failure = Assert.Catch(() => AsmResolverDllOutputFormat.WriteAssemblyImages([assembly], outputRoot,
+                releaseMethodBodies: true, fillOneMethod: target =>
+                {
+                    target.CilMethodBody = new CilMethodBody(); target.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+                    throw new InvalidOperationException("original recovery failure");
+                }));
+            Assert.That(failure!.ToString(), Does.Contain("original recovery failure"));
+            Assert.That(method.CilMethodBody, Is.Null);
+            Assert.That(Directory.GetFiles(outputRoot, "*.dll"), Is.Empty);
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot)) Directory.Delete(outputRoot, true);
+        }
+    }
+
+    [Test]
     public void StreamedRecoveryOutputStillWritesEveryAssemblyAndFullReports()
     {
         var app = TestGameLoader.LoadSimple2019Game();

@@ -8,6 +8,8 @@ using System.Linq;
 using System.Threading.Tasks;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Builder;
+using AsmResolver.DotNet.Code;
+using AsmResolver;
 using AsmResolver.PE.Builder;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using AsmResolver.PE.DotNet.Metadata;
@@ -53,12 +55,18 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         if (!Directory.Exists(outputRoot))
             Directory.CreateDirectory(outputRoot);
 
+        var streamedMethods = StreamAssemblyOutput ? EnumerateMethodWork(context).ToDictionary(
+            pair => pair.Method.GetExtraData<MethodDefinition>("AsmResolverMethod")
+                ?? throw new InvalidOperationException($"AsmResolver method not found for {pair.Method.FullName}"), pair => pair) : null;
         WriteAssemblyImages(ret, outputRoot, StreamAssemblyOutput ? assembly =>
         {
             var nativeAssembly = context.Assemblies.Single(a => ReferenceEquals(a.GetExtraData<AssemblyDefinition>("AsmResolverAssembly"), assembly));
             Logger.InfoNewline($"Recovering and writing {nativeAssembly.Name}...", "DllOutput");
-            FillAllMethodBodies(context, [nativeAssembly]);
-        } : null, StreamAssemblyOutput);
+        } : null, StreamAssemblyOutput, streamedMethods == null ? null : method =>
+        {
+            if (streamedMethods.TryGetValue(method, out var pair))
+                FillOneMethod(pair.Type, pair.Method);
+        });
 
         using (var diagnostics = new StreamWriter(Path.Combine(outputRoot, "il-generation.tsv")))
         {
@@ -80,7 +88,8 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
     }
 
     internal static void WriteAssemblyImages(IEnumerable<AssemblyDefinition> assemblies, string outputRoot,
-        Action<AssemblyDefinition>? fillMethodBodies = null, bool releaseMethodBodies = false)
+        Action<AssemblyDefinition>? fillMethodBodies = null, bool releaseMethodBodies = false,
+        Action<MethodDefinition>? fillOneMethod = null)
     {
         Directory.CreateDirectory(outputRoot);
         var builder = new ManagedPEFileBuilder();
@@ -88,16 +97,18 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         {
             fillMethodBodies?.Invoke(assembly);
             var module = assembly.ManifestModule!;
-            WriteAssemblyImage(module, outputRoot, builder);
-            if (releaseMethodBodies)
-                foreach (var method in module.GetAllTypes().SelectMany(t => t.Methods))
-                    method.CilMethodBody = null;
+            WriteAssemblyImage(module, outputRoot, builder, fillOneMethod, releaseMethodBodies);
         }
     }
 
-    private static void WriteAssemblyImage(ModuleDefinition module, string outputRoot, ManagedPEFileBuilder builder)
+    private static void WriteAssemblyImage(ModuleDefinition module, string outputRoot, ManagedPEFileBuilder builder,
+        Action<MethodDefinition>? fillOneMethod, bool releaseMethodBodies)
     {
-        var image = module.ToPEImage(new ManagedPEImageBuilder());
+        var directoryFactory = new DotNetDirectoryFactory();
+        if (fillOneMethod != null || releaseMethodBodies)
+            directoryFactory.MethodBodySerializer = new StreamingMethodBodySerializer(directoryFactory.MethodBodySerializer,
+                fillOneMethod, releaseMethodBodies);
+        var image = module.ToPEImage(new ManagedPEImageBuilder(directoryFactory));
         if (image.DotNetDirectory?.Metadata is { } metadata
             && metadata.TryGetStream<UserStringsStream>(out var strings)
             && strings.GetPhysicalSize() > 0x1000000)
@@ -166,52 +177,70 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 
     protected abstract void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext);
     
-    private void FillAllMethodBodies(ApplicationAnalysisContext context, IEnumerable<AssemblyAnalysisContext>? assemblies = null)
+    private static IEnumerable<(TypeAnalysisContext Type, MethodAnalysisContext Method)> EnumerateMethodWork(ApplicationAnalysisContext context)
     {
-        var work = new List<(TypeAnalysisContext Type, MethodAnalysisContext Method)>();
-
-        foreach (var assembly in assemblies ?? context.Assemblies)
-        {
-            foreach (var typeContext in assembly.Types)
+        foreach (var assembly in context.Assemblies)
+            foreach (var type in assembly.Types)
             {
-                if (AsmResolverAssemblyPopulator.IsTypeContextModule(typeContext))
+                if (AsmResolverAssemblyPopulator.IsTypeContextModule(type))
                     continue;
-
-                foreach (var methodCtx in typeContext.Methods)
-                    work.Add((typeContext, methodCtx));
+                foreach (var method in type.Methods)
+                    yield return (type, method);
             }
-        }
+    }
 
-        void FillOne((TypeAnalysisContext Type, MethodAnalysisContext Method) pair)
+    private void FillOneMethod(TypeAnalysisContext typeContext, MethodAnalysisContext methodContext)
+    {
+#if !DEBUG
+        try
+#endif
         {
-            var (typeContext, methodCtx) = pair;
-
-#if !DEBUG
-            try
-#endif
-            {
-                var managedMethod = methodCtx.GetExtraData<MethodDefinition>("AsmResolverMethod") ?? throw new($"AsmResolver method not found in method analysis context for {typeContext.FullName}.{methodCtx.Name}");
-
-                FillMethodBody(managedMethod, methodCtx);
-            }
-#if !DEBUG
-            catch (System.Exception e)
-            {
-                var managedType = typeContext.GetExtraData<TypeDefinition>("AsmResolverType") ?? throw new($"AsmResolver type not found in type analysis context for {typeContext.FullName}");
-                throw new($"Failed to process method {methodCtx.Name} of type {managedType.FullName} (module {managedType.DeclaringModule?.Name}, declaring type {managedType.DeclaringType?.FullName}) in {typeContext.DeclaringAssembly.Name}", e);
-            }
-#endif
+            var managedMethod = methodContext.GetExtraData<MethodDefinition>("AsmResolverMethod")
+                ?? throw new InvalidOperationException($"AsmResolver method not found for {typeContext.FullName}.{methodContext.Name}");
+            FillMethodBody(managedMethod, methodContext);
         }
+#if !DEBUG
+        catch (Exception error)
+        {
+            var managedType = typeContext.GetExtraData<TypeDefinition>("AsmResolverType")
+                ?? throw new InvalidOperationException($"AsmResolver type not found for {typeContext.FullName}");
+            throw new InvalidOperationException($"Failed to process method {methodContext.Name} of type {managedType.FullName} "
+                + $"(module {managedType.DeclaringModule?.Name}, declaring type {managedType.DeclaringType?.FullName}) in {typeContext.DeclaringAssembly.Name}", error);
+        }
+#endif
+    }
 
+    private void FillAllMethodBodies(ApplicationAnalysisContext context)
+    {
+        var work = EnumerateMethodWork(context).ToList();
 #if DEBUG
         if (System.Diagnostics.Debugger.IsAttached)
         {
-            work.ForEach(FillOne);
+            foreach (var pair in work) FillOneMethod(pair.Type, pair.Method);
             return;
         }
 #endif
+        Parallel.ForEach(Partitioner.Create(work, true), pair => FillOneMethod(pair.Type, pair.Method));
+    }
 
-        Parallel.ForEach(Partitioner.Create(work, true), FillOne);
+    // The builder assigns tokens through its live metadata context and retains
+    // the serialized segment. No other method needs this CIL object graph.
+    private sealed class StreamingMethodBodySerializer(IMethodBodySerializer serializer,
+        Action<MethodDefinition>? fillOneMethod, bool releaseMethodBodies) : IMethodBodySerializer
+    {
+        public ISegmentReference SerializeMethodBody(MethodBodySerializationContext context, MethodDefinition method)
+        {
+            try
+            {
+                fillOneMethod?.Invoke(method);
+                return serializer.SerializeMethodBody(context, method);
+            }
+            finally
+            {
+                if (releaseMethodBodies)
+                    method.CilMethodBody = null;
+            }
+        }
     }
 
     private List<AssemblyDefinition> BuildStubAssemblies(ApplicationAnalysisContext context)
