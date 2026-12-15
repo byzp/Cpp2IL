@@ -1259,10 +1259,7 @@ public static class IlGenerator
                     break;
                 }
 
-                //Not fully implemented, these basically shouldn't actually ever exist in the final IL.
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
-                break;
+                throw new DecompilerException("Cannot represent an unrecovered native method-metadata pointer");
             case RuntimeFieldInfoAnalysisContext runtimeField:
                 // fieldof(F), e.g. the handle InitializeArray takes.
                 if (expectedType?.FullName == "System.RuntimeFieldHandle")
@@ -1271,9 +1268,7 @@ public static class IlGenerator
                     break;
                 }
 
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
-                break;
+                throw new DecompilerException("Cannot represent an unrecovered native field-metadata pointer");
             case RuntimeTypeMetadataAnalysisContext nativeType:
                 if (expectedType?.FullName == "System.RuntimeTypeHandle")
                 {
@@ -1283,15 +1278,15 @@ public static class IlGenerator
                 throw new DecompilerException("Cannot represent an unrecovered native type-metadata pointer");
             case RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
-                break;
+                throw new DecompilerException("Cannot represent an unrecovered native runtime-metadata pointer");
             case TypeAnalysisContext type:
                 if (expectedType?.FullName == "System.RuntimeTypeHandle")
                 {
                     instructions.Add(CilOpCodes.Ldtoken, type.ToTypeSignature().ToTypeDefOrRef());
                     break;
                 }
+                if (expectedType != null && expectedType.FullName != "System.Type")
+                    throw new DecompilerException("Cannot represent a native class pointer as a managed type object");
                 //typeof(T)
                 var corLibScope = module.CorLibTypeFactory.CorLibScope;
                 var typeFromHandle = corLibScope
