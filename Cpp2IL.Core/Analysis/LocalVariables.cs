@@ -308,7 +308,7 @@ public static class LocalVariables
     {
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            if (instruction.OpCode != OpCode.Newobj || instruction.Operands.Count < 2)
+            if (instruction.OpCode is not (OpCode.Newobj or OpCode.NewArr) || instruction.Operands.Count < 2)
                 continue;
 
             if (instruction.Operands[0] is LocalVariable destination && InstantiatedType(instruction.Operands[1]) is { } type)

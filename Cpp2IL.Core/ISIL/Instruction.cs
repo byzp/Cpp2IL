@@ -126,6 +126,7 @@ public class Instruction : IOperand
             case OpCode.IntegerTestFlag:
             case OpCode.FloatCompareFlag:
             case OpCode.Newobj:
+            case OpCode.NewArr:
             case OpCode.Box:
             case OpCode.GetType:
             case OpCode.IsInst:
@@ -172,6 +173,7 @@ public class Instruction : IOperand
                 => [_operands[1]],
 
             OpCode.Box or OpCode.IsInst => [_operands[2]],
+            OpCode.NewArr => [_operands[2]],
             OpCode.NullCheck => [_operands[0]],
             OpCode.RunClassConstructor => [_operands[0]],
             OpCode.CompareExchange => [_operands[1], _operands[2], _operands[3]],

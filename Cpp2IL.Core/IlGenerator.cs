@@ -361,14 +361,7 @@ public static class IlGenerator
                 break;
 
             case OpCode.NewArr:
-                if (instruction.Operands is [_, SzArrayTypeAnalysisContext { ElementType: { } newArrayElement }, { } length])
-                {
-                    LoadOperand(length, method, locals, writeLine);
-                    instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
-                }
-                else
-                    instructions.Add(CilOpCodes.Ldnull);
-
+                EmitNewArray(instruction, method, locals, writeLine);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -753,6 +746,33 @@ public static class IlGenerator
             "System.Double" => CilOpCodes.Conv_R8,
             _ => null,
         };
+    }
+
+    private static void EmitNewArray(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.Operands.Count is not (3 or 4) || instruction.Operands[1] is not SzArrayTypeAnalysisContext { ElementType: { } element })
+            throw new DecompilerException("Cannot recover array allocation without an exact vector type");
+        var width = instruction.Operands.Count == 3 ? 32 : instruction.Operands[3] is Immediate size ? size.Value
+            : throw new DecompilerException("Cannot recover an unknown native array length width");
+        if (width is not (32 or 64)) throw new DecompilerException("Invalid native array length width");
+        var module = method.DeclaringModule!;
+        var il = method.CilMethodBody!.Instructions;
+        // VM::Array::NewSpecific checks the unsigned length against INT32_MAX
+        // before allocating. SzArrayNew first clears the upper 32 argument bits.
+        if (instruction.Operands[2] is Immediate length && width == 64) il.Add(CilOpCodes.Ldc_I8, length.Value);
+        else LoadOperand(instruction.Operands[2], method, locals, writeLine);
+        if (width == 32) il.Add(CilOpCodes.Conv_U4);
+        il.Add(CilOpCodes.Conv_U8);
+        var valid = new CilInstruction(CilOpCodes.Nop);
+        il.Add(CilOpCodes.Dup); il.Add(CilOpCodes.Ldc_I8, (long)int.MaxValue);
+        il.Add(CilOpCodes.Ble_Un, valid.CreateLabel());
+        il.Add(CilOpCodes.Pop);
+        var exception = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "OverflowException")
+            .CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void));
+        il.Add(CilOpCodes.Newobj, exception); il.Add(CilOpCodes.Throw);
+        il.Add(valid); il.Add(CilOpCodes.Conv_I4);
+        il.Add(CilOpCodes.Newarr, element.ToTypeSignature().ToTypeDefOrRef());
     }
 
     private static void EmitFloatToInteger(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,

@@ -35,7 +35,7 @@ public static class ArrayRecovery
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            RecoverAllocation(instruction);
+            RecoverAllocation(instruction, pointerSize);
 
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
@@ -55,15 +55,17 @@ public static class ArrayRecovery
         }
     }
 
-    private static void RecoverAllocation(Instruction instruction)
+    private static void RecoverAllocation(Instruction instruction, int pointerSize)
     {
         // Call "SzArrayNew", result, typeof(T[]), length, ...
-        if (!instruction.IsCall || instruction.Operands is not [StringLiteral { Value: var name }, LocalVariable result, TypeAnalysisContext type, { } length, ..]
+        if (!instruction.IsCall || instruction.Operands is not [StringLiteral { Value: var name }, LocalVariable result, SzArrayTypeAnalysisContext type, { } length, ..]
             || !ArrayNewFunctions.Contains(name))
             return;
 
         instruction.OpCode = OpCode.NewArr;
-        instruction.SetOperands(result, type, length);
+        // The generated-code wrapper accepts uint32_t; the VM/exported helpers
+        // accept il2cpp_array_size_t. Keep that distinction before the range check.
+        instruction.SetOperands(result, type, length, new Immediate(name == "SzArrayNew" ? 32 : pointerSize * 8));
 
         if (result.Type is not SzArrayTypeAnalysisContext)
             result.Type = type;
