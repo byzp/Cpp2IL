@@ -431,7 +431,6 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
             SsaSimplifier.Run(this);
 
-        InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
 
         // Later resolution/copy propagation can prove more guards. Keep the full
