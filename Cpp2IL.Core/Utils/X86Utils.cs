@@ -96,58 +96,36 @@ public static class X86Utils
 
         var rawBinary = binary.GetRawBinaryContent();
 
-        var lastPos = startOfNextFunc - 1;
-
-        if (lastPos >= rawBinary.Length)
+        if (startOfNextFunc > rawBinary.Length)
         {
             Logger.WarnNewline($"StartOfNextFunc returned va 0x{virtStartNextFunc:X}, raw address 0x{startOfNextFunc:X}, for raw address 0x{rawAddr:X}. LastPos should be less than the raw array length. Falling back to manual, slow, decompiler-based approach.");
             GetMethodBodyAtVirtAddressNew(ptr, false, appContext, out var ret);
             return ret;
         }
 
-        while (rawBinary[lastPos] == 0xCC && lastPos > rawAddr)
-            lastPos--;
-
-        var span = rawBinary.Slice((int)rawAddr, (int)(lastPos - rawAddr + 1));
-
-        if (TryFindJumpTableStart(span, ptr, virtStartNextFunc, out var startIndex, out var jumpTableElements))
-        {
-            // TODO: Figure out what to do with jumpTableElements, how do we handle returning it from this function?
-            // we might need to return the address it was found at in TryFindJumpTableStart function too
-            // Should clean up the way we handle the bytes array too
-            /*
-            foreach (var element in jumpTableElements)
-                //Logger.InfoNewline($"Jump table element: 0x{element:x8}.");
-            */
-            return new BinarySlice(binary, (int)rawAddr, startIndex);
-        }
-
-        return new BinarySlice(binary, (int)rawAddr, span.Length);
+        return new BinarySlice(binary, (int)rawAddr, GetMethodCodeLength(rawBinary, (int)rawAddr, startOfNextFunc, binary.is32Bit));
     }
 
-    private static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, out int startIndex, out List<ulong> jumpTableElements)
+    internal static unsafe int GetMethodCodeLength(ReadOnlySpan<byte> rawBinary, int start, int end, bool is32Bit = false)
     {
-        bool foundTable = false;
-        startIndex = 0;
-        jumpTableElements = [];
-        for (int i = (int)(methodPtr % 4); i < methodBytes.Length; i += 4)
+        // An immediate or displacement can look like a code RVA. That is not
+        // evidence of a jump table or an end of executable code. Keep the whole
+        // known function range; only its trailing int3 padding is excluded.
+        if (start < 0 || end <= start || end > rawBinary.Length)
+            throw new ArgumentOutOfRangeException(nameof(end));
+        var bytes = rawBinary.Slice(start, end - start);
+        fixed (byte* pointer = bytes)
         {
-            var result = (ulong)methodBytes.ReadUInt(i);
-            var possibleJumpAddress = result + 0x180000000; // image base
-            if (possibleJumpAddress > methodPtr && possibleJumpAddress < nextMethodPtr)
+            var decoder = Decoder.Create(is32Bit ? 32 : 64, new MemoryCodeReader(pointer, bytes.Length));
+            var length = 0;
+            while (decoder.IP < (ulong)bytes.Length)
             {
-                // Sound the alarms, we've more than likely ran into a jump table  
-                if (!foundTable)
-                {
-                    startIndex = i;
-                    foundTable = true;
-                }
-
-                jumpTableElements.Add(result);
+                var instruction = decoder.Decode();
+                if (instruction.Code != Code.Int3)
+                    length = (int)decoder.IP;
             }
+            return Math.Max(1, length);
         }
-
-        return foundTable;
     }
 
     public static InstructionList GetMethodBodyAtVirtAddressNew(ulong addr, bool peek, ApplicationAnalysisContext appContext, int peekLength = DefaultPeekLength) => GetMethodBodyAtVirtAddressNew(addr, peek, appContext, out _, peekLength);
