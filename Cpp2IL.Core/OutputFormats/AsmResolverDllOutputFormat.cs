@@ -28,6 +28,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
     protected int SuccessfulMethodCount;
 
     private readonly ConcurrentDictionary<ModuleDefinition, object> _stubLocks = new();
+    protected virtual bool StreamAssemblyOutput => false;
 
     //TODO revert this once AsmResolver.CIL stops calling AsmResolver's Importer
     protected void FillMethodBodyWithStub(MethodDefinition methodDefinition)
@@ -44,7 +45,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 
     public sealed override void DoOutput(ApplicationAnalysisContext context, string outputRoot)
     {
-        var ret = BuildAssemblies(context);
+        var ret = StreamAssemblyOutput ? PrepareAssemblies(context) : BuildAssemblies(context);
 
         var start = DateTime.Now;
         Logger.Verbose("Generating PE images...", "DllOutput");
@@ -52,28 +53,12 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         if (!Directory.Exists(outputRoot))
             Directory.CreateDirectory(outputRoot);
 
-        //Convert assembly definitions to PE files
-        var peImagesToWrite = ret
-            .AsParallel()
-            .Select(a => (image: a.ManifestModule!.ToPEImage(new ManagedPEImageBuilder()), name: a.ManifestModule.Name!))
-            .ToList();
-
-        Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
-
-        start = DateTime.Now;
-        Logger.Verbose("Building and writing managed PE files to disk...", "DllOutput");
-
-        //Save them
-        var fileBuilder = new ManagedPEFileBuilder();
-        foreach (var (image, name) in peImagesToWrite)
+        WriteAssemblyImages(ret, outputRoot, StreamAssemblyOutput ? assembly =>
         {
-            if (image.DotNetDirectory?.Metadata is { } metadata
-                && metadata.TryGetStream<UserStringsStream>(out var strings)
-                && strings.GetPhysicalSize() > 0x1000000)
-                throw new InvalidOperationException($"Cannot write {name}: its #US heap exceeds the 24-bit CIL string token range. Original strings must be preserved without truncation.");
-            var dllPath = Path.Combine(outputRoot, name);
-            fileBuilder.CreateFile(image).Write(dllPath);
-        }
+            var nativeAssembly = context.Assemblies.Single(a => ReferenceEquals(a.GetExtraData<AssemblyDefinition>("AsmResolverAssembly"), assembly));
+            Logger.InfoNewline($"Recovering and writing {nativeAssembly.Name}...", "DllOutput");
+            FillAllMethodBodies(context, [nativeAssembly]);
+        } : null, StreamAssemblyOutput);
 
         using (var diagnostics = new StreamWriter(Path.Combine(outputRoot, "il-generation.tsv")))
         {
@@ -94,7 +79,40 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         }
     }
 
+    internal static void WriteAssemblyImages(IEnumerable<AssemblyDefinition> assemblies, string outputRoot,
+        Action<AssemblyDefinition>? fillMethodBodies = null, bool releaseMethodBodies = false)
+    {
+        Directory.CreateDirectory(outputRoot);
+        var builder = new ManagedPEFileBuilder();
+        foreach (var assembly in assemblies)
+        {
+            fillMethodBodies?.Invoke(assembly);
+            var module = assembly.ManifestModule!;
+            WriteAssemblyImage(module, outputRoot, builder);
+            if (releaseMethodBodies)
+                foreach (var method in module.GetAllTypes().SelectMany(t => t.Methods))
+                    method.CilMethodBody = null;
+        }
+    }
+
+    private static void WriteAssemblyImage(ModuleDefinition module, string outputRoot, ManagedPEFileBuilder builder)
+    {
+        var image = module.ToPEImage(new ManagedPEImageBuilder());
+        if (image.DotNetDirectory?.Metadata is { } metadata
+            && metadata.TryGetStream<UserStringsStream>(out var strings)
+            && strings.GetPhysicalSize() > 0x1000000)
+            throw new InvalidOperationException($"Cannot write {module.Name}: its #US heap exceeds the 24-bit CIL string token range. Original strings must be preserved without truncation.");
+        builder.CreateFile(image).Write(Path.Combine(outputRoot, module.Name!));
+    }
+
     public virtual List<AssemblyDefinition> BuildAssemblies(ApplicationAnalysisContext context)
+    {
+        var assemblies = PrepareAssemblies(context);
+        FillAllMethodBodies(context);
+        return assemblies;
+    }
+
+    protected virtual List<AssemblyDefinition> PrepareAssemblies(ApplicationAnalysisContext context)
     {
 #if VERBOSE_LOGGING
         var asmCount = context.Assemblies.Count;
@@ -143,23 +161,16 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
 
-        //Fill method bodies - this should always be done last
-        start = DateTime.Now;
-        Logger.Verbose($"Filling method bodies (in parallel)...", "DllOutput");
-        FillAllMethodBodies(context);
-
-        Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");
-
         return ret;
     }
 
     protected abstract void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext);
     
-    private void FillAllMethodBodies(ApplicationAnalysisContext context)
+    private void FillAllMethodBodies(ApplicationAnalysisContext context, IEnumerable<AssemblyAnalysisContext>? assemblies = null)
     {
         var work = new List<(TypeAnalysisContext Type, MethodAnalysisContext Method)>();
 
-        foreach (var assembly in context.Assemblies)
+        foreach (var assembly in assemblies ?? context.Assemblies)
         {
             foreach (var typeContext in assembly.Types)
             {

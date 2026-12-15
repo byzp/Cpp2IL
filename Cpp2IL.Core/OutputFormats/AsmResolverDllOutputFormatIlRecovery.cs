@@ -23,8 +23,9 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
     public override string OutputFormatName => "DLL files with IL Recovery";
 
     public bool RecoverUnityMethods { get; set; }
+    protected override bool StreamAssemblyOutput => true;
 
-    public override List<AssemblyDefinition> BuildAssemblies(ApplicationAnalysisContext context)
+    protected override List<AssemblyDefinition> PrepareAssemblies(ApplicationAnalysisContext context)
     {
         //We're going to need key function addresses, so grab them. This way the logging is more consistent
         Logger.InfoNewline("Finding key function addresses...");
@@ -34,7 +35,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
         IlGenerator.InjectHelpersType(context);
 
-        return base.BuildAssemblies(context);
+        return base.PrepareAssemblies(context);
     }
 
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
