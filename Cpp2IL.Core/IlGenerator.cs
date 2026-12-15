@@ -491,6 +491,13 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
+            case OpCode.MultiplyLow:
+            case OpCode.MultiplyHighSigned:
+            case OpCode.MultiplyHighUnsigned:
+                EmitWideMultiply(instruction, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.CheckEqual:
             case OpCode.CheckGreater:
             case OpCode.CheckLess:
@@ -518,13 +525,20 @@ public static class IlGenerator
                 // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
                 // operands are coerced to the (float) result type. A no-op when they already match.
                 var floatConversion = FloatArithmeticConversion(instruction);
+                var integer64 = floatConversion == null && (Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
 
                 LoadOperand(instruction.Operands[1], method, locals, writeLine);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
+                else if (integer64)
+                    instructions.Add(CilOpCodes.Conv_I8);
                 LoadOperand(instruction.Operands[2], method, locals, writeLine);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
+                else if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight)
+                    instructions.Add(CilOpCodes.Conv_I4);
+                else if (integer64)
+                    instructions.Add(CilOpCodes.Conv_I8);
 
                 switch (instruction.OpCode)
                 {
@@ -635,6 +649,100 @@ public static class IlGenerator
             "System.Double" => CilOpCodes.Conv_R8,
             _ => null,
         };
+    }
+
+    private static bool Is64BitIntegerOperand(IOperand operand) => operand switch
+    {
+        LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } => true,
+        FieldReference { Field.FieldType.FullName: "System.Int64" or "System.UInt64" } => true,
+        Immediate { Value: < int.MinValue or > int.MaxValue } => true,
+        _ => false
+    };
+
+    private static void EmitWideMultiply(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var width = (int)((Immediate)instruction.Operands[3]).Value;
+        var low = instruction.OpCode == OpCode.MultiplyLow;
+        var signed = instruction.OpCode == OpCode.MultiplyHighSigned;
+        if (width is not (8 or 16 or 32 or 64)) throw new DecompilerException($"Invalid integer multiplication width: {width}");
+
+        if (low || width != 64)
+        {
+            LoadOperand(instruction.Operands[1], method, locals, writeLine);
+            ConvertInput();
+            LoadOperand(instruction.Operands[2], method, locals, writeLine);
+            ConvertInput();
+            il.Add(CilOpCodes.Mul);
+            if (!low)
+            {
+                il.Add(CilOpCodes.Ldc_I4, width);
+                il.Add(signed ? CilOpCodes.Shr : CilOpCodes.Shr_Un);
+            }
+            if (width != 64)
+            {
+                il.Add(CilOpCodes.Ldc_I8, (1L << width) - 1);
+                il.Add(CilOpCodes.And);
+            }
+            return;
+        }
+
+        // Compute the high 64 bits with four 32-bit limbs. This is valid on
+        // Unity's original corlib as well as the host, without a new BCL API.
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        CilLocalVariable Temporary()
+        {
+            var local = new CilLocalVariable(factory.UInt64);
+            method.CilMethodBody.LocalVariables.Add(local);
+            return local;
+        }
+        var a = Temporary(); var b = Temporary();
+        var a0 = Temporary(); var a1 = Temporary();
+        var b0 = Temporary(); var b1 = Temporary();
+        var u = Temporary(); var v = Temporary();
+        LoadOperand(instruction.Operands[1], method, locals, writeLine);
+        il.Add(CilOpCodes.Conv_U8); il.Add(CilOpCodes.Stloc, a);
+        LoadOperand(instruction.Operands[2], method, locals, writeLine);
+        il.Add(CilOpCodes.Conv_U8); il.Add(CilOpCodes.Stloc, b);
+        Split(a, a0, a1); Split(b, b0, b1);
+        il.Add(CilOpCodes.Ldloc, a1); il.Add(CilOpCodes.Ldloc, b0); il.Add(CilOpCodes.Mul);
+        il.Add(CilOpCodes.Ldloc, a0); il.Add(CilOpCodes.Ldloc, b0); il.Add(CilOpCodes.Mul);
+        il.Add(CilOpCodes.Ldc_I4, 32); il.Add(CilOpCodes.Shr_Un); il.Add(CilOpCodes.Add); il.Add(CilOpCodes.Stloc, u);
+        il.Add(CilOpCodes.Ldloc, a0); il.Add(CilOpCodes.Ldloc, b1); il.Add(CilOpCodes.Mul);
+        il.Add(CilOpCodes.Ldloc, u); il.Add(CilOpCodes.Ldc_I8, 0xffffffffL); il.Add(CilOpCodes.And);
+        il.Add(CilOpCodes.Add); il.Add(CilOpCodes.Stloc, v);
+        il.Add(CilOpCodes.Ldloc, a1); il.Add(CilOpCodes.Ldloc, b1); il.Add(CilOpCodes.Mul);
+        il.Add(CilOpCodes.Ldloc, u); il.Add(CilOpCodes.Ldc_I4, 32); il.Add(CilOpCodes.Shr_Un); il.Add(CilOpCodes.Add);
+        il.Add(CilOpCodes.Ldloc, v); il.Add(CilOpCodes.Ldc_I4, 32); il.Add(CilOpCodes.Shr_Un); il.Add(CilOpCodes.Add);
+        if (signed)
+        {
+            SubtractSignCorrection(a, b);
+            SubtractSignCorrection(b, a);
+        }
+
+        void ConvertInput()
+        {
+            if (!low && width != 64)
+                il.Add((width, signed) switch
+                {
+                    (8, true) => CilOpCodes.Conv_I1, (8, false) => CilOpCodes.Conv_U1,
+                    (16, true) => CilOpCodes.Conv_I2, (16, false) => CilOpCodes.Conv_U2,
+                    (32, true) => CilOpCodes.Conv_I4, (32, false) => CilOpCodes.Conv_U4,
+                    _ => throw new DecompilerException("Invalid multiply operand width")
+                });
+            il.Add(signed ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+        }
+        void Split(CilLocalVariable value, CilLocalVariable lower, CilLocalVariable upper)
+        {
+            il.Add(CilOpCodes.Ldloc, value); il.Add(CilOpCodes.Ldc_I8, 0xffffffffL); il.Add(CilOpCodes.And); il.Add(CilOpCodes.Stloc, lower);
+            il.Add(CilOpCodes.Ldloc, value); il.Add(CilOpCodes.Ldc_I4, 32); il.Add(CilOpCodes.Shr_Un); il.Add(CilOpCodes.Stloc, upper);
+        }
+        void SubtractSignCorrection(CilLocalVariable signOf, CilLocalVariable value)
+        {
+            il.Add(CilOpCodes.Ldloc, signOf); il.Add(CilOpCodes.Ldc_I4, 63); il.Add(CilOpCodes.Shr);
+            il.Add(CilOpCodes.Ldloc, value); il.Add(CilOpCodes.And); il.Add(CilOpCodes.Sub);
+        }
     }
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,

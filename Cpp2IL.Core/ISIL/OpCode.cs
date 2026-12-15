@@ -62,6 +62,15 @@ public enum OpCode
     /// <summary>Multiplies op 2 by op 3, and moves the result into op 1</summary>
     Multiply,
 
+    /// <summary>Low bits of an integer product; op 4 is the input width in bits.</summary>
+    MultiplyLow,
+
+    /// <summary>High half of the signed product of op 2 and op 3; op 4 is the input width in bits.</summary>
+    MultiplyHighSigned,
+
+    /// <summary>High half of the unsigned product of op 2 and op 3; op 4 is the input width in bits.</summary>
+    MultiplyHighUnsigned,
+
     /// <summary>Divides op 2 by op 3, and moves the result into op 1</summary>
     Divide,
 

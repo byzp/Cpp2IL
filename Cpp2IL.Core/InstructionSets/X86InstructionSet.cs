@@ -404,30 +404,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.Negate, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
                 break;
             case Mnemonic.Imul:
+            case Mnemonic.Mul:
                 if (instruction.OpCount == 1)
                 {
-                    int opSize = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize();
-                    switch (opSize) // TODO: I don't know how to work with dual registers here, I left hints though
-                    {
-                        case 1: // Op0 * AL -> AX
-                            Add(instruction.IP, ISIL.OpCode.Multiply, Register.AX.MakeIndependent(), ConvertOperand(instruction, 0), Register.AL.MakeIndependent());
-                            return;
-                        case 2: // Op0 * AX -> DX:AX
-
-                            break;
-                        case 4: // Op0 * EAX -> EDX:EAX
-
-                            break;
-                        case 8: // Op0 * RAX -> RDX:RAX
-
-                            break;
-                        default: // prob 0, I think fallback to architecture alignment would be good here(issue: idk how to find out arch alignment)
-
-                            break;
-                    }
-
-                    // if got to here, it didn't work
-                    goto default;
+                    var size = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize();
+                    if (size is not (1 or 2 or 4 or 8)) goto default;
+                    AddWideMultiply(size * 8, instruction.Mnemonic == Mnemonic.Imul);
+                    break;
                 }
                 else if (instruction.OpCount == 3) Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
                 else Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
@@ -1079,6 +1062,62 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "ZF"), temp1, Imm(0)); // ZF = temp1 == 0
             Add(ip, ISIL.OpCode.And, temp5, temp2, Imm(1)); // temp5 = tmp2 & 1
             Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "PF"), temp5, Imm(0)); // PF = temp5 == 0
+        }
+
+        void AddWideMultiply(int width, bool signed)
+        {
+            var accumulator = new ISIL.Register(null, "rax");
+            var highRegister = new ISIL.Register(null, "rdx");
+            var left = new ISIL.Register(null, "TEMP_MUL_LEFT");
+            var right = new ISIL.Register(null, "TEMP_MUL_RIGHT");
+            var oldHigh = new ISIL.Register(null, "TEMP_MUL_OLD_HIGH");
+            var low = new ISIL.Register(null, "TEMP_MUL_LOW");
+            var high = new ISIL.Register(null, "TEMP_MUL_HIGH");
+            var sign = new ISIL.Register(null, "TEMP_MUL_SIGN");
+            var expectedHigh = new ISIL.Register(null, "TEMP_MUL_EXPECTED_HIGH");
+            var merged = new ISIL.Register(null, "TEMP_MUL_MERGED");
+            var mask = width == 64 ? -1L : (1L << width) - 1;
+
+            // Read both operands before changing either implicit output register.
+            Add(instruction.IP, ISIL.OpCode.Move, left, accumulator);
+            Add(instruction.IP, ISIL.OpCode.Move, right, ConvertOperand(instruction, 0));
+            if (width == 16) Add(instruction.IP, ISIL.OpCode.Move, oldHigh, highRegister);
+            Add(instruction.IP, signed ? ISIL.OpCode.MultiplyHighSigned : ISIL.OpCode.MultiplyHighUnsigned, high, left, right, Imm(width));
+            Add(instruction.IP, ISIL.OpCode.MultiplyLow, low, left, right, Imm(width));
+
+            if (signed)
+            {
+                Add(instruction.IP, ISIL.OpCode.ShiftRight, sign, low, Imm(width - 1));
+                Add(instruction.IP, ISIL.OpCode.And, sign, sign, Imm(1));
+                Add(instruction.IP, ISIL.OpCode.Subtract, expectedHigh, Imm(0), sign);
+                if (width != 64) Add(instruction.IP, ISIL.OpCode.And, expectedHigh, expectedHigh, Imm(mask));
+                Add(instruction.IP, ISIL.OpCode.CheckNotEqual, new ISIL.Register(null, "CF"), high, expectedHigh);
+            }
+            else
+                Add(instruction.IP, ISIL.OpCode.CheckNotEqual, new ISIL.Register(null, "CF"), high, Imm(0));
+            Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, "OF"), new ISIL.Register(null, "CF"));
+
+            if (width == 8)
+            {
+                // The byte form writes AX, while the word form writes DX:AX.
+                Add(instruction.IP, ISIL.OpCode.ShiftLeft, high, high, Imm(8));
+                Add(instruction.IP, ISIL.OpCode.Or, low, low, high);
+                Add(instruction.IP, ISIL.OpCode.And, merged, left, Imm(~0xffffL));
+                Add(instruction.IP, ISIL.OpCode.Or, accumulator, merged, low);
+            }
+            else if (width == 16)
+            {
+                Add(instruction.IP, ISIL.OpCode.And, merged, left, Imm(~mask));
+                Add(instruction.IP, ISIL.OpCode.Or, accumulator, merged, low);
+                Add(instruction.IP, ISIL.OpCode.And, merged, oldHigh, Imm(~mask));
+                Add(instruction.IP, ISIL.OpCode.Or, highRegister, merged, high);
+            }
+            else
+            {
+                // EAX/EDX writes clear the upper half, RAX/RDX writes replace it.
+                Add(instruction.IP, ISIL.OpCode.Move, accumulator, low);
+                Add(instruction.IP, ISIL.OpCode.Move, highRegister, high);
+            }
         }
 
         void AddTestInstruction(ulong ip, ISIL.IOperand op0, ISIL.IOperand op1)

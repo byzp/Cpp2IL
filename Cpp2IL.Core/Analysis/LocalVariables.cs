@@ -426,7 +426,14 @@ public static class LocalVariables
                     changed |= PropagatePhi(instruction);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
-                    changed |= PropagateArithmetic(instruction, method);
+                    changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
+                    break;
+                case OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned:
+                    if (instruction.Destination is LocalVariable { Type: null } high)
+                    {
+                        high.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                        changed = true;
+                    }
                     break;
                 case OpCode.Divide or OpCode.Modulo:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
