@@ -518,6 +518,20 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Add(instruction.IP, ISIL.OpCode.Add, left, left, right);
 
                 break;
+            case Mnemonic.Sbb:
+                // MSVC materializes a carry condition as a 0/-1 mask with sbb r,r.
+                // Leaving the destination unchanged leaks its previous value (which
+                // may be a string argument to the preceding call) into bitwise math.
+                if (instruction.Op0Kind != OpKind.Register || instruction.Op1Kind != OpKind.Register
+                    || instruction.Op0Register != instruction.Op1Register)
+                    goto default;
+                var maskDestination = ConvertOperand(instruction, 0);
+                Add(instruction.IP, ISIL.OpCode.Subtract, maskDestination, Imm(0), new ISIL.Register(null, "CF"));
+                Add(instruction.IP, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "ZF"), maskDestination, Imm(0));
+                Add(instruction.IP, ISIL.OpCode.CheckLess, new ISIL.Register(null, "SF"), maskDestination, Imm(0));
+                Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, "OF"), Imm(0));
+                Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, "PF"), Imm(1));
+                break;
             case Mnemonic.Addss:
             case Mnemonic.Subss:
                 {
