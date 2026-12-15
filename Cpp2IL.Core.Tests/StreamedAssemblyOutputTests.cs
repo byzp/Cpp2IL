@@ -185,9 +185,12 @@ public class StreamedAssemblyOutputTests
         }
     }
 
-    [Test]
-    public void StreamedRecoveryOutputStillWritesEveryAssemblyAndFullReports()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void StreamedRecoveryOutputStillWritesEveryAssemblyAndFullReports(bool lowMemory)
     {
+        var savedOptions = Cpp2IlApi.RuntimeOptions;
+        Cpp2IlApi.RuntimeOptions = new Cpp2IlRuntimeArgs { LowMemoryMode = lowMemory };
         var app = TestGameLoader.LoadSimple2019Game();
         var outputRoot = Path.Combine(Path.GetTempPath(), "Cpp2IL-Recovery-Stream-" + Guid.NewGuid().ToString("N"));
         try
@@ -201,6 +204,7 @@ public class StreamedAssemblyOutputTests
         }
         finally
         {
+            Cpp2IlApi.RuntimeOptions = savedOptions;
             if (Directory.Exists(outputRoot)) Directory.Delete(outputRoot, true);
         }
     }

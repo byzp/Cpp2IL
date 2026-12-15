@@ -98,6 +98,8 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             fillMethodBodies?.Invoke(assembly);
             var module = assembly.ManifestModule!;
             WriteAssemblyImage(module, outputRoot, builder, fillOneMethod, releaseMethodBodies);
+            if (releaseMethodBodies && Cpp2IlApi.LowMemoryMode)
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
         }
     }
 
@@ -228,6 +230,7 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
     private sealed class StreamingMethodBodySerializer(IMethodBodySerializer serializer,
         Action<MethodDefinition>? fillOneMethod, bool releaseMethodBodies) : IMethodBodySerializer
     {
+        private int serializedMethods;
         public ISegmentReference SerializeMethodBody(MethodBodySerializationContext context, MethodDefinition method)
         {
             try
@@ -238,7 +241,14 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             finally
             {
                 if (releaseMethodBodies)
+                {
                     method.CilMethodBody = null;
+                    // Server GC otherwise sizes its temporary heap against the
+                    // machine's memory while other processes are using it. Bound
+                    // garbage across methods in the explicitly requested mode.
+                    if (Cpp2IlApi.LowMemoryMode && ++serializedMethods % 512 == 0)
+                        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+                }
             }
         }
     }
