@@ -246,6 +246,13 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.IntegerInsert, Destination: LocalVariable integer })
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.FloatToInteger, Operands: [LocalVariable converted, var input, Immediate precision, _] })
+            {
+                converted.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                if (input is LocalVariable { Type: null } scalar)
+                    scalar.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
+            }
         SeedFloatLiterals(method);
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.

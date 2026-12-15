@@ -298,13 +298,21 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cvtps2pd: // same, but float to double
             case Mnemonic.Cvtdq2pd: // int to double
             case Mnemonic.Cvtpd2ps: // double to float
-            case Mnemonic.Cvttsd2si: // same, but double to integer
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
             case Mnemonic.Movss: // scalar single - as a move, but a load from a constant address is a float literal
             case Mnemonic.Movsd: // scalar double
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Movss, context));
+                break;
+            case Mnemonic.Cvttss2si:
+            case Mnemonic.Cvttsd2si:
+            case Mnemonic.Vcvttss2si:
+            case Mnemonic.Vcvttsd2si:
+                var singleConversion = instruction.Mnemonic is Mnemonic.Cvttss2si or Mnemonic.Vcvttss2si;
+                Add(instruction.IP, ISIL.OpCode.FloatToInteger, ConvertOperand(instruction, 0),
+                    ConvertScalarFloatOperand(instruction, 1, singleConversion, context),
+                    Imm(singleConversion ? 32 : 64), Imm(instruction.Op0Register.GetSize() * 8));
                 break;
             case Mnemonic.Cbw: // AX := sign-extend AL
                 Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)),

@@ -99,6 +99,7 @@ public class Instruction : IOperand
         {
             case OpCode.Move:
             case OpCode.IntegerInsert:
+            case OpCode.FloatToInteger:
             case OpCode.Phi:
             case OpCode.Add:
             case OpCode.Subtract:
@@ -165,7 +166,7 @@ public class Instruction : IOperand
     {
         var sources = OpCode switch
         {
-            OpCode.Move or OpCode.ConditionalJump
+            OpCode.Move or OpCode.FloatToInteger or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.GetType
                 => [_operands[1]],

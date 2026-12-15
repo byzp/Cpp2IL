@@ -344,6 +344,11 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.FloatToInteger:
+                EmitFloatToInteger(instruction, context, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.IntegerCompareFlag:
             case OpCode.IntegerTestFlag:
                 EmitIntegerFlag(instruction, context, method, locals, writeLine);
@@ -748,6 +753,46 @@ public static class IlGenerator
             "System.Double" => CilOpCodes.Conv_R8,
             _ => null,
         };
+    }
+
+    private static void EmitFloatToInteger(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.Operands is not [_, var input, Immediate { Value: 32 or 64 } precision, Immediate { Value: 32 or 64 } width])
+            throw new DecompilerException("Invalid scalar float-to-integer conversion");
+        var inputType = precision.Value == 32 ? context.AppContext.SystemTypes.SystemSingleType : context.AppContext.SystemTypes.SystemDoubleType;
+        if (input is Immediate bits)
+            input = precision.Value == 32 ? new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes((uint)bits.UnsignedValue), 0))
+                : new DoubleLiteral(System.BitConverter.ToDouble(System.BitConverter.GetBytes(bits.UnsignedValue), 0));
+        var knownType = DestinationType(input);
+        if (knownType != null && knownType.FullName != inputType.FullName
+            || input is FloatLiteral && precision.Value != 32 || input is DoubleLiteral && precision.Value != 64)
+            throw new DecompilerException("Scalar float-to-integer source has an incompatible type");
+        var body = method.CilMethodBody!;
+        var il = body.Instructions;
+        var scalar = new CilLocalVariable(precision.Value == 32 ? method.DeclaringModule!.CorLibTypeFactory.Single : method.DeclaringModule!.CorLibTypeFactory.Double);
+        body.LocalVariables.Add(scalar);
+        LoadOperand(input, method, locals, writeLine, inputType);
+        il.Add(precision.Value == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
+        il.Add(CilOpCodes.Stloc, scalar);
+        var invalid = new CilInstruction(CilOpCodes.Nop);
+        var done = new CilInstruction(CilOpCodes.Nop);
+        var bound = width.Value == 32 ? 2147483648d : 9223372036854775808d;
+        // conv.i4/conv.i8 and C# casts have runtime-dependent out-of-range
+        // behavior. CVTT always returns the signed minimum for NaN or overflow.
+        il.Add(CilOpCodes.Ldloc, scalar); il.Add(CilOpCodes.Ldc_R8, -bound);
+        il.Add(CilOpCodes.Blt_Un, invalid.CreateLabel());
+        il.Add(CilOpCodes.Ldloc, scalar); il.Add(CilOpCodes.Ldc_R8, bound);
+        il.Add(CilOpCodes.Bge_Un, invalid.CreateLabel());
+        il.Add(CilOpCodes.Ldloc, scalar);
+        il.Add(width.Value == 32 ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_I8);
+        il.Add(CilOpCodes.Br, done.CreateLabel());
+        il.Add(invalid);
+        if (width.Value == 32) il.Add(CilOpCodes.Ldc_I4, int.MinValue);
+        else il.Add(CilOpCodes.Ldc_I8, long.MinValue);
+        il.Add(done);
+        // A dword destination zeroes the high register half, even for negative results.
+        if (width.Value == 32) il.Add(CilOpCodes.Conv_U8);
     }
 
     private static bool Is64BitIntegerOperand(IOperand operand) => operand switch

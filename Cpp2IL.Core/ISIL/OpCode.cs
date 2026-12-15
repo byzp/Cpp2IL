@@ -29,6 +29,9 @@ public enum OpCode
     /// <summary>Writes the low op 4 bits of op 3 into op 2 at bit offset op 5, into op 1. A 32-bit write clears the upper half.</summary>
     IntegerInsert,
 
+    /// <summary>Truncates the scalar float in op 2 (width op 3) to a signed integer (width op 4), preserving the full register bits and x86 integer-indefinite result.</summary>
+    FloatToInteger,
+
     /// <summary>Moves the result of phi function into op 1, other operands are inputs</summary>
     Phi,
 
