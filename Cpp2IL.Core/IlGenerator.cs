@@ -366,6 +366,30 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.GetType:
+                if (instruction.Operands[1] is TypeAnalysisContext typeToken)
+                    LoadOperand(typeToken, method, locals, writeLine, context.AppContext.SystemTypes.SystemTypeType);
+                else
+                {
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                    var objectGetType = module.CorLibTypeFactory.CorLibScope
+                        .CreateTypeReference("System", "Object")
+                        .CreateMemberReference("GetType", MethodSignature.CreateInstance(
+                            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false)));
+                    instructions.Add(CilOpCodes.Callvirt, objectGetType);
+                }
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.NullCheck:
+                LoadOperand(instruction.Operands[0], method, locals, writeLine);
+                var checkedObject = new CilInstruction(CilOpCodes.Nop);
+                instructions.Add(CilOpCodes.Brtrue, checkedObject.CreateLabel());
+                instructions.Add(CilOpCodes.Ldnull);
+                instructions.Add(CilOpCodes.Throw);
+                instructions.Add(checkedObject);
+                break;
+
             case OpCode.Newobj:
                 // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
                 // If we can't, just fall back to an Ldnull.
@@ -442,11 +466,28 @@ public static class IlGenerator
                 var importedMethod = targetMethod.ToMethodDescriptor();
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
+                TypeAnalysisContext? constrainedType = null;
 
                 if (!targetMethod.IsStatic) // Load 'this' param
                 {
                     if ((instruction.Operands.Count - 1) >= thisParamIndex)
-                        LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
+                    {
+                        var receiver = instruction.Operands[thisParamIndex];
+                        if (instruction.IsVirtualCall)
+                            constrainedType = receiver switch
+                            {
+                                AddressOf { Target: LocalVariable { Type: { } valueType } } => valueType,
+                                AddressOf { Target: FieldReference receiverField } => receiverField.Field.FieldType,
+                                AddressOf { Target: ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } } => array.ElementType,
+                                LocalVariable { Type: ByRefTypeAnalysisContext reference } => reference.ElementType,
+                                LocalVariable { Type: { IsValueType: true } valueType } => valueType,
+                                _ => null,
+                            };
+                        if (constrainedType != null && receiver is LocalVariable { Type.IsValueType: true } value)
+                            LoadLocalAddress(value, method, locals);
+                        else
+                            LoadOperand(receiver, method, locals, writeLine, targetMethod.DeclaringType);
+                    }
                     else
                     {
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})", method));
@@ -471,7 +512,9 @@ public static class IlGenerator
                         PushDefaultOf(parameterType, instructions);
                 }
 
-                instructions.Add(CilOpCodes.Call, importedMethod);
+                if (constrainedType != null)
+                    instructions.Add(CilOpCodes.Constrained, constrainedType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(instruction.IsVirtualCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
                 // signature we later resolved, so go by the signature and balance the stack
@@ -1027,7 +1070,7 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Conv_I4);
                 break;
             case AddressOf { Target: LocalVariable addressed }:
-                instructions.Add(CilOpCodes.Ldloca, locals[addressed]);
+                LoadLocalAddress(addressed, method, locals);
                 break;
             case AddressOf { Target: FieldReference addressedField }:
                 if (addressedField.Field.IsStatic)
@@ -1217,6 +1260,30 @@ public static class IlGenerator
             ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
             _ => null
         };
+
+    private static void LoadLocalAddress(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        if (local.IsThis)
+        {
+            // Value-type this is already a managed reference to the instance.
+            if (local.Type is { IsValueType: true })
+                instructions.Add(CilOpCodes.Ldarg_0);
+            else
+                instructions.Add(CilOpCodes.Ldarga, method.Parameters.ThisParameter!);
+            return;
+        }
+        if (local.ParameterIndex is { } index)
+        {
+            instructions.Add(CilOpCodes.Ldarga, method.Parameters.GetBySignatureIndex(index + method.Parameters.MethodSignatureIndexBase));
+            return;
+        }
+        var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+        if (parameter != null)
+            instructions.Add(CilOpCodes.Ldarga, parameter);
+        else
+            instructions.Add(CilOpCodes.Ldloca, locals[local]);
+    }
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {

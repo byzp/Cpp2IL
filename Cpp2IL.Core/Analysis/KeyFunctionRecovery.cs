@@ -93,8 +93,147 @@ public static class KeyFunctionRecovery
         if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext type, ..])
             return;
 
-        instruction.OpCode = OpCode.Move;
+        instruction.OpCode = OpCode.GetType;
         instruction.SetOperands(result, type);
+    }
+
+    internal static bool RecoverDynamicTypeObjects(MethodAnalysisContext method)
+    {
+        var graph = method.ControlFlowGraph!;
+        var calls = graph.Instructions.Where(i => i is
+        {
+            OpCode: OpCode.Call,
+            Operands: [StringLiteral { Value: nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object) }, _, LocalVariable, ..]
+        }).ToList();
+        if (calls.Count == 0)
+            return false;
+
+        // Only single-definition values qualify. This pass also runs late in
+        // recovery, when an out-of-SSA local may have several definitions.
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var multipleDefinitions = new HashSet<LocalVariable>();
+        var uses = new Dictionary<LocalVariable, HashSet<Instruction>>();
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction.Destination is LocalVariable destination)
+            {
+                if (definitions.ContainsKey(destination))
+                    multipleDefinitions.Add(destination);
+                definitions[destination] = instruction;
+            }
+            foreach (var operand in instruction.Operands)
+            {
+                if (operand is LocalVariable local && ReferenceEquals(local, instruction.Destination))
+                    continue;
+                foreach (var used in ReadLocals(operand))
+                {
+                    if (!uses.TryGetValue(used, out var readers))
+                        uses[used] = readers = [];
+                    readers.Add(instruction);
+                }
+            }
+        }
+
+        var changed = false;
+        foreach (var call in calls)
+        {
+            var chain = new List<Instruction>();
+            var seen = new HashSet<LocalVariable>();
+            IOperand current = call.Operands[2];
+            var foundByvalArg = false;
+            LocalVariable? receiver = null;
+            while (current is LocalVariable local && seen.Add(local)
+                && !multipleDefinitions.Contains(local) && definitions.TryGetValue(local, out var definition))
+            {
+                chain.Add(definition);
+                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] })
+                    current = copied;
+                else if (!foundByvalArg && definition is
+                    { OpCode: OpCode.Add, Operands: [_, LocalVariable klass, Immediate offset] }
+                    && offset.Value == 4L * method.AppContext.Binary.PointerSizeBytes)
+                {
+                    foundByvalArg = true;
+                    current = klass;
+                }
+                else if (foundByvalArg && definition is
+                    { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable obj, Addend: 0, Index: null, Scale: 0 }] }
+                    && IsManagedObject(obj.Type))
+                {
+                    receiver = obj;
+                    break;
+                }
+                else
+                    break;
+            }
+            if (receiver == null)
+                continue;
+
+            var chainSet = new HashSet<Instruction>(chain) { call };
+            // Changing native pointers into Type values is safe only if every
+            // use belongs to this exact chain. Do not break other klass reads.
+            if (seen.Any(local => uses.TryGetValue(local, out var readers) && readers.Any(i => !chainSet.Contains(i))))
+                continue;
+            var block = graph.Blocks.FirstOrDefault(b => b.Instructions.Contains(call));
+            if (block == null || chain.Any(i => !block.Instructions.Contains(i)))
+                continue;
+            var first = chain[^1];
+            var firstIndex = block.Instructions.IndexOf(first);
+            var callIndex = block.Instructions.IndexOf(call);
+            if (firstIndex >= callIndex || block.Instructions.Skip(firstIndex).Take(callIndex - firstIndex + 1)
+                .Any(i => i.OpCode != OpCode.Nop && !chainSet.Contains(i)))
+                continue;
+
+            // Keep GetType at the original faulting object-header read. The
+            // intervening chain contains only pointer copies and one addition.
+            first.OpCode = OpCode.GetType;
+            first.SetOperands(first.Operands[0], receiver);
+            foreach (var intermediate in chain.Take(chain.Count - 1))
+            {
+                intermediate.OpCode = OpCode.Move;
+                intermediate.SetOperands(intermediate.Operands[0], intermediate.Operands[1]);
+            }
+            call.OpCode = OpCode.Move;
+            call.SetOperands(call.Operands[1], call.Operands[2]);
+            foreach (var definition in chain.Append(call))
+                if (definition.Destination is LocalVariable reflected)
+                    reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static bool IsManagedObject(TypeAnalysisContext? type) => type != null && !type.IsValueType
+        && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+            or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext);
+
+    internal static IEnumerable<LocalVariable> ReadLocals(IOperand operand)
+    {
+        switch (operand)
+        {
+            case LocalVariable local:
+                yield return local;
+                break;
+            case MemoryOperand memory:
+                if (memory.Base != null)
+                    foreach (var local in ReadLocals(memory.Base)) yield return local;
+                if (memory.Index != null)
+                    foreach (var local in ReadLocals(memory.Index)) yield return local;
+                break;
+            case AddressOf address:
+                foreach (var local in ReadLocals(address.Target)) yield return local;
+                break;
+            case FieldReference { Local: { } owner }:
+                yield return owner;
+                break;
+            case ArrayAccess array:
+                yield return array.Array;
+                foreach (var local in ReadLocals(array.Index)) yield return local;
+                break;
+            case ArrayLength length:
+                yield return length.Array;
+                break;
+        }
     }
 
     private static void RewriteInternalCallResolve(Instruction instruction, MethodAnalysisContext method)

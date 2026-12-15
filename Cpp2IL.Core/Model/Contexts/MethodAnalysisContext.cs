@@ -407,6 +407,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InterfaceDispatchRecovery.Run(this);
 
         LocalVariables.ResolveTypesAndFields(this);
+        MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
         MetadataInitGuardRemover.RunRgctx(this);
@@ -456,6 +457,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
         DeadCodeEliminator.Run(this);
+        MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 
         LocalVariables.RemoveUnused(this);
     }

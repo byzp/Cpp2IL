@@ -615,12 +615,24 @@ public static class MetadataResolver
         var changed = false;
 
         var loads = new Dictionary<LocalVariable, MemoryOperand>();
+        var copies = new Dictionary<LocalVariable, LocalVariable>();
+        var lookupReads = new Dictionary<LocalVariable, List<(Instruction Instruction, MemoryOperand Load)>>();
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable source] })
+                copies[copy] = source;
             if (instruction.OpCode == OpCode.Move
                 && instruction.Operands[0] is LocalVariable destination
                 && instruction.Operands[1] is MemoryOperand { Index: null, Scale: 0 } load)
+            {
                 loads[destination] = load;
+                if (load.Base is LocalVariable baseLocal)
+                {
+                    if (!lookupReads.TryGetValue(baseLocal, out var entries))
+                        lookupReads[baseLocal] = entries = [];
+                    entries.Add((instruction, load));
+                }
+            }
         }
 
         foreach (var instruction in method.ControlFlowGraph.Instructions)
@@ -630,6 +642,13 @@ public static class MetadataResolver
 
             if (SlotLoad(instruction.Operands[0]) is not { } target
                 || target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
+                continue;
+
+            // A table for a constant class, or a table read from a different
+            // object, is not virtual dispatch on this receiver.
+            if (SlotLoad(CopyOrigin(klassLocal)) is not { Addend: 0, Index: null, Scale: 0, Base: LocalVariable originalReceiver }
+                || instruction.Operands.Count < 3 || instruction.Operands[2] is not LocalVariable callReceiver
+                || !ReferenceEquals(CopyOrigin(originalReceiver), CopyOrigin(callReceiver)))
                 continue;
 
             var offset = target.Addend - vtableOffset;
@@ -642,7 +661,16 @@ public static class MetadataResolver
 
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
 
+            // The native VirtualInvokeData entry is now represented by a managed
+            // dispatch. Mark its pointer and MethodInfo reads, before argument
+            // remapping discards hidden native arguments.
+            if (lookupReads.TryGetValue(klassLocal, out var reads))
+                foreach (var (lookup, entry) in reads)
+                    if (entry.Addend == target.Addend || entry.Addend == target.Addend + pointerSize)
+                        lookup.IsRuntimeDispatchLookup = true;
+
             instruction.OpCode = OpCode.Call; // same operand layout as IndirectCall, and we've resolved it now
+            instruction.IsVirtualCall = true;
             instruction.SetOperand(0, resolved);
             resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved);
 
@@ -667,6 +695,58 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+
+        LocalVariable CopyOrigin(LocalVariable local)
+        {
+            var visited = new HashSet<LocalVariable>();
+            while (visited.Add(local) && copies.TryGetValue(local, out var source))
+                local = source;
+            return local;
+        }
+    }
+
+    public static void RemoveUnusedVirtualDispatchLookups(MethodAnalysisContext method)
+    {
+        // Dead aliases of native pointer values must disappear before testing
+        // whether the proven lookup results themselves are still observed.
+        DeadCodeEliminator.Run(method);
+        var instructions = method.ControlFlowGraph!.Instructions;
+        var uses = new Dictionary<LocalVariable, int>();
+        void CountReads(Instruction instruction, int delta)
+        {
+            foreach (var operand in instruction.Operands)
+            {
+                if (operand is LocalVariable local && ReferenceEquals(local, instruction.Destination))
+                    continue;
+                foreach (var read in KeyFunctionRecovery.ReadLocals(operand))
+                    uses[read] = (uses.TryGetValue(read, out var count) ? count : 0) + delta;
+            }
+        }
+        foreach (var instruction in instructions)
+            CountReads(instruction, 1);
+        foreach (var lookup in instructions)
+            if (lookup.IsRuntimeDispatchLookup && lookup is { OpCode: OpCode.Move, Destination: LocalVariable destination }
+                && (!uses.TryGetValue(destination, out var count) || count == 0))
+            {
+                CountReads(lookup, -1);
+                lookup.OpCode = OpCode.Nop;
+                lookup.SetOperands();
+            }
+        DeadCodeEliminator.Run(method);
+        uses.Clear();
+        foreach (var instruction in instructions)
+            CountReads(instruction, 1);
+        foreach (var header in instructions)
+            if (header is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: RuntimeClassTypeAnalysisContext } klass,
+                    MemoryOperand { Base: LocalVariable { Type: { IsValueType: false } receiverType } receiver, Index: null, Scale: 0, Addend: 0 }] }
+                && receiverType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                    or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
+                && (!uses.TryGetValue(klass, out var count) || count == 0))
+            {
+                header.OpCode = OpCode.NullCheck;
+                header.SetOperands(receiver);
+            }
     }
 
     private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)

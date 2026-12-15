@@ -64,6 +64,7 @@ public static class DelegateInvokeRecovery
             call.RemoveOperandAt(1);
 
         call.OpCode = invoke.IsVoid ? OpCode.CallVoid : OpCode.Call;
+        call.IsVirtualCall = true;
         call.SetOperand(0, invoke);
 
         // the receiver register holds invoke_impl_this rather than the delegate itself

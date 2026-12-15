@@ -138,6 +138,12 @@ public enum OpCode
     /// </summary>
     NewArr,
 
+    /// <summary>Gets System.Type for the object or type token in op 2, into op 1.</summary>
+    GetType,
+
+    /// <summary>Preserves a faulting object-header read after a native runtime lookup was resolved.</summary>
+    NullCheck,
+
     /// <summary>
     /// Boxes the value at op 3 as the type described by op 2, and moves the result into op 1.
     /// </summary>

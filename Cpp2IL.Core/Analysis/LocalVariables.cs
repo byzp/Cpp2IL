@@ -237,6 +237,9 @@ public static class LocalVariables
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.GetType, Destination: LocalVariable reflected })
+                reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.IntegerInsert, Destination: LocalVariable integer })
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
         SeedFloatLiterals(method);
@@ -248,7 +251,8 @@ public static class LocalVariables
         // ambiguous call resolve, a resolved call types its return value and arguments, a typed base
         // lets a field offset resolve, a field load types its result, and any of those can be the
         // receiver/base of the next step. Every pass is monotonic - it only resolves an operand or
-        // fills a previously-unknown type - so the loop converges.
+        // fills a previously-unknown type. Resolved call returns may refine a broad
+        // use-site constraint once; their structural signature then stays stable.
         var changed = true;
         var loopCount = 0;
 
@@ -258,6 +262,7 @@ public static class LocalVariables
                 throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times)");
 
             changed = false;
+            changed |= KeyFunctionRecovery.RecoverDynamicTypeObjects(method);
             changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
             changed |= MetadataResolver.ResolveAmbiguousCalls(method);
             changed |= MetadataResolver.ResolveVirtualCalls(method);
@@ -569,7 +574,9 @@ public static class LocalVariables
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
         if (destination is LocalVariable { Type: null } klassDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: { } baseType } }
-            && baseType is not (RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or ByRefTypeAnalysisContext)
+            && baseType is not (RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
+                or RuntimeFieldInfoAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
             && !baseType.IsValueType)
             return SetTypeIfUnknown(klassDest, new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly));
 
@@ -637,8 +644,8 @@ public static class LocalVariables
             {
                 var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
 
-                if (producedType != method.AppContext.SystemTypes.SystemVoidType)
-                    changed |= SetTypeIfUnknown(returnValue, producedType);
+                if (producedType != null && producedType != method.AppContext.SystemTypes.SystemVoidType)
+                    changed |= SetExactReturnType(returnValue, producedType);
             }
 
 
@@ -695,6 +702,18 @@ public static class LocalVariables
         }
 
         return changed;
+    }
+
+    private static bool SetExactReturnType(LocalVariable destination, TypeAnalysisContext type)
+    {
+        // A resolved signature is stronger evidence than a broad object argument
+        // constraint. Compare structurally, as generic contexts may be rebuilt.
+        if (ReferenceEquals(destination.Type, type)
+            || destination.Type is { } existing && existing.FullName == type.FullName
+                && ReferenceEquals(existing.DeclaringAssembly, type.DeclaringAssembly))
+            return false;
+        destination.Type = type;
+        return true;
     }
 
     private static void PropagateFromParameters(MethodAnalysisContext method)

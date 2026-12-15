@@ -31,6 +31,12 @@ public class Instruction : IOperand
     // Exists to clear the return register after a CallVoid, basically.
     public Register? ImplicitDefinition;
 
+    // A recovered vtable dispatch must remain virtual even when its declaration is known.
+    public bool IsVirtualCall;
+
+    // A proven vtable entry read, whose value can disappear after dispatch resolution.
+    public bool IsRuntimeDispatchLookup;
+
     public bool IsFallThrough =>
         OpCode switch
         {
@@ -120,6 +126,7 @@ public class Instruction : IOperand
             case OpCode.FloatCompareFlag:
             case OpCode.Newobj:
             case OpCode.Box:
+            case OpCode.GetType:
                 if (newDestination != null)
                     SetOperand(0, newDestination);
                 return IsConstantValue(_operands[0]) ? null : _operands[0];
@@ -158,10 +165,11 @@ public class Instruction : IOperand
         {
             OpCode.Move or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
-                or OpCode.Newobj
+                or OpCode.Newobj or OpCode.GetType
                 => [_operands[1]],
 
             OpCode.Box => [_operands[2]],
+            OpCode.NullCheck => [_operands[0]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.IntegerInsert or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag
@@ -248,7 +256,7 @@ public class Instruction : IOperand
         if (other is null)
             return false;
 
-        if (OpCode != other.OpCode)
+        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall)
             return false;
 
         if (Index != other.Index)
