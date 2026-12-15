@@ -10,221 +10,127 @@ public class DominatorInfo
     public Dictionary<Block, Block?> ImmediateDominators = new();
     public Dictionary<Block, Block?> ImmediatePostDominators = new();
     public Dictionary<Block, HashSet<Block>> PostDominators = new();
-    public Dictionary<Block, HashSet<Block>> Dominators = new();
+
+    private readonly Block[] blocks;
+    private readonly Dictionary<Block, (int Start, int End)> intervals = new();
+    private Dictionary<Block, HashSet<Block>>? materializedDominators;
+
+    // Compatibility view for callers that explicitly need every dominator set.
+    // Native recovery and SSA use the tree, so large methods never allocate the
+    // quadratic collection of HashSets merely to calculate immediate dominators.
+    public Dictionary<Block, HashSet<Block>> Dominators
+    {
+        get => materializedDominators ??= MaterializeDominators();
+        set => materializedDominators = value;
+    }
+
+    internal bool HasMaterializedDominatorSets => materializedDominators != null;
 
     public DominatorInfo(ISILControlFlowGraph graph)
     {
-        // The post dominators are not actually used by anything.
-
-        CalculateDominators(graph);
-        //CalculatePostDominators(graph);
-
-        CalculateImmediateDominators(graph);
-        //CalculateImmediatePostDominators(graph);
-
-        CalculateDominanceFrontiers(graph);
-        BuildDominanceTree();
+        blocks = graph.Blocks.ToArray();
+        var order = ReversePostOrder(graph.EntryBlock, new HashSet<Block>(blocks));
+        var positions = order.Select((block, index) => (block, index)).ToDictionary(p => p.block, p => p.index);
+        foreach (var block in blocks)
+        {
+            ImmediateDominators[block] = null;
+            DominanceFrontier[block] = [];
+        }
+        if (order.Count == 0) return;
+        ImmediateDominators[graph.EntryBlock] = graph.EntryBlock;
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var block in order.Skip(1))
+            {
+                Block? parent = null;
+                foreach (var predecessor in block.Predecessors)
+                {
+                    if (!positions.ContainsKey(predecessor) || ImmediateDominators[predecessor] == null) continue;
+                    parent = parent == null ? predecessor : Intersect(parent, predecessor, positions);
+                }
+                if (parent == ImmediateDominators[block]) continue;
+                ImmediateDominators[block] = parent; changed = true;
+            }
+        }
+        ImmediateDominators[graph.EntryBlock] = null;
+        foreach (var block in blocks)
+        {
+            if (ImmediateDominators[block] is not { } parent) continue;
+            if (!DominanceTree.TryGetValue(parent, out var children)) DominanceTree[parent] = children = [];
+            children.Add(block);
+        }
+        BuildIntervals(graph.EntryBlock);
+        foreach (var block in order)
+        {
+            var predecessors = block.Predecessors.Where(positions.ContainsKey).ToList();
+            if (predecessors.Count < 2) continue;
+            foreach (var predecessor in predecessors)
+                for (Block? runner = predecessor; runner != null && runner != ImmediateDominators[block]; runner = ImmediateDominators[runner])
+                    DominanceFrontier[runner].Add(block);
+        }
     }
 
     public bool Dominates(Block a, Block b)
     {
-        if (a == b)
-            return true;
-
-        if (Dominators.TryGetValue(b, out var bDominators) && Dominators.ContainsKey(a))
-            return bDominators.Contains(a);
-
-        return false;
+        if (a == b) return true;
+        if (materializedDominators != null)
+            return materializedDominators.TryGetValue(b, out var set) && materializedDominators.ContainsKey(a) && set.Contains(a);
+        return intervals.TryGetValue(a, out var ancestor) && intervals.TryGetValue(b, out var descendant)
+            && ancestor.Start <= descendant.Start && descendant.End <= ancestor.End;
     }
 
-    private void BuildDominanceTree()
+    private Block Intersect(Block a, Block b, Dictionary<Block, int> positions)
     {
-        foreach (var block in ImmediateDominators.Keys)
+        while (a != b)
         {
-            var immediateDominator = ImmediateDominators[block];
-            if (immediateDominator == null) continue;
+            while (positions[a] > positions[b]) a = ImmediateDominators[a]!;
+            while (positions[b] > positions[a]) b = ImmediateDominators[b]!;
+        }
+        return a;
+    }
 
-            if (!DominanceTree.ContainsKey(immediateDominator))
-                DominanceTree[immediateDominator] = [];
+    private static List<Block> ReversePostOrder(Block entry, HashSet<Block> allowed)
+    {
+        var result = new List<Block>();
+        if (!allowed.Contains(entry)) return result;
+        var visited = new HashSet<Block> { entry };
+        var pending = new Stack<(Block Block, int Successor)>(); pending.Push((entry, 0));
+        while (pending.Count != 0)
+        {
+            var (block, index) = pending.Pop();
+            if (index == block.Successors.Count) { result.Add(block); continue; }
+            pending.Push((block, index + 1));
+            var successor = block.Successors[index];
+            if (allowed.Contains(successor) && visited.Add(successor)) pending.Push((successor, 0));
+        }
+        result.Reverse(); return result;
+    }
 
-            DominanceTree[immediateDominator].Add(block);
+    private void BuildIntervals(Block entry)
+    {
+        var pending = new Stack<(Block Block, bool Exit)>(); pending.Push((entry, false));
+        var clock = 0;
+        while (pending.Count != 0)
+        {
+            var (block, exit) = pending.Pop();
+            if (exit) { intervals[block] = (intervals[block].Start, clock++); continue; }
+            intervals[block] = (clock++, 0); pending.Push((block, true));
+            if (DominanceTree.TryGetValue(block, out var children))
+                for (var i = children.Count - 1; i >= 0; i--) pending.Push((children[i], false));
         }
     }
 
-    private void CalculateDominators(ISILControlFlowGraph graph)
+    private Dictionary<Block, HashSet<Block>> MaterializeDominators()
     {
-        Dominators.Clear();
-
-        // Entry block dominates itself, all others are initialized with all blocks
-        foreach (var block in graph.Blocks)
+        var result = new Dictionary<Block, HashSet<Block>>();
+        foreach (var block in blocks)
         {
-            var dominators = new HashSet<Block>();
-
-#if NET5_0_OR_GREATER
-            dominators.EnsureCapacity(graph.Blocks.Count);
-#endif
-
-            if (block == graph.EntryBlock)
-            {
-                dominators.Add(block);
-            }
-            else
-            {
-                foreach (var graphBlock in graph.Blocks)
-                    dominators.Add(graphBlock);
-            }
-
-            Dominators[block] = dominators;
+            var set = new HashSet<Block>();
+            for (Block? current = block; current != null; current = ImmediateDominators[current]) set.Add(current);
+            result[block] = set;
         }
-
-        var remaining = new Stack<Block>(graph.Blocks);
-        var tempDoms = new HashSet<Block>();
-
-#if NET5_0_OR_GREATER
-        tempDoms.EnsureCapacity(graph.Blocks.Count);
-#endif
-
-        // Get dominators
-        while (remaining.Count > 0)
-        {
-            var block = remaining.Pop();
-
-            if (block == graph.EntryBlock)
-                continue;
-
-            tempDoms.Clear();
-
-            if (block.Predecessors.Count != 0)
-            {
-                foreach (var predecessor in Dominators[block.Predecessors[0]])
-                    tempDoms.Add(predecessor);
-
-                for (var i = 1; i < block.Predecessors.Count; i++)
-                    tempDoms.IntersectWith(Dominators[block.Predecessors[i]]);
-            }
-
-            tempDoms.Add(block);
-
-            // Given that all dominators can be at most the intersection of their predecessor dominators,
-            // there is no case in which an entirely new dominator gets added to a dominator set.
-            // this means that we do not have to compare all dominators by value; rather,
-            // we can just compare if the amount of dominators is the same, as the only way for that
-            // to be possible is for the same dominators to be in both sets.
-
-            if (tempDoms.Count != Dominators[block].Count)
-            {
-                (Dominators[block], tempDoms) = (tempDoms, Dominators[block]);
-
-                foreach (var successor in block.Successors)
-                {
-                    remaining.Push(successor);
-                }
-            }
-        }
-    }
-
-    private void CalculatePostDominators(ISILControlFlowGraph graph)
-    {
-        PostDominators.Clear();
-
-        foreach (var block in graph.Blocks)
-        {
-            if (block == graph.ExitBlock)
-                PostDominators[block] = [block];
-            else
-                PostDominators[block] = new HashSet<Block>(graph.Blocks);
-        }
-
-        var remaining = new Stack<Block>(((IEnumerable<Block>)graph.Blocks).Reverse());
-
-        while (remaining.Count > 0)
-        {
-            var block = remaining.Pop();
-
-            if (block.Successors.Count == 0 && block != graph.ExitBlock)
-                continue;
-
-            var tempPostDoms = block.Successors.Count == 0
-                ? new HashSet<Block>()
-                : new HashSet<Block>(PostDominators[block.Successors[0]]);
-
-            for (var i = 1; i < block.Successors.Count; i++)
-                tempPostDoms.IntersectWith(PostDominators[block.Successors[i]]);
-
-            tempPostDoms.Add(block);
-
-            if (!tempPostDoms.SetEquals(PostDominators[block]))
-            {
-                PostDominators[block] = tempPostDoms;
-                foreach (var predecessor in block.Predecessors)
-                    remaining.Push(predecessor);
-            }
-        }
-    }
-
-    private void CalculateDominanceFrontiers(ISILControlFlowGraph graph)
-    {
-        DominanceFrontier.Clear();
-
-        foreach (var block in graph.Blocks)
-            DominanceFrontier[block] = [];
-
-        foreach (var block in graph.Blocks)
-        {
-            if (block.Predecessors.Count < 2) continue;
-
-            foreach (var predecessor in block.Predecessors)
-            {
-                var runner = predecessor;
-
-                while (runner != ImmediateDominators[block] && runner != null)
-                {
-                    DominanceFrontier[runner].Add(block);
-                    runner = ImmediateDominators[runner];
-                }
-            }
-        }
-    }
-
-    private void CalculateImmediatePostDominators(ISILControlFlowGraph graph)
-    {
-        foreach (var block in graph.Blocks)
-            ImmediatePostDominators[block] = ClosestStrictDominator(block, PostDominators);
-    }
-
-    private void CalculateImmediateDominators(ISILControlFlowGraph graph)
-    {
-        foreach (var block in graph.Blocks)
-            ImmediateDominators[block] = ClosestStrictDominator(block, Dominators);
-    }
-
-    /// <summary>
-    /// Returns the (post-)dominator of <paramref name="block"/> closest to it, i.e. its immediate
-    /// (post-)dominator. The strict (post-)dominators of a block form a chain under the domination
-    /// relation, so the closest one is simply the one with the largest (post-)dominator set.
-    /// Returns null for the root (entry/exit) or any block with no strict (post-)dominators.
-    /// </summary>
-    private static Block? ClosestStrictDominator(Block block, Dictionary<Block, HashSet<Block>> dominators)
-    {
-        if (!dominators.TryGetValue(block, out var doms))
-            return null;
-
-        Block? closest = null;
-        var closestCount = -1;
-
-        foreach (var candidate in doms)
-        {
-            if (candidate == block)
-                continue;
-
-            var count = dominators[candidate].Count;
-            if (count > closestCount)
-            {
-                closestCount = count;
-                closest = candidate;
-            }
-        }
-
-        return closest;
+        return result;
     }
 }
