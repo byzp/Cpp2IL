@@ -464,12 +464,16 @@ public static class IlGenerator
 
             case OpCode.Throw:
                 if (instruction.Operands is [TypeAnalysisContext exceptionType]
+                    && IsExceptionType(exceptionType)
                     && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
                     instructions.Add(CilOpCodes.Newobj, exceptionCtor.ToMethodDescriptor());
-                else if (instruction.Operands is [LocalVariable or FieldReference])
+                else if (instruction.Operands is [LocalVariable or FieldReference or ArrayAccess]
+                    && DestinationType(instruction.Operands[0]) is { } thrownType && IsExceptionType(thrownType))
                     LoadOperand(instruction.Operands[0], method, locals, writeLine); // an already-constructed exception
-                else
+                else if (instruction.Operands is [Immediate { Value: 0 }])
                     instructions.Add(CilOpCodes.Ldnull);
+                else
+                    throw new DecompilerException("Cannot recover throwing without a known exception value or constructor");
 
                 instructions.Add(CilOpCodes.Throw);
                 break;
@@ -1067,6 +1071,14 @@ public static class IlGenerator
             il.Add(CilOpCodes.Ldloc, signOf); il.Add(CilOpCodes.Ldc_I4, 63); il.Add(CilOpCodes.Shr);
             il.Add(CilOpCodes.Ldloc, value); il.Add(CilOpCodes.And); il.Add(CilOpCodes.Sub);
         }
+    }
+
+    private static bool IsExceptionType(TypeAnalysisContext type)
+    {
+        var seen = new HashSet<TypeAnalysisContext>();
+        for (TypeAnalysisContext? current = type; current != null && seen.Add(current); current = current.BaseType)
+            if (current.FullName == "System.Exception") return true;
+        return false;
     }
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,

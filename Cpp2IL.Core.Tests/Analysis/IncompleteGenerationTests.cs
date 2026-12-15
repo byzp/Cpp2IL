@@ -26,6 +26,9 @@ public class IncompleteGenerationTests
     [TestCase("void call", "missing arguments")]
     [TestCase("return", "missing value")]
     [TestCase("box", "boxing")]
+    [TestCase("throw empty", "known exception")]
+    [TestCase("throw integer", "known exception")]
+    [TestCase("throw string", "known exception")]
     public void UnknownInputsCannotBecomeSuccessfulRecoveryWithDefaultValues(string kind, string error)
     {
         var result = new LocalVariable("result", new Register(null, "rax"), app.SystemTypes.SystemInt32Type);
@@ -40,6 +43,9 @@ public class IncompleteGenerationTests
             "value call" => new(0, OpCode.Call, target, result, new Immediate(7)),
             "void call" => new(0, OpCode.CallVoid, target, new Immediate(7)),
             "return" => new(0, OpCode.Return),
+            "throw empty" => new(0, OpCode.Throw),
+            "throw integer" => new(0, OpCode.Throw, new Immediate(7)),
+            "throw string" => new(0, OpCode.Throw, new StringLiteral("unknown exception")),
             _ => new(0, OpCode.Box, result),
         };
         context.ControlFlowGraph = new ISILControlFlowGraph([instruction, new Instruction(1, OpCode.Return, result)]);
