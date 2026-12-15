@@ -411,9 +411,9 @@ public static class IlGenerator
                 break;
 
             case OpCode.Newobj:
-                // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
-                // If we can't, just fall back to an Ldnull.
-                if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
+                var allocatedType = ObjectAllocationRecovery.ResolveType(context, instruction);
+                ObjectAllocationRecovery.RequireInitializedHierarchy(context, instruction, allocatedType);
+                if (ObjectAllocationRecovery.FindConstructorCall(context, instruction, allocatedType) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
                 {
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
                     // the constructor declares (i.e. drop methodInfo)
@@ -427,15 +427,14 @@ public static class IlGenerator
                     constructorCall.OpCode = OpCode.Nop;
                     constructorCall.SetOperands();
                 }
-                else if (instruction.Operands is [_, TypeAnalysisContext allocatedType] && allocatedType.Methods.FirstOrDefault(m => m is { Name: ".ctor", Parameters.Count: 0 }) is { } parameterlessCtor)
-                {
-                    // Nothing to fuse with, so the allocation was self-contained. The type is still right, so construct it bare.
-                    instructions.Add(CilOpCodes.Newobj, parameterlessCtor.ToMethodDescriptor());
-                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
-                }
                 else
                 {
-                    instructions.Add(CilOpCodes.Ldnull);
+                    LoadOperand(allocatedType, method, locals, writeLine, context.AppContext.SystemTypes.SystemTypeType);
+                    var allocator = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.Serialization", "FormatterServices")
+                        .CreateMemberReference("GetUninitializedObject", MethodSignature.CreateStatic(module.CorLibTypeFactory.Object,
+                            [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false)]));
+                    instructions.Add(CilOpCodes.Call, allocator);
+                    instructions.Add(CilOpCodes.Castclass, allocatedType.ToTypeSignature().ToTypeDefOrRef());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
                 break;
@@ -484,6 +483,9 @@ public static class IlGenerator
                 }
 
                 var importedMethod = targetMethod.ToMethodDescriptor();
+                if (targetMethod.Name == ".ctor" && instruction.OpCode == OpCode.Call && instruction.Operands[1] is LocalVariable constructorResult
+                    && context.ControlFlowGraph!.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(constructorResult)))
+                    throw new DecompilerException("Cannot recover an observed void constructor result");
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
                 TypeAnalysisContext? constrainedType = null;
@@ -522,6 +524,8 @@ public static class IlGenerator
                 // unknown-callee convention gave it, which may be fewer than the method actually takes.
                 // The stack still has to match the signature, so anything missing gets a placeholder.
                 var availableArgs = instruction.Operands.Count - callParamIndex;
+                if (targetMethod.Name == ".ctor" && availableArgs < targetMethod.Parameters.Count)
+                    throw new DecompilerException("Cannot recover constructor call with missing arguments");
                 for (var i = 0; i < targetMethod.Parameters.Count; i++)
                 {
                     var parameterType = targetMethod.Parameters[i].ParameterType;
@@ -706,34 +710,6 @@ public static class IlGenerator
     }
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
-
-    // Try find the follow up CallVoid for a constructor, after a Newobj.
-    private static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
-    {
-        var newObject = newobj.Operands[0];
-
-        // The allocation and the constructor call routinely end up in different blocks
-        var instructions = context.ControlFlowGraph!.Instructions;
-        var index = instructions.IndexOf(newobj);
-
-        if (index < 0)
-            return null;
-
-        for (var i = index + 1; i < instructions.Count; i++)
-        {
-            var candidate = instructions[i];
-
-            if (candidate is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { Name: ".ctor" }, ..] })
-                continue;
-
-            var receiver = ConstructorReceiverIndex(candidate);
-
-            if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
-                return candidate;
-        }
-
-        return null;
-    }
 
     private static CilOpCode? FloatArithmeticConversion(Instruction instruction)
     {
