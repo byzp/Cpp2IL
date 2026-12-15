@@ -1,5 +1,6 @@
-using System.Collections.Concurrent;
+using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Graphs;
@@ -7,23 +8,36 @@ using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using Iced.Intel;
+using MemoryOperand = Cpp2IL.Core.ISIL.MemoryOperand;
 
 namespace Cpp2IL.Core.Analysis;
 
 // Removes inlined incremental-GC write barriers.
 public static class WriteBarrierRecovery
 {
-    private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ulong> FlagAddressCache = new();
+    internal sealed record BarrierInfo(ulong FlagAddress, ulong BitmapAddress);
+
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, BarrierInfo> BarrierCache = new();
 
     private record Candidate(Block Guard, Block Entry, Block Merge, HashSet<Block> Region);
 
     public static void Run(MethodAnalysisContext method)
     {
-        var flagAddress = FlagAddressCache.GetOrAdd(method.AppContext, FindBarrierFlagAddress);
-        if (flagAddress == 0)
+        var barrier = BarrierCache.GetValue(method.AppContext, FindBarrierInfo);
+        if (barrier.FlagAddress == 0 || barrier.BitmapAddress == 0)
             return;
 
-        var cfg = method.ControlFlowGraph!;
+        Run(method.ControlFlowGraph!, barrier, () =>
+        {
+            CallArgumentTrimmer.Run(method);
+            DeadCodeEliminator.Run(method);
+        });
+    }
+
+    internal static void Run(ISILControlFlowGraph cfg, BarrierInfo barrier, Action? prepareLiveValues = null)
+    {
+        var flagAddress = barrier.FlagAddress;
 
         var definitions = new Dictionary<LocalVariable, ISIL.Instruction>();
         foreach (var instruction in cfg.Instructions)
@@ -41,8 +55,8 @@ public static class WriteBarrierRecovery
             var first = guard.Successors[0];
             var second = guard.Successors[1];
 
-            var candidate = TryCollectRegion(cfg, guard, first, second, definitions)
-                            ?? TryCollectRegion(cfg, guard, second, first, definitions);
+            var candidate = TryCollectRegion(cfg, guard, first, second, definitions, barrier)
+                            ?? TryCollectRegion(cfg, guard, second, first, definitions, barrier);
 
             if (candidate != null)
                 candidates.Add(candidate);
@@ -51,6 +65,9 @@ public static class WriteBarrierRecovery
         if (candidates.Count == 0)
             return;
 
+        // Known signatures may discard incidental native argument registers. Do
+        // this only for methods with candidates, before checking their live outputs.
+        prepareLiveValues?.Invoke();
         bool droppedAny;
         do
         {
@@ -58,6 +75,7 @@ public static class WriteBarrierRecovery
             var union = new HashSet<Block>(candidates.SelectMany(c => c.Region));
             var guards = new HashSet<Block>(candidates.Select(c => c.Guard));
             var merges = new HashSet<Block>(candidates.Select(c => c.Merge));
+            var escaping = FindEscapingValues(cfg, union, guards);
 
             for (var i = candidates.Count - 1; i >= 0; i--)
             {
@@ -68,6 +86,10 @@ public static class WriteBarrierRecovery
                     && block.Successors.All(successor => union.Contains(successor) || merges.Contains(successor)
                         || (successor == cfg.ExitBlock && EndsInReturn(block))));
 
+                // Native bookkeeping values must not become application results when its
+                // region is removed. Other barrier guards and dead arithmetic may use them.
+                valid &= !candidate.Region.SelectMany(b => b.Instructions).Select(i => i.Destination).OfType<LocalVariable>().Any(escaping.Contains)
+                         && !ChangesLivePhi(candidate, escaping, definitions);
                 if (valid)
                     continue;
 
@@ -81,6 +103,7 @@ public static class WriteBarrierRecovery
 
         Excise(cfg, candidates);
         DeadCodeEliminator.Run(cfg);
+        RemoveDeadRuntimeReads(cfg, definitions, barrier);
     }
 
     private static void Excise(ISILControlFlowGraph cfg, List<Candidate> candidates)
@@ -129,31 +152,68 @@ public static class WriteBarrierRecovery
         }
     }
 
-    private static ulong FindBarrierFlagAddress(ApplicationAnalysisContext appContext)
+    private static BarrierInfo FindBarrierInfo(ApplicationAnalysisContext appContext)
     {
         var barrier = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
-
         if (barrier == 0 || appContext.InstructionSet is not X86InstructionSet)
-            return 0;
+            return new(0, 0);
 
         try
         {
-            foreach (var instruction in X86Utils.GetMethodBodyAtVirtAddressNew(barrier, false, appContext))
-            {
-                if (instruction is { Mnemonic: Iced.Intel.Mnemonic.Cmp, Op0Kind: Iced.Intel.OpKind.Memory }
-                    && instruction.MemoryIndex == Iced.Intel.Register.None
-                    && instruction.MemoryBase is Iced.Intel.Register.None or Iced.Intel.Register.RIP
-                    && instruction.GetOpKind(1).IsImmediate()
-                    && instruction.GetImmediate(1) == 0)
-                    return instruction.IsIPRelativeMemoryOperand ? instruction.IPRelativeMemoryAddress : instruction.MemoryDisplacement64;
-            }
+            return MatchRuntimeHelper(X86Utils.GetMethodBodyAtVirtAddressNew(barrier, false, appContext));
         }
         catch
         {
-            // unreadable body, just don't strip anything
+            // No runtime identity proof: keep the native operations for diagnostics/recovery.
+            return new(0, 0);
         }
+    }
 
-        return 0;
+    // The runtime helper proves BOTH the flag and the bitmap layout. Merely finding
+    // a global zero comparison cannot justify deleting an arbitrary indexed store.
+    internal static BarrierInfo MatchRuntimeHelper(IEnumerable<Iced.Intel.Instruction> instructions)
+    {
+        var body = instructions.Where(i => i.Mnemonic is not (Mnemonic.Nop or Mnemonic.Prefetchw))
+            .Reverse().SkipWhile(i => i.Mnemonic == Mnemonic.Int3).Reverse().ToArray();
+        Mnemonic[] expected = [Mnemonic.Cmp, Mnemonic.Mov, Mnemonic.Je, Mnemonic.Shr, Mnemonic.Lea,
+            Mnemonic.And, Mnemonic.Mov, Mnemonic.Shr, Mnemonic.And, Mnemonic.Lea, Mnemonic.Mov,
+            Mnemonic.Mov, Mnemonic.Bts, Mnemonic.Cmpxchg, Mnemonic.Jne, Mnemonic.Ret];
+        if (body.Length != expected.Length || body.Where((i, n) => i.Mnemonic != expected[n]).Any())
+            return new(0, 0);
+
+        static bool Reg(Iced.Intel.Instruction i, int operand, Iced.Intel.Register register) =>
+            i.GetOpKind(operand) == OpKind.Register && i.GetOpRegister(operand).GetFullRegister() == register;
+        static bool ImmediateIs(Iced.Intel.Instruction i, ulong value) => i.Op1Kind.IsImmediate() && i.GetImmediate(1) == value;
+        static bool MemoryAt(Iced.Intel.Instruction i, Iced.Intel.Register register) =>
+            i.MemoryBase == register && i.MemoryIndex == Iced.Intel.Register.None && i.MemoryDisplacement64 == 0
+            && i.MemorySize.GetSize() == 8;
+
+        var page = body[1].Op0Register.GetFullRegister();
+        var bitmap = body[4].Op0Register.GetFullRegister();
+        var slot = body[9].Op0Register.GetFullRegister();
+        var replacement = body[11].Op0Register.GetFullRegister();
+        if (body[0].Op0Kind != OpKind.Memory || body[0].MemoryIndex != Iced.Intel.Register.None
+            || body[0].MemoryBase is not (Iced.Intel.Register.None or Iced.Intel.Register.RIP)
+            || body[0].MemorySize.GetSize() != 4 || !ImmediateIs(body[0], 0)
+            || !Reg(body[1], 1, Iced.Intel.Register.RCX) || body[1].Op0Register.GetSize() != 8
+            || body[2].NearBranchTarget != body[15].IP
+            || !Reg(body[3], 0, page) || body[3].Op0Register.GetSize() != 8 || !ImmediateIs(body[3], 12)
+            || !body[4].IsIPRelativeMemoryOperand || body[4].MemoryIndex != Iced.Intel.Register.None || body[4].Op0Register.GetSize() != 8
+            || !Reg(body[5], 0, page) || !ImmediateIs(body[5], 0x1FFFFF)
+            || !Reg(body[6], 0, Iced.Intel.Register.RAX) || !Reg(body[6], 1, page)
+            || !Reg(body[7], 0, Iced.Intel.Register.RAX) || body[7].Op0Register.GetSize() != 8 || !ImmediateIs(body[7], 6)
+            || !Reg(body[8], 0, page) || !ImmediateIs(body[8], 63)
+            || body[9].Op0Register.GetSize() != 8 || body[9].MemoryBase != bitmap || body[9].MemoryIndex != Iced.Intel.Register.RAX
+            || body[9].MemoryIndexScale != 8 || body[9].MemoryDisplacement64 != 0
+            || !Reg(body[10], 0, Iced.Intel.Register.RAX) || body[10].Op1Kind != OpKind.Memory || !MemoryAt(body[10], slot)
+            || !Reg(body[11], 1, Iced.Intel.Register.RAX) || body[11].Op0Register.GetSize() != 8 || body[11].Op1Register.GetSize() != 8
+            || !Reg(body[12], 0, replacement) || !Reg(body[12], 1, page)
+            || !body[13].HasLockPrefix || body[13].Op0Kind != OpKind.Memory || !MemoryAt(body[13], slot)
+            || !Reg(body[13], 1, replacement) || body[14].NearBranchTarget != body[10].IP)
+            return new(0, 0);
+
+        return new(body[0].IsIPRelativeMemoryOperand ? body[0].IPRelativeMemoryAddress : body[0].MemoryDisplacement64,
+            body[4].IPRelativeMemoryAddress);
     }
 
     private static bool IsBarrierGuard(Block block, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions)
@@ -169,15 +229,28 @@ public static class WriteBarrierRecovery
     }
 
     private static bool IsFlagCondition(LocalVariable condition, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
-        AllPathsReach(condition, definitions, (_, definition)
-            => (definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual }
-                || definition is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, _, _, _, Immediate { Value: (int)IntegerFlag.Zero }] })
-               && definition.Operands.Skip(1).Any(o => IsFlagValue(o, flagAddress, definitions)));
+        AllPathsReach(condition, definitions, (_, definition) => definition switch
+        {
+            { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, var right] }
+                => IsFlagAndZero(left, right, flagAddress, definitions),
+            { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var left, var right, Immediate { Value: 32 }, Immediate { Value: (int)IntegerFlag.Zero }] }
+                => IsFlagAndZero(left, right, flagAddress, definitions),
+            { OpCode: OpCode.IntegerTestFlag, Operands: [_, var left, var right, Immediate { Value: 32 }, Immediate { Value: (int)IntegerFlag.Zero }] }
+                => IsFlagValue(left, flagAddress, definitions) && IsFlagValue(right, flagAddress, definitions),
+            _ => false,
+        }, allowNot: true);
+
+    private static bool IsFlagAndZero(IOperand left, IOperand right, ulong address, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
+        IsFlagValue(left, address, definitions) && IsZero(right, definitions)
+        || IsFlagValue(right, address, definitions) && IsZero(left, definitions);
+
+    private static bool IsZero(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
+        AllPathsReach(operand, definitions, (op, _) => op is Immediate { Value: 0 });
 
     private static bool IsFlagValue(IOperand operand, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
-        AllPathsReach(operand, definitions, (op, _) => op is MemoryOperand { IsConstant: true } memory && (ulong)memory.Addend == flagAddress);
+        AllPathsReach(operand, definitions, (op, _) => op is MemoryOperand { IsConstant: true, WidthBits: 0 or 32 } memory && (ulong)memory.Addend == flagAddress);
 
-    private static bool AllPathsReach(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, System.Func<IOperand, ISIL.Instruction?, bool> accept, Dictionary<LocalVariable, bool>? memo = null)
+    private static bool AllPathsReach(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, System.Func<IOperand, ISIL.Instruction?, bool> accept, Dictionary<LocalVariable, bool>? memo = null, bool allowNot = false)
     {
         if (operand is not LocalVariable local)
             return accept(operand, null);
@@ -192,15 +265,16 @@ public static class WriteBarrierRecovery
         memo[local] = false;
         var result = definition switch
         {
-            { OpCode: OpCode.Move or OpCode.Not, Operands: [_, { } source] } => AllPathsReach(source, definitions, accept, memo),
-            { OpCode: OpCode.Phi } => definition.Operands.Skip(1).All(input => AllPathsReach(input, definitions, accept, memo)),
+            { OpCode: OpCode.Move, Operands: [_, { } source] } => AllPathsReach(source, definitions, accept, memo, allowNot),
+            { OpCode: OpCode.Not, Operands: [_, { } source] } when allowNot => AllPathsReach(source, definitions, accept, memo, allowNot),
+            { OpCode: OpCode.Phi } => definition.Operands.Count > 1 && definition.Operands.Skip(1).All(input => AllPathsReach(input, definitions, accept, memo, allowNot)),
             _ => accept(local, definition),
         };
         memo[local] = result;
         return result;
     }
 
-    private static Candidate? TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block barrierEntry, Block merge, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    private static Candidate? TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block barrierEntry, Block merge, Dictionary<LocalVariable, ISIL.Instruction> definitions, BarrierInfo barrier)
     {
         if (merge == cfg.EntryBlock || merge == cfg.ExitBlock || barrierEntry == merge || barrierEntry == guard)
             return null;
@@ -241,7 +315,7 @@ public static class WriteBarrierRecovery
 
             foreach (var instruction in block.Instructions)
             {
-                if (!IsBarrierInstruction(instruction, ref sawBitmapStore, ref sawPageShift))
+                if (!IsBarrierInstruction(instruction, definitions, barrier, ref sawBitmapStore, ref sawPageShift))
                     return null;
             }
 
@@ -295,7 +369,8 @@ public static class WriteBarrierRecovery
             (LocalVariable la, LocalVariable lb) => ReferenceEquals(la, lb),
             (Immediate ia, Immediate ib) => ia.Value == ib.Value,
             (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
-            (MemoryOperand ma, MemoryOperand mb) => ma.Addend == mb.Addend && ma.Scale == mb.Scale
+            (MemoryOperand ma, MemoryOperand mb) => ma.WidthBits == mb.WidthBits && ma.IsFloatingPoint == mb.IsFloatingPoint
+                && ma.SignExtend == mb.SignExtend && ma.ClearUpper32 == mb.ClearUpper32 && ma.Addend == mb.Addend && ma.Scale == mb.Scale
                 && EquivalentNullable(ma.Base, mb.Base, merge, guard, definitions)
                 && EquivalentNullable(ma.Index, mb.Index, merge, guard, definitions),
             _ => ReferenceEquals(a, b),
@@ -332,18 +407,33 @@ public static class WriteBarrierRecovery
         return operand;
     }
 
-    private static bool IsBarrierInstruction(ISIL.Instruction instruction, ref bool sawBitmapStore, ref bool sawPageShift)
+    private static bool IsBarrierInstruction(ISIL.Instruction instruction, Dictionary<LocalVariable, ISIL.Instruction> definitions,
+        BarrierInfo barrier, ref bool sawBitmapStore, ref bool sawPageShift)
     {
+        // Reads of application storage can throw or influence a result, even when
+        // the instruction only assigns a scratch register. Only runtime data is allowed.
+        foreach (var operand in instruction.Operands)
+            if (operand is MemoryOperand memory
+                ? !IsFlagValue(memory, barrier.FlagAddress, definitions) && !TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out _)
+                : DeadCodeEliminator.MayFault(operand))
+                return false;
+
         switch (instruction.OpCode)
         {
             case OpCode.Nop:
             case OpCode.Jump:
-            case OpCode.ConditionalJump: // the interlocked retry loop
+            case OpCode.ConditionalJump:
                 return true;
 
-            // the dirty-bit store into the bitmap, at a computed (register-based) address
-            case OpCode.Move when instruction.Operands is [MemoryOperand { Base: LocalVariable }, ..]:
-            case OpCode.CompareExchange when instruction.Operands is [LocalVariable, MemoryOperand { Base: LocalVariable }, ..]:
+            case OpCode.CompareExchange when instruction.Operands is [LocalVariable, MemoryOperand memory, var value, var comparand, Immediate { Value: 64 }]
+                && TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out var page)
+                && IsBitmapUpdate(value, comparand, memory, page, definitions):
+                sawBitmapStore = true;
+                return true;
+
+            case OpCode.Move when instruction.Operands is [MemoryOperand memory, var value]
+                && TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out var page)
+                && IsBitmapUpdate(value, null, memory, page, definitions):
                 sawBitmapStore = true;
                 return true;
 
@@ -353,13 +443,168 @@ public static class WriteBarrierRecovery
 
             case OpCode.Move:
             case OpCode.Phi:
-            case OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo:
+            case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
             case OpCode.ShiftLeft or OpCode.ShiftRight:
             case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate:
             case >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag:
-                return instruction.Operands is [LocalVariable, ..]; // computes into a local, no side effects
+                return instruction.Operands is [LocalVariable, ..];
         }
 
         return false;
+    }
+
+    private static IOperand ChaseValue(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        for (var n = 0; n < 64 && operand is LocalVariable local
+             && definitions.TryGetValue(local, out var definition)
+             && definition is { OpCode: OpCode.Move, Operands: [_, var source] }; n++)
+            operand = source;
+        return operand;
+    }
+
+    private static bool TryDefinition(IOperand operand, OpCode opcode, Dictionary<LocalVariable, ISIL.Instruction> definitions, out ISIL.Instruction definition)
+    {
+        operand = ChaseValue(operand, definitions);
+        if (operand is LocalVariable local && definitions.TryGetValue(local, out definition!) && definition.OpCode == opcode)
+            return true;
+        definition = null!;
+        return false;
+    }
+
+    private static bool IsMaskedPage(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        if (!TryDefinition(operand, OpCode.And, definitions, out var mask)) return false;
+        var left = ChaseValue(mask.Operands[1], definitions);
+        var right = ChaseValue(mask.Operands[2], definitions);
+        var shifted = left is Immediate { Value: 0x1FFFFF } ? right : right is Immediate { Value: 0x1FFFFF } ? left : null;
+        return shifted != null && TryDefinition(shifted, OpCode.ShiftRight, definitions, out var shift)
+            && ChaseValue(shift.Operands[2], definitions) is Immediate { Value: 12 };
+    }
+
+    // Flatten LEA's different native encodings to bitmap + 8 * (maskedPage >> 6).
+    private static bool TryBitmapAddress(MemoryOperand memory, Dictionary<LocalVariable, ISIL.Instruction> definitions, ulong bitmap, out IOperand page)
+    {
+        page = null!;
+        if (memory.WidthBits != 64) return false;
+        var constant = memory.Addend;
+        IOperand? word = null;
+        bool Flatten(IOperand operand, long factor, int depth)
+        {
+            if (depth > 32) return false;
+            operand = ChaseValue(operand, definitions);
+            if (operand is Immediate immediate)
+            {
+                constant = unchecked(constant + immediate.Value * factor);
+                return true;
+            }
+            if (TryDefinition(operand, OpCode.Add, definitions, out var add))
+                return Flatten(add.Operands[1], factor, depth + 1) && Flatten(add.Operands[2], factor, depth + 1);
+            if (TryDefinition(operand, OpCode.Multiply, definitions, out var multiply))
+            {
+                var left = ChaseValue(multiply.Operands[1], definitions);
+                var right = ChaseValue(multiply.Operands[2], definitions);
+                return left is Immediate scale ? Flatten(right, unchecked(factor * scale.Value), depth + 1)
+                    : right is Immediate scale2 && Flatten(left, unchecked(factor * scale2.Value), depth + 1);
+            }
+            if (factor != 8 || word != null || !TryDefinition(operand, OpCode.ShiftRight, definitions, out var shift)
+                || ChaseValue(shift.Operands[2], definitions) is not Immediate { Value: 6 }
+                || !IsMaskedPage(shift.Operands[1], definitions))
+                return false;
+            word = ChaseValue(shift.Operands[1], definitions);
+            return true;
+        }
+        if ((memory.Base != null && !Flatten(memory.Base, 1, 0))
+            || (memory.Index != null && !Flatten(memory.Index, memory.Scale, 0))
+            || unchecked((ulong)constant) != bitmap || word == null)
+            return false;
+        page = word;
+        return true;
+    }
+
+    private static bool SameMemory(MemoryOperand a, MemoryOperand b, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
+        a.WidthBits == b.WidthBits && a.Addend == b.Addend && a.Scale == b.Scale
+        && Equals(a.Base == null ? null : ChaseValue(a.Base, definitions), b.Base == null ? null : ChaseValue(b.Base, definitions))
+        && Equals(a.Index == null ? null : ChaseValue(a.Index, definitions), b.Index == null ? null : ChaseValue(b.Index, definitions));
+
+    private static bool IsBitmapUpdate(IOperand value, IOperand? comparand, MemoryOperand memory, IOperand page, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        bool IsLoad(IOperand operand) => ChaseValue(operand, definitions) is MemoryOperand source && SameMemory(source, memory, definitions);
+        bool IsBit(IOperand operand)
+        {
+            if (!TryDefinition(operand, OpCode.ShiftLeft, definitions, out var bit)
+                || ChaseValue(bit.Operands[1], definitions) is not Immediate { Value: 1 }
+                || !TryDefinition(bit.Operands[2], OpCode.And, definitions, out var mask))
+                return false;
+            var left = ChaseValue(mask.Operands[1], definitions);
+            var right = ChaseValue(mask.Operands[2], definitions);
+            return left is Immediate { Value: 63 } && Equals(right, page)
+                || right is Immediate { Value: 63 } && Equals(left, page);
+        }
+        if (comparand != null && !IsLoad(comparand)) return false;
+        return TryDefinition(value, OpCode.Or, definitions, out var update)
+            && (IsLoad(update.Operands[1]) && IsBit(update.Operands[2])
+                || IsLoad(update.Operands[2]) && IsBit(update.Operands[1]));
+    }
+
+    private static void RemoveDeadRuntimeReads(ISILControlFlowGraph cfg, Dictionary<LocalVariable, ISIL.Instruction> definitions, BarrierInfo barrier)
+    {
+        var used = new HashSet<LocalVariable>(cfg.Blocks.SelectMany(b => b.Instructions).SelectMany(DeadCodeEliminator.UsedLocals));
+        foreach (var instruction in cfg.Blocks.SelectMany(b => b.Instructions))
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, MemoryOperand memory] }
+                && !used.Contains(destination)
+                && (IsFlagValue(memory, barrier.FlagAddress, definitions) || TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out _)))
+            {
+                instruction.OpCode = OpCode.Nop;
+                instruction.SetOperands();
+            }
+        DeadCodeEliminator.Run(cfg);
+    }
+
+    private static bool ChangesLivePhi(Candidate candidate, HashSet<LocalVariable> live, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        var merge = candidate.Merge;
+        var guardEdge = merge.Predecessors.IndexOf(candidate.Guard);
+        foreach (var phi in merge.Instructions)
+        {
+            if (phi.OpCode != OpCode.Phi || phi.Destination is not LocalVariable result || !live.Contains(result)) continue;
+            if (guardEdge < 0 || 1 + guardEdge >= phi.Operands.Count) return true;
+            for (var edge = 0; edge < merge.Predecessors.Count; edge++)
+                if (candidate.Region.Contains(merge.Predecessors[edge])
+                    && (1 + edge >= phi.Operands.Count || !EquivalentOperands(phi.Operands[1 + edge], phi.Operands[1 + guardEdge], merge, candidate.Guard, definitions)))
+                    return true;
+        }
+        return false;
+    }
+
+    private static HashSet<LocalVariable> FindEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> union, HashSet<Block> guards)
+    {
+        var dependencies = new Dictionary<LocalVariable, List<LocalVariable>>();
+        var escaped = new HashSet<LocalVariable>();
+        var queue = new Queue<LocalVariable>();
+        foreach (var block in cfg.Blocks)
+        {
+            if (union.Contains(block)) continue;
+            foreach (var instruction in block.Instructions)
+            {
+                if (guards.Contains(block) && ReferenceEquals(instruction, block.Instructions[^1])) continue;
+                var inputs = instruction.OpCode == OpCode.Phi
+                    ? instruction.Operands.Skip(1).Where((_, n) => n < block.Predecessors.Count && !union.Contains(block.Predecessors[n])).OfType<LocalVariable>().ToList()
+                    : DeadCodeEliminator.UsedLocals(instruction).ToList();
+                if (instruction.Destination is LocalVariable destination && !instruction.Operands.Any(DeadCodeEliminator.MayFault)
+                    && instruction.OpCode is OpCode.Move or OpCode.Phi or OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
+                        or >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
+                    dependencies[destination] = inputs;
+                else
+                    foreach (var input in inputs) queue.Enqueue(input);
+            }
+        }
+        while (queue.Count > 0)
+        {
+            var local = queue.Dequeue();
+            if (!escaped.Add(local) || !dependencies.TryGetValue(local, out var inputs)) continue;
+            foreach (var input in inputs) queue.Enqueue(input);
+        }
+        return escaped;
     }
 }

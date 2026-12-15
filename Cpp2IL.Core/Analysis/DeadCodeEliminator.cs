@@ -72,56 +72,44 @@ public static class DeadCodeEliminator
     /// is excluded. Memory and field operands always contribute their address/object locals as
     /// reads, even when they are the destination of a store.
     /// </summary>
-    private static IEnumerable<LocalVariable> UsedLocals(Instruction instruction)
+    internal static IEnumerable<LocalVariable> UsedLocals(Instruction instruction)
     {
-        var destination = instruction.Destination as LocalVariable;
-
-        foreach (var operand in instruction.Operands)
+        var writeIndex = instruction.Destination is LocalVariable ? instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0 : -1;
+        for (var index = 0; index < instruction.Operands.Count; index++)
         {
-            switch (operand)
-            {
-                case LocalVariable local when !ReferenceEquals(local, destination):
-                    yield return local;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable baseLocal)
-                        yield return baseLocal;
-                    if (memory.Index is LocalVariable indexLocal)
-                        yield return indexLocal;
-                    break;
-                // A static field access doesn't read the storage pointer it was resolved from, so that
-                // pointer (and the class load feeding it) is free to die.
-                case FieldReference { Field.IsStatic: false, Local: { } fieldLocal }:
-                    yield return fieldLocal;
-                    break;
-                // Handing out a slot's address is a read of it as far as we can tell, whatever the callee then does with it.
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-                case AddressOf { Target: FieldReference { Field.IsStatic: false, Local: { } fieldOwner } }:
-                    yield return fieldOwner;
-                    break;
-                case AddressOf { Target: ArrayAccess addressedElement }:
-                    foreach (var used in ArrayAccessLocals(addressedElement))
-                        yield return used;
-                    break;
-                case ArrayAccess access:
-                    foreach (var used in ArrayAccessLocals(access))
-                        yield return used;
-                    break;
-                case ArrayLength { Array: { } lengthArray }:
-                    yield return lengthArray;
-                    break;
-            }
+            if (index == writeIndex) continue;
+            foreach (var local in OperandLocals(instruction.Operands[index])) yield return local;
         }
     }
 
-    private static IEnumerable<LocalVariable> ArrayAccessLocals(ArrayAccess access)
+    private static IEnumerable<LocalVariable> OperandLocals(IOperand operand)
     {
-        yield return access.Array;
-
-        if (access.Index is LocalVariable index)
-            yield return index;
+        switch (operand)
+        {
+            case LocalVariable local:
+                yield return local;
+                break;
+            case MemoryOperand memory:
+                if (memory.Base != null)
+                    foreach (var local in OperandLocals(memory.Base)) yield return local;
+                if (memory.Index != null)
+                    foreach (var local in OperandLocals(memory.Index)) yield return local;
+                break;
+            // A static field uses no application storage-pointer local.
+            case FieldReference { Field.IsStatic: false, Local: { } owner }:
+                yield return owner;
+                break;
+            case AddressOf address:
+                foreach (var local in OperandLocals(address.Target)) yield return local;
+                break;
+            case ArrayAccess access:
+                yield return access.Array;
+                foreach (var local in OperandLocals(access.Index)) yield return local;
+                break;
+            case ArrayLength length:
+                yield return length.Array;
+                break;
+        }
     }
 
     // Loads and managed addresses can throw even if their result is unused.

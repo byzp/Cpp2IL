@@ -409,7 +409,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Delete any il2cpp_codegen_initialize_runtime_metadata/il2cpp_codegen_initialize_method
         MetadataInitGuardRemover.Run(this);
 
-        // Delete inlined GC write barriers
+        // Delete proven inlined GC write barriers, preserving application values.
         WriteBarrierRecovery.Run(this);
 
         InjectedCheckRemover.Run(this);
@@ -439,6 +439,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
+
+        // Later resolution/copy propagation can prove more guards. Keep the full
+        // live-value check while SSA still describes every incoming edge.
+        WriteBarrierRecovery.Run(this);
 
         SsaForm.Remove(this);
 
