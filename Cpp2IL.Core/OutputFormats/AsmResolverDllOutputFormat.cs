@@ -67,7 +67,8 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         var fileBuilder = new ManagedPEFileBuilder();
         foreach (var (image, name) in peImagesToWrite)
         {
-            if (image.DotNetDirectory?.Metadata?.GetStream<UserStringsStream>() is { } strings
+            if (image.DotNetDirectory?.Metadata is { } metadata
+                && metadata.TryGetStream<UserStringsStream>(out var strings)
                 && strings.GetPhysicalSize() > 0x1000000)
                 throw new InvalidOperationException($"Cannot write {name}: its #US heap exceeds the 24-bit CIL string token range. Original strings must be preserved without truncation.");
             var dllPath = Path.Combine(outputRoot, name);

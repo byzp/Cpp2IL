@@ -13,6 +13,24 @@ namespace Cpp2IL.Core.Tests;
 public class DllOutputTests
 {
     [Test]
+    public void OutputWritesAssembliesWithoutStringLiterals()
+    {
+        var appContext = TestGameLoader.LoadSimple2019Game();
+        var outputRoot = Path.Combine(Path.GetTempPath(), "Cpp2IL-NoStrings-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            new AsmResolverDllOutputFormatEmpty().DoOutput(appContext, outputRoot);
+            Assert.That(Directory.GetFiles(outputRoot, "*.dll"), Has.Length.EqualTo(appContext.Assemblies.Count));
+            Assert.That(File.Exists(Path.Combine(outputRoot, "il-generation.tsv")), Is.True);
+        }
+        finally
+        {
+            if (Directory.Exists(outputRoot))
+                Directory.Delete(outputRoot, true);
+        }
+    }
+
+    [Test]
     public void AllAssembliesBuild()
     {
         var appContext = TestGameLoader.LoadSimple2019Game();
