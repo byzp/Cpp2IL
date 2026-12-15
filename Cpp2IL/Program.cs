@@ -26,7 +26,7 @@ internal static class Program
 
     public static readonly string Cpp2IlVersionString = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
 
-    private static void ResolvePathsFromCommandLine(string? gamePath, string? inputExeName, ref Cpp2IlRuntimeArgs args)
+    internal static void ResolvePathsFromCommandLine(string? gamePath, string? inputExeName, ref Cpp2IlRuntimeArgs args)
     {
         if (gamePath is null or { Length: 0 })
             throw new SoftException("No force options provided, and no game path was provided either. Please provide a game path or use the --force- options.");
@@ -197,12 +197,23 @@ internal static class Program
         var exeName = inputExeName;
         
         //Try by _Data folder
-        exeName ??= Directory.GetDirectories(gamePath)
-            .FirstOrDefault(d => d.EndsWith("_Data") && File.Exists(Path.Combine(d, "il2cpp_data", "Metadata", "global-metadata.dat")))?.Replace("_Data", "");
+        var dataDirectory = Directory.GetDirectories(gamePath)
+            .OrderBy(d => d, StringComparer.Ordinal)
+            .FirstOrDefault(d => d.EndsWith("_Data", StringComparison.OrdinalIgnoreCase)
+                                 && File.Exists(Path.Combine(d, "il2cpp_data", "Metadata", "global-metadata.dat")));
+        if (exeName == null && dataDirectory != null)
+            exeName = Path.GetFileName(dataDirectory)[..^5];
         
         //Then by exe files in the root, ignoring blacklisted ones
         exeName ??= Path.GetFileNameWithoutExtension(Directory.GetFiles(gamePath)
             .FirstOrDefault(f => f.EndsWith(".exe") && !MiscUtils.BlacklistedExecutableFilenames.Any(f.EndsWith)));
+
+        if (exeName != null)
+        {
+            exeName = Path.GetFileName(exeName);
+            if (exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                exeName = exeName[..^4];
+        }
 
         Logger.VerboseNewline($"Trying HandleWindowsGamePath as provided path is a directory with no GameAssembly.so, potential GA is {args.PathToAssembly} and executable {exeName}");
 
