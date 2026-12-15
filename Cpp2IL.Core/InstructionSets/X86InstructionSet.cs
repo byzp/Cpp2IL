@@ -1163,16 +1163,21 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
     private static ISIL.IOperand? ReadFloatConstant(LibCpp2IL.Il2CppBinary binary, ulong addr, bool single)
     {
-        if (!binary.TryMapVirtualAddressToRaw(addr, out var raw))
-            return null;
-
-        var content = binary.GetRawBinaryContent();
         var size = single ? 4 : 8;
-
-        if (raw < 0 || raw + size > content.Length)
-            return null;
-
-        var bytes = content.Slice((int)raw, size).ToArray();
+        byte[] bytes;
+        if (binary is LibCpp2IL.PE.PE pe)
+        {
+            // A mapped float in writable data is a runtime load, even when its
+            // on-disk initial bits look like a useful constant.
+            if (!pe.TryReadReadOnlyBytes(addr, size, out bytes)) return null;
+        }
+        else
+        {
+            if (!binary.TryMapVirtualAddressToRaw(addr, out var raw)) return null;
+            var content = binary.GetRawBinaryContent();
+            if (raw < 0 || raw + size > content.Length) return null;
+            bytes = content.Slice((int)raw, size).ToArray();
+        }
 
         return single
             ? new ISIL.FloatLiteral(BitConverter.ToSingle(bytes, 0))

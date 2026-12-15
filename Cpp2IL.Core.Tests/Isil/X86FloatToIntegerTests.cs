@@ -99,6 +99,36 @@ public class X86FloatToIntegerTests
         Assert.That(() => Compile(context, 32), Throws.TypeOf<DecompilerException>().With.Message.Contains("incompatible type"));
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void OnlyReadOnlyPeFloatingDataCanBecomeAConstant(bool writable)
+    {
+        using var pe = new System.Reflection.PortableExecutable.PEReader(new MemoryStream(app.Binary.GetRawBinaryContent().ToArray()));
+        var section = pe.PEHeaders.SectionHeaders.First(s => s.SizeOfRawData >= 8
+            && (s.SectionCharacteristics & System.Reflection.PortableExecutable.SectionCharacteristics.MemRead) != 0
+            && ((s.SectionCharacteristics & System.Reflection.PortableExecutable.SectionCharacteristics.MemWrite) != 0) == writable);
+        var address = pe.PEHeaders.PEHeader!.ImageBase + (ulong)section.VirtualAddress;
+        var native = Iced.Intel.Instruction.Create(Iced.Intel.Code.Cvttsd2si_r64_xmmm64, Iced.Intel.Register.RAX,
+            new Iced.Intel.MemoryOperand(Iced.Intel.Register.RIP, Iced.Intel.Register.None, 1, (long)address, 8));
+        native.IP = address - 32;
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "ReadData", app.SystemTypes.SystemInt64Type,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, []);
+        var lifted = new X86InstructionSet().ConvertMethodInstructions(context, [native]);
+        var source = lifted.Single(i => i.OpCode == OpCode.FloatToInteger).Operands[1];
+        if (writable)
+        {
+            Assert.That(source, Is.TypeOf<MemoryOperand>());
+            Assert.That(((MemoryOperand)source).WidthBits, Is.EqualTo(64));
+            Assert.That(((MemoryOperand)source).IsFloatingPoint, Is.True);
+        }
+        else
+        {
+            Assert.That(source, Is.TypeOf<DoubleLiteral>());
+            var bytes = app.Binary.GetRawBinaryContent().Slice(section.PointerToRawData, 8).ToArray();
+            Assert.That(BitConverter.DoubleToInt64Bits(((DoubleLiteral)source).Value), Is.EqualTo(BitConverter.ToInt64(bytes)));
+        }
+    }
+
     private MethodAnalysisContext Context(int precision, List<Instruction> instructions)
     {
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Convert", app.SystemTypes.SystemInt64Type,
