@@ -1,0 +1,55 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+internal static class MetadataValueProof
+{
+    internal static Dictionary<LocalVariable, Instruction> Definitions(IEnumerable<Instruction> instructions) => instructions
+        .Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+        .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+
+    internal static IOperand Origin(IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var visited = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && visited.Add(local) && definitions.TryGetValue(local, out var definition)
+            && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable or Immediate or TypeAnalysisContext] }) operand = definition.Operands[1];
+        return operand;
+    }
+
+    internal static TypeAnalysisContext? ExactType(IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var pending = new Stack<IOperand>(); pending.Push(operand);
+        var visited = new HashSet<LocalVariable>();
+        TypeAnalysisContext? result = null;
+        while (pending.Count != 0)
+        {
+            var value = pending.Pop();
+            if (value is TypeAnalysisContext type && type is not ReferencedTypeAnalysisContext && KeyFunctionRecovery.IsInstTarget(type))
+            {
+                if (result != null && !ReferenceEquals(result, type)) return null;
+                result = type;
+            }
+            else if (value is LocalVariable local)
+            {
+                if (!visited.Add(local)) continue;
+                if (!definitions.TryGetValue(local, out var definition)) return null;
+                if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) pending.Push(source);
+                else if (definition.OpCode == OpCode.Phi && definition.Operands.Count > 1)
+                    foreach (var incoming in definition.Operands.Skip(1)) pending.Push(incoming);
+                else return null;
+            }
+            else return null;
+        }
+        return result; // cycles alone do not establish a type
+    }
+
+    internal static bool SameValue(IOperand left, IOperand right, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        left = Origin(left, definitions); right = Origin(right, definitions);
+        return ReferenceEquals(left, right) || left is Immediate a && right is Immediate b && a.Value == b.Value
+            || ExactType(left, definitions) is { } type && ReferenceEquals(type, ExactType(right, definitions));
+    }
+}

@@ -22,15 +22,21 @@ internal static class X86ClassInitHelpers
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, State> Cache = new();
     private static readonly Register[] SavedRegisters = [Register.RBP, Register.RBX, Register.RSI, Register.RDI, Register.R12, Register.R14, Register.R15];
 
-    internal static bool IsClassInitializer(ApplicationAnalysisContext app, ulong address)
+    internal static Initializer? GetInitializer(ApplicationAnalysisContext app)
     {
-        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
-        var state = Cache.GetValue(app, context =>
+        if (app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return null;
+        return Cache.GetValue(app, context =>
         {
             var target = context.GetOrCreateKeyFunctionAddresses().il2cpp_runtime_class_init_actual;
             return new State(FindInitializer(target, entry => ReadBody(context, entry, true)));
-        });
-        return state.Initializer is { } initializer && state.Helpers.GetOrAdd(address,
+        }).Initializer;
+    }
+
+    internal static bool IsClassInitializer(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
+        var initializer = GetInitializer(app);
+        return initializer != null && Cache.GetValue(app, _ => new State(null)).Helpers.GetOrAdd(address,
             target => Prove(target, initializer, entry => ReadBody(app, entry)));
     }
 

@@ -1,0 +1,118 @@
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Tests.Analysis;
+
+public class ClassInitializationGuardRecoveryTests
+{
+    private ApplicationAnalysisContext app = null!;
+    [OneTimeSetUp]
+    public void Setup() => app = TestGameLoader.LoadSimple2019Game();
+
+    [TestCase("normal", true)]
+    [TestCase("direct", true)]
+    [TestCase("zero flag", true)]
+    [TestCase("observed status", true)]
+    [TestCase("different phi", false)]
+    [TestCase("same phi", true)]
+    [TestCase("offset", false)]
+    [TestCase("width", false)]
+    [TestCase("dynamic type", false)]
+    [TestCase("constructor type", false)]
+    [TestCase("extra store", false)]
+    [TestCase("extra load", false)]
+    [TestCase("extra call", false)]
+    [TestCase("escaped value", false)]
+    [TestCase("alternate entry", false)]
+    [TestCase("cycle", false)]
+    public void OriginalConstructorEffectsAndAllMergeValuesMustSurvive(string kind, bool recovered)
+    {
+        var type = app.SystemTypes.SystemObjectType;
+        var klass = new LocalVariable("class", new Register(null, "class"), new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly));
+        var status = new LocalVariable("status", new Register(null, "status"), app.SystemTypes.SystemInt32Type);
+        var condition = new LocalVariable("condition", new Register(null, "condition"), app.SystemTypes.SystemBooleanType);
+        var temporary = new LocalVariable("temporary", new Register(null, "temporary"), app.SystemTypes.SystemInt32Type);
+        var memory = new MemoryOperand(klass, addend: kind == "offset" ? 0xdc : 0xe0) { WidthBits = kind == "width" ? 64 : 32 };
+        var read = new Instruction(1, OpCode.Move, status, memory);
+        var constructor = new Instruction(4, OpCode.RunClassConstructor, kind == "constructor type" ? app.SystemTypes.SystemStringType : type);
+        var merge = new Instruction(7, OpCode.Return, kind is "observed status" ? status : kind == "escaped value" ? temporary : Imm(7));
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.Move, klass, kind == "dynamic type" ? new MemoryOperand(new LocalVariable("object", new Register(null, "object"), type)) : type),
+            read, new(2, kind == "zero flag" ? OpCode.IntegerCompareFlag : OpCode.CheckNotEqual,
+                kind == "zero flag" ? [condition, status, Imm(0), Imm(32), Imm((int)IntegerFlag.Zero)] : [condition, kind == "direct" ? memory : status, Imm(0)]),
+            new(3, OpCode.ConditionalJump, merge, condition), constructor,
+            new(5, OpCode.Move, temporary, Imm(7)), new(6, OpCode.Jump, merge), merge,
+        };
+        if (kind == "zero flag")
+        {
+            // An extra boolean inversion makes the taken edge the completed path.
+            var nonzero = new LocalVariable("nonzero", new Register(null, "nonzero"), app.SystemTypes.SystemBooleanType);
+            instructions.Insert(3, new Instruction(20, OpCode.Not, nonzero, condition)); instructions[4].SetOperand(1, nonzero);
+        }
+        if (kind == "extra store") instructions.Insert(5, new Instruction(30, OpCode.Move, new MemoryOperand(addend: 0x1234), Imm(1)));
+        if (kind == "extra load") instructions.Insert(5, new Instruction(30, OpCode.Move, temporary, new ArrayLength(new LocalVariable("array", new Register(null, "array")))));
+        if (kind == "extra call") instructions.Insert(5, new Instruction(30, OpCode.CallVoid, Imm(0x1234)));
+        var method = new InjectedMethodAnalysisContext(type, "Run", app.SystemTypes.SystemInt32Type, MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph(instructions) };
+        var cfg = method.ControlFlowGraph;
+        var originalBlock = cfg.FindBlockByInstruction(constructor)!;
+        if (kind is "different phi" or "same phi")
+        {
+            var block = cfg.FindBlockByInstruction(merge)!;
+            var phi = new LocalVariable("phi", new Register(null, "phi"), app.SystemTypes.SystemInt32Type);
+            block.Instructions.Insert(0, new Instruction(40, OpCode.Phi, new List<IOperand> { phi }.Concat(block.Predecessors
+                .Select(p => ReferenceEquals(p, cfg.FindBlockByInstruction(instructions.First(i => i.OpCode == OpCode.ConditionalJump)))
+                    ? (IOperand)Imm(kind == "different phi" ? 8 : 7) : temporary)).ToList()));
+            merge.SetOperand(0, phi);
+        }
+        if (kind == "alternate entry")
+        {
+            var alternate = new Block { ID = 100, Successors = [originalBlock], Instructions = [new Instruction(50, OpCode.Jump, originalBlock)] };
+            originalBlock.Predecessors.Add(alternate); cfg.Blocks.Add(alternate);
+        }
+        if (kind == "cycle") { originalBlock.Successors[0].Predecessors.Remove(originalBlock); originalBlock.Successors = [originalBlock]; }
+        ClassInitializationGuardRecovery.Run(method, 0xe0);
+        Assert.That(!ReferenceEquals(cfg.FindBlockByInstruction(constructor), originalBlock), Is.EqualTo(recovered));
+        Assert.That(cfg.Instructions.Count(i => ReferenceEquals(i, constructor)), Is.EqualTo(1), "never erase or duplicate initialization");
+        if (kind == "observed status") Assert.That(read.OpCode, Is.EqualTo(OpCode.Move), "keep the value captured before initialization");
+        if (kind == "same phi") Assert.That(cfg.FindBlockByInstruction(merge)!.Instructions.Single(i => i.OpCode == OpCode.Phi).Operands, Has.Count.EqualTo(2));
+    }
+
+    [TestCase("normal", true)]
+    [TestCase("narrow", false)]
+    [TestCase("dynamic", false)]
+    [TestCase("observed", false)]
+    [TestCase("other owner", false)]
+    [TestCase("uninitialized", false)]
+    [TestCase("initialized", true)]
+    [TestCase("own constructor", true)]
+    [TestCase("other constructor", false)]
+    public void StaticStoragePointersDisappearOnlyAfterExactFieldResolutionAndNoOtherReads(string kind, bool removed)
+    {
+        var type = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "StaticOwner", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var field = new InjectedFieldAnalysisContext("Value", app.SystemTypes.SystemInt32Type, FieldAttributes.Static, type); type.Fields.Add(field);
+        if (kind is "uninitialized" or "initialized" or "own constructor" or "other constructor")
+            type.Methods.Add(new InjectedMethodAnalysisContext(type, ".cctor", app.SystemTypes.SystemVoidType, MethodAttributes.Static, []));
+        var owner = new LocalVariable("owner", new Register(null, "owner"), new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly));
+        var storage = new LocalVariable("storage", new Register(null, "storage"), new StaticFieldStorageTypeAnalysisContext(type, type.DeclaringAssembly));
+        var load = new Instruction(1, OpCode.Move, storage, new MemoryOperand(owner, addend: 0xb8) { WidthBits = kind == "narrow" ? 32 : 64 });
+        var method = new InjectedMethodAnalysisContext(kind == "other constructor" ? app.SystemTypes.SystemObjectType : type,
+            kind is "own constructor" or "other constructor" ? ".cctor" : "Run", app.SystemTypes.SystemInt32Type, MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.Move, owner, kind == "dynamic" ? new MemoryOperand(new LocalVariable("object", new Register(null, "object")))
+                : kind == "other owner" ? app.SystemTypes.SystemObjectType : type), load,
+            new Instruction(2, OpCode.Return, kind == "observed" ? storage : new FieldReference(field, storage, 0)),
+        ]) };
+        if (kind == "initialized") method.ControlFlowGraph!.FindBlockByInstruction(load)!.Instructions.Insert(1, new Instruction(20, OpCode.RunClassConstructor, type));
+        StaticStorageReadRecovery.Run(method);
+        Assert.That(load.OpCode == OpCode.Nop, Is.EqualTo(removed));
+    }
+
+    private static Immediate Imm(long value) => new(value);
+}

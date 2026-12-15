@@ -63,6 +63,15 @@ internal static class ObjectAllocationRecovery
         return true;
     }
 
+    internal static bool IsInitializedBefore(MethodAnalysisContext context, Instruction before, TypeAnalysisContext type)
+    {
+        if (context.Name == ".cctor" && ReferenceEquals(context.DeclaringType, type)) return true;
+        var definition = type is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : type;
+        if (!definition.Methods.Any(m => m.Name == ".cctor")) return true;
+        var block = context.ControlFlowGraph!.FindBlockByInstruction(before);
+        return block != null && InitializedOnEveryPath(block, block.Instructions.IndexOf(before), type);
+    }
+
     internal static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction allocation, TypeAnalysisContext type)
     {
         var cfg = context.ControlFlowGraph!;

@@ -417,6 +417,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         InterfaceDispatchRecovery.Run(this);
 
         LocalVariables.ResolveTypesAndFields(this);
+        ClassInitializationGuardRecovery.Run(this);
+        StaticStorageReadRecovery.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
@@ -443,6 +445,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Later resolution/copy propagation can prove more guards. Keep the full
         // live-value check while SSA still describes every incoming edge.
         WriteBarrierRecovery.Run(this);
+        ClassInitializationGuardRecovery.Run(this);
+        StaticStorageReadRecovery.Run(this);
 
         SsaForm.Remove(this);
 

@@ -10,6 +10,7 @@ using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.OutputFormats;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -21,18 +22,24 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class ClassInitializationRecoveryTests
 {
-    [TestCase(false, false)]
-    [TestCase(false, true)]
-    [TestCase(true, false)]
-    [TestCase(true, true)]
-    public void ClassInitializationKeepsOneTimeEffectsAndCachedFailures(bool throws, bool copiedType)
+    [TestCase(false, false, false)]
+    [TestCase(false, true, false)]
+    [TestCase(true, false, false)]
+    [TestCase(true, true, false)]
+    [TestCase(false, false, true)]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, true)]
+    [TestCase(true, true, true)]
+    public void ClassInitializationKeepsOneTimeEffectsAndCachedFailures(bool throws, bool copiedType, bool guarded)
     {
         var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
         var target = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "Initialized",
             app.SystemTypes.SystemObjectType, System.Reflection.TypeAttributes.Public);
         var effects = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "Effects",
             app.SystemTypes.SystemObjectType, System.Reflection.TypeAttributes.Public);
         var count = new InjectedFieldAnalysisContext("Count", app.SystemTypes.SystemInt32Type, FieldAttributes.Public | FieldAttributes.Static, effects);
+        effects.Fields.Add(count);
         var assembly = new AssemblyDefinition("ClassInit" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
         assembly.Modules.Add(module);
@@ -66,9 +73,34 @@ public class ClassInitializationRecoveryTests
                 new Instruction(2, OpCode.Return, new FieldReference(count, new LocalVariable("effects", new Register(null, "effects"), effects), 0)),
             ]),
         };
+        if (guarded)
+        {
+            var status = new LocalVariable("status", new Register(null, "status"), app.SystemTypes.SystemInt32Type);
+            var condition = new LocalVariable("condition", new Register(null, "condition"), app.SystemTypes.SystemBooleanType);
+            var effectsClass = new LocalVariable("effectsClass", new Register(null, "effectsClass"), new RuntimeClassTypeAnalysisContext(effects, effects.DeclaringAssembly));
+            var storage = new LocalVariable("storage", new Register(null, "storage"), new StaticFieldStorageTypeAnalysisContext(effects, effects.DeclaringAssembly));
+            var merge = new Instruction(6, OpCode.Move, effectsClass, effects);
+            call.Index = 4;
+            context.ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.Move, classLocal, target),
+                new Instruction(1, OpCode.Move, status, new MemoryOperand(classLocal, addend: 0xe0) { WidthBits = 32 }),
+                new Instruction(2, OpCode.CheckNotEqual, condition, status, Imm(0)),
+                new Instruction(3, OpCode.ConditionalJump, merge, condition), call, new Instruction(5, OpCode.Jump, merge), merge,
+                new Instruction(7, OpCode.Move, storage, new MemoryOperand(effectsClass, addend: 0xb8) { WidthBits = 64 }),
+                new Instruction(8, OpCode.Return, new FieldReference(count, storage, 0)),
+            ]);
+            context.Locals.AddRange([status, condition, effectsClass, storage]);
+        }
         KeyFunctionRecovery.Run(context);
         Assert.That(call.OpCode, Is.EqualTo(OpCode.RunClassConstructor));
         MetadataInitGuardRemover.Run(context); DeadCodeEliminator.Run(context);
+        if (guarded)
+        {
+            ClassInitializationGuardRecovery.Run(context, 0xe0);
+            StaticStorageReadRecovery.Run(context);
+            Assert.That(context.ControlFlowGraph!.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>(), Is.Empty,
+                "the original constructor operation remains while redundant native status/storage reads disappear");
+        }
         Assert.That(call.OpCode, Is.EqualTo(OpCode.RunClassConstructor), "initialization is an observable operation even without a result");
         var caller = new TypeDefinition("Tests", "Caller", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
         module.TopLevelTypes.Add(caller);
