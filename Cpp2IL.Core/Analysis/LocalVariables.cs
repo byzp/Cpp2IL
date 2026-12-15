@@ -576,8 +576,9 @@ public static class LocalVariables
         return false;
     }
 
-    // A phi is a copy from each predecessor's value, so types flow both ways across it - mirroring
-    // the bidirectional Move copies it decays into once SSA is destroyed.
+    // A phi joins distinct incoming values. Its result is not evidence of the
+    // type of an unknown incoming value: physical registers can be reused for
+    // unrelated types on different paths.
     private static bool PropagatePhi(Instruction phi)
     {
         if (phi.Operands[0] is not LocalVariable destination)
@@ -595,16 +596,6 @@ public static class LocalVariables
                     changed = SetTypeIfUnknown(destination, inputType);
                     break;
                 }
-            }
-        }
-
-        // Backward: a typed phi result types each of its still-untyped inputs.
-        if (destination.Type != null)
-        {
-            for (var i = 1; i < phi.Operands.Count; i++)
-            {
-                if (phi.Operands[i] is LocalVariable input)
-                    changed |= SetTypeIfUnknown(input, destination.Type);
             }
         }
 

@@ -50,8 +50,10 @@ public static class CopyCoalescer
             var a = groups.Find(destination);
             var b = groups.Find(source);
 
-            // different types would need a cast at every use, so do this only when the types agree, or one side is null
-            if (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type))
+            // An unknown phi input is not evidence that its physical register
+            // stores the known type. Merging it would silently type an unrelated
+            // value (e.g. a string restored after an integer-count loop) as that type.
+            if (!ReferenceEquals(a.Type, b.Type))
                 continue;
 
             if (a == b || Interferes(interference, groups, a, b))
