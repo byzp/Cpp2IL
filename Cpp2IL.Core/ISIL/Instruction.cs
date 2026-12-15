@@ -34,15 +34,18 @@ public class Instruction : IOperand
     // A recovered vtable dispatch must remain virtual even when its declaration is known.
     public bool IsVirtualCall;
 
+    // The original call is retained; only its impossible normal fall-through is removed.
+    public bool IsNonReturning;
+
     // A proven vtable entry read, whose value can disappear after dispatch resolution.
     public bool IsRuntimeDispatchLookup;
 
-    public bool IsFallThrough =>
-        OpCode switch
+    public bool IsFallThrough => !IsNonReturning &&
+        (OpCode switch
         {
             OpCode.Return or OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Throw => false,
             _ => true
-        };
+        });
 
     public bool IsCall => OpCode is OpCode.Call or OpCode.CallVoid;
 

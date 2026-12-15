@@ -82,6 +82,7 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     /// Dict of address to "is this method analogue to il2cpp::vm::Exception::Raise"
     /// </summary>
     public readonly ConcurrentDictionary<ulong, bool> ExceptionRaisersByAddress = new();
+    internal readonly ConcurrentDictionary<ulong, bool> NonReturningFunctionsByAddress = new();
 
     /// <summary>
     /// A dictionary of all the generic method variants to their corresponding analysis contexts.

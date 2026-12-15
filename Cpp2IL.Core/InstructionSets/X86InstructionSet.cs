@@ -66,15 +66,26 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         tableReader ??= context.AppContext.Binary is LibCpp2IL.PE.PE pe && !pe.is32Bit ? pe.TryReadReadOnlyBytes : null;
         var dispatches = tableReader != null && native.Any(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register)
             ? X86JumpTableRecovery.Find(native, tableReader).ToDictionary(d => d.Lookup) : [];
+        var nonReturning = X86NonReturningCalls.Find(context, native);
+        var frame = X86StackFrameRecovery.Normalize(native, dispatches.Values.SelectMany(d => d.Targets), dispatches.Values.Select(d => d.Lookup + 2), nonReturning);
+        native = frame.Native;
         for (var index = 0; index < native.Count; index++)
         {
-            if (dispatches.TryGetValue(index, out var dispatch))
+            if (frame.StackAssignments.TryGetValue(index, out var adjustment))
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.ShiftStack, Imm(adjustment)), native[index].IP);
+            else if (dispatches.TryGetValue(index, out var dispatch))
             {
                 EmitDispatch(dispatch);
                 index += 2; // the original table load, addition and indirect jump
             }
             else
+            {
+                var start = instructions.Count;
                 ConvertInstructionStatement(native[index], instructions, addresses, context);
+                if (nonReturning.Contains(index))
+                    for (var i = start; i < instructions.Count; i++)
+                        if (instructions[i].IsCall) instructions[i].IsNonReturning = true;
+            }
         }
 
         void Append(ISIL.Instruction instruction, ulong address)

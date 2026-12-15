@@ -376,7 +376,8 @@ public class ISILControlFlowGraph
                 case OpCode.Call:
                 case OpCode.CallVoid:
                 case OpCode.Return:
-                    var isReturn = instructions[i].OpCode == OpCode.Return;
+                case OpCode.Throw:
+                    var isReturn = instructions[i].OpCode is OpCode.Return or OpCode.Throw || instructions[i].IsNonReturning;
 
                     currentBlock.AddInstruction(instructions[i]);
 
