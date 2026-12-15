@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using Assembly = System.Reflection.Assembly;
+using TargetInvocationException = System.Reflection.TargetInvocationException;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
@@ -14,6 +17,48 @@ namespace Cpp2IL.Core.Tests;
 
 public class IlGeneratorTests
 {
+    [Test]
+    public void RecoveredConstantReturnHasExecutableStackHeader()
+    {
+        var result = GenerateAndInvoke("ReturnsSeven", false, [new Instruction(0, OpCode.Return, Imm(7))]);
+        Assert.That(result, Is.EqualTo(7));
+    }
+
+    [Test]
+    public void UnresolvedIndirectJumpTerminatesWithAnException()
+    {
+        var exception = Assert.Throws<TargetInvocationException>(() =>
+            GenerateAndInvoke("UnresolvedJump", true, [new Instruction(0, OpCode.IndirectJump, Imm(0))]));
+        Assert.That(exception!.InnerException, Is.TypeOf<NullReferenceException>(),
+            "unresolved control flow must terminate explicitly instead of producing invalid CIL");
+    }
+
+    private static object? GenerateAndInvoke(string name, bool returnsVoid, List<Instruction> instructions)
+    {
+        var app = Cpp2IlApi.CurrentAppContext!;
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, name,
+            returnsVoid ? app.SystemTypes.SystemVoidType : app.SystemTypes.SystemInt32Type,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph(instructions),
+        };
+        var assembly = new AssemblyDefinition("RecoveredIlTest" + Guid.NewGuid().ToString("N"), new Version(1, 0));
+        var module = new ModuleDefinition("Test.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var type = new TypeDefinition("Tests", "Recovered", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public,
+            module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type);
+        var method = new MethodDefinition(name,
+            AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Public | AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Static,
+            MethodSignature.CreateStatic(returnsVoid ? module.CorLibTypeFactory.Void : module.CorLibTypeFactory.Int32));
+        type.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        using var stream = new MemoryStream();
+        assembly.WriteManifest(stream);
+        var loaded = Assembly.Load(stream.ToArray());
+        return loaded.GetType("Tests.Recovered")!.GetMethod(name)!.Invoke(null, null);
+    }
+
     [SetUp]
     public void Setup()
     {

@@ -221,6 +221,16 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
+
+        // A failed indirect-jump recovery or diagnostic tail must never fall off
+        // the end of a CIL body. Preserve the recovered instructions and fail
+        // explicitly if execution reaches an unresolved control-flow path.
+        if (instructions.Count == 0 || instructions[^1].OpCode.FlowControl is not CilFlowControl.Return and not CilFlowControl.Throw and not CilFlowControl.Branch)
+        {
+            instructions.Add(CilOpCodes.Ldnull);
+            instructions.Add(CilOpCodes.Throw);
+        }
+        body.MaxStack = System.Math.Min(ushort.MaxValue, instructions.Count);
     }
 
     // Limit so we don't run into the 16mb limit (see AsmResolver issue #775)
