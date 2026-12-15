@@ -27,7 +27,7 @@ public static class ContextToTypeSignature
         WrappedTypeAnalysisContext wrappedTypeAnalysisContext => wrappedTypeAnalysisContext.ToTypeSignature(),
         SentinelTypeAnalysisContext => SentinelTypeSignature.Instance,
         // An Il2CppClass*/MethodInfo*/FieldInfo*/static storage runtime handle has no managed type; lower it to a raw pointer-sized value.
-        RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+        RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
             or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
             => context.AppContext.SystemTypes.SystemIntPtrType.ToTypeSignature(),
         _ => throw new ArgumentException($"Unknown referenced type context {context.GetType()}", nameof(context))

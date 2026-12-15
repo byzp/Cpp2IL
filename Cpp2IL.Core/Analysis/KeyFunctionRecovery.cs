@@ -89,7 +89,7 @@ public static class KeyFunctionRecovery
             ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
             _ => null,
         };
-        if (inputType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+        if (inputType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
             or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
             || inputType?.FullName is "System.IntPtr" or "System.UIntPtr" || inputType is { IsValueType: true }
@@ -100,7 +100,7 @@ public static class KeyFunctionRecovery
     }
 
     internal static bool IsInstTarget(TypeAnalysisContext type) => type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext
-        or RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+        or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
         or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
         && type.FullName != "System.Void" && (type.GenericParameters.Count == 0 || type is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext);
 
@@ -181,7 +181,7 @@ public static class KeyFunctionRecovery
             return;
 
         instruction.OpCode = OpCode.GetType;
-        instruction.SetOperands(result, type);
+        instruction.SetOperands(result, type is RuntimeTypeMetadataAnalysisContext nativeType ? nativeType.RepresentedType : type);
     }
 
     internal static bool RecoverDynamicTypeObjects(MethodAnalysisContext method)
@@ -290,7 +290,7 @@ public static class KeyFunctionRecovery
     }
 
     private static bool IsManagedObject(TypeAnalysisContext? type) => type != null && !type.IsValueType
-        && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+        && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
             or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext);
 

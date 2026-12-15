@@ -22,7 +22,7 @@ internal static class CompareExchangeRecovery
     };
 
     internal static bool IsManagedReference(TypeAnalysisContext? type) => type is { IsValueType: false }
-        && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+        && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
             or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext or GenericParameterTypeAnalysisContext);
 

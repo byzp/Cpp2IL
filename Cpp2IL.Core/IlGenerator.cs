@@ -977,7 +977,7 @@ public static class IlGenerator
             il.Add(CilOpCodes.Ldc_I8, 0L); il.Add(CilOpCodes.Ceq); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq);
         }
         static TypeAnalysisContext? ManagedReference(TypeAnalysisContext? type) => type is { IsValueType: false }
-            && type is not (RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+            && type is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
                 or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
                 or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
             ? type : null;
@@ -1262,6 +1262,13 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
                 break;
+            case RuntimeTypeMetadataAnalysisContext nativeType:
+                if (expectedType?.FullName == "System.RuntimeTypeHandle")
+                {
+                    instructions.Add(CilOpCodes.Ldtoken, nativeType.RepresentedType.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
+                throw new DecompilerException("Cannot represent an unrecovered native type-metadata pointer");
             case RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
                 instructions.Add(CilOpCodes.Ldc_I4_0);

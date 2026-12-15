@@ -24,8 +24,9 @@ public static class MetadataResolver
 
     /// <summary>
     /// Resolves <c>Move local, [absoluteAddress]</c> loads of IL2CPP metadata-usage globals into a
-    /// strongly-typed operand: a string literal, a <see cref="TypeAnalysisContext"/> (an Il2CppType*/
-    /// Il2CppClass* usage) or, for a MethodInfo* usage, a <see cref="RuntimeMethodInfoAnalysisContext"/>
+    /// strongly-typed operand: a string literal, a class token (<see cref="TypeAnalysisContext"/>),
+    /// an Il2CppType* (<see cref="RuntimeTypeMetadataAnalysisContext"/>), or a MethodInfo* usage
+    /// (<see cref="RuntimeMethodInfoAnalysisContext"/>)
     /// naming the method it refers to (also used to type the local - see <see cref="LocalVariables"/>),
     /// or likewise a <see cref="RuntimeFieldInfoAnalysisContext"/> for a FieldInfo* usage.
     /// </summary>
@@ -43,7 +44,8 @@ public static class MetadataResolver
 
             var address = instruction.Operands[1] switch
             {
-                MemoryOperand { Base: null, Index: null, Scale: 0 } memory => (ulong)memory.Addend,
+                MemoryOperand { Base: null, Index: null, Scale: 0, IsFloatingPoint: false } memory
+                    when memory.WidthBits == method.AppContext.Binary.PointerSizeBytes * 8 => (ulong)memory.Addend,
                 _ => 0ul,
             };
 
@@ -58,13 +60,16 @@ public static class MetadataResolver
                 continue;
             }
 
-            // Type metadata usage (Il2CppType* / Il2CppClass*).
+            // TypeInfo names an Il2CppClass*, while Type names an Il2CppType*.
+            // Only the former can serve as a class/status/static-storage receiver.
             if (method.DeclaringType is { } declaringType)
             {
-                var typeGlobal = libContext.GetTypeGlobalByAddress(address);
-                if (typeGlobal != null)
+                var typeGlobal = libContext.GetRawTypeGlobalByAddress(address);
+                if (typeGlobal?.Type is MetadataUsageType.Type or MetadataUsageType.TypeInfo)
                 {
-                    instruction.SetOperand(1, declaringType.AppContext.ResolveIl2CppType(typeGlobal));
+                    var represented = declaringType.AppContext.ResolveIl2CppType(typeGlobal.AsType());
+                    instruction.SetOperand(1, typeGlobal.Type == MetadataUsageType.TypeInfo ? represented
+                        : new RuntimeTypeMetadataAnalysisContext(represented, represented.DeclaringAssembly));
                     continue;
                 }
             }
@@ -678,7 +683,7 @@ public static class MetadataResolver
         foreach (var header in instructions)
             if (header is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: RuntimeClassTypeAnalysisContext } klass,
                     MemoryOperand { Base: LocalVariable { Type: { IsValueType: false } receiverType } receiver, Index: null, Scale: 0, Addend: 0 }] }
-                && receiverType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+                && receiverType is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
                     or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
                     or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
                 && (!uses.TryGetValue(klass, out var count) || count == 0))

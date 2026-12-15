@@ -301,7 +301,9 @@ public static class LocalVariables
 
             if (instruction.Operands[0] is LocalVariable destination
                 && instruction.Operands[1] is TypeAnalysisContext type and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext))
-                destination.Type = new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly);
+                destination.Type = type is RuntimeTypeMetadataAnalysisContext or RuntimeClassTypeAnalysisContext
+                    or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+                    ? type : new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly);
         }
     }
 
@@ -322,6 +324,7 @@ public static class LocalVariables
         {
             LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var t } } => t,
             RuntimeClassTypeAnalysisContext { RepresentedType: var t } => t,
+            RuntimeTypeMetadataAnalysisContext => null,
             TypeAnalysisContext type => type, //not sure this is actually valid but for completeness
             _ => null,
         };
@@ -597,7 +600,7 @@ public static class LocalVariables
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
         if (destination is LocalVariable { Type: null } klassDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: { } baseType } }
-            && baseType is not (RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
+            && baseType is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
                 or RuntimeFieldInfoAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
                 or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
             && !baseType.IsValueType)

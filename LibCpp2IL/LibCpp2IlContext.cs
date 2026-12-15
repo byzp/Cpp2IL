@@ -62,7 +62,7 @@ public sealed class LibCpp2IlContext
 
         //We non-null assert here because this function is only called pre-27, when this is guaranteed to be non-null
         TypeRefs = Metadata.metadataUsageDic![(uint)MetadataUsageType.TypeInfo]
-            .Select(kvp => new MetadataUsage(MetadataUsageType.Type, Binary.GetRawMetadataUsage(kvp.Key), kvp.Value, this))
+            .Select(kvp => new MetadataUsage(MetadataUsageType.TypeInfo, Binary.GetRawMetadataUsage(kvp.Key), kvp.Value, this))
             .ToList();
 
         //More type references
