@@ -343,13 +343,23 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     { }
 
     [MemberNotNull(nameof(ConvertedIsil))]
-    public void Analyze()
+    public void Analyze() => Analyze(allowLargeMethods: false);
+
+    [MemberNotNull(nameof(ConvertedIsil))]
+    public void Analyze(bool allowLargeMethods)
     {
-        if (MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
+        if (!allowLargeMethods && MaxMethodSizeBytes != -1 && RawBytes.Length > MaxMethodSizeBytes)
         {
             Logger.WarnNewline($"Method {FullName} is too big ({RawBytes.Length} bytes), skipping analysis.");
+            PutExtraData("AnalysisSkippedForSize", "SizeLimit");
             ConvertedIsil = [];
             return;
+        }
+
+        if (allowLargeMethods && GetExtraData<string>("AnalysisSkippedForSize") == "SizeLimit")
+        {
+            ConvertedIsil = null;
+            RemoveExtraData("AnalysisSkippedForSize");
         }
 
         if (ConvertedIsil != null)

@@ -65,7 +65,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             Interlocked.Increment(ref TotalMethodCount);
 
-            methodContext.Analyze();
+            methodContext.Analyze(allowLargeMethods: true);
 
             if (methodContext.ConvertedIsil.Count == 0)
             {
