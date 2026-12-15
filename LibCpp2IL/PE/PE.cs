@@ -246,6 +246,21 @@ public sealed class PE : Il2CppBinary
         return pointer - peImageBase;
     }
 
+    public bool TryReadReadOnlyBytes(ulong address, int length, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (length < 0 || address < peImageBase) return false;
+        var rva = address - peImageBase;
+        var section = peSectionHeaders.FirstOrDefault(s => rva >= s.VirtualAddress
+            && rva - s.VirtualAddress <= s.SizeOfRawData && (ulong)length <= s.SizeOfRawData - (rva - s.VirtualAddress));
+        // A writable table could change between calls. Its entries aren't constants.
+        if (section == null || (section.Characteristics & 0x40000000) == 0 || (section.Characteristics & 0x80000000) != 0) return false;
+        var offset = (ulong)section.PointerToRawData + rva - section.VirtualAddress;
+        if (offset > (ulong)raw.Length || (ulong)length > (ulong)raw.Length - offset) return false;
+        bytes = raw.AsSpan((int)offset, length).ToArray();
+        return true;
+    }
+
     public override ReadOnlySpan<byte> GetEntirePrimaryExecutableSection()
     {
         var primarySection = peSectionHeaders.FirstOrDefault(s => s.Name == ".text");

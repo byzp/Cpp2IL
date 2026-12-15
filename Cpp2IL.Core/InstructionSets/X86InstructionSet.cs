@@ -56,13 +56,63 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         return ConvertMethodInstructions(context, X86Utils.Iterate(context));
     }
 
-    internal List<ISIL.Instruction> ConvertMethodInstructions(MethodAnalysisContext context, IEnumerable<Instruction> nativeInstructions)
+    internal List<ISIL.Instruction> ConvertMethodInstructions(MethodAnalysisContext context, IEnumerable<Instruction> nativeInstructions,
+        X86JumpTableRecovery.TableReader? tableReader = null)
     {
         var instructions = new List<ISIL.Instruction>();
         var addresses = new List<ulong>();
 
-        foreach (var instruction in nativeInstructions)
-            ConvertInstructionStatement(instruction, instructions, addresses, context);
+        var native = nativeInstructions.ToList();
+        tableReader ??= context.AppContext.Binary is LibCpp2IL.PE.PE pe && !pe.is32Bit ? pe.TryReadReadOnlyBytes : null;
+        var dispatches = tableReader != null && native.Any(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register)
+            ? X86JumpTableRecovery.Find(native, tableReader).ToDictionary(d => d.Lookup) : [];
+        for (var index = 0; index < native.Count; index++)
+        {
+            if (dispatches.TryGetValue(index, out var dispatch))
+            {
+                EmitDispatch(dispatch);
+                index += 2; // the original table load, addition and indirect jump
+            }
+            else
+                ConvertInstructionStatement(native[index], instructions, addresses, context);
+        }
+
+        void Append(ISIL.Instruction instruction, ulong address)
+        {
+            instruction.Index = instructions.Count;
+            instructions.Add(instruction);
+            addresses.Add(address);
+        }
+
+        void EmitDispatch(X86JumpTableRecovery.Dispatch dispatch)
+        {
+            var lookup = native[dispatch.Lookup];
+            var selector = new ISIL.Register(null, X86Utils.GetRegisterName(dispatch.Selector));
+            var condition = new ISIL.Register(null, $"NATIVE_SWITCH_{lookup.IP:X}_CONDITION");
+            // Native dword writes clear the high half; MOVSXD/CDQE followed by
+            // the unsigned range guard also establishes this exact valid index.
+            Append(new ISIL.Instruction(-1, ISIL.OpCode.And, selector, selector, Imm(0xFFFFFFFFL)), lookup.IP);
+            var stubs = dispatch.Targets.Select(_ => new ISIL.Instruction(-1, ISIL.OpCode.Nop)).ToArray();
+            for (var entry = 0; entry < stubs.Length; entry++)
+            {
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.CheckEqual, condition, selector, Imm(entry)), lookup.IP);
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.ConditionalJump, stubs[entry], condition), lookup.IP);
+            }
+            Append(new ISIL.Instruction(-1, ISIL.OpCode.Jump, Imm(dispatch.DefaultTarget)), lookup.IP);
+            for (var entry = 0; entry < stubs.Length; entry++)
+            {
+                Append(stubs[entry], lookup.IP);
+                var constantLoad = Instruction.Create(Code.Mov_r32_imm32, dispatch.Destination, dispatch.Rvas[entry]);
+                constantLoad.IP = lookup.IP;
+                ConvertInstructionStatement(constantLoad, instructions, addresses, context);
+                ConvertInstructionStatement(native[dispatch.Lookup + 1], instructions, addresses, context);
+                // ADD originally set the physical flags. Its proven constant operands
+                // give exact flags, even when a case reads them before another CMP.
+                foreach (var (name, value) in X86JumpTableRecovery.AddFlags(dispatch.ImageBase, dispatch.Rvas[entry]))
+                    Append(new ISIL.Instruction(-1, ISIL.OpCode.CheckEqual, new ISIL.Register(null, name), Imm(value), Imm(1)), lookup.IP);
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.Jump, Imm(dispatch.Targets[entry])), lookup.IP);
+            }
+        }
 
         // Add return if the function doesn't end with one already
         if (instructions.Count > 0 && instructions[^1].OpCode != ISIL.OpCode.Return)
@@ -85,7 +135,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             if (instruction.OpCode != ISIL.OpCode.Jump && instruction.OpCode != ISIL.OpCode.ConditionalJump)
                 continue;
 
-            var targetAddress = ((ISIL.Immediate)instruction.Operands[0]).UnsignedValue;
+            if (instruction.Operands[0] is not ISIL.Immediate immediateTarget)
+                continue; // a generated dispatch edge already references its exact stub
+            var targetAddress = immediateTarget.UnsignedValue;
             var targetIndex = addresses.FindIndex(addr => addr == targetAddress);
 
             if (targetIndex == -1)
