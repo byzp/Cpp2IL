@@ -6,6 +6,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.Il2CppApiFunctions;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL.BinaryStructures;
 using Cpp2IL.Core.Utils;
 using LibCpp2IL;
 
@@ -134,6 +135,28 @@ public static class MetadataResolver
     {
         var changed = false;
 
+        // lea of a field is a managed field address, not arithmetic on an object.
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.OpCode is not (OpCode.Add or OpCode.Subtract)
+                || instruction.Operands is not [LocalVariable address, LocalVariable owner, Immediate offset])
+                continue;
+            var displacement = instruction.OpCode == OpCode.Add ? (long)offset.Value : -(long)offset.Value;
+            if (displacement == 0)
+                continue;
+            if (FindFieldReference(owner, displacement) is not { } field)
+                continue;
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(address, new AddressOf(field));
+            address.Type = new ByRefTypeAnalysisContext(field.Field.FieldType);
+            changed = true;
+        }
+
+        var addresses = method.ControlFlowGraph.Instructions
+            .Where(i => i.OpCode == OpCode.Move && i.Operands is [LocalVariable, AddressOf { Target: FieldReference }])
+            .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => (FieldReference)((AddressOf)g.Single().Operands[1]).Target);
+
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
             for (var i = 0; i < instruction.Operands.Count; i++)
@@ -150,49 +173,74 @@ public static class MetadataResolver
                 if (memory.Base is not LocalVariable local || local?.Type == null)
                     continue;
 
-                // check if static field access
-                var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
-                var owner = staticOwner ?? local.Type;
-                var genericOwner = owner as GenericInstanceTypeAnalysisContext;
-
-                FieldAnalysisContext? field;
-                if (genericOwner != null && staticOwner == null)
+                if (memory.Addend == 0 && addresses.TryGetValue(local, out var addressedField))
                 {
-                    // metadata has all-0 offsets for generic definitions, so recompute layout
-                    // TODO support user-defined value types
-                    if (genericOwner.GenericArguments.Any(a => a.IsValueType))
-                        continue;
-
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner.GenericType, memory.Addend);
-                }
-                else if (staticOwner == null && owner.GenericParameters.Count > 0)
-                {
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(owner, memory.Addend);
-                }
-                else
-                {
-                    // an inherited field exists on the base type but sits at the same offset in the
-                    // derived layout, so the whole chain is searched
-                    field = null;
-                    for (var candidateOwner = genericOwner?.GenericType ?? owner; candidateOwner != null && field == null; candidateOwner = candidateOwner.BaseType)
-                        field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
-                            && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
-                            && f.BackingData?.FieldOffset == memory.Addend);
-                }
-
-                if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+                    instruction.SetOperand(i, addressedField);
+                    changed = true;
                     continue;
+                }
 
-                // make sure we have a full GIT for field access. open type is bad.
-                if (genericOwner != null)
-                    field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);
-
-                instruction.SetOperand(i, new FieldReference(field, local, (int)memory.Addend));
-                changed = true;
+                if (FindFieldReference(local, memory.Addend) is { } resolved)
+                {
+                    instruction.SetOperand(i, resolved);
+                    changed = true;
+                }
             }
         }
 
         return changed;
+    }
+
+    private static FieldReference? FindFieldReference(LocalVariable local, long offset)
+    {
+        if (local.Type == null)
+            return null;
+        // check if static field access
+        var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
+        var owner = staticOwner ?? local.Type;
+        if (owner is ByRefTypeAnalysisContext byRef)
+        {
+            if (!byRef.ElementType.IsValueType)
+                return null;
+            owner = byRef.ElementType;
+        }
+        if (owner.IsEnumType || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8)
+            return null;
+        var genericOwner = owner as GenericInstanceTypeAnalysisContext;
+
+        FieldAnalysisContext? field;
+        if (genericOwner != null && staticOwner == null)
+        {
+            // metadata has all-0 offsets for generic definitions, so recompute layout
+            // TODO support user-defined value types
+            if (genericOwner.GenericArguments.Any(a => a.IsValueType))
+                return null;
+
+            field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner.GenericType, offset);
+        }
+        else if (staticOwner == null && owner.GenericParameters.Count > 0)
+        {
+            field = GenericInstanceFieldLayout.FindFieldAtOffset(owner, offset);
+        }
+        else
+        {
+            // an inherited field exists on the base type but sits at the same offset in the
+            // derived layout, so the whole chain is searched
+            field = null;
+            for (var candidateOwner = genericOwner?.GenericType ?? owner; candidateOwner != null && field == null; candidateOwner = candidateOwner.BaseType)
+                field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
+                    && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
+                    && f.Offset >= 0 && f.Offset == offset);
+        }
+
+        if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+            return null;
+
+        // make sure we have a full GIT for field access. open type is bad.
+        if (genericOwner != null)
+            field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);
+
+        return new FieldReference(field, local, (int)offset);
     }
 
     private static void ResolveCalls(MethodAnalysisContext method)

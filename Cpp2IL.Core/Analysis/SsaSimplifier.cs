@@ -97,6 +97,10 @@ public static class SsaSimplifier
                 case FieldReference { Local: { } fieldLocal } field when resolved.TryGetValue(fieldLocal, out var fieldValue) && fieldValue is LocalVariable fieldReplacement:
                     field.Local = fieldReplacement;
                     break;
+                case AddressOf { Target: FieldReference { Local: { } fieldOwner } addressedField }
+                    when resolved.TryGetValue(fieldOwner, out var fieldValue2) && fieldValue2 is LocalVariable fieldReplacement2:
+                    addressedField.Local = fieldReplacement2;
+                    break;
             }
         }
     }
@@ -127,6 +131,9 @@ public static class SsaSimplifier
                             break;
                         case FieldReference field when field.Local is { } fieldLocal:
                             reads.Add(fieldLocal);
+                            break;
+                        case AddressOf { Target: FieldReference addressedField }:
+                            reads.Add(addressedField.Local);
                             break;
                     }
                 }

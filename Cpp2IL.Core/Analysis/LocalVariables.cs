@@ -126,6 +126,7 @@ public static class LocalVariables
                 continue;
 
             local.Name = method.Parameters[i].ParameterName;
+            local.ParameterIndex = i;
             paramLocals.Add(local);
         }
 

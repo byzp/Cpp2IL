@@ -73,6 +73,8 @@ public static class IlGenerator
 
             if (operand is FieldReference field)
                 local = field.Local;
+            if (operand is AddressOf { Target: FieldReference addressedField })
+                local = addressedField.Local;
 
             if (operand is LocalVariable local2)
                 local = local2;
@@ -679,6 +681,18 @@ public static class IlGenerator
             case AddressOf { Target: LocalVariable addressed }:
                 instructions.Add(CilOpCodes.Ldloca, locals[addressed]);
                 break;
+            case AddressOf { Target: FieldReference addressedField }:
+                if (addressedField.Field.IsStatic)
+                    instructions.Add(CilOpCodes.Ldsflda, addressedField.Field.ToFieldDescriptor());
+                else
+                {
+                    if (addressedField.Local.Type is { IsValueType: true } && !addressedField.Local.IsThis)
+                        instructions.Add(CilOpCodes.Ldloca, locals[addressedField.Local]);
+                    else
+                        LoadLocal(addressedField.Local, method, locals);
+                    instructions.Add(CilOpCodes.Ldflda, addressedField.Field.ToFieldDescriptor());
+                }
+                break;
             case AddressOf { Target: ArrayAccess elementAddress }:
                 LoadLocal(elementAddress.Array, method, locals);
                 LoadOperand(elementAddress.Index, method, locals, writeLine);
@@ -861,6 +875,12 @@ public static class IlGenerator
             return;
         }
 
+        if (local.ParameterIndex is { } index)
+        {
+            instructions.Add(CilOpCodes.Ldarg, method.Parameters.GetBySignatureIndex(index));
+            return;
+        }
+
         var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
 
         if (parameter != null)
@@ -917,7 +937,16 @@ public static class IlGenerator
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
                     && memory.Base is LocalVariable local2)
                 {
-                    // Can pointer assignments just be ignored because it's C#? (Move [local], 123)
+                    if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
+                    {
+                        var scratchValue = new CilLocalVariable(referent.ToTypeSignature());
+                        method.CilMethodBody!.LocalVariables.Add(scratchValue);
+                        instructions.Add(CilOpCodes.Stloc, scratchValue);
+                        LoadLocal(local2, method, locals);
+                        instructions.Add(CilOpCodes.Ldloc, scratchValue);
+                        instructions.Add(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef());
+                        break;
+                    }
                     instructions.Add(CilOpCodes.Stloc, locals[local2]);
                     break;
                 }

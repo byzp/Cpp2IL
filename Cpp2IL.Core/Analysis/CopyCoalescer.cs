@@ -258,6 +258,9 @@ public static class CopyCoalescer
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
                     break;
+                case AddressOf { Target: FieldReference field }:
+                    yield return field.Local;
+                    break;
             }
         }
     }
@@ -295,6 +298,9 @@ public static class CopyCoalescer
                             break;
                         case AddressOf { Target: LocalVariable addressed } addressOf:
                             addressOf.Target = groups.Find(addressed);
+                            break;
+                        case AddressOf { Target: FieldReference addressedField }:
+                            addressedField.Local = groups.Find(addressedField.Local);
                             break;
                     }
                 }

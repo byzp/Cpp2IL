@@ -16,5 +16,8 @@ public class LocalVariable(string name, Register register, TypeAnalysisContext? 
     public bool IsReturn = false;
     public bool IsMethodInfo = false;
 
+    /// <summary>The zero-based managed signature parameter index, when this is an argument local.</summary>
+    public int? ParameterIndex;
+
     public override string ToString() => Type == null ? $"{Name} @ {Register}" : $"{Name} @ {Register} ({Type.FullName})";
 }

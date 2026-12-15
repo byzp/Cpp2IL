@@ -317,6 +317,11 @@ public static class Simplifier
                             usedByMemory = true;
                             return true;
                         }
+                        if (operand is AddressOf { Target: FieldReference addressedField } && addressedField.Local == local)
+                        {
+                            usedByMemory = true;
+                            return true;
+                        }
 
                         // Likewise, an array element or length reads the array, and taking a slot's address reads it
                         // however the callee uses it - none of which are in Sources when they sit in a destination position.
