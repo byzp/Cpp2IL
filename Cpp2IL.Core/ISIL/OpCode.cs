@@ -141,6 +141,9 @@ public enum OpCode
     /// <summary>Gets System.Type for the object or type token in op 2, into op 1.</summary>
     GetType,
 
+    /// <summary>Returns the original object in op 3 if it is an instance of the type in op 2; otherwise null.</summary>
+    IsInst,
+
     /// <summary>Preserves a faulting object-header read after a native runtime lookup was resolved.</summary>
     NullCheck,
 

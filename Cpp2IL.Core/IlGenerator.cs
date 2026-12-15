@@ -382,6 +382,14 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.IsInst:
+                if (instruction.Operands is not [_, TypeAnalysisContext testedType, var testedObject] || !KeyFunctionRecovery.IsInstTarget(testedType))
+                    throw new DecompilerException("Cannot recover type test without a valid managed type token");
+                LoadOperand(testedObject, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
+                instructions.Add(CilOpCodes.Isinst, testedType.ToTypeSignature().ToTypeDefOrRef());
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.NullCheck:
                 LoadOperand(instruction.Operands[0], method, locals, writeLine);
                 var checkedObject = new CilInstruction(CilOpCodes.Nop);

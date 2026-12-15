@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Logging;
+using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using Iced.Intel;
@@ -90,33 +92,128 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromSystemType()
     {
-        Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
-        var typeIsInstanceOfType = ReflectionCache.GetType("Type", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
-        if (typeIsInstanceOfType == null)
-        {
-            Logger.VerboseNewline("Type or method not found, aborting.");
+        // System.Type's virtual implementation calls Object.GetType before
+        // dispatching IsAssignableFrom. That call is not an IsInst helper.
+        var type = _appContext.AssembliesByName.TryGetValue("mscorlib", out var corlib)
+            ? corlib.GetTypeByFullName("System.RuntimeType") : null;
+        if (type == null || _appContext.Binary.is32Bit)
             return 0;
-        }
-
-        //IsInstanceOfType is a very simple ICall, that looks like this:
-        //  Il2CppClass* klass = vm::Class::FromIl2CppType(type->type.type);
-        //  return il2cpp::vm::Object::IsInst(obj, klass) != NULL;
-        //The last call is to Object::IsInst
-
-        Logger.Verbose($"IsInstanceOfType found at 0x{typeIsInstanceOfType.MethodPointer:X}...");
-        var instructions = X86Utils.GetMethodBodyAtVirtAddressNew(typeIsInstanceOfType.MethodPointer, true, _appContext);
-
-        var lastCall = instructions.LastOrDefault(i => i.Mnemonic == Mnemonic.Call);
-
-        if (lastCall.Mnemonic == Mnemonic.INVALID)
+        var targets = new HashSet<ulong>();
+        foreach (var method in type.Methods.Where(m => m.Name == "IsInstanceOfType" && !m.IsStatic
+                     && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Object"
+                     && m.ReturnType.FullName == "System.Boolean" && m.UnderlyingPointer != 0))
         {
-            Logger.VerboseNewline("Method does not match expected signature. Aborting.");
-            return 0;
+            try
+            {
+                var target = MatchRuntimeTypeIsInstanceOfType(X86Utils.Iterate(method));
+                if (target != 0 && ReturnsOriginalObjectOrNull(X86Utils.GetMethodBodyAtVirtAddressNew(target, false, _appContext)))
+                    targets.Add(target);
+            }
+            catch
+            {
+                // An unreadable or different wrapper supplies no identity proof.
+            }
         }
-
-        Logger.VerboseNewline($"Success. IsInst found at 0x{lastCall.NearBranchTarget:X}");
-        return lastCall.NearBranchTarget;
+        return targets.Count == 1 ? targets.Single() : 0;
     }
+
+    internal static ulong MatchRuntimeTypeIsInstanceOfType(IEnumerable<Instruction> instructions)
+    {
+        var body = TrimPadding(instructions);
+        Mnemonic[] shape = [Mnemonic.Push, Mnemonic.Sub, Mnemonic.Mov, Mnemonic.Mov, Mnemonic.Mov, Mnemonic.Call,
+            Mnemonic.Mov, Mnemonic.Mov, Mnemonic.Call, Mnemonic.Test, Mnemonic.Setne, Mnemonic.Add, Mnemonic.Pop, Mnemonic.Ret];
+        if (body.Length != shape.Length || body.Where((i, n) => i.Mnemonic != shape[n]).Any()) return 0;
+        var savedObject = body[3].Op0Register;
+        if (!IsNonvolatile(savedObject) || body[0].Op0Register != savedObject || body[12].Op0Register != savedObject
+            || body[1].Op0Register != Register.RSP || !body[1].Op1Kind.IsImmediate() || body[1].GetImmediate(1) < 32
+            || body[11].Op0Register != Register.RSP || !body[11].Op1Kind.IsImmediate() || body[11].GetImmediate(1) != body[1].GetImmediate(1)
+            || body[2].Op0Register != Register.RCX || body[2].Op1Kind != OpKind.Memory || body[2].MemoryBase != Register.RCX
+            || body[2].MemoryIndex != Register.None || body[2].MemoryDisplacement64 != 16 || body[2].MemorySize.GetSize() != 8
+            || body[3].Op1Register != Register.RDX || body[4].Op0Register != Register.DL
+            || !body[4].Op1Kind.IsImmediate() || body[4].GetImmediate(1) != 1
+            || body[5].Op0Kind != OpKind.NearBranch64 || body[8].Op0Kind != OpKind.NearBranch64
+            || body[5].NearBranchTarget == body[8].NearBranchTarget || body[8].NearBranchTarget == 0
+            || body[6].Op0Register != Register.RDX || body[6].Op1Register != Register.RAX
+            || body[7].Op0Register != Register.RCX || body[7].Op1Register != savedObject
+            || body[9].Op0Register != Register.RAX || body[9].Op1Register != Register.RAX
+            || body[10].Op0Register != Register.AL || body[13].OpCount != 0)
+            return 0;
+        return body[8].NearBranchTarget;
+    }
+
+    private static Instruction[] TrimPadding(IEnumerable<Instruction> instructions) => instructions
+        .Where(i => i.Mnemonic != Mnemonic.Nop).Reverse().SkipWhile(i => i.Code == Code.Int3).Reverse().ToArray();
+
+    private static bool IsNonvolatile(Register register) => register is Register.RBX or Register.RBP or Register.RSI or Register.RDI
+        or Register.R12 or Register.R13 or Register.R14 or Register.R15;
+
+    internal static bool ReturnsOriginalObjectOrNull(IEnumerable<Instruction> instructions)
+    {
+        var body = TrimPadding(instructions);
+        if (body.Length == 0 || body.Any(i => i.IsInvalid || i.Mnemonic is not (Mnemonic.Mov or Mnemonic.Push or Mnemonic.Sub
+                or Mnemonic.Test or Mnemonic.Je or Mnemonic.Jne or Mnemonic.Cmp or Mnemonic.Movzx or Mnemonic.Cmove
+                or Mnemonic.Cmovne or Mnemonic.Xor or Mnemonic.Call or Mnemonic.Add or Mnemonic.Pop or Mnemonic.Ret)
+            || i.Mnemonic == Mnemonic.Call && i.Op0Kind != OpKind.NearBranch64
+            || i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory
+                && (i.MemoryBase != Register.RSP || i.MemoryIndex != Register.None))) return false;
+        if (body.Count(i => i.Mnemonic == Mnemonic.Call) is < 1 or > 2) return false;
+        var addresses = new HashSet<ulong>(body.Select(i => i.IP));
+        if (body.Any(i => i.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                          && !addresses.Contains(i.NearBranchTarget))) return false;
+        var save = Array.FindIndex(body, i => i.Mnemonic == Mnemonic.Mov && IsNonvolatile(i.Op0Register) && i.Op1Register == Register.RCX);
+        if (save is < 0 or > 10 || body.Take(save).Any(i => i.FlowControl == FlowControl.Call)) return false;
+        var savedObject = body[save].Op0Register;
+        var classCall = Array.FindIndex(body, i => i.Mnemonic == Mnemonic.Call);
+        if (classCall < 2 || body[classCall - 2].Mnemonic != Mnemonic.Mov || body[classCall - 2].Op0Register != Register.RCX
+            || body[classCall - 1].Mnemonic != Mnemonic.Mov || body[classCall - 1].Op0Register != Register.RDX) return false;
+        var targetClass = body[classCall - 2].Op1Register;
+        var sourceClass = body[classCall - 1].Op1Register;
+        var targetSave = Array.FindLastIndex(body, classCall - 3, i => i.Mnemonic == Mnemonic.Mov
+            && i.Op0Register == targetClass && i.Op1Register == Register.RDX);
+        var headerRead = Array.FindLastIndex(body, classCall - 3, i => i.Mnemonic == Mnemonic.Mov
+            && i.Op0Register == sourceClass && i.Op1Kind == OpKind.Memory
+            && (i.MemoryBase == Register.RCX || i.MemoryBase == savedObject)
+            && i.MemoryIndex == Register.None && i.MemoryDisplacement64 == 0 && i.MemorySize.GetSize() == 8);
+        if (targetSave < 0 || headerRead < 0 || body.Take(targetSave).Any(i => WritesRegister(i, Register.RDX))
+            || body.Skip(targetSave + 1).Take(classCall - 3 - targetSave).Any(i => WritesRegister(i, targetClass))
+            || body.Skip(headerRead + 1).Take(classCall - 2 - headerRead).Any(i => WritesRegister(i, sourceClass))
+            || body[headerRead].MemoryBase == Register.RCX && body.Take(headerRead).Any(i => WritesRegister(i, Register.RCX))) return false;
+        var returns = 0;
+        for (var index = 0; index < body.Length; index++)
+        {
+            var instruction = body[index];
+            if (index != save && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == savedObject
+                && instruction.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push)
+                && !(instruction.Mnemonic == Mnemonic.Pop && index + 1 < body.Length && body[index + 1].Mnemonic == Mnemonic.Ret))
+                return false;
+            if (instruction.Mnemonic != Mnemonic.Ret) continue;
+            returns++;
+            var producer = index - 1;
+            while (producer >= 0 && IsReturnEpilogue(body[producer])) producer--;
+            if (producer < 0 || body.Any(i => i.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                && i.NearBranchTarget > body[producer].IP && i.NearBranchTarget <= instruction.IP)) return false;
+            var value = body[producer];
+            if (value.Mnemonic == Mnemonic.Mov && value.Op0Register == Register.RAX && value.Op1Register == savedObject) continue;
+            if (IsZeroReturn(value)) continue;
+            if (value.Mnemonic is Mnemonic.Cmove or Mnemonic.Cmovne && value.Op0Register == Register.RAX && value.Op1Register == savedObject
+                && producer >= 2 && body[producer - 1].Mnemonic == Mnemonic.Cmp && IsZeroReturn(body[producer - 2])) continue;
+            return false;
+        }
+        return returns > 0;
+    }
+
+    private static bool WritesRegister(Instruction instruction, Register register) =>
+        instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == register
+        && instruction.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push);
+
+    private static bool IsReturnEpilogue(Instruction instruction) =>
+        instruction.Mnemonic == Mnemonic.Pop && IsNonvolatile(instruction.Op0Register)
+        || instruction.Mnemonic == Mnemonic.Add && instruction.Op0Register == Register.RSP && instruction.Op1Kind.IsImmediate()
+        || instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Register != Register.RAX && IsNonvolatile(instruction.Op0Register)
+            && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None;
+
+    private static bool IsZeroReturn(Instruction instruction) => instruction.Mnemonic == Mnemonic.Xor
+        && instruction.Op0Register is Register.EAX or Register.RAX && instruction.Op1Register == instruction.Op0Register;
 
     protected override ulong GetWriteBarrier()
     {

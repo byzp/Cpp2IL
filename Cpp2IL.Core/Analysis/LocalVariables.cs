@@ -239,6 +239,9 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.GetType, Destination: LocalVariable reflected })
                 reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.IsInst, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
+                result.Type = KeyFunctionRecovery.IsInstResultType(target, method.AppContext);
         CompareExchangeRecovery.ResolveResultTypes(method);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.IntegerInsert, Destination: LocalVariable integer })

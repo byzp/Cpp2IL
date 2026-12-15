@@ -127,6 +127,7 @@ public class Instruction : IOperand
             case OpCode.Newobj:
             case OpCode.Box:
             case OpCode.GetType:
+            case OpCode.IsInst:
             case OpCode.CompareExchange:
                 if (newDestination != null)
                     SetOperand(0, newDestination);
@@ -169,7 +170,7 @@ public class Instruction : IOperand
                 or OpCode.Newobj or OpCode.GetType
                 => [_operands[1]],
 
-            OpCode.Box => [_operands[2]],
+            OpCode.Box or OpCode.IsInst => [_operands[2]],
             OpCode.NullCheck => [_operands[0]],
             OpCode.RunClassConstructor => [_operands[0]],
             OpCode.CompareExchange => [_operands[1], _operands[2], _operands[3]],

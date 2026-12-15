@@ -60,12 +60,52 @@ public static class KeyFunctionRecovery
                 RewriteBox(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object))
                 RewriteTypeObject(instruction);
+            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst))
+                RewriteIsInst(instruction, method);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
             else if (ClassInitFunctions.Contains(keyFunction))
                 RewriteClassInit(instruction, method);
         }
     }
+
+    private static void RewriteIsInst(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, var value, var argument, ..]) return;
+        IOperand target = argument;
+        if (target is LocalVariable)
+        {
+            var definitions = method.ControlFlowGraph!.Instructions.Where(i => i.Destination is LocalVariable)
+                .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+            var seen = new HashSet<LocalVariable>();
+            while (target is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, var source] }) target = source;
+        }
+        if (target is not TypeAnalysisContext type || !IsInstTarget(type)) return;
+        var inputType = value switch
+        {
+            LocalVariable local => local.Type,
+            FieldReference field => field.Field.FieldType,
+            ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
+            _ => null,
+        };
+        if (inputType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or RuntimeClassTypeAnalysisContext
+            or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
+            || inputType?.FullName is "System.IntPtr" or "System.UIntPtr" || inputType is { IsValueType: true }
+            || value is TypeAnalysisContext or AddressOf || value is Immediate { Value: not 0 }) return;
+        instruction.OpCode = OpCode.IsInst;
+        instruction.SetOperands(result, type, value);
+        if (result is LocalVariable localResult) localResult.Type = IsInstResultType(type, method.AppContext);
+    }
+
+    internal static bool IsInstTarget(TypeAnalysisContext type) => type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+        or RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+        or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
+        && type.FullName != "System.Void" && (type.GenericParameters.Count == 0 || type is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext);
+
+    internal static TypeAnalysisContext IsInstResultType(TypeAnalysisContext target, ApplicationAnalysisContext app) =>
+        target.IsValueType || target is GenericParameterTypeAnalysisContext ? app.SystemTypes.SystemObjectType : target;
 
     private static void RewriteClassInit(Instruction instruction, MethodAnalysisContext method)
     {
