@@ -171,6 +171,7 @@ public class Instruction : IOperand
 
             OpCode.Box => [_operands[2]],
             OpCode.NullCheck => [_operands[0]],
+            OpCode.RunClassConstructor => [_operands[0]],
             OpCode.CompareExchange => [_operands[1], _operands[2], _operands[3]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned

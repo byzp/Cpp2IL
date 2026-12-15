@@ -96,33 +96,8 @@ public static class MetadataInitGuardRemover
         foreach (var guard in cfg.Blocks.ToList())
             removedAny |= TryRemoveGuard(cfg, guard, initialisedFlagOffset, captures);
 
-        removedAny |= RemoveBareClassInitCalls(cfg);
-
         if (removedAny)
             DeadCodeEliminator.Run(cfg);
-    }
-
-    // wasm keeps the initialized-flag check inside the class-init function, so callers make bare unguarded
-    // calls with no region to excise (just drop the call)
-    private static bool RemoveBareClassInitCalls(ISILControlFlowGraph cfg)
-    {
-        var removedAny = false;
-
-        foreach (var block in cfg.Blocks)
-        {
-            foreach (var instruction in block.Instructions)
-            {
-                if (!instruction.IsCall
-                    || instruction.Operands[0] is not StringLiteral { Value: ClassInitExport or ClassInitActual or ClassInitCodegen })
-                    continue;
-
-                instruction.OpCode = OpCode.Nop;
-                instruction.SetOperands();
-                removedAny = true;
-            }
-        }
-
-        return removedAny;
     }
 
     private static bool TryRemoveGuard(ISILControlFlowGraph cfg, Block guard, long initialisedFlagOffset, Dictionary<LocalVariable, MemoryOperand> captures)
@@ -236,12 +211,6 @@ public static class MetadataInitGuardRemover
                 case OpCode.Jump:
                     break;
 
-                // Behind an initialized_and_no_error test the callee is the class initializer, even if we didn't resolve it.
-                // If we didn't, that's fine, just skip.
-                case OpCode.Call or OpCode.CallVoid when initialisedFlagTest:
-                    sawClassInit = true;
-                    break;
-
                 case OpCode.Call or OpCode.CallVoid:
                     if (instruction.Operands is not [StringLiteral { Value: var name }, ..])
                         return false;
@@ -249,7 +218,7 @@ public static class MetadataInitGuardRemover
                     if (name is InitializeRuntimeMetadata or InitializeMethod)
                         sawMetadataInit = true;
                     else if (name is ClassInitExport or ClassInitActual or ClassInitCodegen)
-                        sawClassInit = true;
+                        return false; // its constructor effects must be retained
                     else
                         return false;
 
@@ -276,11 +245,11 @@ public static class MetadataInitGuardRemover
         instruction.OpCode switch
         {
             OpCode.Nop => true,
-            OpCode.Move or OpCode.IntegerInsert or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
+            OpCode.Move or OpCode.IntegerInsert or OpCode.Add or OpCode.Subtract or OpCode.Multiply
                 or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.And or OpCode.Or or OpCode.Xor
                 or OpCode.Not or OpCode.Negate
                 or (>= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
-                => instruction.Operands is [LocalVariable, ..],
+                => instruction.Operands is [LocalVariable, ..] && !instruction.Operands.Any(DeadCodeEliminator.MayFault),
             _ => false,
         };
 

@@ -36,6 +36,13 @@ public static class KeyFunctionRecovery
         nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_box),
     ];
 
+    private static readonly HashSet<string> ClassInitFunctions =
+    [
+        "il2cpp_runtime_class_init_export",
+        "il2cpp_runtime_class_init_actual",
+        "il2cpp_codegen_runtime_class_init",
+    ];
+
     public static void Run(MethodAnalysisContext method)
     {
         foreach (var instruction in method.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
@@ -55,7 +62,47 @@ public static class KeyFunctionRecovery
                 RewriteTypeObject(instruction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
+            else if (ClassInitFunctions.Contains(keyFunction))
+                RewriteClassInit(instruction, method);
         }
+    }
+
+    private static void RewriteClassInit(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (!instruction.IsCall)
+            return;
+        var argumentIndex = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (instruction.Operands.Count <= argumentIndex)
+            return;
+        var instructions = method.ControlFlowGraph!.Instructions;
+        var definitions = instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => g.Single());
+        IOperand argument = instruction.Operands[argumentIndex];
+        var visited = new HashSet<LocalVariable>();
+        while (argument is LocalVariable local && visited.Add(local)
+            && definitions.TryGetValue(local, out var definition)
+            && definition is { OpCode: OpCode.Move, Operands: [_, var source] })
+            argument = source;
+
+        // A class read from an object's header can be a derived runtime type.
+        // Only a real constant metadata type establishes this exact target.
+        if (argument is not TypeAnalysisContext type || type is ReferencedTypeAnalysisContext || type.GenericParameters.Count != 0)
+            return;
+        if (instruction.Destination is LocalVariable result && instructions.Any(reader => !ReferenceEquals(reader, instruction)
+            && reader.Operands.Any(o => !(o is LocalVariable destination && ReferenceEquals(destination, reader.Destination))
+                && ReadLocals(o).Any(read => ReferenceEquals(read, result)))))
+            return;
+
+        instruction.OpCode = OpCode.RunClassConstructor;
+        instruction.SetOperands(type);
+    }
+
+    internal static void RecoverClassInitializers(MethodAnalysisContext method)
+    {
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction.Operands is [StringLiteral { Value: var name }, ..] && ClassInitFunctions.Contains(name))
+                RewriteClassInit(instruction, method);
     }
 
     private static void RemoveWriteBarrier(Instruction instruction)

@@ -394,6 +394,15 @@ public static class IlGenerator
                 EmitCompareExchange(instruction, context, method, locals, writeLine);
                 break;
 
+            case OpCode.RunClassConstructor:
+                var initializedType = (TypeAnalysisContext)instruction.Operands[0];
+                instructions.Add(CilOpCodes.Ldtoken, initializedType.ToTypeSignature().ToTypeDefOrRef());
+                var classInitializer = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                    .CreateMemberReference("RunClassConstructor", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
+                        [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+                instructions.Add(CilOpCodes.Call, classInitializer);
+                break;
+
             case OpCode.Newobj:
                 // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
                 // If we can't, just fall back to an Ldnull.

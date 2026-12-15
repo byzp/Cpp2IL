@@ -147,6 +147,9 @@ public enum OpCode
     /// <summary>Atomically compares and exchanges storage: result, storage, value, comparand, width.</summary>
     CompareExchange,
 
+    /// <summary>Runs the static constructor for the known type token at op 1.</summary>
+    RunClassConstructor,
+
     /// <summary>
     /// Boxes the value at op 3 as the type described by op 2, and moves the result into op 1.
     /// </summary>
