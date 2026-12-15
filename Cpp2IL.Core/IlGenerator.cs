@@ -6,6 +6,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -1328,6 +1329,25 @@ public static class IlGenerator
             throw new DecompilerException("Unsupported atomic compare-exchange width");
         var type = width == 32 ? context.AppContext.SystemTypes.SystemInt32Type : context.AppContext.SystemTypes.SystemInt64Type;
         var storage = instruction.Operands[1];
+        var storageType = CompareExchangeRecovery.StorageType(storage, context.AppContext.Binary.PointerSizeBytes);
+        if (width == 64 && CompareExchangeRecovery.IsManagedReference(storageType))
+        {
+            if (storage is MemoryOperand referenceMemory)
+                LoadNativeMemoryAddress(referenceMemory, method, locals, writeLine, storageType!);
+            else
+                LoadOperand(new AddressOf(storage), method, locals, writeLine);
+            LoadOperand(instruction.Operands[2], method, locals, writeLine, storageType);
+            LoadOperand(instruction.Operands[3], method, locals, writeLine, storageType);
+            var referenceModule = method.DeclaringModule!;
+            var genericType = new GenericParameterSignature(GenericParameterType.Method, 0);
+            var genericExchange = referenceModule.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Interlocked")
+                .CreateMemberReference("CompareExchange", MethodSignature.CreateStatic(genericType, 1,
+                    [genericType.MakeByReferenceType(), genericType, genericType]));
+            var specialized = new MethodSpecification(genericExchange, new GenericInstanceMethodSignature([storageType!.ToTypeSignature()]));
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, specialized);
+            StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+            return;
+        }
         if (storage is MemoryOperand memory && NativeMemoryStorageType(memory) is { } nativeType
             && nativeType.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
             LoadNativeMemoryAddress(memory, method, locals, writeLine, type);

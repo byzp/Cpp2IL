@@ -227,6 +227,68 @@ public unsafe class X86PointerMemoryTests
         }
     }
 
+    [TestCase("System.Object")]
+    [TestCase("System.String")]
+    [TestCase("System.Action")]
+    public void ReferenceCompareExchangePreservesNativeIdentity(string typeName)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var reference = app.AssembliesByName["mscorlib"].GetTypeByFullName(typeName)!;
+        const string program = "48 89 d0 f0 4c 0f b1 01 c3";
+        var types = Compile(app, [("CAS", program)], reference, new ByRefTypeAnalysisContext(reference), reference);
+        using var cpu = new NativeProgram(Hex(program));
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+        Action firstAction = ActionTarget; Action secondAction = new Action(ActionTarget);
+        object?[] objects = typeName switch
+        {
+            "System.String" => [null, new string('x', 3), new string('x', 3), "other"],
+            "System.Action" => [null, firstAction, secondAction, (Action)(() => { })],
+            _ => [null, new EqualValue(7), new EqualValue(7), new object()],
+        };
+        foreach (var type in types)
+        {
+            var recovered = type.GetMethod("CAS")!;
+            for (var old = 0; old < objects.Length; old++)
+            for (var comparand = 0; comparand < objects.Length; comparand++)
+            for (var value = 0; value < objects.Length; value++)
+            {
+                long nativeSlot = old;
+                var observed = native((byte*)&nativeSlot, comparand, value);
+                object?[] arguments = [objects[old], objects[comparand], objects[value]];
+                Assert.That(ReferenceEquals(recovered.Invoke(null, arguments), objects[observed]), Is.True);
+                Assert.That(ReferenceEquals(arguments[0], objects[nativeSlot]), Is.True,
+                    "equal strings, delegates, and Equals overrides are distinct native references");
+            }
+        }
+    }
+
+    [Test]
+    public void ReferenceCompareExchangeDoesNotLoseConcurrentUpdates()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var reference = app.SystemTypes.SystemObjectType;
+        var types = Compile(app, [("CAS", "48 89 d0 f0 4c 0f b1 01 c3")], reference, new ByRefTypeAnalysisContext(reference), reference);
+        foreach (var type in types)
+        {
+            var exchange = (ObjectExchange)type.GetMethod("CAS")!.CreateDelegate(typeof(ObjectExchange));
+            object slot = new EqualValue(0);
+            Parallel.For(0, 4, _ =>
+            {
+                for (var iteration = 0; iteration < 1000; iteration++)
+                    while (true)
+                    {
+                        var old = Volatile.Read(ref slot);
+                        var next = new EqualValue(((EqualValue)old).Value + 1);
+                        if (ReferenceEquals(exchange(ref slot, old, next), old)) break;
+                    }
+            });
+            Assert.That(((EqualValue)slot).Value, Is.EqualTo(4000));
+        }
+    }
+
     [TestCase("f0 44 0f b0 01 c3")]
     [TestCase("f0 66 44 0f b1 01 c3")]
     public void UnsupportedAtomicWidthsCannotBecomeOrdinaryStores(string program)
@@ -291,7 +353,8 @@ public unsafe class X86PointerMemoryTests
         }
     }
 
-    private static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType, TypeAnalysisContext? pointerType = null)
+    private static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType,
+        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null)
     {
         var assembly = new AssemblyDefinition("Pointers" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
@@ -299,11 +362,12 @@ public unsafe class X86PointerMemoryTests
         var type = new TypeDefinition("Tests", "Pointers", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
         module.TopLevelTypes.Add(type);
         var pointer = pointerType ?? new PointerTypeAnalysisContext(app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Byte")!);
+        var comparand = comparandType ?? app.SystemTypes.SystemInt64Type;
         foreach (var (name, program) in fixtures)
         {
             var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, name, valueType,
                 System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static,
-                [pointer, app.SystemTypes.SystemInt64Type, valueType]);
+                [pointer, comparand, valueType]);
             var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(Hex(program)));
             var native = new List<Iced.Intel.Instruction>();
             while (decoder.IP < (ulong)Hex(program).Length) native.Add(decoder.Decode());
@@ -311,7 +375,9 @@ public unsafe class X86PointerMemoryTests
             context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
             context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx"), new Register(null, valueType.FullName is "System.Single" or "System.Double" ? "xmm2" : "r8")];
             SsaForm.Build(context); LocalVariables.CreateAll(context);
-            LocalVariables.ResolveTypesAndFields(context); SsaSimplifier.Run(context); SsaForm.Remove(context); Simplifier.Simplify(context);
+            FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context);
+            LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
+            SsaSimplifier.Run(context); SsaForm.Remove(context); Simplifier.Simplify(context);
             if (name.StartsWith("Signed", StringComparison.Ordinal))
             {
                 var memory = context.ControlFlowGraph!.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>().Single();
@@ -320,7 +386,7 @@ public unsafe class X86PointerMemoryTests
                 Assert.That(memory.ClearUpper32, Is.EqualTo(name.EndsWith("To32", StringComparison.Ordinal)), name + " must retain the destination register width");
             }
             var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static,
-                MethodSignature.CreateStatic(valueType.ToTypeSignature(), [pointer.ToTypeSignature(), module.CorLibTypeFactory.Int64, valueType.ToTypeSignature()]));
+                MethodSignature.CreateStatic(valueType.ToTypeSignature(), [pointer.ToTypeSignature(), comparand.ToTypeSignature(), valueType.ToTypeSignature()]));
             type.Methods.Add(method);
             IlGenerator.GenerateIl(context, method);
             if (name == "Signed8")
@@ -349,6 +415,14 @@ public unsafe class X86PointerMemoryTests
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long IntegerAccess(byte* pointer, long index, long value);
     private delegate long ReferenceAccess(ref int pointer, long index, long value);
     private delegate long LongReferenceAccess(ref long pointer, long index, long value);
+    private delegate object ObjectExchange(ref object pointer, object comparand, object value);
+    private static void ActionTarget() { }
+    private sealed class EqualValue(int value)
+    {
+        public int Value { get; } = value;
+        public override bool Equals(object? obj) => obj is EqualValue other && other.Value == Value;
+        public override int GetHashCode() => Value;
+    }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float SingleAccess(byte* pointer, long index, float value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double DoubleAccess(byte* pointer, long index, double value);
     private static byte[] Hex(string bytes) => Convert.FromHexString(bytes.Replace(" ", ""));
