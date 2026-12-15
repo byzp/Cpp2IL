@@ -134,6 +134,7 @@ public class Instruction : IOperand
             case OpCode.GetType:
             case OpCode.IsInst:
             case OpCode.CompareExchange:
+            case OpCode.AtomicOr:
                 if (newDestination != null)
                     SetOperand(0, newDestination);
                 return IsConstantValue(_operands[0]) ? null : _operands[0];
@@ -180,6 +181,7 @@ public class Instruction : IOperand
             OpCode.NullCheck => [_operands[0]],
             OpCode.RunClassConstructor => [_operands[0]],
             OpCode.CompareExchange => [_operands[1], _operands[2], _operands[3]],
+            OpCode.AtomicOr => [_operands[1], _operands[2]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.IntegerInsert or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag

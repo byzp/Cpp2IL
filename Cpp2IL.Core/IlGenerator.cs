@@ -401,6 +401,16 @@ public static class IlGenerator
                 EmitCompareExchange(instruction, context, method, locals, writeLine);
                 break;
 
+            case OpCode.AtomicOr:
+                EmitAtomicOr(instruction, context, method, locals, writeLine);
+                break;
+
+            case OpCode.MemoryBarrier:
+                var memoryBarrier = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Thread")
+                    .CreateMemberReference("MemoryBarrier", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+                instructions.Add(CilOpCodes.Call, memoryBarrier);
+                break;
+
             case OpCode.RunClassConstructor:
                 var initializedType = (TypeAnalysisContext)instruction.Operands[0];
                 instructions.Add(CilOpCodes.Ldtoken, initializedType.ToTypeSignature().ToTypeDefOrRef());
@@ -1415,6 +1425,56 @@ public static class IlGenerator
                 [signatureType.MakeByReferenceType(), signatureType, signatureType]));
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, exchange);
         StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+    }
+
+    private static void EmitAtomicOr(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.Operands is not [LocalVariable result, var storage, LocalVariable or Immediate, Immediate { Value: 32 or 64 } width])
+            throw new DecompilerException("Cannot recover atomic OR without integer operands and width");
+        var type = width.Value == 32 ? context.AppContext.SystemTypes.SystemInt32Type : context.AppContext.SystemTypes.SystemInt64Type;
+        var module = method.DeclaringModule!;
+        var signature = width.Value == 32 ? module.CorLibTypeFactory.Int32 : module.CorLibTypeFactory.Int64;
+        var il = method.CilMethodBody!.Instructions;
+        var value = new CilLocalVariable(signature);
+        var expected = new CilLocalVariable(signature);
+        var updated = new CilLocalVariable(signature);
+        var observed = new CilLocalVariable(signature);
+        foreach (var local in new[] { value, expected, updated, observed }) method.CilMethodBody.LocalVariables.Add(local);
+
+        // Validate the address before emitting any fallback. A managed object
+        // reference is not integer storage, even when the access has that width.
+        void Address()
+        {
+            if (storage is MemoryOperand memory && memory.WidthBits == width.Value
+                && (memory.Base is LocalVariable { Type: PointerTypeAnalysisContext { ElementType.IsValueType: true } }
+                    || memory.Base is LocalVariable { Type: ByRefTypeAnalysisContext reference } && reference.ElementType.FullName == type.FullName)
+                && NativeMemoryStorageType(memory)?.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+                LoadNativeMemoryAddress(memory, method, locals, writeLine, type);
+            else if (storage is FieldReference or ArrayAccess && DestinationType(storage)?.FullName == type.FullName)
+                LoadOperand(new AddressOf(storage), method, locals, writeLine);
+            else
+                throw new DecompilerException("Cannot prove atomic OR integer storage");
+        }
+        Address();
+        il.Add(width.Value == 32 ? CilOpCodes.Ldind_I4 : CilOpCodes.Ldind_I8);
+        il.Add(CilOpCodes.Stloc, expected);
+        LoadOperand(instruction.Operands[2], method, locals, writeLine, type);
+        il.Add(width.Value == 32 ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_I8);
+        il.Add(CilOpCodes.Stloc, value);
+        var loop = new CilInstruction(CilOpCodes.Ldloc, expected);
+        var done = new CilInstruction(CilOpCodes.Ldloc, updated);
+        il.Add(loop);
+        il.Add(CilOpCodes.Ldloc, value); il.Add(CilOpCodes.Or); il.Add(CilOpCodes.Stloc, updated);
+        Address();
+        il.Add(CilOpCodes.Ldloc, updated); il.Add(CilOpCodes.Ldloc, expected);
+        var exchange = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Interlocked")
+            .CreateMemberReference("CompareExchange", MethodSignature.CreateStatic(signature, [signature.MakeByReferenceType(), signature, signature]));
+        il.Add(CilOpCodes.Call, exchange); il.Add(CilOpCodes.Stloc, observed);
+        il.Add(CilOpCodes.Ldloc, observed); il.Add(CilOpCodes.Ldloc, expected); il.Add(CilOpCodes.Beq, done.CreateLabel());
+        il.Add(CilOpCodes.Ldloc, observed); il.Add(CilOpCodes.Stloc, expected); il.Add(CilOpCodes.Br, loop.CreateLabel());
+        il.Add(done);
+        StoreToOperand(result, method, locals, writeLine);
     }
 
     private static TypeAnalysisContext? NativeMemoryStorageType(MemoryOperand memory)

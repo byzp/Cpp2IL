@@ -294,6 +294,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, source.IP));
         }
 
+        // Never lower an unimplemented locked operation as an ordinary store.
+        if (instruction.HasLockPrefix && instruction.Mnemonic is not (Mnemonic.Or or Mnemonic.Cmpxchg))
+        {
+            Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral("Unsupported locked operation: " + FormatInstruction(instruction)));
+            return;
+        }
+
         switch (instruction.Mnemonic)
         {
             case Mnemonic.Mov:
@@ -448,7 +455,23 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Or:
             case Mnemonic.Orps: //Floating point or
+                if (instruction.HasLockPrefix)
+                {
+                    var width = instruction.MemorySize.GetSize() * 8;
+                    if (instruction.Op0Kind != OpKind.Memory || width is not (32 or 64))
+                    {
+                        Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral("Unsupported atomic OR: " + FormatInstruction(instruction)));
+                        break;
+                    }
+                    var updated = new ISIL.Register(null, "TEMP_ATOMIC_OR_RESULT");
+                    Add(instruction.IP, ISIL.OpCode.AtomicOr, updated, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), Imm(width));
+                    EmitIntegerFlags(updated, updated, width, true);
+                    break;
+                }
                 Add(instruction.IP, ISIL.OpCode.Or, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                break;
+            case Mnemonic.Mfence:
+                Add(instruction.IP, ISIL.OpCode.MemoryBarrier);
                 break;
             case Mnemonic.Bts: // CF = old bit, then set it
                 {

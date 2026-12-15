@@ -153,6 +153,12 @@ public enum OpCode
     /// <summary>Atomically compares and exchanges storage: result, storage, value, comparand, width.</summary>
     CompareExchange,
 
+    /// <summary>Atomic integer OR: result after the update, storage, value, width.</summary>
+    AtomicOr,
+
+    /// <summary>A full memory barrier, with no change to the condition flags.</summary>
+    MemoryBarrier,
+
     /// <summary>Runs the static constructor for the known type token at op 1.</summary>
     RunClassConstructor,
 

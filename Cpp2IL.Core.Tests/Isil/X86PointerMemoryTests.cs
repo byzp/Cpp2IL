@@ -289,6 +289,115 @@ public unsafe class X86PointerMemoryTests
         }
     }
 
+    [TestCase(32, false)]
+    [TestCase(64, false)]
+    [TestCase(32, true)]
+    [TestCase(64, true)]
+    public void LockedOrPreservesMemoryAndEveryDefinedFlagThroughCSharp(int width, bool reference)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var operation = width == 32 ? "f0 44 09 01" : "f0 4c 09 01";
+        var fixtures = new List<(string Name, string Program)> { ("Or", operation + " 48 8b 01 c3") };
+        for (var condition = 0; condition < 16; condition++)
+            fixtures.Add(("Flag" + condition, operation + $" b8 00 00 00 00 0f {0x90 + condition:x2} c0 c3"));
+        // A ref int caller reads only four bytes, matching this load's width.
+        if (reference && width == 32) fixtures[0] = ("Or", operation + " 8b 01 c3");
+        var pointer = reference ? new ByRefTypeAnalysisContext(width == 32 ? app.SystemTypes.SystemInt32Type : app.SystemTypes.SystemInt64Type) : null;
+        var types = Compile(app, fixtures, app.SystemTypes.SystemInt64Type, pointer);
+        foreach (var (name, program) in fixtures)
+        {
+            using var cpu = new NativeProgram(Hex(program));
+            var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+            foreach (var type in types)
+            foreach (var old in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue, (long)int.MinValue, 0x55aa55aa00000000L })
+            foreach (var value in new[] { 0L, 1L, -1L, long.MaxValue, 0x80000000L, 0xffL })
+            {
+                var original = new byte[32];
+                BitConverter.GetBytes(old).CopyTo(original, 8);
+                var output = (byte[])original.Clone();
+                long actual, expected;
+                fixed (byte* before = original, after = output)
+                {
+                    expected = native(before + 8, 0, value);
+                    if (!reference)
+                        actual = ((IntegerAccess)type.GetMethod(name)!.CreateDelegate(typeof(IntegerAccess)))(after + 8, 0, value);
+                    else if (width == 32)
+                        actual = ((ReferenceAccess)type.GetMethod(name)!.CreateDelegate(typeof(ReferenceAccess)))(ref *(int*)(after + 8), 0, value);
+                    else
+                        actual = ((LongReferenceAccess)type.GetMethod(name)!.CreateDelegate(typeof(LongReferenceAccess)))(ref *(long*)(after + 8), 0, value);
+                }
+                Assert.That(actual, Is.EqualTo(expected), name + " in " + type.Assembly.GetName().Name);
+                Assert.That(output, Is.EqualTo(original), name + " exact atomic write width");
+            }
+        }
+    }
+
+    [TestCase(32)]
+    [TestCase(64)]
+    public void LockedOrDoesNotLoseConcurrentBits(int width)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var program = (width == 32 ? "f0 44 09 01" : "f0 4c 09 01") + " 48 8b 01 c3";
+        var types = Compile(app, [("Or", program)], app.SystemTypes.SystemInt64Type);
+        using var cpu = new NativeProgram(Hex(program));
+        var methods = types.Select(t => (IntegerAccess)t.GetMethod("Or")!.CreateDelegate(typeof(IntegerAccess)))
+            .Prepend(Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address));
+        var pointer = Marshal.AllocHGlobal(8);
+        try
+        {
+            foreach (var method in methods)
+            for (var round = 0; round < 200; round++)
+            {
+                Marshal.WriteInt64(pointer, width == 32 ? 0x55aa55aa00000000L : 0);
+                Parallel.For(0, 4, worker =>
+                {
+                    for (var bit = worker; bit < width; bit += 4) method((byte*)pointer, 0, 1L << bit);
+                });
+                Assert.That(Marshal.ReadInt64(pointer), Is.EqualTo(width == 32 ? 0x55aa55aaffffffffL : -1L));
+            }
+        }
+        finally { Marshal.FreeHGlobal(pointer); }
+    }
+
+    [Test]
+    public void FullFencePreservesComparisonFlagsAndCSharpCompilation()
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        const string program = "4c 39 c2 0f ae f0 b8 00 00 00 00 0f 92 c0 c3";
+        var types = Compile(app, [("Fence", program)], app.SystemTypes.SystemInt64Type);
+        using var cpu = new NativeProgram(Hex(program));
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+        foreach (var type in types)
+        {
+            var recovered = (IntegerAccess)type.GetMethod("Fence")!.CreateDelegate(typeof(IntegerAccess));
+            foreach (var left in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+            foreach (var right in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+                Assert.That(recovered(null, left, right), Is.EqualTo(native(null, left, right)));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AtomicOrCannotTreatManagedReferencesAsIntegerStorage(bool pointer)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        TypeAnalysisContext storage = pointer ? new PointerTypeAnalysisContext(app.SystemTypes.SystemObjectType)
+            : new ByRefTypeAnalysisContext(app.SystemTypes.SystemObjectType);
+        Assert.That(() => Compile(app, [("Or", "f0 4c 09 01 48 8b 01 c3")], app.SystemTypes.SystemInt64Type, storage),
+            Throws.TypeOf<DecompilerException>().With.Message.Contains("atomic OR integer storage"));
+    }
+
+    [TestCase("f0 80 09 01 c3")]
+    [TestCase("f0 66 83 09 01 c3")]
+    [TestCase("f0 48 31 01 c3")]
+    [TestCase("f0 48 01 01 c3")]
     [TestCase("f0 44 0f b0 01 c3")]
     [TestCase("f0 66 44 0f b1 01 c3")]
     public void UnsupportedAtomicWidthsCannotBecomeOrdinaryStores(string program)
@@ -389,6 +498,9 @@ public unsafe class X86PointerMemoryTests
                 MethodSignature.CreateStatic(valueType.ToTypeSignature(), [pointer.ToTypeSignature(), comparand.ToTypeSignature(), valueType.ToTypeSignature()]));
             type.Methods.Add(method);
             IlGenerator.GenerateIl(context, method);
+            if (name == "Fence")
+                Assert.That(method.CilMethodBody!.Instructions.Any(i => i.Operand is IMethodDescriptor { Name: var target } && target == "MemoryBarrier"), Is.True,
+                    "a full fence has an effect even when it has no result");
             if (name == "Signed8")
                 Assert.That(method.CilMethodBody!.Instructions.Any(i => i.OpCode == AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_I1), Is.True,
                     string.Join(Environment.NewLine, method.CilMethodBody.Instructions));
