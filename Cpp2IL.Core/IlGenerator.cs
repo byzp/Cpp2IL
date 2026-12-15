@@ -390,6 +390,10 @@ public static class IlGenerator
                 instructions.Add(checkedObject);
                 break;
 
+            case OpCode.CompareExchange:
+                EmitCompareExchange(instruction, context, method, locals, writeLine);
+                break;
+
             case OpCode.Newobj:
                 // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
                 // If we can't, just fall back to an Ldnull.
@@ -1305,6 +1309,33 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldarga, parameter);
         else
             instructions.Add(CilOpCodes.Ldloca, locals[local]);
+    }
+
+    private static void EmitCompareExchange(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var width = ((Immediate)instruction.Operands[4]).Value;
+        if (width is not (32 or 64))
+            throw new DecompilerException("Unsupported atomic compare-exchange width");
+        var type = width == 32 ? context.AppContext.SystemTypes.SystemInt32Type : context.AppContext.SystemTypes.SystemInt64Type;
+        var storage = instruction.Operands[1];
+        if (storage is MemoryOperand memory && NativeMemoryStorageType(memory) is { } nativeType
+            && nativeType.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+            LoadNativeMemoryAddress(memory, method, locals, writeLine, type);
+        else if (storage is FieldReference or ArrayAccess && DestinationType(storage) is { } managedType
+            && managedType.FullName == type.FullName)
+            LoadOperand(new AddressOf(storage), method, locals, writeLine);
+        else
+            throw new DecompilerException("Cannot prove atomic compare-exchange integer storage");
+        LoadOperand(instruction.Operands[2], method, locals, writeLine, type);
+        LoadOperand(instruction.Operands[3], method, locals, writeLine, type);
+        var module = method.DeclaringModule!;
+        var signatureType = width == 32 ? module.CorLibTypeFactory.Int32 : module.CorLibTypeFactory.Int64;
+        var exchange = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Interlocked")
+            .CreateMemberReference("CompareExchange", MethodSignature.CreateStatic(signatureType,
+                [signatureType.MakeByReferenceType(), signatureType, signatureType]));
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, exchange);
+        StoreToOperand(instruction.Operands[0], method, locals, writeLine);
     }
 
     private static TypeAnalysisContext? NativeMemoryStorageType(MemoryOperand memory)

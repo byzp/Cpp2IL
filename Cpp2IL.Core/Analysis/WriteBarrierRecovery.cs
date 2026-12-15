@@ -343,6 +343,7 @@ public static class WriteBarrierRecovery
 
             // the dirty-bit store into the bitmap, at a computed (register-based) address
             case OpCode.Move when instruction.Operands is [MemoryOperand { Base: LocalVariable }, ..]:
+            case OpCode.CompareExchange when instruction.Operands is [LocalVariable, MemoryOperand { Base: LocalVariable }, ..]:
                 sawBitmapStore = true;
                 return true;
 

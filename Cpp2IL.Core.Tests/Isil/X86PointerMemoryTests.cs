@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Metadata.Tables;
@@ -112,6 +114,135 @@ public unsafe class X86PointerMemoryTests
         }
     }
 
+    [Test]
+    public void LockedCompareExchangePreservesAtomicOldValueAndEveryConditionFlag()
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixtures = new List<(string Name, string Program)>();
+        foreach (var width in new[] { 32, 64 })
+        {
+            var program = width == 32 ? "48 89 d0 f0 44 0f b1 01" : "48 89 d0 f0 4c 0f b1 01";
+            fixtures.Add(("CAS" + width, program + " c3"));
+            for (var condition = 0; condition < 16; condition++)
+                fixtures.Add(($"Flag{width}_{condition}", program + $" 0f {0x90 + condition:x2} c0 c3"));
+        }
+        var types = Compile(app, fixtures, app.SystemTypes.SystemInt64Type);
+        foreach (var (name, program) in fixtures)
+        {
+            using var cpu = new NativeProgram(Hex(program));
+            var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+            foreach (var type in types)
+            {
+                var recovered = (IntegerAccess)type.GetMethod(name)!.CreateDelegate(typeof(IntegerAccess));
+                foreach (var old in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue, (long)int.MinValue })
+                foreach (var comparand in new[] { 0L, 1L, -1L, (long)uint.MaxValue, long.MinValue, long.MaxValue })
+                foreach (var value in new[] { 0L, -1L, long.MaxValue })
+                {
+                    var original = new byte[128];
+                    BitConverter.GetBytes(old).CopyTo(original, 64);
+                    var output = (byte[])original.Clone();
+                    fixed (byte* nativePointer = original, recoveredPointer = output)
+                        Assert.That(recovered(recoveredPointer + 64, comparand, value),
+                            Is.EqualTo(native(nativePointer + 64, comparand, value)), name + " in " + type.Assembly.GetName().Name);
+                    Assert.That(output, Is.EqualTo(original), name + " exact atomic write width");
+                }
+            }
+        }
+    }
+
+    [TestCase(32)]
+    [TestCase(64)]
+    public void LockedCompareExchangeDoesNotLoseConcurrentUpdates(int width)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var program = width == 32 ? "48 89 d0 f0 44 0f b1 01 c3" : "48 89 d0 f0 4c 0f b1 01 c3";
+        var types = Compile(app, [("CAS", program)], app.SystemTypes.SystemInt64Type);
+        using var cpu = new NativeProgram(Hex(program));
+        var methods = types.Select(t => (IntegerAccess)t.GetMethod("CAS")!.CreateDelegate(typeof(IntegerAccess)))
+            .Prepend(Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address));
+        var address = Marshal.AllocHGlobal(8);
+        try
+        {
+            foreach (var method in methods)
+            {
+                Marshal.WriteInt64(address, 0);
+                Parallel.For(0, 4, _ =>
+                {
+                    for (var iteration = 0; iteration < 2000; iteration++)
+                    {
+                        var spinner = new SpinWait();
+                        while (true)
+                        {
+                            var old = width == 32 ? Volatile.Read(ref *(int*)address) : Volatile.Read(ref *(long*)address);
+                            if (method((byte*)address, old, old + 1) == old) break;
+                            spinner.SpinOnce();
+                        }
+                    }
+                });
+                Assert.That(Marshal.ReadInt64(address), Is.EqualTo(8000));
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(address);
+        }
+    }
+
+    [TestCase(32)]
+    [TestCase(64)]
+    public void LockedCompareExchangeWorksThroughManagedReferences(int width)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var program = width == 32 ? "48 89 d0 f0 44 0f b1 01 c3" : "48 89 d0 f0 4c 0f b1 01 c3";
+        var element = width == 32 ? app.SystemTypes.SystemInt32Type : app.SystemTypes.SystemInt64Type;
+        var types = Compile(app, [("CAS", program)], app.SystemTypes.SystemInt64Type, new ByRefTypeAnalysisContext(element));
+        using var cpu = new NativeProgram(Hex(program));
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+        foreach (var type in types)
+        foreach (var old in new[] { 0L, -1L, long.MinValue, long.MaxValue })
+        foreach (var comparand in new[] { 0L, -1L, (long)uint.MaxValue, long.MinValue, long.MaxValue })
+        {
+            if (width == 32)
+            {
+                var original = unchecked((int)old);
+                var output = original;
+                var recovered = (ReferenceAccess)type.GetMethod("CAS")!.CreateDelegate(typeof(ReferenceAccess));
+                Assert.That(recovered(ref output, comparand, 123), Is.EqualTo(native((byte*)&original, comparand, 123)));
+                Assert.That(output, Is.EqualTo(original));
+            }
+            else
+            {
+                var original = old;
+                var output = original;
+                var recovered = (LongReferenceAccess)type.GetMethod("CAS")!.CreateDelegate(typeof(LongReferenceAccess));
+                Assert.That(recovered(ref output, comparand, 123), Is.EqualTo(native((byte*)&original, comparand, 123)));
+                Assert.That(output, Is.EqualTo(original));
+            }
+        }
+    }
+
+    [TestCase("f0 44 0f b0 01 c3")]
+    [TestCase("f0 66 44 0f b1 01 c3")]
+    public void UnsupportedAtomicWidthsCannotBecomeOrdinaryStores(string program)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Unsupported", app.SystemTypes.SystemInt64Type,
+            System.Reflection.MethodAttributes.Static, []);
+        var bytes = Hex(program);
+        var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
+        var native = new List<Iced.Intel.Instruction>();
+        while (decoder.IP < (ulong)bytes.Length) native.Add(decoder.Decode());
+        var isil = new X86InstructionSet().ConvertMethodInstructions(context, native);
+        Assert.That(isil.Any(i => i.OpCode == OpCode.NotImplemented), Is.True);
+        Assert.That(isil.Any(i => i is { OpCode: OpCode.Move, Operands: [MemoryOperand, ..] }), Is.False);
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void FloatingPointerAccessesPreserveOriginalBits(bool single)
@@ -217,6 +348,7 @@ public unsafe class X86PointerMemoryTests
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long IntegerAccess(byte* pointer, long index, long value);
     private delegate long ReferenceAccess(ref int pointer, long index, long value);
+    private delegate long LongReferenceAccess(ref long pointer, long index, long value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float SingleAccess(byte* pointer, long index, float value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double DoubleAccess(byte* pointer, long index, double value);
     private static byte[] Hex(string bytes) => Convert.FromHexString(bytes.Replace(" ", ""));

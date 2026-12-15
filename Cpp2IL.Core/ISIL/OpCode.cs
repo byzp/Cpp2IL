@@ -144,6 +144,9 @@ public enum OpCode
     /// <summary>Preserves a faulting object-header read after a native runtime lookup was resolved.</summary>
     NullCheck,
 
+    /// <summary>Atomically compares and exchanges storage: result, storage, value, comparand, width.</summary>
+    CompareExchange,
+
     /// <summary>
     /// Boxes the value at op 3 as the type described by op 2, and moves the result into op 1.
     /// </summary>

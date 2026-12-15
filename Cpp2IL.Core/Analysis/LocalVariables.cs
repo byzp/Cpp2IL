@@ -239,6 +239,9 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.GetType, Destination: LocalVariable reflected })
                 reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+            if (instruction is { OpCode: OpCode.CompareExchange, Destination: LocalVariable observed, Operands: [_, _, _, _, Immediate width] })
+                observed.Type = width.Value == 32 ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.IntegerInsert, Destination: LocalVariable integer })
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;

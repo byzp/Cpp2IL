@@ -837,6 +837,29 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     });
                     var dest = ConvertOperand(instruction, 0);
                     var src = ConvertOperand(instruction, 1);
+                    var exchangeWidth = instruction.Op1Register.GetSize() * 8;
+                    if (dest is ISIL.MemoryOperand && instruction.HasLockPrefix)
+                    {
+                        if (exchangeWidth is not (32 or 64))
+                        {
+                            Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral("Unsupported atomic width: " + FormatInstruction(instruction)));
+                            break;
+                        }
+                        var observed = new ISIL.Register(null, "TEMP_CMPXCHG_OLD");
+                        Add(instruction.IP, ISIL.OpCode.CompareExchange, observed, dest, src, accumulator, Imm(exchangeWidth));
+                        EmitIntegerFlags(accumulator, observed, exchangeWidth, false);
+                        // A failed dword exchange writes EAX and clears its upper
+                        // half. Success leaves the entire original RAX unchanged.
+                        if (exchangeWidth == 32)
+                        {
+                            Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "ZF"));
+                            Add(instruction.IP, ISIL.OpCode.IntegerInsert, accumulator, accumulator, observed, Imm(32), Imm(0));
+                            Add(instruction.IP + 1, ISIL.OpCode.Nop);
+                        }
+                        else
+                            Add(instruction.IP, ISIL.OpCode.Move, accumulator, observed);
+                        break;
+                    }
                     var comparedValue = dest;
                     if (dest is ISIL.MemoryOperand)
                     {
@@ -844,7 +867,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                         Add(instruction.IP, ISIL.OpCode.Move, captured, dest);
                         comparedValue = captured;
                     }
-                    var exchangeWidth = instruction.Op1Register.GetSize() * 8;
                     EmitIntegerFlags(accumulator, comparedValue, exchangeWidth, false);
                     Add(instruction.IP, ISIL.OpCode.Not, new ISIL.Register(null, "TEMP"), new ISIL.Register(null, "ZF")); // TEMP = !ZF
                     Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "TEMP")); // if accumulator == dest
