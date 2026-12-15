@@ -92,6 +92,7 @@ public class Instruction : IOperand
         switch (OpCode)
         {
             case OpCode.Move:
+            case OpCode.IntegerInsert:
             case OpCode.Phi:
             case OpCode.Add:
             case OpCode.Subtract:
@@ -114,6 +115,9 @@ public class Instruction : IOperand
             case OpCode.CheckNotEqual:
             case OpCode.CheckGreaterOrEqual:
             case OpCode.CheckLessOrEqual:
+            case OpCode.IntegerCompareFlag:
+            case OpCode.IntegerTestFlag:
+            case OpCode.FloatCompareFlag:
             case OpCode.Newobj:
             case OpCode.Box:
                 if (newDestination != null)
@@ -160,6 +164,7 @@ public class Instruction : IOperand
             OpCode.Box => [_operands[2]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
+                or OpCode.IntegerInsert or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 => [_operands[2], _operands[1]],

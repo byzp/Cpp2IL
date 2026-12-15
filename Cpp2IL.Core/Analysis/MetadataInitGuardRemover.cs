@@ -50,24 +50,26 @@ public static class MetadataInitGuardRemover
         var rgctxOffset = method.AppContext.Binary.is32Bit ? MethodRgctxOffset32 : MethodRgctxOffset64;
 
         var removedAny = false;
+        var captures = CapturedLoads(cfg);
 
         foreach (var guard in cfg.Blocks.ToList())
-            removedAny |= TryRemoveRgctxGuard(cfg, guard, rgctxOffset);
+            removedAny |= TryRemoveRgctxGuard(cfg, guard, rgctxOffset, captures);
 
         if (removedAny)
             DeadCodeEliminator.Run(cfg);
     }
 
-    private static bool TryRemoveRgctxGuard(ISILControlFlowGraph cfg, Block guard, long rgctxOffset)
+    private static bool TryRemoveRgctxGuard(ISILControlFlowGraph cfg, Block guard, long rgctxOffset, Dictionary<LocalVariable, MemoryOperand> captures)
     {
         if (guard.BlockType != BlockType.TwoWay || guard.Successors.Count != 2
             || guard.Instructions.Count == 0 || guard.Instructions[^1].OpCode != OpCode.ConditionalJump)
             return false;
 
         var isRgctxGuard = guard.Instructions.Any(i =>
-            i.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
-            && (IsRgctxLoad(i.Operands[1], rgctxOffset) && IsZero(i.Operands[2])
-                || IsRgctxLoad(i.Operands[2], rgctxOffset) && IsZero(i.Operands[1])));
+            (i.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
+                || i is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, _, _, _, Immediate { Value: (int)IntegerFlag.Zero }] })
+            && (IsRgctxLoad(Captured(i.Operands[1], captures), rgctxOffset) && IsZero(i.Operands[2])
+                || IsRgctxLoad(Captured(i.Operands[2], captures), rgctxOffset) && IsZero(i.Operands[1])));
 
         if (!isRgctxGuard)
             return false;
@@ -89,9 +91,10 @@ public static class MetadataInitGuardRemover
     public static void Run(ISILControlFlowGraph cfg, long initialisedFlagOffset)
     {
         var removedAny = false;
+        var captures = CapturedLoads(cfg);
 
         foreach (var guard in cfg.Blocks.ToList())
-            removedAny |= TryRemoveGuard(cfg, guard, initialisedFlagOffset);
+            removedAny |= TryRemoveGuard(cfg, guard, initialisedFlagOffset, captures);
 
         removedAny |= RemoveBareClassInitCalls(cfg);
 
@@ -122,7 +125,7 @@ public static class MetadataInitGuardRemover
         return removedAny;
     }
 
-    private static bool TryRemoveGuard(ISILControlFlowGraph cfg, Block guard, long initialisedFlagOffset)
+    private static bool TryRemoveGuard(ISILControlFlowGraph cfg, Block guard, long initialisedFlagOffset, Dictionary<LocalVariable, MemoryOperand> captures)
     {
         if (guard.BlockType != BlockType.TwoWay || guard.Successors.Count != 2
             || guard.Instructions.Count == 0 || guard.Instructions[^1].OpCode != OpCode.ConditionalJump)
@@ -130,9 +133,11 @@ public static class MetadataInitGuardRemover
 
         // see if we're checking Il2CppClass::initialized_and_no_error
         // that means this is runtime_init boilerplate and we can drop the block
-        var initialisedFlagTest = guard.Instructions.Any(i => i.OpCode == OpCode.And
-            && i.Operands is [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable } flag, { } mask]
-            && flag.Addend == initialisedFlagOffset && IsOne(mask));
+        var initialisedFlagTest = guard.Instructions.Any(i => (i.OpCode == OpCode.And
+                || i is { OpCode: OpCode.IntegerTestFlag, Operands: [_, _, _, _, Immediate { Value: (int)IntegerFlag.Zero }] })
+            && i.Operands.Count >= 3
+            && Captured(i.Operands[1], captures) is MemoryOperand { Index: null, Scale: 0, Base: LocalVariable } flag
+            && flag.Addend == initialisedFlagOffset && IsOne(i.Operands[2]));
 
         // Either successor could be the init entry; the other is then the merge.
         var first = guard.Successors[0];
@@ -143,6 +148,14 @@ public static class MetadataInitGuardRemover
     }
 
     private static bool IsOne(IOperand operand) => operand is Immediate { Value: 1 };
+
+    private static Dictionary<LocalVariable, MemoryOperand> CapturedLoads(ISILControlFlowGraph cfg) => cfg.Instructions
+        .Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand] })
+        .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1)
+        .ToDictionary(g => g.Key, g => (MemoryOperand)g.Single().Operands[1]);
+
+    private static IOperand Captured(IOperand operand, Dictionary<LocalVariable, MemoryOperand> captures) =>
+        operand is LocalVariable local && captures.TryGetValue(local, out var load) ? load : operand;
 
     private static bool TryExcise(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge, bool initialisedFlagTest)
     {
@@ -263,10 +276,10 @@ public static class MetadataInitGuardRemover
         instruction.OpCode switch
         {
             OpCode.Nop => true,
-            OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
+            OpCode.Move or OpCode.IntegerInsert or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                 or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.And or OpCode.Or or OpCode.Xor
                 or OpCode.Not or OpCode.Negate
-                or (>= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
+                or (>= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
                 => instruction.Operands is [LocalVariable, ..],
             _ => false,
         };

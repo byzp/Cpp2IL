@@ -151,4 +151,19 @@ public class FlagConditionRecoveryTests
 
         Assert.That(def.OpCode, Is.EqualTo(OpCode.Move));
     }
+
+    [Test]
+    public void SignFlagAloneIsNotASignedComparison()
+    {
+        var difference = Flag("difference");
+        var sf = Flag("SF");
+        var def = RecoverAndGetConditionDef([
+            new Instruction(0, OpCode.Subtract, difference, A, B),
+            new Instruction(1, OpCode.CheckLess, sf, difference, Imm(0)),
+            new Instruction(2, OpCode.ConditionalJump, Imm(0), sf),
+        ], sf);
+        // For max signed - (-1), the subtraction wraps negative even though a > b.
+        Assert.That(def.Operands[1], Is.SameAs(difference));
+        Assert.That(def.Operands[2], Is.InstanceOf<Immediate>());
+    }
 }

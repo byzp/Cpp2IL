@@ -170,8 +170,9 @@ public static class WriteBarrierRecovery
 
     private static bool IsFlagCondition(LocalVariable condition, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
         AllPathsReach(condition, definitions, (_, definition)
-            => definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual } compare
-               && compare.Operands.Skip(1).Any(o => IsFlagValue(o, flagAddress, definitions)));
+            => (definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual }
+                || definition is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, _, _, _, Immediate { Value: (int)IntegerFlag.Zero }] })
+               && definition.Operands.Skip(1).Any(o => IsFlagValue(o, flagAddress, definitions)));
 
     private static bool IsFlagValue(IOperand operand, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
         AllPathsReach(operand, definitions, (op, _) => op is MemoryOperand { IsConstant: true } memory && (ulong)memory.Addend == flagAddress);
@@ -354,7 +355,7 @@ public static class WriteBarrierRecovery
             case OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo:
             case OpCode.ShiftLeft or OpCode.ShiftRight:
             case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate:
-            case >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual:
+            case >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag:
                 return instruction.Operands is [LocalVariable, ..]; // computes into a local, no side effects
         }
 

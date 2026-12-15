@@ -53,10 +53,15 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
     public override List<ISIL.Instruction> GetIsilFromMethod(MethodAnalysisContext context)
     {
+        return ConvertMethodInstructions(context, X86Utils.Iterate(context));
+    }
+
+    internal List<ISIL.Instruction> ConvertMethodInstructions(MethodAnalysisContext context, IEnumerable<Instruction> nativeInstructions)
+    {
         var instructions = new List<ISIL.Instruction>();
         var addresses = new List<ulong>();
 
-        foreach (var instruction in X86Utils.Iterate(context))
+        foreach (var instruction in nativeInstructions)
             ConvertInstructionStatement(instruction, instructions, addresses, context);
 
         // Add return if the function doesn't end with one already
@@ -66,7 +71,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
             if (context.IsVoid)
                 instructions.Add(new ISIL.Instruction(index, ISIL.OpCode.Return));
-            else if (context.Definition?.RawReturnType?.Type is Il2CppTypeEnum.IL2CPP_TYPE_R4 or Il2CppTypeEnum.IL2CPP_TYPE_R8)
+            else if (context.ReturnType.FullName is "System.Single" or "System.Double")
                 instructions.Add(new ISIL.Instruction(index, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0")));
             else
                 instructions.Add(new ISIL.Instruction(index, ISIL.OpCode.Return, new ISIL.Register(null, "rax")));
@@ -466,7 +471,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                 if (context.IsVoid)
                     Add(instruction.IP, ISIL.OpCode.Return);
-                else if (context.Definition?.RawReturnType?.Type is Il2CppTypeEnum.IL2CPP_TYPE_R4 or Il2CppTypeEnum.IL2CPP_TYPE_R8)
+                else if (context.ReturnType.FullName is "System.Single" or "System.Double")
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
                 else
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "rax"));
@@ -701,22 +706,30 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                 break;
             case Mnemonic.Test:
-                if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
+            case Mnemonic.Cmp:
+                AddIntegerFlags(instruction.Mnemonic == Mnemonic.Test);
+                break;
+            case Mnemonic.Comiss:
+            case Mnemonic.Ucomiss:
+            case Mnemonic.Comisd:
+            case Mnemonic.Ucomisd:
                 {
-                    AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), Imm(0));
+                    var single = instruction.Mnemonic is Mnemonic.Comiss or Mnemonic.Ucomiss;
+                    var floatingLeft = ConvertOperand(instruction, 0);
+                    var floatingRight = ConvertScalarFloatOperand(instruction, 1, single, context);
+                    if (floatingRight is ISIL.MemoryOperand)
+                    {
+                        var captured = new ISIL.Register(null, "TEMP_FLOAT_COMPARE_SOURCE");
+                        Add(instruction.IP, ISIL.OpCode.Move, captured, floatingRight);
+                        floatingRight = captured;
+                    }
+                    foreach (var (name, flag) in new[] { ("ZF", ISIL.IntegerFlag.Zero), ("CF", ISIL.IntegerFlag.Carry),
+                                 ("OF", ISIL.IntegerFlag.Overflow), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
+                        Add(instruction.IP, ISIL.OpCode.FloatCompareFlag, new ISIL.Register(null, name), floatingLeft, floatingRight, Imm(single ? 32 : 64), Imm((int)flag));
                     break;
                 }
-                AddTestInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
-                break;
-            case Mnemonic.Cmp:
-                AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
-                break;
-            case Mnemonic.Comiss: //comiss is just a floating point compare dest[31:0] == src[31:0]
-            case Mnemonic.Ucomiss: // same, but unsigned
-                AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
-                break;
 
-            case Mnemonic.Cmove: // move if condition
+            case Mnemonic.Cmove:
             case Mnemonic.Cmovne:
             case Mnemonic.Cmova:
             case Mnemonic.Cmovg:
@@ -728,148 +741,87 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cmovle:
             case Mnemonic.Cmovs:
             case Mnemonic.Cmovns:
-                switch (instruction.Mnemonic)
+            case Mnemonic.Cmovo:
+            case Mnemonic.Cmovno:
+            case Mnemonic.Cmovp:
+            case Mnemonic.Cmovnp:
                 {
-                    case Mnemonic.Cmove: // equals
-                        Add(instruction.IP, ISIL.OpCode.Not, new ISIL.Register(null, "TEMP"), new ISIL.Register(null, "ZF")); // TEMP = !ZF
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "TEMP")); // skip if not eq
-                        break;
-                    case Mnemonic.Cmovne: // not equals
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "ZF")); // skip if eq
-                        break;
-                    case Mnemonic.Cmovs: // sign
-                        Add(instruction.IP, ISIL.OpCode.Not, new ISIL.Register(null, "TEMP"), new ISIL.Register(null, "SF")); // TEMP = !SF
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "TEMP")); // skip if not sign
-                        break;
-                    case Mnemonic.Cmovns: // not sign
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "SF")); // skip if sign
-                        break;
-                    case Mnemonic.Cmova:
-                    case Mnemonic.Cmovg: // greater
-                        var temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
-                        Add(instruction.IP, ISIL.OpCode.Or, temp, temp, new ISIL.Register(null, "ZF")); // TEMP = TEMP || ZF
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // skip if not gt
-                        break;
-                    case Mnemonic.Cmovae:
-                    case Mnemonic.Cmovge: // greater or eq
-                        temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // skip if not gt or eq
-                        break;
-                    case Mnemonic.Cmovb:
-                    case Mnemonic.Cmovl: // less
-                        temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // skip if not lt
-                        break;
-                    case Mnemonic.Cmovbe:
-                    case Mnemonic.Cmovle: // less or eq
-                        temp = new ISIL.Register(null, "TEMP");
-                        var temp2 = new ISIL.Register(null, "TEMP2");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        Add(instruction.IP, ISIL.OpCode.Not, temp2, new ISIL.Register(null, "ZF")); // TEMP2 = !ZF
-                        Add(instruction.IP, ISIL.OpCode.And, temp, temp, temp2); // TEMP = TEMP && TEMP2
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // skip if not lt or eq
-                        break;
-                }
-                Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1)); // set if cond
-                Add(instruction.IP + 1, ISIL.OpCode.Nop);
-                break;
-
-            // Convert a flag condition into the (byte) destination as 0/1, mirroring the Cmov conditions.
-            case Mnemonic.Sete: // ZF
-            case Mnemonic.Setne: // !ZF
-            case Mnemonic.Seta: // above: !CF && !ZF
-            case Mnemonic.Setae: // above or equal: !CF
-            case Mnemonic.Setb: // below: CF
-            case Mnemonic.Setbe: // below or equal: CF || ZF
-            case Mnemonic.Setg: // greater: !ZF && SF == OF
-            case Mnemonic.Setge: // greater or equal: SF == OF
-            case Mnemonic.Setl: // less: SF != OF
-            case Mnemonic.Setle: // less or equal: ZF || SF != OF
-            case Mnemonic.Sets: // SF
-            case Mnemonic.Setns: // !SF
-                {
-                    var dest = ConvertOperand(instruction, 0);
-                    var cf = new ISIL.Register(null, "CF");
-                    var zf = new ISIL.Register(null, "ZF");
-                    var sf = new ISIL.Register(null, "SF");
-                    var of = new ISIL.Register(null, "OF");
-                    var temp = new ISIL.Register(null, "TEMP");
-
-                    switch (instruction.Mnemonic)
+                    var source = ConvertOperand(instruction, 1);
+                    var conditionalDestination = ConvertOperand(instruction, 0);
+                    var width = instruction.Op0Register.GetSize() * 8;
+                    // CMOV reads a memory source even if the condition is false.
+                    if (source is ISIL.MemoryOperand)
                     {
-                        case Mnemonic.Sete:
-                            Add(instruction.IP, ISIL.OpCode.Move, dest, zf);
-                            break;
-                        case Mnemonic.Setne:
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, dest, zf, Imm(0));
-                            break;
-                        case Mnemonic.Setb:
-                            Add(instruction.IP, ISIL.OpCode.Move, dest, cf);
-                            break;
-                        case Mnemonic.Setae:
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, dest, cf, Imm(0));
-                            break;
-                        case Mnemonic.Seta:
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, cf, Imm(0)); // TEMP = !CF
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, dest, zf, Imm(0)); // dest = !ZF
-                            Add(instruction.IP, ISIL.OpCode.And, dest, dest, temp); // dest = !CF && !ZF
-                            break;
-                        case Mnemonic.Setbe:
-                            Add(instruction.IP, ISIL.OpCode.Or, dest, cf, zf); // dest = CF || ZF
-                            break;
-                        case Mnemonic.Sets:
-                            Add(instruction.IP, ISIL.OpCode.Move, dest, sf);
-                            break;
-                        case Mnemonic.Setns:
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, dest, sf, Imm(0));
-                            break;
-                        case Mnemonic.Setge:
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, dest, sf, of); // dest = SF == OF
-                            break;
-                        case Mnemonic.Setl:
-                            Add(instruction.IP, ISIL.OpCode.CheckNotEqual, dest, sf, of); // dest = SF != OF
-                            break;
-                        case Mnemonic.Setg:
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, sf, of); // TEMP = SF == OF
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, dest, zf, Imm(0)); // dest = !ZF
-                            Add(instruction.IP, ISIL.OpCode.And, dest, dest, temp); // dest = !ZF && SF == OF
-                            break;
-                        case Mnemonic.Setle:
-                            Add(instruction.IP, ISIL.OpCode.CheckNotEqual, temp, sf, of); // TEMP = SF != OF
-                            Add(instruction.IP, ISIL.OpCode.Or, dest, temp, zf); // dest = ZF || SF != OF
-                            break;
+                        var captured = new ISIL.Register(null, "TEMP_CMOV_SOURCE");
+                        Add(instruction.IP, ISIL.OpCode.Move, captured, source);
+                        source = captured;
                     }
+                    // A 32-bit CMOV clears the high half even when not taken.
+                    if (width == 32)
+                        Add(instruction.IP, ISIL.OpCode.IntegerInsert, conditionalDestination, conditionalDestination, conditionalDestination, Imm(32), Imm(0));
+                    var condition = AddCondition(instruction.ConditionCode);
+                    var skip = new ISIL.Register(null, "TEMP_CMOV_SKIP");
+                    Add(instruction.IP, ISIL.OpCode.CheckEqual, skip, condition, Imm(0));
+                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), skip);
+                    if (width == 64)
+                        Add(instruction.IP, ISIL.OpCode.Move, conditionalDestination, source);
+                    else
+                        Add(instruction.IP, ISIL.OpCode.IntegerInsert, conditionalDestination, conditionalDestination, source, Imm(width), Imm(0));
+                    Add(instruction.IP + 1, ISIL.OpCode.Nop);
                     break;
                 }
 
-            case Mnemonic.Maxss: // dest < src ? src : dest
-            case Mnemonic.Minss: // dest > src ? src : dest
+            case Mnemonic.Sete:
+            case Mnemonic.Setne:
+            case Mnemonic.Seta:
+            case Mnemonic.Setae:
+            case Mnemonic.Setb:
+            case Mnemonic.Setbe:
+            case Mnemonic.Setg:
+            case Mnemonic.Setge:
+            case Mnemonic.Setl:
+            case Mnemonic.Setle:
+            case Mnemonic.Sets:
+            case Mnemonic.Setns:
+            case Mnemonic.Seto:
+            case Mnemonic.Setno:
+            case Mnemonic.Setp:
+            case Mnemonic.Setnp:
                 {
-                    var dest = ConvertOperand(instruction, 0);
-                    var src = ConvertOperand(instruction, 1);
-                    AddCompareInstruction(instruction.IP, dest, src); // compare dest & src
-                    if (instruction.Mnemonic == Mnemonic.Maxss)
+                    var condition = AddCondition(instruction.ConditionCode);
+                    var byteDestination = ConvertOperand(instruction, 0);
+                    if (instruction.Op0Kind == OpKind.Register)
                     {
-                        var temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // enter if dest < src
+                        var offset = instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+                        Add(instruction.IP, ISIL.OpCode.IntegerInsert, byteDestination, byteDestination, condition, Imm(8), Imm(offset));
                     }
                     else
-                    {
-                        var temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
-                        Add(instruction.IP, ISIL.OpCode.Or, temp, temp, new ISIL.Register(null, "ZF")); // TEMP = TEMP || ZF
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // enter if dest > src
-                    }
+                        Add(instruction.IP, ISIL.OpCode.Move, byteDestination, condition);
+                    break;
+                }
 
-                    Add(instruction.IP, ISIL.OpCode.Move, dest, src); // dest = src
-                    Add(instruction.IP + 1, ISIL.OpCode.Nop); // exit for IF
+            case Mnemonic.Maxss:
+            case Mnemonic.Minss:
+            case Mnemonic.Maxsd:
+            case Mnemonic.Minsd:
+                {
+                    var scalarDestination = ConvertOperand(instruction, 0);
+                    var scalarSource = ConvertScalarFloatOperand(instruction, 1,
+                        instruction.Mnemonic is Mnemonic.Maxss or Mnemonic.Minss, context);
+                    if (scalarSource is ISIL.MemoryOperand)
+                    {
+                        var captured = new ISIL.Register(null, "TEMP_MIN_MAX_SOURCE");
+                        Add(instruction.IP, ISIL.OpCode.Move, captured, scalarSource);
+                        scalarSource = captured;
+                    }
+                    // SSE chooses the source for equal values (including signed
+                    // zeros) and unordered inputs. MIN/MAX do not change EFLAGS.
+                    var keepDestination = new ISIL.Register(null, "TEMP_MIN_MAX_KEEP");
+                    Add(instruction.IP, instruction.Mnemonic is Mnemonic.Minss or Mnemonic.Minsd ? ISIL.OpCode.CheckLess : ISIL.OpCode.CheckGreater,
+                        keepDestination, scalarDestination, scalarSource);
+                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), keepDestination);
+                    Add(instruction.IP, ISIL.OpCode.Move, scalarDestination, scalarSource);
+                    Add(instruction.IP + 1, ISIL.OpCode.Nop);
                     break;
                 }
 
@@ -885,15 +837,29 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     });
                     var dest = ConvertOperand(instruction, 0);
                     var src = ConvertOperand(instruction, 1);
-                    AddCompareInstruction(instruction.IP, accumulator, dest); // compare dest & accumulator
+                    var comparedValue = dest;
+                    if (dest is ISIL.MemoryOperand)
+                    {
+                        var captured = new ISIL.Register(null, "TEMP_CMPXCHG_OLD");
+                        Add(instruction.IP, ISIL.OpCode.Move, captured, dest);
+                        comparedValue = captured;
+                    }
+                    var exchangeWidth = instruction.Op1Register.GetSize() * 8;
+                    EmitIntegerFlags(accumulator, comparedValue, exchangeWidth, false);
                     Add(instruction.IP, ISIL.OpCode.Not, new ISIL.Register(null, "TEMP"), new ISIL.Register(null, "ZF")); // TEMP = !ZF
                     Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), new ISIL.Register(null, "TEMP")); // if accumulator == dest
                                                                                                                            // SET ZF = 1
-                    Add(instruction.IP, ISIL.OpCode.Move, dest, src); // DEST = SRC
+                    if (dest is ISIL.Register && exchangeWidth != 64)
+                        Add(instruction.IP, ISIL.OpCode.IntegerInsert, dest, dest, src, Imm(exchangeWidth), Imm(0));
+                    else
+                        Add(instruction.IP, ISIL.OpCode.Move, dest, src); // DEST = SRC
                     Add(instruction.IP, ISIL.OpCode.Jump, Imm(instruction.IP + 2)); // END IF
                                                                                // ELSE
                                                                                // SET ZF = 0
-                    Add(instruction.IP + 1, ISIL.OpCode.Move, accumulator, dest); // accumulator = dest
+                    if (exchangeWidth != 64)
+                        Add(instruction.IP + 1, ISIL.OpCode.IntegerInsert, accumulator, accumulator, comparedValue, Imm(exchangeWidth), Imm(0));
+                    else
+                        Add(instruction.IP + 1, ISIL.OpCode.Move, accumulator, comparedValue); // accumulator = original destination
 
                     Add(instruction.IP + 2, ISIL.OpCode.Nop); // exit for IF
                     break;
@@ -926,104 +892,23 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                 goto default;
             case Mnemonic.Je:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), new ISIL.Register(null, "ZF")); // if ZF == 1
-                    break;
-                }
-
-                goto default;
             case Mnemonic.Jne:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-
-                    Add(instruction.IP, ISIL.OpCode.Not, new ISIL.Register(null, "TEMP"), new ISIL.Register(null, "ZF")); // TEMP = !ZF
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), new ISIL.Register(null, "TEMP"));
-                    break;
-                }
-                goto default;
             case Mnemonic.Js:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), new ISIL.Register(null, "SF")); // if SF == 1
-                    break;
-                }
-
-                goto default;
             case Mnemonic.Jns:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-
-                    Add(instruction.IP, ISIL.OpCode.Not, new ISIL.Register(null, "TEMP"), new ISIL.Register(null, "SF")); // TEMP = !SF
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), new ISIL.Register(null, "TEMP"));
-                    break;
-                }
-
-                goto default;
             case Mnemonic.Jg:
             case Mnemonic.Ja:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-                    var temp = new ISIL.Register(null, "TEMP");
-                    var temp2 = new ISIL.Register(null, "TEMP2");
-
-                    Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                    Add(instruction.IP, ISIL.OpCode.Not, temp2, new ISIL.Register(null, "ZF")); // TEMP2 = !ZF
-                    Add(instruction.IP, ISIL.OpCode.And, temp, temp, temp2); // TEMP = TEMP && TEMP2
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), temp);
-                    break;
-                }
-
-                goto default;
             case Mnemonic.Jl:
             case Mnemonic.Jb:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-                    var temp = new ISIL.Register(null, "TEMP");
-
-                    Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                    Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), temp);
-                    break;
-                }
-
-                goto default;
             case Mnemonic.Jge:
             case Mnemonic.Jae:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-                    var temp = new ISIL.Register(null, "TEMP");
-
-                    Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), temp);
-                    break;
-                }
-
-                goto default;
             case Mnemonic.Jle:
             case Mnemonic.Jbe:
-                if (instruction.Op0Kind != OpKind.Register)
-                {
-                    var jumpTarget = instruction.NearBranchTarget;
-                    var temp = new ISIL.Register(null, "TEMP");
-
-                    Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                    Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
-                    Add(instruction.IP, ISIL.OpCode.Or, temp, temp, new ISIL.Register(null, "ZF")); // TEMP = TEMP || ZF
-                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(jumpTarget), temp);
-                    break;
-                }
-
-                goto default;
+            case Mnemonic.Jo:
+            case Mnemonic.Jno:
+            case Mnemonic.Jp:
+            case Mnemonic.Jnp:
+                Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.NearBranchTarget), AddCondition(instruction.ConditionCode));
+                break;
             case Mnemonic.Xchg:
                 Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, "TEMP"), ConvertOperand(instruction, 0)); // TEMP = op0
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1)); // op0 = op1
@@ -1044,24 +929,83 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
         }
 
-        void AddCompareInstruction(ulong ip, ISIL.IOperand op0, ISIL.IOperand op1)
+        ISIL.Register AddCondition(ConditionCode code)
         {
-            var temp1 = new ISIL.Register(null, "TEMP1");
-            var temp2 = new ISIL.Register(null, "TEMP2");
-            var temp3 = new ISIL.Register(null, "TEMP3");
-            var temp4 = new ISIL.Register(null, "TEMP4");
-            var temp5 = new ISIL.Register(null, "TEMP5");
+            var result = new ISIL.Register(null, "TEMP_CC");
+            var temp = new ISIL.Register(null, "TEMP_CC_SECOND");
+            var cf = new ISIL.Register(null, "CF");
+            var of = new ISIL.Register(null, "OF");
+            var zf = new ISIL.Register(null, "ZF");
+            var sf = new ISIL.Register(null, "SF");
+            var pf = new ISIL.Register(null, "PF");
+            switch (code)
+            {
+                case ConditionCode.o: Move(of); break;
+                case ConditionCode.no: Invert(of); break;
+                case ConditionCode.b: Move(cf); break;
+                case ConditionCode.ae: Invert(cf); break;
+                case ConditionCode.e: Move(zf); break;
+                case ConditionCode.ne: Invert(zf); break;
+                case ConditionCode.be: Add(instruction.IP, ISIL.OpCode.Or, result, cf, zf); break;
+                case ConditionCode.a:
+                    Invert(cf);
+                    Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, zf, Imm(0));
+                    Add(instruction.IP, ISIL.OpCode.And, result, result, temp);
+                    break;
+                case ConditionCode.s: Move(sf); break;
+                case ConditionCode.ns: Invert(sf); break;
+                case ConditionCode.p: Move(pf); break;
+                case ConditionCode.np: Invert(pf); break;
+                case ConditionCode.l: Add(instruction.IP, ISIL.OpCode.CheckNotEqual, result, sf, of); break;
+                case ConditionCode.ge: Add(instruction.IP, ISIL.OpCode.CheckEqual, result, sf, of); break;
+                case ConditionCode.le:
+                    Add(instruction.IP, ISIL.OpCode.CheckNotEqual, result, sf, of);
+                    Add(instruction.IP, ISIL.OpCode.Or, result, result, zf);
+                    break;
+                case ConditionCode.g:
+                    Add(instruction.IP, ISIL.OpCode.CheckEqual, result, sf, of);
+                    Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, zf, Imm(0));
+                    Add(instruction.IP, ISIL.OpCode.And, result, result, temp);
+                    break;
+                default: throw new NotSupportedException($"Unknown condition code {code}");
+            }
+            return result;
+            void Move(ISIL.Register flag) => Add(instruction.IP, ISIL.OpCode.Move, result, flag);
+            void Invert(ISIL.Register flag) => Add(instruction.IP, ISIL.OpCode.CheckEqual, result, flag, Imm(0));
+        }
 
-            Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "CF"), op0, op1); // CF = op1 < op2
-            Add(ip, ISIL.OpCode.Subtract, temp1, op0, op1); // temp1 = op1 - op2
-            Add(ip, ISIL.OpCode.Xor, temp2, op0, op1); // temp2 = op1 ^ op2
-            Add(ip, ISIL.OpCode.Xor, temp3, op0, temp1); // temp3 = op1 ^ temp1
-            Add(ip, ISIL.OpCode.And, temp4, temp2, temp3); // temp4 = temp2 & temp3
-            Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "OF"), temp4, Imm(0)); // OF = temp4 < 0
-            Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "SF"), temp1, Imm(0)); // SF = temp1 < 0
-            Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "ZF"), temp1, Imm(0)); // ZF = temp1 == 0
-            Add(ip, ISIL.OpCode.And, temp5, temp2, Imm(1)); // temp5 = tmp2 & 1
-            Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "PF"), temp5, Imm(0)); // PF = temp5 == 0
+        void AddIntegerFlags(bool test)
+        {
+            var width = (instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            var left = Read(0, "TEMP_FLAGS_LEFT");
+            var right = Read(1, "TEMP_FLAGS_RIGHT");
+            EmitIntegerFlags(left, right, width, test);
+
+            ISIL.IOperand Read(int index, string name)
+            {
+                var value = ConvertOperand(instruction, index);
+                if (value is ISIL.MemoryOperand)
+                {
+                    var captured = new ISIL.Register(null, name);
+                    Add(instruction.IP, ISIL.OpCode.Move, captured, value);
+                    return captured;
+                }
+                if (instruction.GetOpKind(index) == OpKind.Register && instruction.GetOpRegister(index) is Register.AH or Register.BH or Register.CH or Register.DH)
+                {
+                    var highByte = new ISIL.Register(null, name);
+                    Add(instruction.IP, ISIL.OpCode.ShiftRight, highByte, value, Imm(8));
+                    return highByte;
+                }
+                return value;
+            }
+        }
+
+        void EmitIntegerFlags(ISIL.IOperand left, ISIL.IOperand right, int width, bool test)
+        {
+            foreach (var (name, flag) in new[] { ("ZF", ISIL.IntegerFlag.Zero), ("CF", ISIL.IntegerFlag.Carry),
+                         ("OF", ISIL.IntegerFlag.Overflow), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
+                Add(instruction.IP, test ? ISIL.OpCode.IntegerTestFlag : ISIL.OpCode.IntegerCompareFlag,
+                    new ISIL.Register(null, name), left, right, Imm(width), Imm((int)flag));
         }
 
         void AddWideMultiply(int width, bool signed)
@@ -1120,21 +1064,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             }
         }
 
-        void AddTestInstruction(ulong ip, ISIL.IOperand op0, ISIL.IOperand op1)
-        {
-            var temp = new ISIL.Register(null, "TEMP");
-            var temp2 = new ISIL.Register(null, "TEMP2");
-            var temp5 = new ISIL.Register(null, "TEMP5");
-
-            Add(ip, ISIL.OpCode.And, temp, op0, op1); // temp = op0 & op1
-            Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "ZF"), temp, Imm(0)); // ZF = temp == 0
-            Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "SF"), temp, Imm(0)); // SF = temp < 0
-            Add(ip, ISIL.OpCode.Move, new ISIL.Register(null, "CF"), Imm(0));  // CF = 0
-            Add(ip, ISIL.OpCode.Move, new ISIL.Register(null, "OF"), Imm(0));  // OF = 0
-            Add(ip, ISIL.OpCode.Xor, temp2, temp, Imm(0)); // temp2 = temp ^ 0
-            Add(ip, ISIL.OpCode.And, temp5, temp2, Imm(1)); // temp5 = temp2 & 1
-            Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "PF"), temp5, Imm(0)); // PF = temp5 == 0
-        }
     }
 
     private ISIL.IOperand ConvertScalarFloatOperand(Instruction instruction, int operand, bool single, MethodAnalysisContext? context)

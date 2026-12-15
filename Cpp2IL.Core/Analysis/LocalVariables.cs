@@ -236,6 +236,9 @@ public static class LocalVariables
         SeedNewobjResults(method);
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.IntegerInsert, Destination: LocalVariable integer })
+                integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
         SeedFloatLiterals(method);
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.
@@ -330,7 +333,7 @@ public static class LocalVariables
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            if (instruction.OpCode is < OpCode.CheckEqual or > OpCode.CheckLessOrEqual)
+            if (instruction.OpCode is < OpCode.CheckEqual or > OpCode.FloatCompareFlag)
                 continue;
 
             if (instruction.Destination is LocalVariable destination)
@@ -440,6 +443,13 @@ public static class LocalVariables
                     break;
                 case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
                     or OpCode.ShiftLeft or OpCode.ShiftRight:
+                    if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
+                        && instruction.Destination is LocalVariable { Type: null } boolean
+                        && instruction.Operands.Skip(1).All(o => o is LocalVariable { Type.FullName: "System.Boolean" }))
+                    {
+                        boolean.Type = method.AppContext.SystemTypes.SystemBooleanType;
+                        changed = true;
+                    }
                     changed |= PropagateIntegerResult(instruction, method);
                     break;
             }
@@ -536,16 +546,24 @@ public static class LocalVariables
         if (destination is FieldReference storeField && source is LocalVariable storeSource)
             return SetTypeIfUnknown(storeSource, storeField.Field.FieldType);
 
+        if (destination is LocalVariable { Type: null } lengthDest
+            && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext array }, Index: null, Scale: 0 } length
+            && length.Addend == 3L * pointerSize)
+            return SetTypeIfUnknown(lengthDest, array.AppContext.SystemTypes.SystemInt32Type);
+
         // An element of T[] is a T, whether we loaded it (reference arrays) or only computed its address
         if (destination is LocalVariable { Type: null } elementDest
             && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } } elementAccess
             && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize))
             return SetTypeIfUnknown(elementDest, elementType);
 
-        // Move local, [byref]: dereferencing a managed pointer to a reference type yields that referent
-        // (a struct byref accesses fields directly with no deref, so this only fires for class referents).
+        // A scalar or reference read through a managed pointer yields its referent.
+        // Struct field accesses still require their actual field layout and width.
         if (destination is LocalVariable { Type: null } derefDest
-            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: false } referent } } })
+            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
+            && (!referent.IsValueType || referent.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Char"
+                or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                or "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr"))
             return SetTypeIfUnknown(derefDest, referent);
 
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.

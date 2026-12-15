@@ -26,6 +26,9 @@ public enum OpCode
     /// <summary>Moves op 2 into op 1</summary>
     Move,
 
+    /// <summary>Writes the low op 4 bits of op 3 into op 2 at bit offset op 5, into op 1. A 32-bit write clears the upper half.</summary>
+    IntegerInsert,
+
     /// <summary>Moves the result of phi function into op 1, other operands are inputs</summary>
     Phi,
 
@@ -115,6 +118,15 @@ public enum OpCode
 
     /// <summary>Moves 1 into op 1, if op 2 is less than or equal to op 3</summary>
     CheckLessOrEqual,
+
+    /// <summary>Flag (op 5) from an integer subtraction of op 2 and op 3; op 4 is the width in bits.</summary>
+    IntegerCompareFlag,
+
+    /// <summary>Flag (op 5) from an integer bitwise test of op 2 and op 3; op 4 is the width in bits.</summary>
+    IntegerTestFlag,
+
+    /// <summary>Flag (op 5) from an IEEE scalar comparison of op 2 and op 3; op 4 is 32 or 64.</summary>
+    FloatCompareFlag,
 
     /// <summary>
     /// Allocates a new, uninitialized instance of the type described by op 2 and moves it into op 1.

@@ -18,9 +18,8 @@ namespace Cpp2IL.Core.Analysis;
 /// Runs in SSA form, where each flag/temporary has a single, version-stable definition, so the
 /// operands referenced at the branch are provably the ones captured at the compare.
 ///
-/// Note: the lifter lowers the unsigned conditions (ja/jae/jb/jbe) with the same flag expressions as
-/// their signed counterparts, so they are recovered as signed comparisons too - matching the
-/// existing (signed) behaviour rather than introducing a new inaccuracy.
+/// Width-aware integer flag operations remain explicit; this pass only handles
+/// the older relational patterns whose original operands can be recovered.
 /// </summary>
 public static class FlagConditionRecovery
 {
@@ -71,8 +70,6 @@ public static class FlagConditionRecovery
 
         // ZF on its own  =>  a == b   (je)
         if (IsZeroFlag(condition, defOf, out op0, out op1)) { relop = OpCode.CheckEqual; return true; }
-        // SF on its own  =>  a < b    (js; exact for the common test-against-self case)
-        if (IsSignFlag(condition, defOf, out op0, out op1)) { relop = OpCode.CheckLess; return true; }
 
         var definition = Def(condition, defOf);
         if (definition == null)
@@ -83,7 +80,6 @@ public static class FlagConditionRecovery
             case OpCode.Not:
                 var inner = AsLocal(definition.Operands[1]);
                 if (IsZeroFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckNotEqual; return true; }          // !ZF        => !=  (jne)
-                if (IsSignFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckGreaterOrEqual; return true; }    // !SF        => >=  (jns)
                 if (IsSignEqualsOverflow(inner, defOf, out op0, out op1)) { relop = OpCode.CheckLess; return true; }    // !(SF==OF)  => <   (jl/jb)
                 return false;
 

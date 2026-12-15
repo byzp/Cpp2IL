@@ -325,6 +325,22 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.IntegerInsert:
+                EmitIntegerInsert(instruction, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.IntegerCompareFlag:
+            case OpCode.IntegerTestFlag:
+                EmitIntegerFlag(instruction, context, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.FloatCompareFlag:
+                EmitFloatFlag(instruction, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.NewArr:
                 if (instruction.Operands is [_, SzArrayTypeAnalysisContext { ElementType: { } newArrayElement }, { } length])
                 {
@@ -661,6 +677,187 @@ public static class IlGenerator
         _ => false
     };
 
+    private static void EmitIntegerInsert(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var width = (int)((Immediate)instruction.Operands[3]).Value;
+        var offset = (int)((Immediate)instruction.Operands[4]).Value;
+        if (width is not (8 or 16 or 32 or 64) || offset < 0 || width + offset > 64 || width >= 32 && offset != 0)
+            throw new DecompilerException("Invalid partial integer register write");
+        var mask = width == 64 ? -1L : (1L << width) - 1;
+        if (width < 32)
+        {
+            LoadOperand(instruction.Operands[1], method, locals, writeLine);
+            il.Add(CilOpCodes.Conv_U8);
+            il.Add(CilOpCodes.Ldc_I8, ~(mask << offset));
+            il.Add(CilOpCodes.And);
+        }
+        LoadOperand(instruction.Operands[2], method, locals, writeLine);
+        il.Add(CilOpCodes.Conv_U8);
+        if (width != 64)
+        {
+            il.Add(CilOpCodes.Ldc_I8, mask);
+            il.Add(CilOpCodes.And);
+        }
+        if (offset != 0)
+        {
+            il.Add(CilOpCodes.Ldc_I4, offset);
+            il.Add(CilOpCodes.Shl);
+        }
+        if (width < 32)
+            il.Add(CilOpCodes.Or);
+    }
+
+    private static void EmitFloatFlag(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var width = (int)((Immediate)instruction.Operands[3]).Value;
+        var flag = (IntegerFlag)((Immediate)instruction.Operands[4]).Value;
+        if (width is not (32 or 64) || flag is < IntegerFlag.Zero or > IntegerFlag.Parity)
+            throw new DecompilerException("Invalid scalar floating comparison");
+        switch (flag)
+        {
+            case IntegerFlag.Overflow or IntegerFlag.Sign:
+                il.Add(CilOpCodes.Ldc_I4_0);
+                break;
+            case IntegerFlag.Carry:
+                Load(1); Load(2); il.Add(CilOpCodes.Clt_Un); // includes unordered (NaN)
+                break;
+            case IntegerFlag.Zero:
+                Load(1); Load(2); il.Add(CilOpCodes.Ceq);
+                Unordered(); il.Add(CilOpCodes.Or);
+                break;
+            case IntegerFlag.Parity:
+                Unordered();
+                break;
+        }
+        void Load(int index)
+        {
+            LoadOperand(instruction.Operands[index], method, locals, writeLine);
+            il.Add(width == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
+        }
+        void Unordered()
+        {
+            Load(1); Load(1); il.Add(CilOpCodes.Ceq); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq);
+            Load(2); Load(2); il.Add(CilOpCodes.Ceq); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq);
+            il.Add(CilOpCodes.Or);
+        }
+    }
+
+    private static void EmitIntegerFlag(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var width = (int)((Immediate)instruction.Operands[3]).Value;
+        var flag = (IntegerFlag)((Immediate)instruction.Operands[4]).Value;
+        var test = instruction.OpCode == OpCode.IntegerTestFlag;
+        if (width is not (8 or 16 or 32 or 64) || flag is < IntegerFlag.Zero or > IntegerFlag.Parity)
+            throw new DecompilerException("Invalid integer flag operation");
+        // TEST clears CF/OF. Any memory operand was captured by the lifter
+        // before the flag operations, so its access still happens exactly once.
+        if (test && flag is IntegerFlag.Carry or IntegerFlag.Overflow)
+        {
+            il.Add(CilOpCodes.Ldc_I4_0);
+            return;
+        }
+
+        var left = instruction.Operands[1];
+        var right = instruction.Operands[2];
+        var referenceType = ManagedReference(left is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(left))
+            ?? ManagedReference(right is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(right));
+        if (referenceType != null)
+        {
+            if (width != 64 || flag != IntegerFlag.Zero)
+                throw new DecompilerException("Cannot recover integer address flags from a managed reference");
+            if (!test)
+            {
+                LoadOperand(left, method, locals, writeLine, referenceType);
+                LoadOperand(right, method, locals, writeLine, referenceType);
+                il.Add(CilOpCodes.Ceq);
+            }
+            else if (ReferenceEquals(left, right) || left.Equals(right))
+            {
+                LoadOperand(left, method, locals, writeLine, referenceType);
+                il.Add(CilOpCodes.Ldnull);
+                il.Add(CilOpCodes.Ceq);
+            }
+            else if (IsZeroConstant(left) || IsZeroConstant(right))
+                il.Add(CilOpCodes.Ldc_I4_1);
+            else
+                throw new DecompilerException("Cannot recover a bitwise test of managed references");
+            return;
+        }
+
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        CilLocalVariable Temporary()
+        {
+            var local = new CilLocalVariable(factory.UInt64);
+            method.CilMethodBody.LocalVariables.Add(local);
+            return local;
+        }
+        var a = Temporary(); var b = Temporary();
+        LoadOperand(left, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, a);
+        LoadOperand(right, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, b);
+        if (flag == IntegerFlag.Carry)
+        {
+            il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, b); il.Add(CilOpCodes.Clt_Un);
+            return;
+        }
+        if (flag == IntegerFlag.Zero && !test)
+        {
+            il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, b); il.Add(CilOpCodes.Ceq);
+            return;
+        }
+        var result = Temporary();
+        il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, b);
+        il.Add(test ? CilOpCodes.And : CilOpCodes.Sub); Normalize(); il.Add(CilOpCodes.Stloc, result);
+        switch (flag)
+        {
+            case IntegerFlag.Zero:
+                il.Add(CilOpCodes.Ldloc, result); il.Add(CilOpCodes.Ldc_I8, 0L); il.Add(CilOpCodes.Ceq);
+                break;
+            case IntegerFlag.Sign:
+                il.Add(CilOpCodes.Ldloc, result); il.Add(CilOpCodes.Ldc_I8, 1L << (width - 1)); il.Add(CilOpCodes.And);
+                Nonzero();
+                break;
+            case IntegerFlag.Overflow:
+                il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, b); il.Add(CilOpCodes.Xor);
+                il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, result); il.Add(CilOpCodes.Xor); il.Add(CilOpCodes.And);
+                il.Add(CilOpCodes.Ldc_I8, 1L << (width - 1)); il.Add(CilOpCodes.And);
+                Nonzero();
+                break;
+            case IntegerFlag.Parity:
+                // Fold the low byte to its population-count parity. Bits above
+                // bit 7 cannot reach bit 0 through these three shifts.
+                foreach (var shift in new[] { 4, 2, 1 })
+                {
+                    il.Add(CilOpCodes.Ldloc, result); il.Add(CilOpCodes.Ldloc, result);
+                    il.Add(CilOpCodes.Ldc_I4, shift); il.Add(CilOpCodes.Shr_Un); il.Add(CilOpCodes.Xor); il.Add(CilOpCodes.Stloc, result);
+                }
+                il.Add(CilOpCodes.Ldloc, result); il.Add(CilOpCodes.Ldc_I8, 1L); il.Add(CilOpCodes.And);
+                il.Add(CilOpCodes.Ldc_I8, 0L); il.Add(CilOpCodes.Ceq);
+                break;
+        }
+
+        void Normalize()
+        {
+            if (width != 64)
+                il.Add(width switch { 8 => CilOpCodes.Conv_U1, 16 => CilOpCodes.Conv_U2, _ => CilOpCodes.Conv_U4 });
+            il.Add(CilOpCodes.Conv_U8);
+        }
+        void Nonzero()
+        {
+            il.Add(CilOpCodes.Ldc_I8, 0L); il.Add(CilOpCodes.Ceq); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq);
+        }
+        static TypeAnalysisContext? ManagedReference(TypeAnalysisContext? type) => type is { IsValueType: false }
+            && type is not (RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
+                or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+            ? type : null;
+    }
+
     private static void EmitWideMultiply(Instruction instruction, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
@@ -761,6 +958,31 @@ public static class IlGenerator
         {
             instructions.Add(CilOpCodes.Ldnull);
             return;
+        }
+
+        // Managed signatures consume their declared width, while a preserved
+        // partial native register is represented by its full 64-bit value.
+        if (expectedType != null && operand is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } wide)
+        {
+            var conversion = expectedType.FullName switch
+            {
+                "System.Boolean" or "System.Byte" => (CilOpCode?)CilOpCodes.Conv_U1,
+                "System.SByte" => CilOpCodes.Conv_I1,
+                "System.Int16" => CilOpCodes.Conv_I2,
+                "System.UInt16" or "System.Char" => CilOpCodes.Conv_U2,
+                "System.Int32" => CilOpCodes.Conv_I4,
+                "System.UInt32" => CilOpCodes.Conv_U4,
+                _ => null,
+            };
+            if (conversion is { } narrow)
+            {
+                LoadLocal(wide, method, locals); instructions.Add(narrow);
+                if (expectedType.FullName == "System.Boolean")
+                {
+                    instructions.Add(CilOpCodes.Ldc_I4_0); instructions.Add(CilOpCodes.Cgt_Un);
+                }
+                return;
+            }
         }
 
         switch (operand)

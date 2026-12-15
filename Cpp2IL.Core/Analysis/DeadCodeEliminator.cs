@@ -140,12 +140,12 @@ public static class DeadCodeEliminator
     private static bool IsRemovable(OpCode opCode) =>
         opCode switch
         {
-            OpCode.Move or OpCode.Phi
+            OpCode.Move or OpCode.IntegerInsert or OpCode.Phi
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
                 or OpCode.Not or OpCode.Negate=> true,
-            >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual => true,
+            >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag => true,
             _ => false
         };
 }
