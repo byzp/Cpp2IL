@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Metadata.Tables;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils.AsmResolver;
+using ICSharpCode.Decompiler;
+using ICSharpCode.Decompiler.CSharp;
+using ICSharpCode.Decompiler.Metadata;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+
+namespace Cpp2IL.Core.Tests.Isil;
+
+public unsafe class X86PointerMemoryTests
+{
+    private static readonly (string Name, string Program)[] Integers =
+    [
+        ("Load8", "48 0f b6 44 91 f8 c3"),
+        ("Signed8", "48 0f be 44 91 f8 c3"),
+        ("Signed8To32", "0f be 44 91 f8 c3"),
+        ("Load16", "48 0f b7 44 91 f8 c3"),
+        ("Signed16", "48 0f bf 44 91 f8 c3"),
+        ("Signed16To32", "0f bf 44 91 f8 c3"),
+        ("Load32", "8b 44 91 f8 c3"),
+        ("Signed32", "48 63 44 91 f8 c3"),
+        ("Load64", "48 8b 44 91 f8 c3"),
+        ("LoadBase", "48 8b 01 c3"),
+        ("Store8", "44 88 44 91 f8 48 0f b6 44 91 f8 c3"),
+        ("Store16", "66 44 89 44 91 f8 48 0f b7 44 91 f8 c3"),
+        ("Store32", "44 89 44 91 f8 8b 44 91 f8 c3"),
+        ("Store64", "4c 89 44 91 f8 48 8b 44 91 f8 c3"),
+        ("StoreBase", "4c 89 01 48 8b 01 c3"),
+    ];
+
+    [Test]
+    public void IntegerPointerAccessesMatchCpuAndRecompiledCSharp()
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var types = Compile(app, Integers, app.SystemTypes.SystemInt64Type);
+        foreach (var (name, program) in Integers)
+        {
+            using var cpu = new NativeProgram(Hex(program));
+            var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+            foreach (var type in types)
+            {
+                var recovered = (IntegerAccess)type.GetMethod(name)!.CreateDelegate(typeof(IntegerAccess));
+                foreach (var index in new[] { -4L, -1L, 0L, 1L, 4L, long.MinValue, 0x4000000000000000L })
+                foreach (var bits in new[] { 0L, 1L, 255L, 65535L, (long)uint.MaxValue, long.MinValue, long.MaxValue, -1L })
+                {
+                    var nativeBytes = Enumerable.Range(0, 128).Select(i => (byte)(i * 37 + 11)).ToArray();
+                    BitConverter.GetBytes(bits).CopyTo(nativeBytes, unchecked((int)(64 + index * 4 - 8)));
+                    var recoveredBytes = (byte[])nativeBytes.Clone();
+                    fixed (byte* original = nativeBytes, output = recoveredBytes)
+                        Assert.That(recovered(output + 64, index, bits), Is.EqualTo(native(original + 64, index, bits)), name + " in " + type.Assembly.GetName().Name);
+                    Assert.That(recoveredBytes, Is.EqualTo(nativeBytes), name + " must write exactly the native byte range");
+                }
+            }
+        }
+    }
+
+    [Test]
+    public void UnusedPointerLoadStillFaultsAtItsOriginalPosition()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var types = Compile(app, [("Unused", "48 8b 44 91 f8 b8 07 00 00 00 c3")], app.SystemTypes.SystemInt64Type);
+        foreach (var type in types)
+        {
+            var recovered = (IntegerAccess)type.GetMethod("Unused")!.CreateDelegate(typeof(IntegerAccess));
+            Assert.Throws<NullReferenceException>(() => recovered(null, 2, 0));
+            var bytes = new byte[128];
+            fixed (byte* pointer = bytes)
+                Assert.That(recovered(pointer + 64, 2, 0), Is.EqualTo(7));
+        }
+    }
+
+    [Test]
+    public void IndexedManagedReferencesMatchTheNativeLoadAndStore()
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixtures = new[] { ("LoadRef", "8b 04 91 c3"), ("StoreRef", "44 89 04 91 8b 04 91 c3") };
+        var types = Compile(app, fixtures, app.SystemTypes.SystemInt64Type, new ByRefTypeAnalysisContext(app.SystemTypes.SystemInt32Type));
+        foreach (var (name, program) in fixtures)
+        {
+            using var cpu = new NativeProgram(Hex(program));
+            var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+            foreach (var type in types)
+            foreach (var index in Enumerable.Range(0, 5))
+            foreach (var value in new[] { 0L, -1L, (long)int.MinValue, long.MaxValue })
+            {
+                int[] original = [int.MinValue, -1, 0, 1, int.MaxValue];
+                var output = (int[])original.Clone();
+                var recovered = (ReferenceAccess)type.GetMethod(name)!.CreateDelegate(typeof(ReferenceAccess));
+                fixed (int* pointer = original)
+                    Assert.That(recovered(ref output[0], index, value), Is.EqualTo(native((byte*)pointer, index, value)), name);
+                Assert.That(output, Is.EqualTo(original), name);
+            }
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FloatingPointerAccessesPreserveOriginalBits(bool single)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var prefix = single ? "f3" : "f2";
+        var fixtures = new[]
+        {
+            ("Load", prefix + " 0f 10 44 91 f8 c3"),
+            ("Store", prefix + " 0f 11 54 91 f8 " + prefix + " 0f 10 44 91 f8 c3"),
+        };
+        var types = Compile(app, fixtures, single ? app.SystemTypes.SystemSingleType : app.SystemTypes.SystemDoubleType);
+        foreach (var (name, program) in fixtures)
+        {
+            using var cpu = new NativeProgram(Hex(program), true);
+            foreach (var type in types)
+            foreach (var index in new[] { -3, 0, 3 })
+            foreach (var bits in new[] { 0UL, 0x8000000000000000UL, 0x7ff8000000000042UL, 0xfff0000000000000UL, 0x1234567880000000UL, ulong.MaxValue })
+            {
+                var nativeBytes = Enumerable.Range(0, 128).Select(i => (byte)(i * 37 + 11)).ToArray();
+                BitConverter.GetBytes(bits).CopyTo(nativeBytes, 64 + index * 4 - 8);
+                var recoveredBytes = (byte[])nativeBytes.Clone();
+                fixed (byte* original = nativeBytes, output = recoveredBytes)
+                {
+                    if (single)
+                    {
+                        var native = Marshal.GetDelegateForFunctionPointer<SingleAccess>(cpu.Address);
+                        var recovered = (SingleAccess)type.GetMethod(name)!.CreateDelegate(typeof(SingleAccess));
+                        var value = BitConverter.Int32BitsToSingle(unchecked((int)bits));
+                        Assert.That(BitConverter.SingleToInt32Bits(recovered(output + 64, index, value)),
+                            Is.EqualTo(BitConverter.SingleToInt32Bits(native(original + 64, index, value))), name);
+                    }
+                    else
+                    {
+                        var native = Marshal.GetDelegateForFunctionPointer<DoubleAccess>(cpu.Address);
+                        var recovered = (DoubleAccess)type.GetMethod(name)!.CreateDelegate(typeof(DoubleAccess));
+                        var value = BitConverter.Int64BitsToDouble(unchecked((long)bits));
+                        Assert.That(BitConverter.DoubleToInt64Bits(recovered(output + 64, index, value)),
+                            Is.EqualTo(BitConverter.DoubleToInt64Bits(native(original + 64, index, value))), name);
+                    }
+                }
+                Assert.That(recoveredBytes, Is.EqualTo(nativeBytes), name);
+            }
+        }
+    }
+
+    private static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType, TypeAnalysisContext? pointerType = null)
+    {
+        var assembly = new AssemblyDefinition("Pointers" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var type = new TypeDefinition("Tests", "Pointers", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type);
+        var pointer = pointerType ?? new PointerTypeAnalysisContext(app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Byte")!);
+        foreach (var (name, program) in fixtures)
+        {
+            var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, name, valueType,
+                System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static,
+                [pointer, app.SystemTypes.SystemInt64Type, valueType]);
+            var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(Hex(program)));
+            var native = new List<Iced.Intel.Instruction>();
+            while (decoder.IP < (ulong)Hex(program).Length) native.Add(decoder.Decode());
+            context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native));
+            context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
+            context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx"), new Register(null, valueType.FullName is "System.Single" or "System.Double" ? "xmm2" : "r8")];
+            SsaForm.Build(context); LocalVariables.CreateAll(context);
+            LocalVariables.ResolveTypesAndFields(context); SsaSimplifier.Run(context); SsaForm.Remove(context); Simplifier.Simplify(context);
+            if (name.StartsWith("Signed", StringComparison.Ordinal))
+            {
+                var memory = context.ControlFlowGraph!.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>().Single();
+                Assert.That(memory.SignExtend, Is.True, name + " must retain its native sign extension");
+                Assert.That(memory.WidthBits, Is.GreaterThan(0), name + " must retain its native width");
+                Assert.That(memory.ClearUpper32, Is.EqualTo(name.EndsWith("To32", StringComparison.Ordinal)), name + " must retain the destination register width");
+            }
+            var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static,
+                MethodSignature.CreateStatic(valueType.ToTypeSignature(), [pointer.ToTypeSignature(), module.CorLibTypeFactory.Int64, valueType.ToTypeSignature()]));
+            type.Methods.Add(method);
+            IlGenerator.GenerateIl(context, method);
+            if (name == "Signed8")
+                Assert.That(method.CilMethodBody!.Instructions.Any(i => i.OpCode == AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_I1), Is.True,
+                    string.Join(Environment.NewLine, method.CilMethodBody.Instructions));
+            Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty, name);
+        }
+        using var managed = new MemoryStream();
+        assembly.WriteManifest(managed);
+        var bytes = managed.ToArray();
+        var direct = System.Reflection.Assembly.Load(bytes).GetType("Tests.Pointers")!;
+        var root = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        var resolver = new UniversalAssemblyResolver("Test.dll", false, ".NETCoreApp,Version=v10.0");
+        resolver.AddSearchDirectory(root);
+        using var pe = new PEFile("Test.dll", new MemoryStream(bytes));
+        var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
+        var compilation = CSharpCompilation.Create("PointerSource" + Guid.NewGuid().ToString("N"), [CSharpSyntaxTree.ParseText(source)],
+            new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(p => MetadataReference.CreateFromFile(Path.Combine(root, p))),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+        using var output = new MemoryStream();
+        var emit = compilation.Emit(output);
+        Assert.That(emit.Success, Is.True, string.Join(Environment.NewLine, emit.Diagnostics) + Environment.NewLine + source);
+        return [direct, System.Reflection.Assembly.Load(output.ToArray()).GetType("Tests.Pointers")!];
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long IntegerAccess(byte* pointer, long index, long value);
+    private delegate long ReferenceAccess(ref int pointer, long index, long value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float SingleAccess(byte* pointer, long index, float value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double DoubleAccess(byte* pointer, long index, double value);
+    private static byte[] Hex(string bytes) => Convert.FromHexString(bytes.Replace(" ", ""));
+    private static void RequireNativeHost()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Native differential tests require an x64 Linux or Windows host.");
+    }
+
+    private sealed class NativeProgram : IDisposable
+    {
+        public IntPtr Address { get; }
+        public NativeProgram(byte[] program, bool floating = false)
+        {
+            var prefix = OperatingSystem.IsWindows() ? Array.Empty<byte>()
+                : floating ? Hex("0f 28 d0 48 89 f9 48 89 f2") : Hex("49 89 d0 48 89 f9 48 89 f2");
+            var code = prefix.Concat(program).ToArray();
+            Address = OperatingSystem.IsWindows() ? VirtualAlloc(IntPtr.Zero, 4096, 0x3000, 0x04)
+                : mmap(IntPtr.Zero, 4096, 3, 0x22, -1, IntPtr.Zero);
+            if (Address == IntPtr.Zero || Address == (IntPtr)(-1)) throw new InvalidOperationException("Native allocation failed");
+            Marshal.Copy(code, 0, Address, code.Length);
+            if (!(OperatingSystem.IsWindows() ? VirtualProtect(Address, 4096, 0x20, out _) : mprotect(Address, 4096, 5) == 0))
+                throw new InvalidOperationException("Native code protection failed");
+        }
+        public void Dispose()
+        {
+            if (OperatingSystem.IsWindows()) VirtualFree(Address, 0, 0x8000);
+            else munmap(Address, 4096);
+        }
+        [DllImport("libc")] private static extern IntPtr mmap(IntPtr address, nuint length, int protection, int flags, int descriptor, IntPtr offset);
+        [DllImport("libc")] private static extern int mprotect(IntPtr address, nuint length, int protection);
+        [DllImport("libc")] private static extern int munmap(IntPtr address, nuint length);
+        [DllImport("kernel32.dll")] private static extern IntPtr VirtualAlloc(IntPtr address, nuint size, uint allocation, uint protection);
+        [DllImport("kernel32.dll")] private static extern bool VirtualProtect(IntPtr address, nuint size, uint protection, out uint oldProtection);
+        [DllImport("kernel32.dll")] private static extern bool VirtualFree(IntPtr address, nuint size, uint freeType);
+    }
+}

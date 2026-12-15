@@ -1111,18 +1111,27 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             return isLeaAddress ? new ISIL.AddressOf(slot) : slot;
         }
 
+        ISIL.MemoryOperand Memory(ISIL.IOperand? baseRegister = null, ISIL.IOperand? indexRegister = null, long addend = 0, int scale = 0)
+            => new(baseRegister, indexRegister, addend, scale)
+            {
+                WidthBits = isLeaAddress ? 0 : instruction.MemorySize.GetSize() * 8,
+                IsFloatingPoint = instruction.MemorySize is MemorySize.Float32 or MemorySize.Float64,
+                SignExtend = instruction.Mnemonic is Mnemonic.Movsx or Mnemonic.Movsxd,
+                ClearUpper32 = instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 4,
+            };
+
         //Memory
         //Most complex to least complex
 
         if (instruction.IsIPRelativeMemoryOperand)
-            return new ISIL.MemoryOperand(addend: (long)instruction.IPRelativeMemoryAddress);
+            return Memory(addend: (long)instruction.IPRelativeMemoryAddress);
 
         //All four components
         if (instruction.MemoryIndex != Register.None && instruction.MemoryBase != Register.None && instruction.MemoryDisplacement64 != 0)
         {
             var mBase = new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryBase));
             var mIndex = new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryIndex));
-            return new ISIL.MemoryOperand(mBase, mIndex, instruction.MemoryDisplacement32, instruction.MemoryIndexScale);
+            return Memory(mBase, mIndex, unchecked((long)instruction.MemoryDisplacement64), instruction.MemoryIndexScale);
         }
 
         //No addend
@@ -1130,30 +1139,30 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         {
             var mBase = new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryBase));
             var mIndex = new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryIndex));
-            return new ISIL.MemoryOperand(mBase, mIndex, scale: instruction.MemoryIndexScale);
+            return Memory(mBase, mIndex, scale: instruction.MemoryIndexScale);
         }
 
         //No base
         if (instruction.MemoryIndex != Register.None && instruction.MemoryDisplacement64 != 0)
         {
             var mIndex = new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryIndex));
-            return new ISIL.MemoryOperand(null, mIndex, instruction.MemoryDisplacement32, instruction.MemoryIndexScale);
+            return Memory(null, mIndex, unchecked((long)instruction.MemoryDisplacement64), instruction.MemoryIndexScale);
         }
 
         //No index (and so no scale)
         if (instruction.MemoryBase != Register.None && instruction.MemoryDisplacement64 > 0)
         {
             var mBase = new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryBase));
-            return new ISIL.MemoryOperand(mBase, addend: (long)instruction.MemoryDisplacement64);
+            return Memory(mBase, addend: (long)instruction.MemoryDisplacement64);
         }
 
         //Only base
         if (instruction.MemoryBase != Register.None)
         {
-            return new ISIL.MemoryOperand(new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryBase)));
+            return Memory(new ISIL.Register(null, X86Utils.GetRegisterName(instruction.MemoryBase)));
         }
 
         //Only addend
-        return new ISIL.MemoryOperand(addend: (long)instruction.MemoryDisplacement64);
+        return Memory(addend: (long)instruction.MemoryDisplacement64);
     }
 }

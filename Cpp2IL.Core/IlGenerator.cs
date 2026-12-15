@@ -1107,16 +1107,38 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 break;
             case MemoryOperand memory:
-                if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                if (NativeMemoryStorageType(memory) is { } memoryType)
                 {
-                    LoadLocal(local2, method, locals);
-
-                    // A load through a managed pointer (byref) dereferences it to yield the referent.
-                    if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
-                        instructions.Add(referent.IsValueType
-                            ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
-                            : new CilInstruction(CilOpCodes.Ldind_Ref));
+                    LoadNativeMemoryAddress(memory, method, locals, writeLine, memoryType);
+                    var loadCode = memoryType.FullName switch
+                    {
+                        "System.Boolean" or "System.Byte" => CilOpCodes.Ldind_U1,
+                        "System.SByte" => CilOpCodes.Ldind_I1,
+                        "System.Int16" => CilOpCodes.Ldind_I2,
+                        "System.UInt16" or "System.Char" => CilOpCodes.Ldind_U2,
+                        "System.Int32" => CilOpCodes.Ldind_I4,
+                        "System.UInt32" => CilOpCodes.Ldind_U4,
+                        "System.Int64" or "System.UInt64" => CilOpCodes.Ldind_I8,
+                        "System.Single" => CilOpCodes.Ldind_R4,
+                        "System.Double" => CilOpCodes.Ldind_R8,
+                        "System.IntPtr" or "System.UIntPtr" => CilOpCodes.Ldind_I,
+                        _ when memoryType is PointerTypeAnalysisContext => CilOpCodes.Ldind_I,
+                        _ => memoryType.IsValueType ? CilOpCodes.Ldobj : CilOpCodes.Ldind_Ref,
+                    };
+                    instructions.Add(loadCode == CilOpCodes.Ldobj
+                        ? new CilInstruction(loadCode, memoryType.ToTypeSignature().ToTypeDefOrRef()) : new CilInstruction(loadCode));
+                    if (expectedType?.FullName is "System.Int64" or "System.UInt64"
+                        && memoryType.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Char" or "System.Boolean")
+                    {
+                        if (memory.ClearUpper32)
+                            instructions.Add(CilOpCodes.Conv_U4);
+                        instructions.Add(!memory.ClearUpper32 && memoryType.FullName is "System.SByte" or "System.Int16" or "System.Int32" ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+                    }
+                    else if (expectedType?.FullName is "System.Int32" or "System.UInt32"
+                        && memoryType.FullName is "System.Int64" or "System.UInt64")
+                        instructions.Add(CilOpCodes.Conv_I4);
+                    else if (expectedType is PointerTypeAnalysisContext)
+                        instructions.Add(CilOpCodes.Conv_U);
                     break;
                 }
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand, method));
@@ -1285,6 +1307,69 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldloca, locals[local]);
     }
 
+    private static TypeAnalysisContext? NativeMemoryStorageType(MemoryOperand memory)
+    {
+        var referent = memory.Base switch
+        {
+            LocalVariable { Type: PointerTypeAnalysisContext pointer } => pointer.ElementType,
+            LocalVariable { Type: ByRefTypeAnalysisContext reference } => reference.ElementType,
+            _ => null,
+        };
+        if (referent == null)
+            return null;
+        if (memory.WidthBits == 0)
+            return referent.FullName == "System.Void" ? null : referent;
+        var app = referent.AppContext;
+        if (memory.WidthBits == app.Binary.PointerSizeBytes * 8
+            && (referent is PointerTypeAnalysisContext || !referent.IsValueType && referent is not ByRefTypeAnalysisContext))
+            return referent;
+        if (memory.IsFloatingPoint)
+            return memory.WidthBits switch { 32 => app.SystemTypes.SystemSingleType, 64 => app.SystemTypes.SystemDoubleType, _ => null };
+        return memory.WidthBits switch
+        {
+            8 => app.AssembliesByName["mscorlib"].GetTypeByFullName(memory.SignExtend ? "System.SByte" : "System.Byte"),
+            16 => app.AssembliesByName["mscorlib"].GetTypeByFullName(memory.SignExtend ? "System.Int16" : "System.UInt16"),
+            32 => app.AssembliesByName["mscorlib"].GetTypeByFullName(memory.SignExtend ? "System.Int32" : "System.UInt32"),
+            64 => app.SystemTypes.SystemInt64Type,
+            _ => null,
+        };
+    }
+
+    private static void LoadNativeMemoryAddress(MemoryOperand memory, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, TypeAnalysisContext storageType)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        LoadOperand(memory.Base!, method, locals, writeLine);
+        if (memory.Index != null)
+        {
+            LoadOperand(memory.Index, method, locals, writeLine);
+            instructions.Add(CilOpCodes.Conv_I);
+            if (memory.Scale is not (0 or 1))
+            {
+                instructions.Add(CilOpCodes.Ldc_I4, memory.Scale);
+                instructions.Add(CilOpCodes.Conv_I);
+                instructions.Add(CilOpCodes.Mul);
+            }
+            instructions.Add(CilOpCodes.Add);
+        }
+        if (memory.Addend != 0)
+        {
+            instructions.Add(CilOpCodes.Ldc_I8, memory.Addend);
+            instructions.Add(CilOpCodes.Conv_I);
+            instructions.Add(CilOpCodes.Add);
+        }
+        if (memory.Base is LocalVariable { Type: PointerTypeAnalysisContext pointer } && pointer.ElementType.FullName != storageType.FullName)
+        {
+            // Carry the actual access type into C# decompilation. ILSpy can
+            // otherwise infer a byte* dereference for ldind.i1 and lose its sign.
+            var typedAddress = new CilLocalVariable(storageType.ToTypeSignature().MakePointerType());
+            method.CilMethodBody!.LocalVariables.Add(typedAddress);
+            instructions.Add(CilOpCodes.Conv_U);
+            instructions.Add(CilOpCodes.Stloc, typedAddress);
+            instructions.Add(CilOpCodes.Ldloc, typedAddress);
+        }
+    }
+
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
         var instructions = method.CilMethodBody!.Instructions;
@@ -1354,22 +1439,26 @@ public static class IlGenerator
                 break;
 
             case MemoryOperand memory:
-                if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
-                    && memory.Base is LocalVariable local2)
+                if (NativeMemoryStorageType(memory) is { } memoryType)
                 {
-                    if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
-                    {
-                        var scratchValue = new CilLocalVariable(referent.ToTypeSignature());
-                        method.CilMethodBody!.LocalVariables.Add(scratchValue);
-                        instructions.Add(CilOpCodes.Stloc, scratchValue);
-                        LoadLocal(local2, method, locals);
-                        instructions.Add(CilOpCodes.Ldloc, scratchValue);
-                        instructions.Add(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef());
-                        break;
-                    }
-                    instructions.Add(CilOpCodes.Stloc, locals[local2]);
+                    var scratchValue = new CilLocalVariable(memoryType.ToTypeSignature());
+                    method.CilMethodBody!.LocalVariables.Add(scratchValue);
+                    if (memoryType.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Char" or "System.Boolean")
+                        instructions.Add(CilOpCodes.Conv_I4);
+                    else if (memoryType.FullName is "System.Int64" or "System.UInt64")
+                        instructions.Add(CilOpCodes.Conv_I8);
+                    else if (memoryType is PointerTypeAnalysisContext)
+                        instructions.Add(CilOpCodes.Conv_U);
+                    instructions.Add(CilOpCodes.Stloc, scratchValue);
+                    LoadNativeMemoryAddress(memory, method, locals, writeLine, memoryType);
+                    instructions.Add(CilOpCodes.Ldloc, scratchValue);
+                    instructions.Add(memoryType.IsValueType || memoryType is PointerTypeAnalysisContext
+                        ? new CilInstruction(CilOpCodes.Stobj, memoryType.ToTypeSignature().ToTypeDefOrRef())
+                        : new CilInstruction(CilOpCodes.Stind_Ref));
                     break;
                 }
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory store: " + memory, method));
+                instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Pop);
                 break;
 

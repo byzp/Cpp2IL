@@ -564,6 +564,16 @@ public static class LocalVariables
 
         // A scalar or reference read through a managed pointer yields its referent.
         // Struct field accesses still require their actual field layout and width.
+        if (destination is LocalVariable { Type: null } nativeLoad
+            && source is MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext pointer } } nativeMemory)
+        {
+            var loadedType = nativeMemory.WidthBits == 0 ? pointer.ElementType
+                : nativeMemory.IsFloatingPoint ? nativeMemory.WidthBits == 32 ? pointer.AppContext.SystemTypes.SystemSingleType : pointer.AppContext.SystemTypes.SystemDoubleType
+                : nativeMemory.WidthBits <= 32 ? pointer.AppContext.SystemTypes.SystemInt32Type : pointer.AppContext.SystemTypes.SystemInt64Type;
+            if (nativeMemory.WidthBits <= 64)
+                return SetTypeIfUnknown(nativeLoad, loadedType);
+        }
+
         if (destination is LocalVariable { Type: null } derefDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
             && (!referent.IsValueType || referent.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Char"

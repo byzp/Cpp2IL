@@ -46,7 +46,7 @@ public class X86IsilTests
         void Add(int index, OpCode opCode, params object[] operands) =>
             instructions.Add(new Instruction(index, opCode, Ops(operands)));
         
-        Add(0, OpCode.Move, rax, new MemoryOperand(rcx, null, 0x48));
+        Add(0, OpCode.Move, rax, new MemoryOperand(rcx, null, 0x48) { WidthBits = 64 });
         Add(1, OpCode.IntegerTestFlag, ZF, rax, rax, 64, (int)IntegerFlag.Zero);
         Add(2, OpCode.IntegerTestFlag, CF, rax, rax, 64, (int)IntegerFlag.Carry);
         Add(3, OpCode.IntegerTestFlag, OF, rax, rax, 64, (int)IntegerFlag.Overflow);

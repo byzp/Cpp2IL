@@ -13,6 +13,13 @@ public struct MemoryOperand(IOperand? baseRegister = null, IOperand? indexRegist
     public long Addend = addend;
     public int Scale = scale;
 
+    // Actual native access width and interpretation. Zero means the operand
+    // was synthesized and its managed referent supplies the storage type.
+    public int WidthBits;
+    public bool IsFloatingPoint;
+    public bool SignExtend;
+    public bool ClearUpper32;
+
     public bool IsConstant => Base == null && Index == null && Scale == 0;
 
     public override string ToString()
