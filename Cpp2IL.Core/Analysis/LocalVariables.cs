@@ -72,9 +72,7 @@ public static class LocalVariables
         var retValIndex = 0;
         foreach (var instruction in instructions)
         {
-            if (instruction.OpCode != OpCode.Return || instruction.Operands.Count != 1) continue;
-
-            var returnLocal = (LocalVariable)instruction.Sources[0];
+            if (instruction is not { OpCode: OpCode.Return, Operands: [LocalVariable returnLocal] }) continue;
 
             returnLocal.Name = $"returnVal{retValIndex + 1}";
             returnLocal.IsReturn = true;

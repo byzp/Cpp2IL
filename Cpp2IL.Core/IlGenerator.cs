@@ -1082,6 +1082,33 @@ public static class IlGenerator
             return;
         }
 
+        // Native registers retain their full bits, but a managed signature
+        // consumes its declared integer width. Literal magnitude is not a
+        // substitute for that width (e.g. uint.MaxValue and a small Int64).
+        if (operand is Immediate integer && expectedType != null)
+        {
+            int? narrow = expectedType.FullName switch
+            {
+                "System.Boolean" => unchecked((byte)integer.Value) == 0 ? 0 : 1,
+                "System.Byte" => unchecked((byte)integer.Value),
+                "System.SByte" => unchecked((sbyte)integer.Value),
+                "System.Int16" => unchecked((short)integer.Value),
+                "System.UInt16" or "System.Char" => unchecked((ushort)integer.Value),
+                "System.Int32" or "System.UInt32" => unchecked((int)integer.Value),
+                _ => null,
+            };
+            if (narrow is { } value)
+            {
+                instructions.Add(CilOpCodes.Ldc_I4, value);
+                return;
+            }
+            if (expectedType.FullName is "System.Int64" or "System.UInt64")
+            {
+                instructions.Add(CilOpCodes.Ldc_I8, integer.Value);
+                return;
+            }
+        }
+
         // Managed signatures consume their declared width, while a preserved
         // partial native register is represented by its full 64-bit value.
         if (expectedType != null && operand is LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } wide)
