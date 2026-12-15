@@ -11,6 +11,7 @@ using Cpp2IL.Core;
 using Cpp2IL.Core.Api;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Utils;
+using Cpp2IL.Core.OutputFormats;
 #if !DEBUG
 using Cpp2IL.Core.Exceptions;
 #endif
@@ -539,6 +540,17 @@ internal static class Program
 
         var result = new Cpp2IlRuntimeArgs();
 
+        if (options.RecoveryAssembliesDirectory != null)
+        {
+            result.RecoveryAssembliesDirectory = Path.GetFullPath(options.RecoveryAssembliesDirectory);
+            if (!File.Exists(Path.Combine(result.RecoveryAssembliesDirectory, "mscorlib.dll")))
+                throw new SoftException("The recovery assemblies directory must contain the recovered mscorlib.dll and its assembly graph.");
+            result.OutputRootDirectory = options.OutputRootDir;
+            result.LowMemoryMode = options.LowMemoryMode;
+            result.Valid = true;
+            return result;
+        }
+
         if (options.ForcedBinaryPath == null)
         {
 #if !NET472
@@ -663,6 +675,13 @@ internal static class Program
 
         Cpp2IlApi.RuntimeOptions = runtimeArgs;
 
+        if (runtimeArgs.RecoveryAssembliesDirectory != null)
+        {
+            CsRecoveryOutputFormat.ExportAssemblies(runtimeArgs.RecoveryAssembliesDirectory,
+                Path.Combine(runtimeArgs.OutputRootDirectory, "CSharp"));
+            return 0;
+        }
+
         var executionStart = DateTime.Now;
 
         if (runtimeArgs.OutputFormats != null)
@@ -710,6 +729,7 @@ internal static class Program
         RunProcessingLayers(runtimeArgs, processingLayer => processingLayer.Process(Cpp2IlApi.CurrentAppContext));
 
         var outputStart = DateTime.Now;
+        var exportRecoveredSources = false;
 
         if (runtimeArgs.OutputFormats != null)
         {
@@ -718,7 +738,20 @@ internal static class Program
                 if (runtimeArgs.LowMemoryMode)
                     GC.Collect();
                 Logger.InfoNewline($"Outputting as {format.OutputFormatName} to {runtimeArgs.OutputRootDirectory}...");
-                format.DoOutput(Cpp2IlApi.CurrentAppContext, runtimeArgs.OutputRootDirectory);
+                if (format is CsRecoveryOutputFormat csRecovery)
+                {
+                    csRecovery.DeferSourceExport = true;
+                    exportRecoveredSources = true;
+                }
+                try
+                {
+                    format.DoOutput(Cpp2IlApi.CurrentAppContext, runtimeArgs.OutputRootDirectory);
+                }
+                finally
+                {
+                    if (format is CsRecoveryOutputFormat completedRecovery)
+                        completedRecovery.DeferSourceExport = false;
+                }
                 Logger.InfoNewline($"Finished outputting in {(DateTime.Now - outputStart).TotalMilliseconds}ms");
             }
         }
@@ -730,6 +763,16 @@ internal static class Program
         CleanupExtractedFiles();
 
         Cpp2IlPluginManager.CallOnFinish();
+
+        if (exportRecoveredSources)
+        {
+            // Finish native analysis before loading a second metadata graph and
+            // compiling the generated source of large games.
+            Cpp2IlApi.ResetInternalState();
+            GC.Collect();
+            CsRecoveryOutputFormat.ExportAssemblies(Path.Combine(runtimeArgs.OutputRootDirectory, "Assemblies"),
+                Path.Combine(runtimeArgs.OutputRootDirectory, "CSharp"));
+        }
 
         Logger.InfoNewline($"Done. Total execution time: {(DateTime.Now - executionStart).TotalMilliseconds}ms");
         return 0;

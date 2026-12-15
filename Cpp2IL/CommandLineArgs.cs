@@ -48,6 +48,9 @@ public class CommandLineArgs
     [Option("output-to", HelpText = "Root directory to output to. Defaults to cpp2il_out in the current working directory.")]
     public string OutputRootDir { get; set; } = Path.GetFullPath("cpp2il_out");
 
+    [Option("recovery-assemblies", HelpText = "Export and validate C# from a previously recovered Assemblies directory, without loading the native game again.")]
+    public string? RecoveryAssembliesDirectory { get; set; }
+
     //Flags
 
     [Option("verbose", HelpText = "Enable Verbose Logging.")]

@@ -24,4 +24,6 @@ public abstract class ContextWithDataStorage
     /// <param name="key">The key the data is associated with. Should be the same as when the data was stored using <see cref="PutExtraData{T}"/>.</param>
     /// <returns>The data if it is present and of the expected type, else null.</returns>
     public T? GetExtraData<T>(string key) where T : class => _dataStorage.TryGetValue(key, out var ret) ? ret as T : null;
+
+    public bool RemoveExtraData(string key) => _dataStorage.Remove(key);
 }

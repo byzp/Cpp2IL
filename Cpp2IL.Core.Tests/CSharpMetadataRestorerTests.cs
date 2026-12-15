@@ -1,0 +1,86 @@
+using System;
+using System.IO;
+using System.Linq;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Tests;
+
+public class CSharpMetadataRestorerTests
+{
+    [Test]
+    public void PreservesRefOperatorSignaturesAndRepairsTheirReferences()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "cpp2il-metadata-" + Guid.NewGuid().ToString("N"));
+        var input = Path.Combine(root, "Assemblies");
+        var output = Path.Combine(root, "References");
+        Directory.CreateDirectory(input);
+        try
+        {
+            using (var framework = typeof(CSharpMetadataRestorer).Assembly.GetManifestResourceStream("Cpp2IL.Core.Framework.mscorlib.dll")!)
+            {
+                var corlib = ModuleDefinition.FromStream(framework);
+                // The fixture uses the framework's metadata, with IL2CPP-style
+                // placeholder bodies rather than reference-assembly implementation IL.
+                foreach (var definition in corlib.GetAllTypes().SelectMany(t => t.Methods).Where(m => m.CilMethodBody != null))
+                {
+                    definition.CilMethodBody = new CilMethodBody { ComputeMaxStackOnBuild = false, MaxStack = 1 };
+                    definition.CilMethodBody.Instructions.Add(CilOpCodes.Ldnull);
+                    definition.CilMethodBody.Instructions.Add(CilOpCodes.Throw);
+                }
+                corlib.Write(Path.Combine(input, "mscorlib.dll"));
+            }
+            var assembly = new AssemblyDefinition("MetadataTest", new Version(1, 0));
+            var module = new ModuleDefinition("MetadataTest.dll", new AssemblyReference("mscorlib", new Version(4, 0)));
+            assembly.Modules.Add(module);
+            var type = new TypeDefinition("Tests", "Vector", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+            module.TopLevelTypes.Add(type);
+            var signature = MethodSignature.CreateStatic(module.CorLibTypeFactory.Boolean,
+                [type.ToTypeSignature().MakeByReferenceType(), type.ToTypeSignature().MakeByReferenceType()]);
+            var method = new MethodDefinition("op_Equality", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.SpecialName, signature);
+            type.Methods.Add(method);
+            method.CilMethodBody = new CilMethodBody();
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4_1);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+            using (var file = File.Create(Path.Combine(input, "MetadataTest.dll")))
+                assembly.WriteManifest(file);
+
+            var consumer = new AssemblyDefinition("Consumer", new Version(1, 0));
+            var consumerModule = new ModuleDefinition("Consumer.dll", new AssemblyReference("mscorlib", new Version(4, 0)));
+            consumer.Modules.Add(consumerModule);
+            var owner = new TypeDefinition("Tests", "Consumer", TypeAttributes.Public, consumerModule.CorLibTypeFactory.Object.Type);
+            consumerModule.TopLevelTypes.Add(owner);
+            var imported = consumerModule.DefaultImporter.ImportMethod(method);
+            var caller = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Static,
+                consumerModule.DefaultImporter.ImportMethodSignature(signature));
+            owner.Methods.Add(caller);
+            caller.CilMethodBody = new CilMethodBody();
+            caller.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+            caller.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_1);
+            caller.CilMethodBody.Instructions.Add(CilOpCodes.Call, imported);
+            caller.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+            using (var file = File.Create(Path.Combine(input, "Consumer.dll")))
+                consumer.WriteManifest(file);
+
+            CSharpMetadataRestorer.Restore(input, output);
+            var normalized = ModuleDefinition.FromFile(Path.Combine(output, "MetadataTest.dll"));
+            var restored = normalized.GetAllTypes().Single(t => t.FullName == "Tests.Vector").Methods.Single(m => m.Name == "Cpp2IL_op_Equality");
+            Assert.That(restored.IsSpecialName, Is.False);
+            Assert.That(restored.Signature!.ParameterTypes.All(p => p is ByReferenceTypeSignature), Is.True);
+            Assert.That(restored.CilMethodBody!.Instructions[0].OpCode, Is.EqualTo(CilOpCodes.Ldc_I4_1));
+            var normalizedConsumer = ModuleDefinition.FromFile(Path.Combine(output, "Consumer.dll"));
+            Assert.That(normalizedConsumer.GetImportedMemberReferences().Single(r => r.Name == "Cpp2IL_op_Equality").Signature,
+                Is.TypeOf<MethodSignature>());
+            var raw = ModuleDefinition.FromFile(Path.Combine(input, "MetadataTest.dll"));
+            Assert.That(raw.GetAllTypes().Single(t => t.FullName == "Tests.Vector").Methods.Single(m => m.Name == "op_Equality").IsSpecialName, Is.True);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+}

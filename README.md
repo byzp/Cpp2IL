@@ -21,6 +21,42 @@ The decompiled CIL is pretty messy right now, the next thing is probably pattern
 but most of the times it's at least possible to see what the method does.
 Use ILSpy because it works with broken CIL better than dnSpy.
 
+### C# recovery and recompilation
+
+`cs-recovery` recovers method IL and exports C# projects. It checks every generated
+C# source against the game's own assembly graph, including syntax and compiler
+diagnostics. Build the resulting solution with .NET SDK 10:
+
+```sh
+dotnet Cpp2IL.dll --game-path /path/to/game --output-as cs-recovery --output-to recovered --low-memory-mode
+dotnet build recovered/CSharp/Recovered.slnx -c Release -m:1
+```
+
+The output contains raw recovered DLLs in `Assemblies`, a separate compiler metadata
+graph in `References`, and projects in `CSharp`. Projects use Unity's recovered
+framework references instead of the host framework. Core system assemblies remain
+binary references; application and Unity assemblies are exported as source.
+
+`il-recovery.tsv` distinguishes recovered, partial, framework, external and failed
+methods. `References/metadata-restoration.txt` records metadata changes needed to
+represent CLR signatures in C#. `CSharp/source-recovery.tsv` records conversions
+and unsupported expressions or bodies, including their original code. Valid code
+is retained. Unsupported paths throw `NotSupportedException`; compiling the output
+does not prove that all original behavior has been recovered. Some Unity/system
+framework bodies are placeholders inherited from IL recovery.
+
+Source export can resume from an existing complete DLL graph without analyzing the
+native game again:
+
+```sh
+dotnet Cpp2IL.dll --recovery-assemblies recovered/Assemblies --output-to recovered --low-memory-mode
+```
+
+To recover and compile every game under `windows*` in an input directory, run
+`DOTNET=/path/to/dotnet ./scripts/restore-windows.sh /path/to/input /path/to/output`.
+The script writes separate recovery and compilation logs for each game and stops
+on a failed export or build.
+
 The entry point to decompilation is `MethodAnalysisContext.Analyze()`, it translates platform specific assembly into ISIL with `Cpp2IlInstructionSet`,
 builds the control flow graph and dominator info, and the rest of the decompilation is done with `IAction` classes (`MethodAnalysisContext.analysisActions`),
 these include stack analysis, simplification, applying metadata, etc. and then `Ilgenerator.GenerateIl()` translates the ISIL into CIL that's saved into managed dlls.

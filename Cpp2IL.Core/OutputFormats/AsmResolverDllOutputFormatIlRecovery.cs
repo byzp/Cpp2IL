@@ -44,7 +44,10 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                          moduleName.StartsWith("mscorlib");
 
         if (!methodDefinition.IsManagedMethodWithBody())
+        {
+            methodContext.PutExtraData("IlRecoveryStatus", "ExternalOrAbstract");
             return;
+        }
 
         methodDefinition.CilMethodBody = new();
         var instructions = methodDefinition.CilMethodBody.Instructions;
@@ -52,6 +55,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         if (shouldSkip)
         {
             FillMethodBodyWithStub(methodDefinition);
+            methodContext.PutExtraData("IlRecoveryStatus", "FrameworkStub");
             return;
         }
 
@@ -62,13 +66,21 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             methodContext.Analyze();
 
             if (methodContext.ConvertedIsil.Count == 0)
+            {
                 FillMethodBodyWithStub(methodDefinition);
+                methodContext.PutExtraData("IlRecoveryStatus", "NoRecoveredInstructions");
+            }
             else
+            {
                 IlGenerator.GenerateIl(methodContext, methodDefinition);
+                var partial = methodContext.AnalysisWarnings.Count != 0 || methodDefinition.CilMethodBody!.Instructions.Any(i =>
+                    i.Operand is IMethodDescriptor descriptor && descriptor.Name == "NoteDecompilerIssue");
+                methodContext.PutExtraData("IlRecoveryStatus", partial ? "Partial" : "Recovered");
+                Interlocked.Increment(ref SuccessfulMethodCount);
+            }
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 
-            Interlocked.Increment(ref SuccessfulMethodCount);
         }
         catch (Exception e)
         {
@@ -78,6 +90,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
             if (detail.Length > 1000) // unbounded ldstrs can overflow the 24 bit #US heap offset space
                 detail = detail[..1000] + "…";
+
+            methodContext.PutExtraData("IlRecoveryStatus", "Failed: " + detail);
 
             if (e is DecompilerException)
                 Logger.WarnNewline($"Skipping {methodContext.FullName}: {e.Message}");
