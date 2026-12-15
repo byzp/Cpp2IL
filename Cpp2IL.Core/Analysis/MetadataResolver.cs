@@ -4,6 +4,7 @@ using System.Reflection;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.Il2CppApiFunctions;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL.BinaryStructures;
@@ -275,6 +276,11 @@ public static class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
+                if (X86ClassInitHelpers.IsClassInitializer(method.AppContext, target))
+                {
+                    callInstruction.SetOperand(0, new StringLiteral(nameof(BaseKeyFunctionAddresses.il2cpp_runtime_class_init_actual)));
+                    continue;
+                }
                 // A type name in a callee proves neither this call's behavior nor
                 // its constructor arguments. Keep factories and native throw helpers
                 // intact; only a pure forwarding raiser can become a managed throw.
