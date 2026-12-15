@@ -10,6 +10,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Builder;
 using AsmResolver.PE.Builder;
 using AsmResolver.PE.DotNet.Metadata.Tables;
+using AsmResolver.PE.DotNet.Metadata;
 using AssetRipper.CIL;
 using Cpp2IL.Core.Api;
 using Cpp2IL.Core.Logging;
@@ -66,8 +67,21 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
         var fileBuilder = new ManagedPEFileBuilder();
         foreach (var (image, name) in peImagesToWrite)
         {
+            if (image.DotNetDirectory?.Metadata?.GetStream<UserStringsStream>() is { } strings
+                && strings.GetPhysicalSize() > 0x1000000)
+                throw new InvalidOperationException($"Cannot write {name}: its #US heap exceeds the 24-bit CIL string token range. Original strings must be preserved without truncation.");
             var dllPath = Path.Combine(outputRoot, name);
             fileBuilder.CreateFile(image).Write(dllPath);
+        }
+
+        using (var diagnostics = new StreamWriter(Path.Combine(outputRoot, "il-generation.tsv")))
+        {
+            diagnostics.WriteLine("Assembly\tToken\tAddress\tMethod\tUnresolvedInstruction");
+            foreach (var assembly in context.Assemblies)
+            foreach (var method in assembly.Types.SelectMany(t => t.Methods))
+                if (method.GetExtraData<string[]>("IlGenerationIssues") is { } issues)
+                    foreach (var issue in issues)
+                        diagnostics.WriteLine($"{assembly.Name}\t0x{method.Token:X8}\t0x{method.UnderlyingPointer:X}\t{method.FullNameWithSignature}\t{issue.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ")}");
         }
 
         Logger.VerboseNewline($"{(DateTime.Now - start).TotalMilliseconds:F1}ms", "DllOutput");

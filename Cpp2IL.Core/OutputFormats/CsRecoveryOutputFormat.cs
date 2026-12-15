@@ -33,8 +33,10 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
         new AsmResolverDllOutputFormatIlRecovery { RecoverUnityMethods = true }.DoOutput(context, assembliesRoot);
         var unrecoveredMethods = 0;
         using (var report = new StreamWriter(Path.Combine(outputRoot, "il-recovery.tsv")))
+        using (var diagnostics = new StreamWriter(Path.Combine(outputRoot, "il-generation.tsv")))
         {
             report.WriteLine("Assembly\tToken\tAddress\tStatus\tMethod");
+            diagnostics.WriteLine("Assembly\tToken\tAddress\tMethod\tUnresolvedInstruction");
             foreach (var assembly in context.Assemblies)
             foreach (var method in assembly.Types.SelectMany(t => t.Methods).Where(m => m.Definition != null))
             {
@@ -42,6 +44,9 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
                 if (status is not "Recovered" and not "ExternalOrAbstract" and not "FrameworkStub")
                     unrecoveredMethods++;
                 report.WriteLine($"{assembly.Name}\t0x{method.Token:X8}\t0x{method.UnderlyingPointer:X}\t{status.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ")}\t{method.FullNameWithSignature}");
+                if (method.GetExtraData<string[]>("IlGenerationIssues") is { } issues)
+                    foreach (var issue in issues)
+                        diagnostics.WriteLine($"{assembly.Name}\t0x{method.Token:X8}\t0x{method.UnderlyingPointer:X}\t{method.FullNameWithSignature}\t{issue.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ")}");
             }
         }
         if (unrecoveredMethods != 0)

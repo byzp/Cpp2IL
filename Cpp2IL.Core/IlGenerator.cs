@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
@@ -17,6 +18,7 @@ public static class IlGenerator
     private const string HelpersNamespace = "Cpp2ILInjected";
     private const string HelpersTypeName = "Cpp2ILHelpers";
     private const string NoteIssueMethodName = "NoteDecompilerIssue";
+    private static readonly ConditionalWeakTable<MethodDefinition, List<string>> GenerationDiagnostics = new();
 
     public static void InjectHelpersType(ApplicationAnalysisContext appContext)
     {
@@ -35,6 +37,7 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        GenerationDiagnostics.Remove(definition);
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
         var factory = module.CorLibTypeFactory;
@@ -220,7 +223,7 @@ public static class IlGenerator
         var instructions = body.Instructions;
         foreach (var warning in context.AnalysisWarnings)
         {
-            instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning));
+            instructions.Add(CilOpCodes.Ldstr, Diagnostic("Warning: " + warning, definition));
             instructions.Add(CilOpCodes.Call, writeLine);
         }
 
@@ -233,12 +236,22 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Throw);
         }
         body.MaxStack = System.Math.Min(ushort.MaxValue, instructions.Count);
+        if (GenerationDiagnostics.TryGetValue(definition, out var diagnostics))
+            context.PutExtraData("IlGenerationIssues", diagnostics.ToArray());
     }
 
-    // Limit so we don't run into the 16mb limit (see AsmResolver issue #775)
-    private static string Diagnostic(string message) 
-        => message.Length <= 250 ? message : message[..250] + "…";
-    
+    // Diagnostic strings must not consume the 24-bit user-string token space:
+    // overflowing it corrupts unrelated original game literals as well. Keep
+    // full details outside the assembly and emit only shared category markers.
+    private static string Diagnostic(string message, MethodDefinition method)
+    {
+        GenerationDiagnostics.GetValue(method, _ => new()).Add(message);
+        var separator = message.IndexOf(':');
+        var category = separator >= 0 ? message[..separator] : "Unresolved IL generation";
+        if (category.Length > 80) category = category[..80];
+        return category + ": see il-generation.tsv";
+    }
+
     private static Block? TryResolveJumpTargetBlock(Instruction jumpInstruction, ISILControlFlowGraph cfg)
     {
         if (jumpInstruction.Operands.Count == 0)
@@ -285,12 +298,12 @@ public static class IlGenerator
         switch (instruction.OpCode)
         {
             case OpCode.Invalid:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Invalid instruction: {instruction}"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Invalid instruction: {instruction}", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
             case OpCode.NotImplemented:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Not implemented instruction: {instruction.Operands[0]}"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Not implemented instruction: {instruction.Operands[0]}", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
@@ -409,7 +422,7 @@ public static class IlGenerator
                 break;
 
             case OpCode.Phi:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Phi opcodes should not exist at this point in decompilation ({instruction})"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Phi opcodes should not exist at this point in decompilation ({instruction})", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
@@ -420,7 +433,7 @@ public static class IlGenerator
                     if (instruction.Operands[0] is Immediate targetAddress)
                         instructions.Add(CilOpCodes.Ldstr, $"Method not found @{targetAddress.UnsignedValue:X}");
                     else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit
-                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}"));
+                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}", method));
 
                     instructions.Add(CilOpCodes.Call, writeLine);
                     break;
@@ -436,7 +449,7 @@ public static class IlGenerator
                         LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
                     else
                     {
-                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})"));
+                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})", method));
                         instructions.Add(CilOpCodes.Call, writeLine);
                         instructions.Add(CilOpCodes.Ldnull);
                     }
@@ -473,7 +486,7 @@ public static class IlGenerator
                 break;
 
             case OpCode.IndirectCall:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Indirect call: {instruction.Operands[0]} (should have been resolved before IL gen)"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Indirect call: {instruction.Operands[0]} (should have been resolved before IL gen)", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
@@ -498,12 +511,12 @@ public static class IlGenerator
                 break;
 
             case OpCode.IndirectJump:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Indirect jump: {instruction.Operands[0]} (should have been resolved before IL gen)"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Indirect jump: {instruction.Operands[0]} (should have been resolved before IL gen)", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
             case OpCode.ShiftStack:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Stack shift: {instruction} (stack analysis should have removed these)"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Stack shift: {instruction} (stack analysis should have removed these)", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
 
@@ -618,12 +631,15 @@ public static class IlGenerator
                 break;
 
             default:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown instruction: {instruction}"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown instruction: {instruction}", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 break;
         }
 
-        return instructions.ToList().GetRange(startIndex, instructions.Count - startIndex); // Return added IL
+        var generated = new List<CilInstruction>(instructions.Count - startIndex);
+        for (var i = startIndex; i < instructions.Count; i++)
+            generated.Add(instructions[i]);
+        return generated;
     }
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
@@ -1060,7 +1076,7 @@ public static class IlGenerator
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
                     break;
                 }
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand, method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
@@ -1111,7 +1127,7 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Call, typeFromHandle);
                 break;
             default:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unknown operand: " + operand));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unknown operand: " + operand, method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Ldnull);
                 break;
@@ -1291,7 +1307,7 @@ public static class IlGenerator
                 break;
 
             default:
-                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Store into unknown operand: {operand}"));
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Store into unknown operand: {operand}", method));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Pop);
                 break;
