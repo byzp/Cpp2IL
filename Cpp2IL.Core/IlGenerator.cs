@@ -447,7 +447,7 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Box, boxedType.ToTypeSignature().ToTypeDefOrRef());
                 }
                 else
-                    instructions.Add(CilOpCodes.Ldnull);
+                    throw new DecompilerException("Cannot recover boxing without a managed type and value");
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
@@ -511,29 +511,22 @@ public static class IlGenerator
                             LoadOperand(receiver, method, locals, writeLine, targetMethod.DeclaringType);
                     }
                     else
-                    {
-                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})", method));
-                        instructions.Add(CilOpCodes.Call, writeLine);
-                        instructions.Add(CilOpCodes.Ldnull);
-                    }
+                        throw new DecompilerException("Cannot recover instance call with a missing receiver");
                 }
 
                 // Load normal params
                 var callParamIndex = instruction.OpCode == OpCode.Call ? (targetMethod.IsStatic ? 2 : 3) : (targetMethod.IsStatic ? 1 : 2);
                 // A call whose target was only identified after lifting still carries the operands the
                 // unknown-callee convention gave it, which may be fewer than the method actually takes.
-                // The stack still has to match the signature, so anything missing gets a placeholder.
+                // A balanced stack is not evidence for an argument's value.
                 var availableArgs = instruction.Operands.Count - callParamIndex;
-                if (targetMethod.Name == ".ctor" && availableArgs < targetMethod.Parameters.Count)
-                    throw new DecompilerException("Cannot recover constructor call with missing arguments");
+                if (availableArgs < targetMethod.Parameters.Count)
+                    throw new DecompilerException($"Cannot recover {(targetMethod.Name == ".ctor" ? "constructor" : "method")} call with missing arguments");
                 for (var i = 0; i < targetMethod.Parameters.Count; i++)
                 {
                     var parameterType = targetMethod.Parameters[i].ParameterType;
 
-                    if (i < availableArgs)
-                        LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
-                    else
-                        PushDefaultOf(parameterType, instructions);
+                    LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
                 }
 
                 if (constrainedType != null)
@@ -563,7 +556,7 @@ public static class IlGenerator
                     if (instruction.Operands.Count == 1)
                         LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
                     else
-                        instructions.Add(CilOpCodes.Ldnull); // ret still pops a value even if we lost track of it
+                        throw new DecompilerException("Cannot recover a non-void return with a missing value");
                 }
                 instructions.Add(CilOpCodes.Ret);
                 break;
@@ -1338,25 +1331,6 @@ public static class IlGenerator
 
         local = null!;
         return false;
-    }
-
-    private static void PushDefaultOf(TypeAnalysisContext type, CilInstructionCollection instructions)
-    {
-        //TODO Remove this, we should be handling arguments correctly in ISIL resolution, this is a hack to emit balanced stacks.
-        //TODO At the *very* least we should emit a console.writeline saying that we did this.
-        if (!type.IsValueType)
-        {
-            instructions.Add(CilOpCodes.Ldnull);
-            return;
-        }
-
-        switch (type.FullName)
-        {
-            case "System.Single": instructions.Add(CilOpCodes.Ldc_R4, 0f); break;
-            case "System.Double": instructions.Add(CilOpCodes.Ldc_R8, 0d); break;
-            case "System.Int64" or "System.UInt64": instructions.Add(CilOpCodes.Ldc_I8, 0L); break;
-            default: instructions.Add(CilOpCodes.Ldc_I4_0); break;
-        }
     }
 
     private static bool IsBoolean(IOperand operand, MethodAnalysisContext context) =>
