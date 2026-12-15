@@ -275,31 +275,9 @@ public static class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
-                // A checked array helper can return normally. Its bounds-failure
-                // call must not cause the entire helper to be classified as a throw.
-                // ArrayRecovery rewrites it once its receiver is known to be an array.
-                if (NativeArrayHelperRecovery.Find(method.AppContext, target) != null)
-                    continue;
-
-                // Not a managed method at all. It may be one of the runtime helpers built around an exception
-                // type, which either throw it themselves or build it and hand it back for the caller to raise.
-                if (ThrowHelperRecovery.GetThrownException(method.AppContext, target) is { } thrown)
-                {
-                    if (callInstruction.Destination is LocalVariable produced && method.ControlFlowGraph!.Instructions.Any(i => i.Sources.Any(s => ReferenceEquals(s, produced))))
-                    {
-                        callInstruction.OpCode = OpCode.Newobj;
-                        callInstruction.SetOperands(produced, thrown);
-                    }
-                    else
-                    {
-                        callInstruction.OpCode = OpCode.Throw;
-                        callInstruction.SetOperands(thrown);
-                    }
-
-                    continue;
-                }
-
-                // Otherwise it may be one of the raisers, which throw the exception they are given
+                // A type name in a callee proves neither this call's behavior nor
+                // its constructor arguments. Keep factories and native throw helpers
+                // intact; only a pure forwarding raiser can become a managed throw.
                 var raisedIndex = callInstruction.OpCode == OpCode.CallVoid ? 1 : 2;
 
                 if (callInstruction.Operands.Count > raisedIndex && ThrowHelperRecovery.IsExceptionRaiser(method.AppContext, target))
@@ -795,6 +773,11 @@ public static class MetadataResolver
 
     private static void HandleKeyFunction(ApplicationAnalysisContext appContext, Instruction instruction, ulong target, BaseKeyFunctionAddresses kFA)
     {
+        // The thunk finder also returns wrappers that call Raise after other work.
+        // Such a wrapper is not a pure raise of the caller's original argument.
+        if (target == kFA.il2cpp_codegen_raise_exception && target != kFA.il2cpp_raise_exception
+            && target != kFA.il2cpp_vm_exception_raise && !ThrowHelperRecovery.IsExceptionRaiser(appContext, target))
+            return;
         var method = "";
         if (target == kFA.il2cpp_codegen_initialize_method || target == kFA.il2cpp_codegen_initialize_runtime_metadata)
         {
