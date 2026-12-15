@@ -77,6 +77,11 @@ public class CSharpMetadataRestorerTests
                 Is.TypeOf<MethodSignature>());
             var raw = ModuleDefinition.FromFile(Path.Combine(input, "MetadataTest.dll"));
             Assert.That(raw.GetAllTypes().Single(t => t.FullName == "Tests.Vector").Methods.Single(m => m.Name == "op_Equality").IsSpecialName, Is.True);
+            var faithful = Path.Combine(root, "FaithfulReferences");
+            CSharpMetadataRestorer.Restore(input, faithful, preserveMethodBodies: true);
+            var faithfulType = ModuleDefinition.FromFile(Path.Combine(faithful, "MetadataTest.dll")).GetAllTypes().Single(t => t.FullName == "Tests.Vector");
+            Assert.That(faithfulType.Methods.Any(m => m.Name == ".ctor"), Is.False, "metadata normalization must not invent a throwing constructor");
+            Assert.That(faithfulType.Methods.Single(m => m.Name == "Cpp2IL_op_Equality").CilMethodBody!.Instructions[0].OpCode, Is.EqualTo(CilOpCodes.Ldc_I4_1));
         }
         finally
         {

@@ -22,6 +22,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
     public override string OutputFormatName => "DLL files with IL Recovery";
 
+    public bool RecoverUnityMethods { get; set; }
+
     public override List<AssemblyDefinition> BuildAssemblies(ApplicationAnalysisContext context)
     {
         //We're going to need key function addresses, so grab them. This way the logging is more consistent
@@ -39,9 +41,9 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
     {
         var module = methodDefinition.DeclaringModule!;
         var moduleName = module.Name!.ToString();
-        var shouldSkip = moduleName.StartsWith("UnityEngine.") || moduleName.StartsWith("Unity.") ||
-                         moduleName.StartsWith("System.") || moduleName == "System" ||
-                         moduleName.StartsWith("mscorlib");
+        var unityAssembly = moduleName.StartsWith("UnityEngine.") || moduleName.StartsWith("Unity.");
+        var shouldSkip = unityAssembly && !RecoverUnityMethods || moduleName.StartsWith("System.")
+                         || moduleName == "System" || moduleName.StartsWith("mscorlib");
 
         if (!methodDefinition.IsManagedMethodWithBody())
         {

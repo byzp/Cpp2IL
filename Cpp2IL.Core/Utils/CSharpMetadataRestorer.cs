@@ -18,7 +18,7 @@ namespace Cpp2IL.Core.Utils;
 /// </summary>
 public static class CSharpMetadataRestorer
 {
-    public static void Restore(string assembliesRoot, string referencesRoot)
+    public static void Restore(string assembliesRoot, string referencesRoot, bool preserveMethodBodies = false)
     {
         Directory.CreateDirectory(referencesRoot);
         var modules = Directory.GetFiles(assembliesRoot, "*.dll").OrderBy(p => p, StringComparer.Ordinal)
@@ -73,10 +73,18 @@ public static class CSharpMetadataRestorer
                     report.Add($"{module.Name}: {type.FullName}: restored indexer DefaultMember({indexer.Name})");
                 }
 
-                AddComplementaryEqualityOperators(type, uniqueTypes, report);
-                RestoreImplicitConstructor(type, report);
+                if (!preserveMethodBodies)
+                {
+                    AddComplementaryEqualityOperators(type, uniqueTypes, report);
+                    RestoreImplicitConstructor(type, report);
+                }
                 foreach (var method in type.Methods)
                 {
+                    if (preserveMethodBodies)
+                    {
+                        if (method.CilMethodBody != null) method.CilMethodBody.ComputeMaxStackOnBuild = false;
+                        continue;
+                    }
                     if (module.Assembly!.Name == "__Generated" && type.IsInterface && !method.IsStatic && method.IsVirtual)
                     {
                         method.IsAbstract = true;
@@ -112,7 +120,7 @@ public static class CSharpMetadataRestorer
                 ExposeSignatureType(type.ToTypeSignature(), uniqueTypes, exposed, report);
         }
 
-        foreach (var derived in modules.SelectMany(m => m.GetAllTypes()))
+        foreach (var derived in preserveMethodBodies ? Enumerable.Empty<TypeDefinition>() : modules.SelectMany(m => m.GetAllTypes()))
         {
             if (derived.BaseType == null)
                 continue;

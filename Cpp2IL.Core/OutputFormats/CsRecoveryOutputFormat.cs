@@ -30,7 +30,8 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
     public override void DoOutput(ApplicationAnalysisContext context, string outputRoot)
     {
         var assembliesRoot = Path.Combine(outputRoot, "Assemblies");
-        new AsmResolverDllOutputFormatIlRecovery().DoOutput(context, assembliesRoot);
+        new AsmResolverDllOutputFormatIlRecovery { RecoverUnityMethods = true }.DoOutput(context, assembliesRoot);
+        var unrecoveredMethods = 0;
         using (var report = new StreamWriter(Path.Combine(outputRoot, "il-recovery.tsv")))
         {
             report.WriteLine("Assembly\tToken\tAddress\tStatus\tMethod");
@@ -38,9 +39,13 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             foreach (var method in assembly.Types.SelectMany(t => t.Methods).Where(m => m.Definition != null))
             {
                 var status = method.GetExtraData<string>("IlRecoveryStatus") ?? "Unprocessed";
+                if (status is not "Recovered" and not "ExternalOrAbstract" and not "FrameworkStub")
+                    unrecoveredMethods++;
                 report.WriteLine($"{assembly.Name}\t0x{method.Token:X8}\t0x{method.UnderlyingPointer:X}\t{status.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ")}\t{method.FullNameWithSignature}");
             }
         }
+        if (unrecoveredMethods != 0)
+            throw new InvalidOperationException($"Semantic recovery is incomplete for {unrecoveredMethods} methods. Original native addresses are in {outputRoot}/il-recovery.tsv. Partial IL is not equivalent to the original binary.");
         // The assembly graph is now on disk. Drop its context mappings before
         // loading it for decompilation, so large games do not retain both graphs.
         context.RemoveExtraData("AsmResolverRuntimeContext");
@@ -74,11 +79,11 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
         sourcesRoot = Path.GetFullPath(sourcesRoot);
         Directory.CreateDirectory(sourcesRoot);
         var referencesRoot = Path.Combine(Path.GetDirectoryName(sourcesRoot)!, "References");
-        CSharpMetadataRestorer.Restore(assembliesRoot, referencesRoot);
+        CSharpMetadataRestorer.Restore(assembliesRoot, referencesRoot, preserveMethodBodies: true);
         var projects = new List<string>();
         var errors = new List<string>();
         using var sourceReport = new StreamWriter(Path.Combine(sourcesRoot, "source-recovery.tsv"));
-        sourceReport.WriteLine("Assembly\tFile\tLine\tAction\tDiagnostic\tOriginalCode");
+        sourceReport.WriteLine("Assembly\tStatus\tDiagnosticOrLocation\tUnresolvedInstruction");
         var remainingErrors = 0;
 
         foreach (var assemblyPath in Directory.GetFiles(assembliesRoot, "*.dll").OrderBy(p => p, StringComparer.Ordinal))
@@ -116,7 +121,7 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             var projectPath = Path.Combine(projectRoot, name + ".csproj");
             WriteProject(projectPath, name, referencesRoot);
             projects.Add(name + "/" + name + ".csproj");
-            remainingErrors += CSharpSourceRestorer.RestoreProject(projectRoot, referencesRoot, sourceReport);
+            remainingErrors += CSharpSourceRestorer.ValidateProject(projectRoot, referencesRoot, sourceReport);
         }
 
         new XDocument(new XElement("Solution", projects.Select(p => new XElement("Project", new XAttribute("Path", p)))))

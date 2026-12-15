@@ -39,11 +39,13 @@ binary references; application and Unity assemblies are exported as source.
 
 `il-recovery.tsv` distinguishes recovered, partial, framework, external and failed
 methods. `References/metadata-restoration.txt` records metadata changes needed to
-represent CLR signatures in C#. `CSharp/source-recovery.tsv` records conversions
-and unsupported expressions or bodies, including their original code. Valid code
-is retained. Unsupported paths throw `NotSupportedException`; compiling the output
-does not prove that all original behavior has been recovered. Some Unity/system
-framework bodies are placeholders inherited from IL recovery.
+represent CLR signatures in C#. `CSharp/source-recovery.tsv` records unrecovered
+compiler diagnostics and unresolved semantic paths. Source validation preserves method bodies;
+unsupported instructions and compiler errors fail recovery instead of being replaced
+with warning calls, default values or throwing guards. Compiling the output does not
+prove that all original behavior has been recovered. `cs-recovery` also
+analyzes managed Unity methods; external native calls require the Unity runtime.
+Core system framework bodies remain placeholders supplied as compiler references.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
