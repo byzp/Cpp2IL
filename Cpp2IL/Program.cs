@@ -623,6 +623,30 @@ internal static class Program
         return result;
     }
 
+    internal static ulong ConfigureLowMemoryHeap()
+    {
+#if NETFRAMEWORK
+        // The desktop CLR cannot refresh a managed heap limit after startup.
+        return 0;
+#else
+        // Respect explicitly configured limits. The low-memory default must also
+        // cover temporary allocations within one large native method, before the
+        // output layer can release its graph and collect between methods.
+        string[] limitNames = ["GCHeapHardLimit", "GCHeapHardLimitPercent", "GCHeapHardLimitSOH", "GCHeapHardLimitLOH", "GCHeapHardLimitPOH",
+            "GCHeapHardLimitSOHPercent", "GCHeapHardLimitLOHPercent", "GCHeapHardLimitPOHPercent"];
+        if (limitNames.Any(name => AppContext.GetData(name) != null || AppContext.GetData("System.GC." + name[2..]) != null
+            || Environment.GetEnvironmentVariable("DOTNET_" + name) != null || Environment.GetEnvironmentVariable("COMPlus_" + name) != null))
+            return (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        var available = (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        var budget = Math.Min(8UL * 1024 * 1024 * 1024, available / 2);
+        if (budget == 0 || !Environment.Is64BitProcess) return available;
+        AppContext.SetData("GCHeapHardLimit", budget);
+        GC.RefreshMemoryLimit();
+        Logger.InfoNewline($"Low-memory managed heap budget: {budget / (1024 * 1024)} MiB.");
+        return budget;
+#endif
+    }
+
     public static int Main(string[] args)
     {
         Console.WriteLine("===Cpp2IL by Samboy063===");
@@ -693,6 +717,8 @@ internal static class Program
         }
 
         GCSettings.LatencyMode = runtimeArgs.LowMemoryMode ? GCLatencyMode.Interactive : GCLatencyMode.SustainedLowLatency;
+        if (runtimeArgs.LowMemoryMode)
+            ConfigureLowMemoryHeap();
 
         if (runtimeArgs.WasmFrameworkJsFile != null)
             try
