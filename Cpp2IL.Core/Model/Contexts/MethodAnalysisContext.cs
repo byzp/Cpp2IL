@@ -401,6 +401,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
         MetadataResolver.ResolveAll(this);
+        CallResultRecovery.Run(this);
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this);
@@ -439,6 +440,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);
 
+        CallResultRecovery.Run(this);
+        DeadCodeEliminator.Run(this);
         SsaForm.Remove(this);
 
         // Phi removal leaves a copy per merged version, most of which can share one local

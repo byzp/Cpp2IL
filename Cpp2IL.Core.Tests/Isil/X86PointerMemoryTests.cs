@@ -42,6 +42,7 @@ public unsafe class X86PointerMemoryTests
         ("Store32", "44 89 44 91 f8 8b 44 91 f8 c3"),
         ("Store64", "4c 89 44 91 f8 48 8b 44 91 f8 c3"),
         ("StoreBase", "4c 89 01 48 8b 01 c3"),
+        ("Move32Register", "8b c2 c3"),
     ];
 
     [Test]
@@ -544,7 +545,7 @@ public unsafe class X86PointerMemoryTests
             Assert.Ignore("Native differential tests require an x64 Linux or Windows host.");
     }
 
-    private sealed class NativeProgram : IDisposable
+    internal sealed class NativeProgram : IDisposable
     {
         public IntPtr Address { get; }
         public NativeProgram(byte[] program, bool floating = false)

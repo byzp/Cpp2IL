@@ -166,9 +166,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         return instructions;
     }
 
-    private static ISIL.Register? ReturnRegisterClobberedBy(MethodAnalysisContext callee)
-        => callee.IsVoid ? CallingConventions.ReturnRegister(callee) : null;
-
     public override List<ISIL.IOperand> GetParameterOperandsFromMethod(MethodAnalysisContext context)
     {
         return CallingConventions.ResolveForManaged(context).ToList();
@@ -317,6 +314,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cvtdq2pd: // int to double
             case Mnemonic.Cvtpd2ps: // double to float
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
+                if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.IsGPR32()
+                    && (instruction.Op1Kind.IsImmediate() || instruction.Op1Kind == OpKind.Register && instruction.Op1Register.IsGPR32()))
+                {
+                    var wordDestination = ConvertOperand(instruction, 0);
+                    Add(instruction.IP, ISIL.OpCode.IntegerInsert, wordDestination, wordDestination, ConvertOperand(instruction, 1), Imm(32), Imm(0));
+                    break;
+                }
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
             case Mnemonic.Movss: // scalar single - as a move, but a load from a constant address is a float literal
@@ -741,7 +745,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                             call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(possibleMethods[0]));
 
                         call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
-                        call.ImplicitDefinition = ReturnRegisterClobberedBy(possibleMethods[0]);
+                        if (possibleMethods[0].IsVoid)
+                            Add(instruction.IP, ISIL.OpCode.UnknownValue, CallingConventions.ReturnRegister(possibleMethods[0]), new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
                     }
                     else
                     {
@@ -771,7 +776,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                             call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(ctx));
 
                         call.AddOperands(CallingConventions.ResolveForManaged(ctx));
-                        call.ImplicitDefinition = ReturnRegisterClobberedBy(ctx);
+                        if (ctx.IsVoid)
+                            Add(instruction.IP, ISIL.OpCode.UnknownValue, CallingConventions.ReturnRegister(ctx), new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
                     }
                 }
                 else

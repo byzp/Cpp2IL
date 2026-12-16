@@ -53,14 +53,15 @@ public class X86IsilTests
         Add(4, OpCode.IntegerTestFlag, SF, rax, rax, 64, (int)IntegerFlag.Sign);
         Add(5, OpCode.IntegerTestFlag, PF, rax, rax, 64, (int)IntegerFlag.Parity);
         Add(6, OpCode.Move, condition, ZF);
-        Add(7, OpCode.ConditionalJump, 14, condition);
+        Add(7, OpCode.ConditionalJump, 15, condition);
         Add(8, OpCode.Move, rdx, rcx);
         Add(9, OpCode.Move, r9, 0);
         Add(10, OpCode.Move, rcx, rax);
         Add(11, OpCode.Move, r8, 0);
         Add(12, OpCode.CallVoid, (ulong)0x180267A70, rcx, rdx, r8, r9);
-        Add(13, OpCode.Return);
+        Add(13, OpCode.UnknownValue, rax, new StringLiteral("return register of a void call"));
         Add(14, OpCode.Return);
+        Add(15, OpCode.Return);
 
         Assert.That(isil.Count == instructions.Count,
             $"expected instruction count to be {instructions.Count}, but got {isil.Count}");
@@ -73,6 +74,7 @@ public class X86IsilTests
 
             Assert.True(instruction.IsStructurallyEqualTo(isil[i]), $"expected: {instruction}, but got {isil[i]}");
         }
+        Assert.That(isil[13].NativeValueProducer, Is.SameAs(isil[12]));
     }
     
     [Test]

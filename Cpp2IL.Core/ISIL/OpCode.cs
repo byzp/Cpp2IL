@@ -26,6 +26,9 @@ public enum OpCode
     /// <summary>Moves op 2 into op 1</summary>
     Move,
 
+    /// <summary>A native value whose definition is unavailable: destination, reason. Dead values can be removed; live values require recovery.</summary>
+    UnknownValue,
+
     /// <summary>Writes the low op 4 bits of op 3 into op 2 at bit offset op 5, into op 1. A 32-bit write clears the upper half.</summary>
     IntegerInsert,
 

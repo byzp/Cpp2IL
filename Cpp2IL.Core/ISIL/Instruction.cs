@@ -31,6 +31,9 @@ public class Instruction : IOperand
     // Exists to clear the return register after a CallVoid, basically.
     public Register? ImplicitDefinition;
 
+    // An unavailable native value belongs to this exact producing call.
+    public Instruction? NativeValueProducer;
+
     // A recovered vtable dispatch must remain virtual even when its declaration is known.
     public bool IsVirtualCall;
 
@@ -101,6 +104,7 @@ public class Instruction : IOperand
         switch (OpCode)
         {
             case OpCode.Move:
+            case OpCode.UnknownValue:
             case OpCode.IntegerInsert:
             case OpCode.FloatToInteger:
             case OpCode.Phi:
@@ -171,6 +175,7 @@ public class Instruction : IOperand
     {
         var sources = OpCode switch
         {
+            OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] => [_operands[2]],
             OpCode.Move or OpCode.FloatToInteger or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.GetType

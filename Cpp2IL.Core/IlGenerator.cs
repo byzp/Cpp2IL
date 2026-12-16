@@ -314,6 +314,9 @@ public static class IlGenerator
                 break;
 
             case OpCode.Move:
+            case OpCode.UnknownValue:
+                if (instruction.OpCode == OpCode.UnknownValue)
+                    throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     if (!field.Field.IsStatic)

@@ -78,6 +78,7 @@ public static class DeadCodeEliminator
         for (var index = 0; index < instruction.Operands.Count; index++)
         {
             if (index == writeIndex) continue;
+            if (index == 1 && instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }) continue;
             foreach (var local in OperandLocals(instruction.Operands[index])) yield return local;
         }
     }
@@ -128,7 +129,7 @@ public static class DeadCodeEliminator
     private static bool IsRemovable(OpCode opCode) =>
         opCode switch
         {
-            OpCode.Move or OpCode.IntegerInsert or OpCode.Phi
+            OpCode.Move or OpCode.UnknownValue or OpCode.IntegerInsert or OpCode.Phi
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor
