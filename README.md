@@ -100,6 +100,12 @@ region only for an exact, initialized owner and only when the address has no
 application use. Original managed stores, initialization calls and observable
 region outputs remain subject to the existing checks. Allocation null branches
 remain live because the native allocator can return null.
+Unresolved Windows x64 calls retain their argument register identities through
+SSA. Recovery discards a guessed general-register argument only when immutable
+native instructions prove it is never read before an independent full write or
+return, including all reachable direct callees. Proven non-returning calls cut
+their unreachable trap padding. SIMD arguments and unproven inputs stay live;
+the original calls, results and memory effects remain in the recovered method.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:

@@ -285,14 +285,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         void AddIndirectCall(Instruction source)
         {
             var call = Add(source.IP, ISIL.OpCode.IndirectCall, ConvertOperand(source, 0), new ISIL.Register(null, "rax") /* return value */);
-            call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, source.IP));
+            CallingConventions.AddUnmanagedArguments(call, context.AppContext, source.IP);
         }
         
         // Preserve all the argument registers as we don't know which ones are used
         void AddIndirectJmp(Instruction source)
         {
             var call = Add(source.IP, ISIL.OpCode.IndirectJump, ConvertOperand(source, 0), new ISIL.Register(null, "rax") /* return value */);
-            call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, source.IP));
+            CallingConventions.AddUnmanagedArguments(call, context.AppContext, source.IP);
         }
 
         // Never lower an unimplemented locked operation as an ordinary store.
@@ -783,7 +783,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     // These can be converted to dedicated ISIL instructions for specific API functions at a later stage. (by a post-processing step)
 
                     var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), new ISIL.Register(null, "rax") /* return value */);
-                    call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, target));
+                    CallingConventions.AddUnmanagedArguments(call, context.AppContext, target);
                 }
 
                 if (callNoReturn)

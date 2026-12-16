@@ -1,3 +1,5 @@
+using System.Linq;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -8,10 +10,21 @@ public static class CallArgumentTrimmer
 {
     public static void Run(MethodAnalysisContext method)
     {
+        var native = method.ControlFlowGraph!.Instructions.Any(instruction => instruction.IsCall
+            && instruction.NativeArgumentRegisters != null && instruction.Operands[0] is not MethodAnalysisContext);
+        Run(method, native ? X86RegisterInputs.ForApplication(method.AppContext) : null);
+    }
+
+    internal static void Run(MethodAnalysisContext method, X86RegisterInputs? nativeInputs)
+    {
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            if (!instruction.IsCall || instruction.Operands[0] is not MethodAnalysisContext called)
+            if (!instruction.IsCall) continue;
+            if (instruction.Operands[0] is not MethodAnalysisContext called)
+            {
+                TrimNative(instruction, method, nativeInputs);
                 continue;
+            }
 
             // target, [return value], [this], parameters...
             var expected = 1
@@ -21,6 +34,39 @@ public static class CallArgumentTrimmer
 
             for (var i = instruction.Operands.Count - 1; i >= expected; i--)
                 instruction.RemoveOperandAt(i);
+            instruction.NativeArgumentRegisters = null;
+        }
+    }
+
+    private static void TrimNative(Instruction instruction, MethodAnalysisContext method, X86RegisterInputs? inputs)
+    {
+        if (inputs == null || method.AppContext.InstructionSet is not X86InstructionSet
+            || instruction.NativeArgumentRegisters is not { } registers) return;
+        var argumentBase = instruction.OpCode == OpCode.Call ? 2 : 1;
+        if (instruction.Operands.Count != argumentBase + registers.Count) return;
+        var target = instruction.Operands[0] switch
+        {
+            Immediate address => address.UnsignedValue,
+            StringLiteral name => method.AppContext.GetOrCreateKeyFunctionAddresses().Pairs
+                .FirstOrDefault(pair => pair.Key == name.Value).Value,
+            _ => 0ul,
+        };
+        // Ambiguous managed callees can still acquire a signature later. Their
+        // register layout must remain available to that resolution.
+        if (target == 0 || method.AppContext.MethodsByAddress.ContainsKey(target)) return;
+        for (var index = registers.Count - 1; index >= 0; index--)
+        {
+            var register = registers[index] switch
+            {
+                "rcx" => Iced.Intel.Register.RCX,
+                "rdx" => Iced.Intel.Register.RDX,
+                "r8" => Iced.Intel.Register.R8,
+                "r9" => Iced.Intel.Register.R9,
+                _ => Iced.Intel.Register.None,
+            };
+            if (register == Iced.Intel.Register.None || !inputs.DoesNotRead(target, register)) continue;
+            instruction.RemoveOperandAt(argumentBase + index);
+            registers.RemoveAt(index);
         }
     }
 }

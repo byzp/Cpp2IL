@@ -34,6 +34,10 @@ public class Instruction : IOperand
     // An unavailable native value belongs to this exact producing call.
     public Instruction? NativeValueProducer;
 
+    // Register identities for the guessed native arguments, retained across
+    // SSA copies and constant propagation until a real signature is resolved.
+    public List<string>? NativeArgumentRegisters;
+
     // A recovered vtable dispatch must remain virtual even when its declaration is known.
     public bool IsVirtualCall;
 

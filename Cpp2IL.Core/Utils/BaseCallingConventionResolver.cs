@@ -46,6 +46,13 @@ public abstract class BaseCallingConventionResolver
         return integerRegisters.Concat(floatRegisters).Select(name => (IOperand)new Register(null, name)).ToArray();
     }
 
+    public void AddUnmanagedArguments(Instruction call, ApplicationAnalysisContext app, ulong target)
+    {
+        var arguments = ResolveForUnmanaged(app, target);
+        call.NativeArgumentRegisters = arguments.Cast<Register>().Select(register => register.Name).ToList();
+        call.AddOperands(arguments);
+    }
+
     public bool HasRawArgumentLayout(Instruction call, ApplicationAnalysisContext app)
     {
         var (integerRegisters, floatRegisters) = RawRegisters(app);
