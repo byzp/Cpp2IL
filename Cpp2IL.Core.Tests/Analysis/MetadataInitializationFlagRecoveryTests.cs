@@ -142,7 +142,7 @@ public unsafe class MetadataInitializationFlagRecoveryTests
         return assembly;
     }
 
-    private static byte[][] Recompile(AssemblyDefinition[] assemblies, byte[][] binaries)
+    internal static byte[][] Recompile(AssemblyDefinition[] assemblies, byte[][] binaries)
     {
         var root = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(file => MetadataReference.CreateFromFile(Path.Combine(root, file))).ToList<MetadataReference>();
@@ -173,7 +173,7 @@ public unsafe class MetadataInitializationFlagRecoveryTests
         assembly.Modules.Add(new ModuleDefinition(name + ".dll"));
         return assembly;
     }
-    private static byte[] Serialize(AssemblyDefinition assembly)
+    internal static byte[] Serialize(AssemblyDefinition assembly)
     {
         using var stream = new MemoryStream();
         assembly.WriteManifest(stream);

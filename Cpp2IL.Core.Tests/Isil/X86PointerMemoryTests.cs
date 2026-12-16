@@ -600,14 +600,18 @@ public unsafe class X86PointerMemoryTests
     internal sealed class NativeProgram : IDisposable
     {
         public IntPtr Address { get; }
-        public NativeProgram(byte[] program, bool floating = false)
+        public IntPtr CodeAddress { get; }
+        private readonly int allocationSize;
+        public NativeProgram(byte[] program, bool floating = false, int writableDataSize = 0)
         {
             var prefix = OperatingSystem.IsWindows() ? Array.Empty<byte>()
                 : floating ? Hex("0f 28 d0 48 89 f9 48 89 f2") : Hex("49 89 d0 48 89 f9 48 89 f2");
             var code = prefix.Concat(program).ToArray();
-            Address = OperatingSystem.IsWindows() ? VirtualAlloc(IntPtr.Zero, 4096, 0x3000, 0x04)
-                : mmap(IntPtr.Zero, 4096, 3, 0x22, -1, IntPtr.Zero);
+            allocationSize = checked(4096 + ((writableDataSize + 4095) / 4096) * 4096);
+            Address = OperatingSystem.IsWindows() ? VirtualAlloc(IntPtr.Zero, (nuint)allocationSize, 0x3000, 0x04)
+                : mmap(IntPtr.Zero, (nuint)allocationSize, 3, 0x22, -1, IntPtr.Zero);
             if (Address == IntPtr.Zero || Address == (IntPtr)(-1)) throw new InvalidOperationException("Native allocation failed");
+            CodeAddress = Address + prefix.Length;
             Marshal.Copy(code, 0, Address, code.Length);
             if (!(OperatingSystem.IsWindows() ? VirtualProtect(Address, 4096, 0x20, out _) : mprotect(Address, 4096, 5) == 0))
                 throw new InvalidOperationException("Native code protection failed");
@@ -615,7 +619,7 @@ public unsafe class X86PointerMemoryTests
         public void Dispose()
         {
             if (OperatingSystem.IsWindows()) VirtualFree(Address, 0, 0x8000);
-            else munmap(Address, 4096);
+            else munmap(Address, (nuint)allocationSize);
         }
         [DllImport("libc")] private static extern IntPtr mmap(IntPtr address, nuint length, int protection, int flags, int descriptor, IntPtr offset);
         [DllImport("libc")] private static extern int mprotect(IntPtr address, nuint length, int protection);

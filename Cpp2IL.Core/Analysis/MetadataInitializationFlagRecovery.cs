@@ -101,30 +101,38 @@ internal static class MetadataInitializationFlagRecovery
             if (test.Mnemonic != Mnemonic.Cmp || test.Op0Kind != OpKind.Memory || !test.Op1Kind.IsImmediate()
                 || test.GetImmediate(1) != 0 || !ByteGlobal(test)) continue;
             var flag = test.IPRelativeMemoryAddress;
-            var branch = body[index + 1];
+            var branchIndex = index + 1;
+            while (branchIndex < body.Count && branchIndex <= index + 16 && FlagTransparent(body[branchIndex])) branchIndex++;
+            if (branchIndex >= body.Count) return 0;
+            var branch = body[branchIndex];
             if (branch.Mnemonic != Mnemonic.Jne || branch.Op0Kind != OpKind.NearBranch64) return 0;
             var merge = branch.NearBranchTarget;
             var called = false;
             var fenced = false;
-            for (var current = index + 2; current < body.Count; current++)
+            var pendingCall = false;
+            for (var current = branchIndex + 1; current < body.Count; current++)
             {
                 var instruction = body[current];
                 if (instruction.IP >= merge || instruction.IsInvalid || instruction.SegmentPrefix is Register.FS or Register.GS) return 0;
                 if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Memory && ByteGlobal(instruction)
                     && instruction.IPRelativeMemoryAddress == flag && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == 1)
-                    return called && fenced && instruction.NextIP == merge ? flag : 0;
+                    return called && fenced && !pendingCall && instruction.NextIP == merge ? flag : 0;
                 if (instruction.FlowControl == FlowControl.Call)
                 {
-                    if (fenced || instruction.Op0Kind != OpKind.NearBranch64 || instruction.NearBranchTarget != initializer) return 0;
+                    if (pendingCall || instruction.Op0Kind != OpKind.NearBranch64 || instruction.NearBranchTarget != initializer) return 0;
                     called = true;
+                    pendingCall = true;
+                    fenced = false;
                     continue;
                 }
                 if (instruction.Mnemonic == Mnemonic.Or && instruction.HasLockPrefix && instruction.Op0Kind == OpKind.Memory
+                    && !instruction.HasXacquirePrefix && !instruction.HasXreleasePrefix
                     && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None
                     && instruction.MemorySize.GetSize() is 4 or 8 && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == 0)
                 {
                     if (!called) return 0;
                     fenced = true;
+                    pendingCall = false;
                     continue;
                 }
                 if (instruction.FlowControl != FlowControl.Next || instruction.HasLockPrefix
@@ -139,4 +147,10 @@ internal static class MetadataInitializationFlagRecovery
     private static bool ByteGlobal(Instruction instruction) => instruction.MemoryBase == Register.RIP
         && instruction.MemoryIndex == Register.None && instruction.MemorySize.GetSize() == 1
         && instruction.SegmentPrefix is not (Register.FS or Register.GS);
+
+    private static bool FlagTransparent(Instruction instruction) => !instruction.IsInvalid && instruction.FlowControl == FlowControl.Next
+        && !instruction.HasLockPrefix && instruction.RflagsModified == RflagsBits.None && instruction.RflagsRead == RflagsBits.None
+        && instruction.SegmentPrefix is not (Register.FS or Register.GS)
+        && (instruction.Mnemonic == Mnemonic.Nop
+            || instruction.Mnemonic is Mnemonic.Mov or Mnemonic.Lea && instruction.Op0Kind == OpKind.Register);
 }
