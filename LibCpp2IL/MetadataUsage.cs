@@ -154,6 +154,11 @@ public class MetadataUsage(MetadataUsageType type, ulong offset, uint value, Lib
 
     public static MetadataUsage? DecodeMetadataUsage(ulong encoded, ulong address, LibCpp2IlContext context)
     {
+        // Since v27, an odd value is an encoded token and an even value is
+        // already a runtime pointer. Decoding an aligned pointer's low bits
+        // can otherwise turn a real function/data pointer into FieldInfo etc.
+        if (context.Metadata.MetadataVersion >= 27 && (encoded & 1) == 0)
+            return null;
         var encodedType = encoded & 0xE000_0000;
         var type = (MetadataUsageType)(encodedType >> 29);
         if (context.Metadata.MetadataVersion > 106.1f && type > MetadataUsageType.TypeInfo)
