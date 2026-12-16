@@ -383,6 +383,51 @@ public unsafe class X86PointerMemoryTests
         }
     }
 
+    [TestCase(32)]
+    [TestCase(64)]
+    public void APrivateStackOrOfZeroKeepsItsConditionalFenceInCSharp(int width)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var program = width == 32 ? "48 83 ec 28 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 c4 28 c3"
+            : "48 83 ec 28 48 85 d2 75 06 f0 48 83 0c 24 00 4c 89 c0 48 83 c4 28 c3";
+        var types = Compile(app, [("StackFence", program)], app.SystemTypes.SystemInt64Type);
+        using var cpu = new NativeProgram(Hex(program));
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+        foreach (var type in types)
+        {
+            var recovered = (IntegerAccess)type.GetMethod("StackFence")!.CreateDelegate(typeof(IntegerAccess));
+            foreach (var condition in new[] { 0L, 1L, -1L, long.MinValue })
+            foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+                Assert.That(recovered(null, condition, value), Is.EqualTo(native(null, condition, value)));
+        }
+    }
+
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 0f 94 c0 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 8a 44 24 03 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 c6 44 24 03 01 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 48 8d 0c 24 f0 83 0c 24 00 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 48 8b c4 f0 83 0c 24 00 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 01 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 48 83 4c 24 24 00 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 48 8b e1 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 e8 00 00 00 00 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 9f 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 65 f0 83 0c 24 00 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 8b 44 24 fe 48 83 c4 28 c3")]
+    [TestCase("90 48 83 ec 28 f0 83 0c 24 00 48 85 c0 75 ef 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 48 85 c0 ff e0 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 48 85 c0 e9 00 10 00 00 48 83 c4 28 c3")]
+    public void ObservedOrUnprovenStackOperationsCannotBecomePureFences(string program)
+    {
+        var bytes = Hex(program);
+        var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
+        var body = new List<Iced.Intel.Instruction>();
+        while (decoder.IP < (ulong)bytes.Length) body.Add(decoder.Decode());
+        Assert.That(X86StackBarrierRecovery.Find(body), Is.Empty);
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void AtomicOrCannotTreatManagedReferencesAsIntegerStorage(bool pointer)
@@ -482,6 +527,7 @@ public unsafe class X86PointerMemoryTests
             var native = new List<Iced.Intel.Instruction>();
             while (decoder.IP < (ulong)Hex(program).Length) native.Add(decoder.Decode());
             context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native));
+            if (name == "StackFence") StackAnalyzer.Analyze(context);
             context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
             context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx"), new Register(null, valueType.FullName is "System.Single" or "System.Double" ? "xmm2" : "r8")];
             SsaForm.Build(context); LocalVariables.CreateAll(context);
@@ -499,9 +545,15 @@ public unsafe class X86PointerMemoryTests
                 MethodSignature.CreateStatic(valueType.ToTypeSignature(), [pointer.ToTypeSignature(), comparand.ToTypeSignature(), valueType.ToTypeSignature()]));
             type.Methods.Add(method);
             IlGenerator.GenerateIl(context, method);
-            if (name == "Fence")
+            if (name is "Fence" or "StackFence")
                 Assert.That(method.CilMethodBody!.Instructions.Any(i => i.Operand is IMethodDescriptor { Name: var target } && target == "MemoryBarrier"), Is.True,
                     "a full fence has an effect even when it has no result");
+            if (name == "StackFence")
+            {
+                Assert.That(context.ControlFlowGraph!.Instructions.Count(i => i.OpCode == OpCode.MemoryBarrier), Is.EqualTo(1));
+                Assert.That(context.ControlFlowGraph.Instructions.Any(i => i.OpCode == OpCode.ConditionalJump), Is.True,
+                    "the native bypass still skips the fence");
+            }
             if (name == "Signed8")
                 Assert.That(method.CilMethodBody!.Instructions.Any(i => i.OpCode == AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_I1), Is.True,
                     string.Join(Environment.NewLine, method.CilMethodBody.Instructions));

@@ -69,9 +69,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var nonReturning = X86NonReturningCalls.Find(context, native);
         var frame = X86StackFrameRecovery.Normalize(native, dispatches.Values.SelectMany(d => d.Targets), dispatches.Values.Select(d => d.Lookup + 2), nonReturning);
         native = frame.Native;
+        var stackBarriers = X86StackBarrierRecovery.Find(native);
         for (var index = 0; index < native.Count; index++)
         {
-            if (frame.StackAssignments.TryGetValue(index, out var adjustment))
+            if (stackBarriers.Contains(index))
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.MemoryBarrier), native[index].IP);
+            else if (frame.StackAssignments.TryGetValue(index, out var adjustment))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.ShiftStack, Imm(adjustment)), native[index].IP);
             else if (dispatches.TryGetValue(index, out var dispatch))
             {
