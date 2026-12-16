@@ -75,6 +75,13 @@ recovered body, and their return flags stay live until the caller overwrites the
 Verified non-returning calls and jump tables define frame reachability; unreachable
 trap padding does not invalidate the frame, while reachable traps remain unresolved.
 
+Native x64 integer returns project the bits consumed by the managed signature
+before SSA analysis: AL for bytes and booleans, AX for words, and EAX for dwords.
+Enums use their underlying integer type. This allows a proven partial-register
+producer to survive without reading unrelated high bits, while preserving the
+timing and faults of native memory loads. Observable unavailable register bits
+remain an explicit recovery failure.
+
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
 

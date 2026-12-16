@@ -23,6 +23,23 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     private static ISIL.Immediate Imm(long value) => new(value);
     private static ISIL.Immediate Imm(ulong value) => new(unchecked((long)value));
 
+    private static int? IntegerReturnWidth(TypeAnalysisContext type)
+    {
+        if (type.IsEnumType)
+        {
+            if (type.EnumUnderlyingType is not { } underlying)
+                return null;
+            type = underlying;
+        }
+        return type.FullName switch
+        {
+            "System.Boolean" or "System.Byte" or "System.SByte" => 8,
+            "System.Int16" or "System.UInt16" or "System.Char" => 16,
+            "System.Int32" or "System.UInt32" => 32,
+            _ => null,
+        };
+    }
+
     private static string FormatInstructionInternal(Instruction instruction)
     {
         Formatter.Format(instruction, Output);
@@ -558,6 +575,17 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Add(instruction.IP, ISIL.OpCode.Return);
                 else if (context.ReturnType.FullName is "System.Single" or "System.Double")
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
+                else if (context.AppContext.Binary.PointerSizeBytes == 8
+                    && IntegerReturnWidth(context.ReturnType) is { } returnWidth)
+                {
+                    // The ABI consumes AL/AX/EAX for these signatures. Project
+                    // that slice before SSA so unrelated, unwritten high bits
+                    // cannot keep a partial-register producer alive.
+                    var returned = new ISIL.Register(null, "TEMP_INTEGER_RETURN");
+                    Add(instruction.IP, ISIL.OpCode.IntegerExtract, returned, new ISIL.Register(null, "rax"),
+                        Imm(returnWidth), Imm(0), Imm(0));
+                    Add(instruction.IP, ISIL.OpCode.Return, returned);
+                }
                 else
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "rax"));
                 break;

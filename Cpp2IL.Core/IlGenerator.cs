@@ -839,11 +839,7 @@ public static class IlGenerator
         var signed = ((Immediate)instruction.Operands[4]).Value != 0;
         if (width is not (8 or 16 or 32 or 64) || offset < 0 || width + offset > 64)
             throw new DecompilerException("Invalid integer register extraction");
-        if (instruction.Operands[1] is not (LocalVariable or Immediate)
-            || instruction.Operands[1] is LocalVariable input && (input.Type == null
-                || input.Type is not PointerTypeAnalysisContext && !input.Type.IsEnumType
-                && input.Type.FullName is not ("System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
-                    or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr")))
+        if (!IsNativeIntegerValue(instruction.Operands[1]))
             throw new DecompilerException("Cannot recover integer extraction from an unavailable native register value");
         var il = method.CilMethodBody!.Instructions;
         LoadOperand(instruction.Operands[1], method, locals, writeLine);
@@ -877,6 +873,8 @@ public static class IlGenerator
         var mask = width == 64 ? -1L : (1L << width) - 1;
         if (width < 32)
         {
+            if (!IsNativeIntegerValue(instruction.Operands[1]))
+                throw new DecompilerException("Cannot preserve partial writes to an unavailable native register value");
             LoadOperand(instruction.Operands[1], method, locals, writeLine);
             il.Add(CilOpCodes.Conv_U8);
             il.Add(CilOpCodes.Ldc_I8, ~(mask << offset));
@@ -897,6 +895,11 @@ public static class IlGenerator
         if (width < 32)
             il.Add(CilOpCodes.Or);
     }
+
+    private static bool IsNativeIntegerValue(IOperand operand) => operand is Immediate
+        || operand is LocalVariable { Type: { } type } && (type is PointerTypeAnalysisContext || type.IsEnumType
+            || type.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr");
 
     private static void EmitFloatFlag(Instruction instruction, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
@@ -1148,6 +1151,9 @@ public static class IlGenerator
         var instructions = method.CilMethodBody!.Instructions;
 
         var module = method.DeclaringModule!;
+
+        if (expectedType is { IsEnumType: true, EnumUnderlyingType: { } underlying })
+            expectedType = underlying;
 
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
