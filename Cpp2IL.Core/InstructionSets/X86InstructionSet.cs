@@ -340,28 +340,22 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Imm(singleConversion ? 32 : 64), Imm(instruction.Op0Register.GetSize() * 8));
                 break;
             case Mnemonic.Cbw: // AX := sign-extend AL
-                Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)),
-                    new ISIL.Register(null, X86Utils.GetRegisterName(Register.AL)));
+                AddAccumulatorSignExtension(8, 16);
                 break;
             case Mnemonic.Cwde: // EAX := sign-extend AX
-                Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.EAX)),
-                    new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)));
+                AddAccumulatorSignExtension(16, 32);
                 break;
             case Mnemonic.Cdqe: // RAX := sign-extend EAX
-                Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.RAX)),
-                    new ISIL.Register(null, X86Utils.GetRegisterName(Register.EAX)));
+                AddAccumulatorSignExtension(32, 64);
                 break;
             case Mnemonic.Cwd: // DX:AX := sign-extend AX
-                Add(instruction.IP, ISIL.OpCode.ShiftRight, new ISIL.Register(null, X86Utils.GetRegisterName(Register.DX)),
-                    new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)), Imm(15));
+                AddDividendSignExtension(16);
                 break;
             case Mnemonic.Cdq: // EDX:EAX := sign-extend EAX
-                Add(instruction.IP, ISIL.OpCode.ShiftRight, new ISIL.Register(null, X86Utils.GetRegisterName(Register.EDX)),
-                    new ISIL.Register(null, X86Utils.GetRegisterName(Register.EAX)), Imm(31));
+                AddDividendSignExtension(32);
                 break;
             case Mnemonic.Cqo: // RDX:RAX := sign-extend RAX
-                Add(instruction.IP, ISIL.OpCode.ShiftRight, new ISIL.Register(null, X86Utils.GetRegisterName(Register.RDX)),
-                    new ISIL.Register(null, X86Utils.GetRegisterName(Register.RAX)), Imm(63));
+                AddDividendSignExtension(64);
                 break;
             case Mnemonic.Lea:
                 var destination = ConvertOperand(instruction, 0);
@@ -527,22 +521,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 {
                     var divisorSize = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize();
 
-                    // the 8-bit form puts the remainder in AH, which we can't deal with
-                    if (divisorSize is not (2 or 4 or 8))
+                    if (divisorSize is not (1 or 2 or 4 or 8))
                         goto default;
-
-                    // The real dividend is the D:A register pair, but every compiler sets D up with cdq/cqo or
-                    // an xor immediately beforehand, so in reality it's just rax
-                    var quotient = new ISIL.Register(null, X86Utils.GetRegisterName(Register.RAX));
-                    var remainder = new ISIL.Register(null, X86Utils.GetRegisterName(Register.RDX));
-
-                    var dividend = new ISIL.Register(null, "TEMP_DIVIDEND");
-                    var divisor = new ISIL.Register(null, "TEMP_DIVISOR");
-
-                    Add(instruction.IP, ISIL.OpCode.Move, dividend, quotient);
-                    Add(instruction.IP, ISIL.OpCode.Move, divisor, ConvertOperand(instruction, 0));
-                    Add(instruction.IP, ISIL.OpCode.Divide, quotient, dividend, divisor);
-                    Add(instruction.IP, ISIL.OpCode.Modulo, remainder, dividend, divisor);
+                    AddWideDivide(divisorSize * 8, instruction.Mnemonic == Mnemonic.Idiv);
                     break;
                 }
             case Mnemonic.Mulss:
@@ -1131,6 +1112,69 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                          ("OF", ISIL.IntegerFlag.Overflow), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
                 Add(instruction.IP, test ? ISIL.OpCode.IntegerTestFlag : ISIL.OpCode.IntegerCompareFlag,
                     new ISIL.Register(null, name), left, right, Imm(width), Imm((int)flag));
+        }
+
+        void AddAccumulatorSignExtension(int sourceWidth, int destinationWidth)
+        {
+            var accumulator = new ISIL.Register(null, "rax");
+            var extended = new ISIL.Register(null, "TEMP_SIGN_EXTENDED_ACCUMULATOR");
+            var sign = 1L << (sourceWidth - 1);
+            Add(instruction.IP, ISIL.OpCode.And, extended, accumulator, Imm((1L << sourceWidth) - 1));
+            Add(instruction.IP, ISIL.OpCode.Xor, extended, extended, Imm(sign));
+            Add(instruction.IP, ISIL.OpCode.Subtract, extended, extended, Imm(sign));
+            Add(instruction.IP, ISIL.OpCode.IntegerInsert, accumulator, accumulator, extended, Imm(destinationWidth), Imm(0));
+        }
+
+        void AddDividendSignExtension(int width)
+        {
+            var accumulator = new ISIL.Register(null, "rax");
+            var high = new ISIL.Register(null, "rdx");
+            var sign = new ISIL.Register(null, "TEMP_SIGN_EXTENDED_DIVIDEND");
+            Add(instruction.IP, ISIL.OpCode.ShiftRight, sign, accumulator, Imm(width - 1));
+            Add(instruction.IP, ISIL.OpCode.And, sign, sign, Imm(1));
+            Add(instruction.IP, ISIL.OpCode.Subtract, sign, Imm(0), sign);
+            Add(instruction.IP, ISIL.OpCode.IntegerInsert, high, high, sign, Imm(width), Imm(0));
+        }
+
+        void AddWideDivide(int width, bool signed)
+        {
+            var accumulator = new ISIL.Register(null, "rax");
+            var highRegister = new ISIL.Register(null, "rdx");
+            var low = new ISIL.Register(null, "TEMP_DIV_LOW");
+            var high = new ISIL.Register(null, "TEMP_DIV_HIGH");
+            var divisor = new ISIL.Register(null, "TEMP_DIVISOR");
+            var quotient = new ISIL.Register(null, "TEMP_DIV_QUOTIENT");
+            var remainder = new ISIL.Register(null, "TEMP_DIV_REMAINDER");
+            var product = new ISIL.Register(null, "TEMP_DIV_PRODUCT");
+            var mask = width == 64 ? -1L : (1L << width) - 1;
+            // Snapshot both halves and the divisor before changing either
+            // output, including AL/AH, AX/DX and aliased divisor registers.
+            Add(instruction.IP, ISIL.OpCode.Move, low, accumulator);
+            if (width == 8) Add(instruction.IP, ISIL.OpCode.ShiftRight, high, low, Imm(8));
+            else Add(instruction.IP, ISIL.OpCode.Move, high, highRegister);
+            Add(instruction.IP, ISIL.OpCode.Move, divisor, ConvertOperand(instruction, 0));
+            if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH)
+                Add(instruction.IP, ISIL.OpCode.ShiftRight, divisor, divisor, Imm(8));
+            if (width != 64)
+            {
+                Add(instruction.IP, ISIL.OpCode.And, low, low, Imm(mask));
+                Add(instruction.IP, ISIL.OpCode.And, high, high, Imm(mask));
+                Add(instruction.IP, ISIL.OpCode.And, divisor, divisor, Imm(mask));
+            }
+            Add(instruction.IP, signed ? ISIL.OpCode.DivideWideSigned : ISIL.OpCode.DivideWideUnsigned,
+                quotient, low, high, divisor, Imm(width));
+            // N = Q*D + R. The low word alone determines R modulo 2^width;
+            // the checked quotient has already proved that R fits this word.
+            Add(instruction.IP, ISIL.OpCode.Multiply, product, quotient, divisor);
+            Add(instruction.IP, ISIL.OpCode.Subtract, remainder, low, product);
+            Add(instruction.IP, ISIL.OpCode.IntegerInsert, accumulator, accumulator, quotient, Imm(width), Imm(0));
+            Add(instruction.IP, ISIL.OpCode.IntegerInsert, width == 8 ? accumulator : highRegister,
+                width == 8 ? accumulator : highRegister, remainder, Imm(width), Imm(width == 8 ? 8 : 0));
+            // DIV/IDIV do not define arithmetic flags. A live read must remain
+            // explicitly unrecovered instead of reusing pre-division flags.
+            foreach (var flag in new[] { "CF", "OF", "SF", "ZF", "AF", "PF" })
+                Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, flag),
+                    new ISIL.StringLiteral("Undefined integer division flag " + flag));
         }
 
         void AddWideMultiply(int width, bool signed)

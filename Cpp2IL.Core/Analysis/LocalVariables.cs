@@ -96,10 +96,8 @@ public static class LocalVariables
                 thisLocal.IsThis = true;
                 paramLocals.Add(thisLocal);
             }
-            else
-            {
-                method.AddWarning($"'this' local not found (operand: {thisOperand})");
-            }
+            // A method that never reads its incoming receiver has no SSA
+            // version -1 local for it. This is a valid unused argument.
         }
 
         // Check if method has MethodInfo*
@@ -452,12 +450,19 @@ public static class LocalVariables
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
                     break;
-                case OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned:
+                case OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
+                    or OpCode.DivideWideUnsigned or OpCode.DivideWideSigned:
                     if (instruction.Destination is LocalVariable { Type: null } high)
                     {
                         high.Type = method.AppContext.SystemTypes.SystemInt64Type;
                         changed = true;
                     }
+                    if (instruction.OpCode is OpCode.DivideWideUnsigned or OpCode.DivideWideSigned)
+                        foreach (var operand in instruction.Operands.Skip(1).Take(3).OfType<LocalVariable>().Where(local => local.Type == null))
+                        {
+                            operand.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                            changed = true;
+                        }
                     break;
                 case OpCode.Divide or OpCode.Modulo:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
@@ -761,17 +766,15 @@ public static class LocalVariables
             return;
 
         // Normal params
-        var paramIndex = 0;
         foreach (var local in method.ParameterLocals)
         {
             if (local.IsThis || local.IsMethodInfo)
                 continue;
-
-            if (paramIndex >= method.Parameters.Count)
-                break;
-
-            local.Type = method.Parameters[paramIndex].ParameterType;
-            paramIndex++;
+            // Unused parameters have no locals. Preserve each surviving
+            // argument's original signature position rather than shifting the
+            // remaining types left to fill those gaps.
+            if (local.ParameterIndex is { } paramIndex && paramIndex >= 0 && paramIndex < method.Parameters.Count)
+                local.Type = method.Parameters[paramIndex].ParameterType;
         }
     }
 

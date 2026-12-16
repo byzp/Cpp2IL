@@ -16,6 +16,7 @@
   </Folder>
   <Project Path="Cpp2IL.Core.Tests/Cpp2IL.Core.Tests.csproj" />
   <Project Path="Cpp2IL.Core/Cpp2IL.Core.csproj" />
+  <Project Path="Cpp2IL.Runtime/Cpp2IL.Runtime.csproj" />
   <Project Path="Cpp2IL.Plugin.BuildReport/Cpp2IL.Plugin.BuildReport.csproj" />
   <Project Path="Cpp2IL.Plugin.ControlFlowGraph/Cpp2IL.Plugin.ControlFlowGraph.csproj" />
   <Project Path="Cpp2IL.Plugin.Mfuscator/Cpp2IL.Plugin.Mfuscator.csproj" />

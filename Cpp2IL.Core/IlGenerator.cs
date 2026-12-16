@@ -604,6 +604,21 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.DivideWideUnsigned:
+            case OpCode.DivideWideSigned:
+                for (var operand = 1; operand <= 3; operand++)
+                {
+                    LoadOperand(instruction.Operands[operand], method, locals, writeLine);
+                    instructions.Add(CilOpCodes.Conv_U8);
+                }
+                var divisionWidth = (int)((Immediate)instruction.Operands[4]).Value;
+                if (divisionWidth is not (8 or 16 or 32 or 64))
+                    throw new DecompilerException("Invalid double-width integer division width");
+                instructions.Add(CilOpCodes.Ldc_I4, divisionWidth);
+                instructions.Add(CilOpCodes.Call, IntegerDivisionEmitter.GetMethod(module, instruction.OpCode == OpCode.DivideWideSigned));
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.CheckEqual:
             case OpCode.CheckGreater:
             case OpCode.CheckLess:

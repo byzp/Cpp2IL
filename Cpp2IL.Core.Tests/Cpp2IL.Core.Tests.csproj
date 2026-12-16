@@ -12,6 +12,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\Cpp2IL.Core\Cpp2IL.Core.csproj" />
+        <ProjectReference Include="..\Cpp2IL.Runtime\Cpp2IL.Runtime.csproj" />
         <ProjectReference Include="..\Cpp2IL\Cpp2IL.csproj" />
     </ItemGroup>
 

@@ -53,6 +53,11 @@ method body. Shared slots, cache entries and guard bytes retain their identities
 `Interlocked.CompareExchange`, `Volatile.Read`/`Write` and the publication fence
 remain in the generated C# instead of replacing the method with an empty return.
 
+Integer `DIV`/`IDIV` recovery uses both halves of the native dividend and retains
+the 8/16/32/64-bit quotient, remainder and register-write rules. The division
+helper is embedded in Core and copied into recovered assemblies using their
+own corlib; the recovered project does not depend on `Cpp2IL.Runtime`.
+
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
 

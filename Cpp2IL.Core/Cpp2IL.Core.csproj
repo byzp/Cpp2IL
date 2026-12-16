@@ -62,6 +62,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <ProjectReference Include="..\Cpp2IL.Runtime\Cpp2IL.Runtime.csproj" ReferenceOutputAssembly="false" />
         <ProjectReference Include="..\LibCpp2IL\LibCpp2IL.csproj" />
         
         <!--Future: Consider moving to its own project and moving the impl in cpp2il to a plugin-->
@@ -69,6 +70,7 @@
     </ItemGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="../Cpp2IL.Runtime/bin/$(Configuration)/netstandard2.0/Cpp2IL.Runtime.dll" LogicalName="Cpp2IL.Core.RuntimeHelpers.dll" />
         <EmbeddedResource Include="$(PkgMicrosoft_NETFramework_ReferenceAssemblies_net472)/build/.NETFramework/v4.7.2/mscorlib.dll" LogicalName="Cpp2IL.Core.Framework.mscorlib.dll" />
     </ItemGroup>
 

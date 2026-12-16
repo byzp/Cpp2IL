@@ -83,6 +83,12 @@ public enum OpCode
     /// <summary>Divides op 2 by op 3, and moves the result into op 1</summary>
     Divide,
 
+    /// <summary>Unsigned quotient of the op 3:op 2 double-width dividend by op 4; op 5 is the word width.</summary>
+    DivideWideUnsigned,
+
+    /// <summary>Signed quotient of the op 3:op 2 double-width dividend by op 4; op 5 is the word width.</summary>
+    DivideWideSigned,
+
     /// <summary>Divides op 2 by op 3, and moves the remainder into op 1</summary>
     Modulo,
 

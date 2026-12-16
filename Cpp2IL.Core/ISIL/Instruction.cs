@@ -115,6 +115,8 @@ public class Instruction : IOperand
             case OpCode.MultiplyHighSigned:
             case OpCode.MultiplyHighUnsigned:
             case OpCode.Divide:
+            case OpCode.DivideWideUnsigned:
+            case OpCode.DivideWideSigned:
             case OpCode.Modulo:
             case OpCode.ShiftLeft:
             case OpCode.ShiftRight:
@@ -187,6 +189,7 @@ public class Instruction : IOperand
             OpCode.RunClassConstructor => [_operands[0]],
             OpCode.CompareExchange => [_operands[1], _operands[2], _operands[3]],
             OpCode.AtomicOr => [_operands[1], _operands[2]],
+            OpCode.DivideWideUnsigned or OpCode.DivideWideSigned => [_operands[1], _operands[2], _operands[3]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.IntegerInsert or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag
