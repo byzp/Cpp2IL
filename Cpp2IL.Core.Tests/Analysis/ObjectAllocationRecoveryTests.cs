@@ -311,6 +311,123 @@ public class ObjectAllocationRecoveryTests
         }
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ProvenMetadataClassAliasesAreConsumedAsAllocationTokens(bool merged)
+    {
+        var fixture = new Fixture(app, false, false);
+        var klass = new LocalVariable("klass", new Register(null, "klass"), new RuntimeClassTypeAnalysisContext(fixture.Owner, fixture.Owner.DeclaringAssembly));
+        var other = new LocalVariable("other", new Register(null, "other"), klass.Type);
+        var alias = new LocalVariable("alias", new Register(null, "alias"), klass.Type);
+        var recorded = new LocalVariable("recorded", new Register(null, "recorded"), app.SystemTypes.SystemInt32Type);
+        var allocation = fixture.Allocation(); allocation.SetOperand(1, alias);
+        var first = new Instruction(0, OpCode.Move, klass, fixture.Owner);
+        var second = new Instruction(0, OpCode.Move, other, fixture.Owner);
+        var copy = merged ? new Instruction(0, OpCode.Phi, alias, klass, other) : new Instruction(0, OpCode.Move, alias, klass);
+        var instructions = new List<Instruction> { new(0, OpCode.Call, fixture.Record, recorded) };
+        if (merged) instructions.Add(new Instruction(0, OpCode.ConditionalJump, second, fixture.Parameter));
+        instructions.Add(first);
+        if (merged) { instructions.Add(new Instruction(0, OpCode.Jump, copy)); instructions.Add(second); }
+        instructions.Add(copy); instructions.Add(allocation); instructions.Add(fixture.Return());
+        var context = fixture.Context(instructions, klass, other, alias, recorded);
+        LocalVariables.ResolveTypesAndFields(context);
+        Assert.That(allocation.Operands[1], Is.SameAs(fixture.Owner), "a proven type is a token, not an Il2CppClass* carrier");
+        DeadCodeEliminator.Run(context);
+        Assert.That(context.ControlFlowGraph!.Instructions.Count(instruction => instruction.IsCall), Is.EqualTo(1), "initialization-side calls stay in order");
+        Assert.That(context.ControlFlowGraph.Instructions.Any(instruction => instruction.OpCode == OpCode.Move && instruction.Operands[1] is TypeAnalysisContext), Is.False);
+        foreach (var assembly in fixture.Compile(context, true))
+        {
+            var instance = fixture.Run(assembly, 0)!;
+            Assert.That(fixture.Value(instance), Is.Zero);
+            Assert.That(fixture.Trace(assembly), Is.EqualTo(2), "the original call remains; the instance constructor does not run");
+        }
+    }
+
+    [TestCase("declared-type")]
+    [TestCase("null")]
+    [TestCase("mixed-null")]
+    [TestCase("mixed-type")]
+    [TestCase("faulting-load")]
+    [TestCase("type-pointer")]
+    [TestCase("multiple-definitions")]
+    public void DeclaredRuntimeClassesAndAmbiguousOriginsCannotBecomeAllocationTokens(string kind)
+    {
+        var fixture = new Fixture(app, false, false);
+        var klass = new LocalVariable("klass", new Register(null, "klass"), new RuntimeClassTypeAnalysisContext(fixture.Owner, fixture.Owner.DeclaringAssembly));
+        var other = new LocalVariable("other", new Register(null, "other"), klass.Type);
+        var alias = new LocalVariable("alias", new Register(null, "alias"), klass.Type);
+        var allocation = fixture.Allocation(); allocation.SetOperand(1, kind.StartsWith("mixed", StringComparison.Ordinal) ? alias : klass);
+        var original = allocation.Operands[1];
+        var instructions = new List<Instruction>();
+        if (kind == "null") instructions.Add(new Instruction(0, OpCode.Move, klass, new Immediate(0)));
+        if (kind == "faulting-load") instructions.Add(new Instruction(0, OpCode.Move, klass, new MemoryOperand(null, addend: 0x12345678) { WidthBits = 64 }));
+        if (kind == "type-pointer") instructions.Add(new Instruction(0, OpCode.Move, klass, new RuntimeTypeMetadataAnalysisContext(fixture.Owner, fixture.Owner.DeclaringAssembly)));
+        if (kind == "multiple-definitions")
+        {
+            instructions.Add(new Instruction(0, OpCode.Move, klass, fixture.Owner));
+            instructions.Add(new Instruction(0, OpCode.Move, klass, app.SystemTypes.SystemObjectType));
+        }
+        if (kind.StartsWith("mixed", StringComparison.Ordinal))
+        {
+            var second = new Instruction(0, OpCode.Move, other, kind == "mixed-null" ? new Immediate(0) : app.SystemTypes.SystemObjectType);
+            var phi = new Instruction(0, OpCode.Phi, alias, klass, other);
+            instructions.Add(new Instruction(0, OpCode.ConditionalJump, second, fixture.Parameter));
+            instructions.Add(new Instruction(0, OpCode.Move, klass, fixture.Owner));
+            instructions.Add(new Instruction(0, OpCode.Jump, phi)); instructions.Add(second); instructions.Add(phi);
+        }
+        instructions.Add(allocation); instructions.Add(fixture.Return());
+        var context = fixture.Context(instructions, klass, other, alias);
+        LocalVariables.ResolveTypesAndFields(context);
+        Assert.That(allocation.Operands[1], Is.SameAs(original));
+        Assert.That(() => ObjectAllocationRecovery.ResolveType(context, allocation),
+            Throws.TypeOf<DecompilerException>().With.Message.Contains("concrete reference type"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AllocationInsideItsOwnClassInitializerPreservesReentryPublicationAndFailure(bool throws)
+    {
+        var fixture = new Fixture(app, false, false);
+        foreach (var assembly in fixture.CompileSelfInitializer(throws))
+        {
+            var snapshot = assembly.GetType("Tests.Effects")!.GetField("Snapshot")!;
+            snapshot.SetValue(null, 123);
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                if (throws)
+                {
+                    var failure = Assert.Throws<TargetInvocationException>(() => fixture.Run(assembly, 0));
+                    Assert.That(failure!.InnerException, Is.TypeOf<TypeInitializationException>());
+                    Assert.That(failure.InnerException!.InnerException, Is.TypeOf<InvalidOperationException>().With.Message.EqualTo("original static constructor failure"));
+                }
+                else
+                    Assert.That(fixture.Value(fixture.Run(assembly, 0)!), Is.Zero);
+                Assert.That(fixture.Trace(assembly), Is.EqualTo(22), "the initializer runs once, including its self reentry and publication before failure");
+                var instance = assembly.GetType("Tests.Effects")!.GetField("Last")!.GetValue(null)!;
+                Assert.That(instance, Is.Not.Null);
+                Assert.That(snapshot.GetValue(null), Is.EqualTo(0), "the default field was read inside the initializer before it could fail");
+                Assert.That(instance.GetType().FullName, Is.EqualTo("Tests.Allocated"));
+                Assert.That(assembly.GetType("Tests.Allocated")!.TypeInitializer, Is.Not.Null, "the original static constructor remains a real .cctor");
+            }
+        }
+    }
+
+    [Test]
+    public void ConsumingAnAllocationTypeNeverErasesTheOriginalMetadataInitializationCall()
+    {
+        var fixture = new Fixture(app, false, false);
+        var klass = new LocalVariable("klass", new Register(null, "klass"), new RuntimeClassTypeAnalysisContext(fixture.Owner, fixture.Owner.DeclaringAssembly));
+        var result = new LocalVariable("initResult", new Register(null, "initResult"));
+        var call = new Instruction(0, OpCode.Call, new StringLiteral("il2cpp_codegen_initialize_runtime_metadata"), result, new Immediate(0x12345678));
+        var allocation = fixture.Allocation(); allocation.SetOperand(1, klass);
+        var context = fixture.Context([call, new Instruction(1, OpCode.Move, klass, fixture.Owner), allocation, fixture.Return()], klass, result);
+        var operands = call.Operands.ToArray();
+        LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
+        Assert.That(allocation.Operands[1], Is.SameAs(fixture.Owner));
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+        Assert.That(call.Operands, Is.EqualTo(operands), "the cache/publication/failure behavior is still the original unresolved call");
+    }
+
     private sealed class Fixture
     {
         private readonly ApplicationAnalysisContext app;
@@ -384,6 +501,54 @@ public class ObjectAllocationRecoveryTests
             il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Call, Module.CorLibTypeFactory.Object.Type.CreateMemberReference(".ctor", MethodSignature.CreateInstance(Module.CorLibTypeFactory.Void)));
             TraceEvent(il, 3); il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldc_I4, 123); il.Add(CilOpCodes.Stind_I4);
             il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ldc_I4, 7); il.Add(CilOpCodes.Stfld, TargetDefinition.Fields.Single(f => f.Name == "Value")); il.Add(CilOpCodes.Ret);
+        }
+
+        public Assembly[] CompileSelfInitializer(bool throws)
+        {
+            var effects = Module.TopLevelTypes.Single(type => type.FullName == "Tests.Effects");
+            var last = new FieldDefinition("Last", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, Module.CorLibTypeFactory.Object);
+            effects.Fields.Add(last);
+            var snapshot = new FieldDefinition("Snapshot", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, Module.CorLibTypeFactory.Int32);
+            effects.Fields.Add(snapshot);
+            var effectsContext = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "Effects", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+            effectsContext.PutExtraData("AsmResolverType", effects);
+            var lastContext = new InjectedFieldAnalysisContext("Last", app.SystemTypes.SystemObjectType, FieldAttributes.Public | FieldAttributes.Static, effectsContext);
+            effectsContext.Fields.Add(lastContext); lastContext.PutExtraData("AsmResolverField", last);
+            var snapshotContext = new InjectedFieldAnalysisContext("Snapshot", app.SystemTypes.SystemInt32Type, FieldAttributes.Public | FieldAttributes.Static, effectsContext);
+            effectsContext.Fields.Add(snapshotContext); snapshotContext.PutExtraData("AsmResolverField", snapshot);
+            var valueContext = new InjectedFieldAnalysisContext("Value", app.SystemTypes.SystemInt32Type, FieldAttributes.Public, Owner);
+            valueContext.PutExtraData("AsmResolverField", TargetDefinition.Fields.Single(field => field.Name == "Value"));
+            var storage = new FieldReference(lastContext, new LocalVariable("effects", new Register(null, "effects"), effectsContext), 0);
+            var recorded = new LocalVariable("recorded", new Register(null, "recorded"), app.SystemTypes.SystemInt32Type);
+            var klass = new LocalVariable("klass", new Register(null, "klass"), new RuntimeClassTypeAnalysisContext(Owner, Owner.DeclaringAssembly));
+            var allocation = Allocation(); allocation.SetOperand(1, klass);
+            var instructions = new List<Instruction> { new(0, OpCode.Call, Record, recorded), new(1, OpCode.Move, klass, Owner), allocation,
+                new(3, OpCode.Move, storage, Object), new(4, OpCode.RunClassConstructor, Owner), new(5, OpCode.Call, Record, recorded),
+                new(6, OpCode.Move, new FieldReference(snapshotContext, new LocalVariable("effects", new Register(null, "effects"), effectsContext), 0), new FieldReference(valueContext, Object, 0)) };
+            if (throws)
+            {
+                var failure = new InjectedMethodAnalysisContext(effectsContext, "Fail", app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, []);
+                var definition = new MethodDefinition("Fail", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static, MethodSignature.CreateStatic(Module.CorLibTypeFactory.Void));
+                effects.Methods.Add(definition); failure.PutExtraData("AsmResolverMethod", definition); definition.CilMethodBody = new CilMethodBody();
+                var exception = Module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "InvalidOperationException")
+                    .CreateMemberReference(".ctor", MethodSignature.CreateInstance(Module.CorLibTypeFactory.Void, [Module.CorLibTypeFactory.String]));
+                definition.CilMethodBody.Instructions.Add(CilOpCodes.Ldstr, "original static constructor failure");
+                definition.CilMethodBody.Instructions.Add(CilOpCodes.Newobj, exception); definition.CilMethodBody.Instructions.Add(CilOpCodes.Throw);
+                instructions.Add(new Instruction(6, OpCode.CallVoid, failure));
+            }
+            instructions.Add(new Instruction(7, OpCode.Return));
+            var context = new InjectedMethodAnalysisContext(Owner, ".cctor", app.SystemTypes.SystemVoidType, MethodAttributes.Private | MethodAttributes.Static, [])
+                { Locals = [Object, klass, recorded], ParameterLocals = [], ControlFlowGraph = new ISILControlFlowGraph(instructions) };
+            Owner.Methods.Add(context);
+            var initializer = new MethodDefinition(".cctor", IlAttributes.MethodAttributes.Private | IlAttributes.MethodAttributes.Static
+                | IlAttributes.MethodAttributes.SpecialName | IlAttributes.MethodAttributes.RuntimeSpecialName, MethodSignature.CreateStatic(Module.CorLibTypeFactory.Void));
+            TargetDefinition.Methods.Add(initializer); context.PutExtraData("AsmResolverMethod", initializer);
+            LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
+            IlGenerator.GenerateIl(context, initializer);
+            Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+            return Compile(new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemObjectType, MethodAttributes.Public | MethodAttributes.Static,
+                [app.SystemTypes.SystemInt32Type]) { Locals = [Parameter], ParameterLocals = [Parameter], ControlFlowGraph = new ISILControlFlowGraph([
+                    new Instruction(0, OpCode.RunClassConstructor, Owner), new Instruction(1, OpCode.Return, storage)]) }, true);
         }
 
         private void TraceEvent(CilInstructionCollection il, int digit)

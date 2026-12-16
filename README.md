@@ -89,6 +89,11 @@ partial-register writes. Logical right shifts fill with zero; arithmetic right
 shifts extend the original sign bit. Zero counts keep the incoming flags, while
 nonzero shifts recover their defined flags. An observed undefined flag remains
 an explicit recovery failure. Memory shifts retain their original read and write.
+Object allocations consume a proven metadata type token before dead-code
+elimination, including matching SSA merges. Initialization checks recognize
+allocation inside that type's own static constructor and keep the requirements
+for every other type and base initializer. Metadata initialization calls remain
+at their original position.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:

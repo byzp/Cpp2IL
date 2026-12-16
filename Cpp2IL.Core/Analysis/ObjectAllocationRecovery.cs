@@ -9,6 +9,22 @@ namespace Cpp2IL.Core.Analysis;
 
 internal static class ObjectAllocationRecovery
 {
+    internal static void ResolveKnownTypes(MethodAnalysisContext context)
+    {
+        var instructions = context.ControlFlowGraph!.Instructions;
+        var definitions = MetadataValueProof.Definitions(instructions);
+        foreach (var instruction in instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Newobj, Operands: [LocalVariable result, LocalVariable klass] }
+                || MetadataValueProof.ExactType(klass, definitions) is not { } type || !CanAllocate(type)) continue;
+            // Consume the proven token while SSA still describes every input.
+            // This does not load or manufacture an Il2CppClass* in managed code.
+            // The original metadata initializer and any other use remain live.
+            instruction.SetOperand(1, type);
+            result.Type = type;
+        }
+    }
+
     internal static TypeAnalysisContext ResolveType(MethodAnalysisContext context, Instruction allocation)
     {
         if (allocation.Operands is not [LocalVariable, var type])
@@ -21,12 +37,14 @@ internal static class ObjectAllocationRecovery
             while (type is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
                 && definition is { OpCode: OpCode.Move, Operands: [_, var source] }) type = source;
         }
-        if (type is not TypeAnalysisContext exact || !KeyFunctionRecovery.IsInstTarget(exact) || ContainsGenericVariable(exact)
-            || exact.IsValueType || exact.IsAbstract || exact.IsInterface || exact.IsDelegate
-            || exact is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext || exact.FullName == "System.String")
+        if (type is not TypeAnalysisContext exact || !CanAllocate(exact))
             throw new DecompilerException("Cannot prove an ordinary concrete reference type for object allocation");
         return exact;
     }
+
+    private static bool CanAllocate(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type) && !ContainsGenericVariable(type)
+        && !type.IsValueType && !type.IsAbstract && !type.IsInterface && !type.IsDelegate
+        && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext) && type.FullName != "System.String";
 
     internal static void RequireInitializedHierarchy(MethodAnalysisContext context, Instruction allocation, TypeAnalysisContext type)
     {
@@ -40,6 +58,7 @@ internal static class ObjectAllocationRecovery
                 throw new DecompilerException("Cannot recover native COM object allocation as managed uninitialized allocation");
             var definition = current is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : current;
             if (definition.Methods.Any(m => m.Name == ".cctor")
+                && !IsExecutingOwnInitializer(context, current)
                 && !InitializedOnEveryPath(block, block.Instructions.IndexOf(allocation), current))
                 throw new DecompilerException("Object allocation class initialization order is not proven");
         }
@@ -71,6 +90,13 @@ internal static class ObjectAllocationRecovery
         var block = context.ControlFlowGraph!.FindBlockByInstruction(before);
         return block != null && InitializedOnEveryPath(block, block.Instructions.IndexOf(before), type);
     }
+
+    // The current thread is already inside this exact initializer. A CLR
+    // uninitialized allocation can reenter it without running it again.
+    // Other types and base types still require proof on every incoming path.
+    private static bool IsExecutingOwnInitializer(MethodAnalysisContext context, TypeAnalysisContext type) =>
+        context.Name == ".cctor" && context.IsStatic && context.IsVoid && context.Parameters.Count == 0
+        && context.DeclaringType is { } declaring && SameType(declaring, type);
 
     internal static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction allocation, TypeAnalysisContext type)
     {
