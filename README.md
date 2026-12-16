@@ -84,8 +84,13 @@ dotnet Cpp2IL.dll --recovery-assemblies recovered/Assemblies --output-to recover
 
 To recover and compile every game under `windows*` in an input directory, run
 `DOTNET=/path/to/dotnet ./scripts/restore-windows.sh /path/to/input /path/to/output`.
-The script writes separate recovery and compilation logs for each game and stops
-on a failed export or build.
+The script requires Python 3.9+ and ripgrep. It recursively discovers games beneath
+`windows*` directories, records duplicate inputs using binary, metadata and player
+hashes, and writes `inputs.json` plus separate recovery and compilation logs.
+Every distinct input is attempted even when another fails; the final exit code
+is nonzero if any input fails. Use a fresh output root to avoid stale artifacts.
+Add `--discover-only` to inspect the complete input manifest without building or
+recovering games. Successful compilation alone does not prove behavioral equivalence.
 
 The entry point to decompilation is `MethodAnalysisContext.Analyze()`, it translates platform specific assembly into ISIL with `Cpp2IlInstructionSet`,
 builds the control flow graph and dominator info, and the rest of the decompilation is done with `IAction` classes (`MethodAnalysisContext.analysisActions`),
