@@ -81,6 +81,9 @@ Enums use their underlying integer type. This allows a proven partial-register
 producer to survive without reading unrelated high bits, while preserving the
 timing and faults of native memory loads. Observable unavailable register bits
 remain an explicit recovery failure.
+Resolved native Windows x64 calls likewise project narrow integer arguments while
+SSA still records their actual bit producers. Calls keep their receivers, results
+and reference writes; memory argument operands stay at their original position.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
