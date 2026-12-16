@@ -46,7 +46,6 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     private Il2CppRGCTXDefinition[][] _codegenModuleRgctxs = [];
 
     private Dictionary<string, Il2CppCodeGenModule> _codeGenModulesByName = new(); //24.2+
-    private Dictionary<Il2CppVariableWidthIndex<Il2CppMethodDefinition>, ulong> _genericMethodDictionary = new();
     private readonly Dictionary<ulong, Il2CppType> _typesByAddress = new();
 
     public abstract long RawLength { get; }
@@ -308,7 +307,6 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
         {
             LibLogger.Verbose("\tReading generic methods...");
             start = DateTime.Now;
-            _genericMethodDictionary = new();
 
             var maxAdjustorThunkIndex = metadata.genericMethodTables.Length == 0 ? -1 : metadata.genericMethodTables.Max(t => t.adjustorThunk);
             var adjustorThunkPointers = _codeRegistration.genericAdjustorThunks != 0 && maxAdjustorThunkIndex >= 0
@@ -323,12 +321,7 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
                     ? adjustorThunkPointers[table.adjustorThunk]
                     : 0;
 
-                var methodDefIndex = GetGenericMethodFromIndex(metadata, genericMethodIndex, genericMethodPointerIndex, adjustorThunkPtr);
-
-                if (!_genericMethodDictionary.ContainsKey(methodDefIndex) && genericMethodPointerIndex < _genericMethodPointers.Length)
-                {
-                    _genericMethodDictionary.TryAdd(methodDefIndex, _genericMethodPointers[genericMethodPointerIndex]);
-                }
+                GetGenericMethodFromIndex(metadata, genericMethodIndex, genericMethodPointerIndex, adjustorThunkPtr);
             }
 
             LibLogger.VerboseNewline($"OK ({(DateTime.Now - start).TotalMilliseconds} ms)");
@@ -479,13 +472,11 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
 
     public ulong GetMethodPointer(int methodIndex, Il2CppVariableWidthIndex<Il2CppMethodDefinition> methodDefinitionIndex, int imageIndex, uint methodToken)
     {
+        // A generic method specification has its own pointer and type arguments
+        // in ConcreteGenericMethods. One specialization cannot supply the body
+        // of the open definition, or override the definition's registered body.
         if (MetadataVersion >= 24.2f)
         {
-            if (_genericMethodDictionary.TryGetValue(methodDefinitionIndex, out var methodPointer))
-            {
-                return methodPointer;
-            }
-
             var ptrs = _codeGenModuleMethodPointers[imageIndex];
             var methodPointerIndex = methodToken & 0x00FFFFFFu;
             return ptrs[methodPointerIndex - 1];
@@ -497,8 +488,7 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
                 return _methodPointers[methodIndex];
             }
 
-            _genericMethodDictionary.TryGetValue(methodDefinitionIndex, out var methodPointer);
-            return methodPointer;
+            return 0;
         }
     }
 
