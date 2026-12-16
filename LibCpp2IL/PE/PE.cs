@@ -17,6 +17,7 @@ public sealed class PE : Il2CppBinary
     private readonly ulong peImageBase;
     private readonly OptionalHeader64? peOptionalHeader64;
     private readonly OptionalHeader? peOptionalHeader32;
+    private readonly Lazy<IReadOnlyList<(ulong Start, ulong End)>?> loaderWrites;
 
     //Disable null check because this stuff is initialized post-constructor
 #pragma warning disable 8618
@@ -63,6 +64,7 @@ public sealed class PE : Il2CppBinary
         }
 
         peSectionHeaders = ReadReadableArrayAtRawAddr<SectionHeader>(-1, fileHeader.NumberOfSections);
+        loaderWrites = new Lazy<IReadOnlyList<(ulong Start, ulong End)>?>(GetLoaderWriteRanges);
 
         LibLogger.VerboseNewline($"OK ({(DateTime.Now - start).TotalMilliseconds} ms)");
         LibLogger.VerboseNewline($"\t\tImage Base at 0x{peImageBase:X}");
@@ -262,6 +264,128 @@ public sealed class PE : Il2CppBinary
         bytes = new byte[length];
         if (backed != 0) Array.Copy(raw, (long)offset, bytes, 0, backed);
         return true;
+    }
+
+    /// <summary>
+    /// Whether a byte starts as writable zero-filled image storage and is not
+    /// a loader relocation, import, TLS index or security-cookie destination.
+    /// This does not prove that application code never subsequently writes it.
+    /// </summary>
+    public bool IsUnwrittenWritableZeroFilledByte(ulong address)
+    {
+        if (address < peImageBase || address - peImageBase > uint.MaxValue) return false;
+        var rva = address - peImageBase;
+        var section = peSectionHeaders.FirstOrDefault(s => rva >= s.VirtualAddress && rva - s.VirtualAddress < s.VirtualSize);
+        if (section == null || (section.Characteristics & 0xc0000000) != 0xc0000000
+            || (section.Characteristics & 0x20000000) != 0
+            || rva - section.VirtualAddress < section.SizeOfRawData) return false;
+        var writes = loaderWrites.Value;
+        return writes != null && !writes.Any(range => address >= range.Start && address < range.End);
+    }
+
+    private IReadOnlyList<(ulong Start, ulong End)>? GetLoaderWriteRanges()
+    {
+        var directories = peOptionalHeader64?.DataDirectory ?? peOptionalHeader32?.DataDirectory ?? Array.Empty<DataDirectory>();
+        var ranges = new List<(ulong Start, ulong End)>();
+        DataDirectory? Directory(int index) => index < directories.Length ? directories[index] : null;
+        bool Add(ulong start, ulong length)
+        {
+            if (length == 0) return true;
+            if (start > ulong.MaxValue - length) return false;
+            ranges.Add((start, start + length));
+            return true;
+        }
+        bool Bytes(ulong address, int length, out byte[] bytes)
+        {
+            bytes = Array.Empty<byte>();
+            return length > 0 && TryMapVirtualAddressToRaw(address, out var first)
+                && address <= ulong.MaxValue - (ulong)length && TryMapVirtualAddressToRaw(address + (ulong)length - 1, out var last)
+                && last - first == length - 1 && TryReadInitialImageBytes(address, length, out bytes);
+        }
+        ulong Pointer(byte[] bytes, int offset) => is32Bit ? BitConverter.ToUInt32(bytes, offset) : BitConverter.ToUInt64(bytes, offset);
+        bool Present(DataDirectory? directory) => directory != null && (directory.VirtualAddress != 0 || directory.Size != 0);
+
+        // Delayed imports require another protocol proof.
+        if (Present(Directory(13))) return null;
+        var iat = Directory(12);
+        if (Present(iat) && (iat!.VirtualAddress == 0 || iat.Size == 0 || !Add(peImageBase + iat.VirtualAddress, iat.Size))) return null;
+        var imports = Directory(1);
+        if (Present(imports))
+        {
+            if (imports!.VirtualAddress == 0 || imports.Size < 20 || imports.Size > int.MaxValue
+                || !Bytes(peImageBase + imports.VirtualAddress, (int)imports.Size, out var descriptors)) return null;
+            var terminated = false;
+            for (var offset = 0; offset <= descriptors.Length - 20; offset += 20)
+            {
+                var original = BitConverter.ToUInt32(descriptors, offset);
+                var name = BitConverter.ToUInt32(descriptors, offset + 12);
+                var destination = BitConverter.ToUInt32(descriptors, offset + 16);
+                if (original == 0 && name == 0 && destination == 0) { terminated = true; break; }
+                if (destination == 0 || name == 0) return null;
+                var thunk = peImageBase + (original != 0 ? original : destination);
+                var count = 0;
+                while (true)
+                {
+                    if (count >= 65536 || !Bytes(thunk + (ulong)(count * PointerSizeBytes), PointerSizeBytes, out var entry)) return null;
+                    if (Pointer(entry, 0) == 0) break;
+                    count++;
+                }
+                if (!Add(peImageBase + destination, (ulong)(count * PointerSizeBytes))) return null;
+            }
+            if (!terminated) return null;
+        }
+        var tls = Directory(9);
+        if (Present(tls))
+        {
+            var length = is32Bit ? 24 : 40;
+            if (tls!.VirtualAddress == 0 || tls.Size < length || !Bytes(peImageBase + tls.VirtualAddress, length, out var data)
+                || !Add(Pointer(data, is32Bit ? 8 : 16), 4)) return null;
+        }
+        var config = Directory(10);
+        if (Present(config))
+        {
+            if (config!.VirtualAddress == 0 || config.Size < 4 || config.Size > (is32Bit ? 192 : 320)
+                || !Bytes(peImageBase + config.VirtualAddress, (int)config.Size, out var data)) return null;
+            var size = BitConverter.ToUInt32(data, 0);
+            if (size < 4 || size > data.Length) return null;
+            ulong ConfigPointer(int offset) => offset + PointerSizeBytes <= size ? Pointer(data, offset) : 0;
+            uint ConfigWord(int offset) => offset + 4 <= size ? BitConverter.ToUInt32(data, offset) : 0;
+            ushort ConfigShort(int offset) => offset + 2 <= size ? BitConverter.ToUInt16(data, offset) : (ushort)0;
+            // Dynamic relocation, hybrid metadata, hotpatch and enclave
+            // protocols can describe additional writes that are not modeled.
+            if (ConfigPointer(is32Bit ? 120 : 192) != 0 || ConfigPointer(is32Bit ? 124 : 200) != 0
+                || ConfigPointer(is32Bit ? 56 : 80) != 0 || ConfigPointer(is32Bit ? 32 : 40) != 0
+                || ConfigWord(is32Bit ? 136 : 224) != 0 || ConfigShort(is32Bit ? 140 : 228) != 0
+                || ConfigWord(is32Bit ? 148 : 240) != 0 || ConfigPointer(is32Bit ? 156 : 248) != 0) return null;
+            var destinations = is32Bit ? new[] { 60, 72, 76, 132, 144, 172, 176, 180, 184, 188 }
+                : new[] { 88, 112, 120, 216, 232, 280, 288, 296, 304, 312 };
+            foreach (var destination in destinations)
+                if (!Add(ConfigPointer(destination), (ulong)PointerSizeBytes)) return null;
+        }
+        var relocation = Directory(5);
+        if (Present(relocation))
+        {
+            if (relocation!.VirtualAddress == 0 || relocation.Size > int.MaxValue
+                || !Bytes(peImageBase + relocation.VirtualAddress, (int)relocation.Size, out var data)) return null;
+            for (var offset = 0; offset < data.Length;)
+            {
+                if (offset > data.Length - 8) return null;
+                var page = BitConverter.ToUInt32(data, offset);
+                var size = BitConverter.ToUInt32(data, offset + 4);
+                if ((page & 0xfff) != 0 || size < 8 || (size & 1) != 0 || size > data.Length - offset) return null;
+                // Excluding a whole relocation page avoids guessing the width
+                // of unknown relocation kinds, including cross-page pointers.
+                if (!Add(peImageBase + page, 4096 + 8)) return null;
+                offset += (int)size;
+            }
+        }
+        var merged = new List<(ulong Start, ulong End)>();
+        foreach (var range in ranges.OrderBy(range => range.Start))
+        {
+            if (merged.Count == 0 || range.Start > merged[^1].End) merged.Add(range);
+            else if (range.End > merged[^1].End) merged[^1] = (merged[^1].Start, range.End);
+        }
+        return merged;
     }
 
     public bool TryReadReadOnlyBytes(ulong address, int length, out byte[] bytes)

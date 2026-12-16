@@ -9,6 +9,46 @@ public class PeImageMemoryTests
 {
     [TestCase(false)]
     [TestCase(true)]
+    public void OnlyWritableUnwrittenVirtualBytesCanBackSharedFlags(bool x86)
+    {
+        var (pe, imageBase) = Image(x86);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x1020), Is.True);
+        foreach (var address in new[] { imageBase - 1, imageBase + 0x101f, imageBase + 0x1060, imageBase + 0x2000, imageBase + 0x100001020 })
+            Assert.That(pe.IsUnwrittenWritableZeroFilledByte(address), Is.False);
+    }
+
+    [TestCase(false, "relocation")]
+    [TestCase(true, "relocation")]
+    [TestCase(false, "tls")]
+    [TestCase(true, "tls")]
+    [TestCase(false, "iat")]
+    [TestCase(true, "iat")]
+    [TestCase(false, "imports")]
+    [TestCase(true, "imports")]
+    [TestCase(false, "config")]
+    [TestCase(true, "config")]
+    public void LoaderDestinationsCannotBeReplacedByZeroInitializedFields(bool x86, string loader)
+    {
+        var (pe, imageBase) = LoaderImage(x86, loader);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x1300), Is.False);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x3000), Is.True);
+        if (loader == "tls") Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x1304), Is.True);
+    }
+
+    [TestCase(false, "malformed-relocation")]
+    [TestCase(true, "malformed-relocation")]
+    [TestCase(false, "dynamic")]
+    [TestCase(true, "dynamic")]
+    [TestCase(false, "delay")]
+    [TestCase(true, "delay")]
+    public void UnmodeledOrMalformedLoaderWritesLeaveGlobalsUnrecovered(bool x86, string loader)
+    {
+        var (pe, imageBase) = LoaderImage(x86, loader);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x3000), Is.False);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
     public void VirtualZeroFillCannotAliasTheFollowingSectionInTheFile(bool x86)
     {
         var (pe, imageBase) = Image(x86);
@@ -75,5 +115,60 @@ public class PeImageMemoryTests
             writer.Write(Encoding.ASCII.GetBytes(name.PadRight(8, '\0'))); writer.Write(virtualSize); writer.Write(rva);
             writer.Write(size); writer.Write(offset); writer.Write(0u); writer.Write(0u); writer.Write((ushort)0); writer.Write((ushort)0); writer.Write(0xc0000040u);
         }
+    }
+
+    private static (PE Pe, ulong Base) LoaderImage(bool x86, string loader)
+    {
+        var (original, imageBase) = Image(x86);
+        var input = new MemoryStream();
+        input.Write(original.GetRawBinaryContent());
+        input.SetLength(0x800);
+        using var writer = new BinaryWriter(input, Encoding.ASCII, leaveOpen: true);
+        var sections = 0x98 + (x86 ? 224 : 240);
+        input.Position = sections + 8; writer.Write(0x2100u);
+        input.Position = sections + 16; writer.Write(0x200u);
+        input.Position = sections + 40 + 8; writer.Write(0x200u); writer.Write(0x4000u); writer.Write(0x200u); writer.Write(0x400u);
+        var directory = 0x98 + (x86 ? 96 : 112);
+        void Directory(int index, uint rva, uint size)
+        {
+            input.Position = directory + index * 8; writer.Write(rva); writer.Write(size);
+        }
+        void Pointer(int offset, ulong value)
+        {
+            input.Position = 0x400 + offset;
+            if (x86) writer.Write((uint)value); else writer.Write(value);
+        }
+        switch (loader)
+        {
+            case "relocation":
+            case "malformed-relocation":
+                Directory(5, 0x4000, 12);
+                input.Position = 0x400; writer.Write(0x1000u); writer.Write(loader == "relocation" ? 12u : 9u); writer.Write(0u);
+                break;
+            case "tls":
+                Directory(9, 0x4000, x86 ? 24u : 40u);
+                Pointer(x86 ? 8 : 16, imageBase + 0x1300);
+                break;
+            case "iat":
+                Directory(12, 0x1300, 8);
+                break;
+            case "imports":
+                Directory(1, 0x4000, 40);
+                input.Position = 0x400; writer.Write(0x4050u);
+                input.Position = 0x40c; writer.Write(0x4080u); writer.Write(0x1300u);
+                Pointer(0x50, 0x4080); Pointer(0x50 + (x86 ? 4 : 8), 0);
+                break;
+            case "config":
+            case "dynamic":
+                var length = x86 ? 192u : 320u;
+                Directory(10, 0x4000, length);
+                input.Position = 0x400; writer.Write(length);
+                Pointer(x86 ? 60 : 88, imageBase + 0x1300);
+                if (loader == "dynamic") Pointer(x86 ? 120 : 192, imageBase + 0x1400);
+                break;
+            case "delay": Directory(13, 0x4000, 32); break;
+        }
+        input.Position = 0;
+        return (new PE(input), imageBase);
     }
 }

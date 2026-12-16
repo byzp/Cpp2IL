@@ -20,6 +20,7 @@ public static class MetadataResolver
         ResolveCalls(method);
         ResolveGetter(method);
         ResolveMetadataUsages(method);
+        MetadataInitializationFlagRecovery.Resolve(method);
     }
 
     /// <summary>

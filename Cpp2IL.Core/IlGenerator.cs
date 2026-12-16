@@ -1206,13 +1206,14 @@ public static class IlGenerator
                 break;
             case FieldReference field:
                 if (field.Field.IsStatic)
-                {
                     instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
-                    break;
+                else
+                {
+                    LoadLocal(field.Local, method, locals);
+                    instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 }
-
-                LoadLocal(field.Local, method, locals);
-                instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
+                if (expectedType?.FullName is "System.Int64" or "System.UInt64" && field.Field.FieldType.FullName == "System.Byte")
+                    instructions.Add(CilOpCodes.Conv_U8);
                 break;
             case MemoryOperand memory:
                 if (NativeMemoryStorageType(memory) is { } memoryType)
