@@ -78,36 +78,32 @@ public sealed class PE : Il2CppBinary
             else
                 return VirtToRawInvalidNoMatch;
 
-        var addr = (uint)(uiAddr - peImageBase);
-
-        if (addr == (uint)int.MaxValue + 1)
+        var rva = uiAddr - peImageBase;
+        if (rva > uint.MaxValue)
         {
             if (throwOnError)
-                throw new OverflowException($"Provided address, 0x{uiAddr:X}, was less than image base, 0x{peImageBase:X}");
-
-            return VirtToRawInvalidNoMatch;
-        }
-
-        var last = peSectionHeaders[peSectionHeaders.Length - 1];
-        if (addr > last.VirtualAddress + last.VirtualSize)
-        {
-            if (throwOnError)
-                throw new ArgumentOutOfRangeException(nameof(uiAddr), $"Provided address maps to image offset 0x{addr:X} which is outside the range of the file (last section ends at 0x{last.VirtualAddress + last.VirtualSize:X})");
-
+                throw new ArgumentOutOfRangeException(nameof(uiAddr), "The address does not have a PE RVA.");
             return VirtToRawInvalidOutOfBounds;
         }
-
-        var section = peSectionHeaders.FirstOrDefault(x => addr >= x.VirtualAddress && addr < x.VirtualAddress + x.VirtualSize);
+        var section = peSectionHeaders.FirstOrDefault(x => rva >= x.VirtualAddress && rva - x.VirtualAddress < x.VirtualSize);
 
         if (section == null)
         {
             if (throwOnError)
-                throw new ArgumentOutOfRangeException(nameof(uiAddr), $"Provided address maps to image offset 0x{addr:X} which is outside the range of every section in the file");
+                throw new ArgumentOutOfRangeException(nameof(uiAddr), $"Provided address maps to image offset 0x{rva:X} which is outside the range of every section in the file");
 
             return VirtToRawInvalidOutOfBounds;
         }
 
-        return addr - (section.VirtualAddress - section.PointerToRawData);
+        var withinSection = rva - section.VirtualAddress;
+        var offset = (ulong)section.PointerToRawData + withinSection;
+        if (withinSection >= section.SizeOfRawData || offset >= (ulong)raw.Length)
+        {
+            if (throwOnError)
+                throw new ArgumentOutOfRangeException(nameof(uiAddr), "The image address is not backed by file bytes.");
+            return VirtToRawInvalidOutOfBounds;
+        }
+        return (long)offset;
     }
 
     public override ulong MapRawAddressToVirtual(uint offset, bool throwOnError = true)
@@ -244,6 +240,28 @@ public sealed class PE : Il2CppBinary
     public override ulong GetRva(ulong pointer)
     {
         return pointer - peImageBase;
+    }
+
+    /// <summary>
+    /// Reads the initial contents of a readable PE section, including its
+    /// zero-filled virtual tail. These bytes describe the loaded image before
+    /// relocations or runtime writes; they are not current process memory.
+    /// </summary>
+    public bool TryReadInitialImageBytes(ulong address, int length, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (length < 0 || address < peImageBase) return false;
+        var rva = address - peImageBase;
+        var section = peSectionHeaders.FirstOrDefault(s => rva >= s.VirtualAddress
+            && rva - s.VirtualAddress < s.VirtualSize && (ulong)length <= s.VirtualSize - (rva - s.VirtualAddress));
+        if (section == null || (section.Characteristics & 0x40000000) == 0) return false;
+        var position = rva - section.VirtualAddress;
+        var backed = position >= section.SizeOfRawData ? 0 : (int)Math.Min((ulong)length, section.SizeOfRawData - position);
+        var offset = (ulong)section.PointerToRawData + position;
+        if (backed != 0 && (offset > (ulong)raw.Length || (ulong)backed > (ulong)raw.Length - offset)) return false;
+        bytes = new byte[length];
+        if (backed != 0) Array.Copy(raw, (long)offset, bytes, 0, backed);
+        return true;
     }
 
     public bool TryReadReadOnlyBytes(ulong address, int length, out byte[] bytes)
