@@ -499,7 +499,7 @@ public static class MetadataResolver
             if (!instruction.IsCall)
                 continue;
 
-            if (instruction.Operands[0] is not Immediate target)
+            if (instruction.Operands[0] is not Immediate target || target.UnsignedValue == 0)
                 //Already resolved
                 continue;
 
@@ -507,21 +507,23 @@ public static class MetadataResolver
                 //No MethodInfo to work with
                 continue;
 
+            var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+            var hiddenParamIndex = firstArg
+                + (representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true ? 1 : 0)
+                + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
+
+            if (hiddenParamIndex >= instruction.Operands.Count
+                || AsMethodInfo(instruction.Operands[hiddenParamIndex]) is not { } hiddenMethodInfo
+                || !ReferenceEquals(hiddenMethodInfo.RepresentedMethod, representedMethod))
+                continue;
+
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates))
             {
-                // Some shared generic bodies aren't in the address map at all (todo investigate?).
-                // Il2cpp still passes the concrete MethodInfo as the hidden final parameter, so we can use a methodof there if we have one.
-                // However, make sure it isn't our OWN hidden MethodInfo arg, because that would turn all unknown calls into recursion
-                if (ReferenceEquals(representedMethod, method))
-                    continue;
-
-                var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-                var hiddenParamIndex = firstArg
-                    + (representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true ? 1 : 0)
-                    + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
-
-                if (hiddenParamIndex >= instruction.Operands.Count
-                    || AsMethodInfo(instruction.Operands[hiddenParamIndex]) == null)
+                // A MethodInfo argument can also be data for an unrelated native
+                // helper. Its position establishes the ABI, not the callee.
+                // A concrete specification's registered pointer is independent
+                // evidence, even when the address map has no entry for it.
+                if (representedMethod.UnderlyingPointer != target.UnsignedValue)
                     continue;
 
                 instruction.SetOperand(0, representedMethod);
