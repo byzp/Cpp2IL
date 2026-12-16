@@ -69,6 +69,12 @@ sign extension. Bit extraction follows the actual producing partial write, so
 `SETcc AL; MOVZX EAX, AL` does not read the unavailable old upper bits of RAX.
 An observable register value without a known source still fails recovery.
 
+Private stack fences can span direct calls when immutable native instructions
+prove that the callee ignores the affected incoming flags. Calls remain in the
+recovered body, and their return flags stay live until the caller overwrites them.
+Verified non-returning calls and jump tables define frame reachability; unreachable
+trap padding does not invalidate the frame, while reachable traps remain unresolved.
+
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
 

@@ -11,8 +11,8 @@ internal static class X86NonReturningCalls
     internal static HashSet<int> Find(MethodAnalysisContext context, IReadOnlyList<Instruction> native)
     {
         var result = new HashSet<int>();
-        var candidates = Enumerable.Range(0, Math.Max(0, native.Count - 1)).Where(i => native[i].Mnemonic == Mnemonic.Call
-            && native[i].Op0Kind == OpKind.NearBranch64 && native[i + 1].Mnemonic == Mnemonic.Int3).ToList();
+        var candidates = Enumerable.Range(0, native.Count).Where(i => native[i].Mnemonic == Mnemonic.Call
+            && native[i].Op0Kind == OpKind.NearBranch64 && (i + 1 == native.Count || native[i + 1].Mnemonic == Mnemonic.Int3)).ToList();
         if (candidates.Count == 0) return result;
         var app = context.AppContext;
         var keys = app.GetOrCreateKeyFunctionAddresses();

@@ -452,6 +452,19 @@ public sealed class PE : Il2CppBinary
         return true;
     }
 
+    /// <summary>Immutable executable bytes whose instruction encodings are unchanged by the loader.</summary>
+    public bool TryReadReadOnlyExecutableBytes(ulong address, int length, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (length <= 0 || address < peImageBase) return false;
+        var rva = address - peImageBase;
+        var section = peSectionHeaders.FirstOrDefault(section => rva >= section.VirtualAddress
+            && rva - section.VirtualAddress < section.SizeOfRawData
+            && (ulong)length <= section.SizeOfRawData - (rva - section.VirtualAddress));
+        return section != null && (section.Characteristics & 0x20000000) != 0
+            && TryReadReadOnlyUnrelocatedBytes(address, length, out bytes);
+    }
+
     public override ReadOnlySpan<byte> GetEntirePrimaryExecutableSection()
     {
         var primarySection = peSectionHeaders.FirstOrDefault(s => s.Name == ".text");

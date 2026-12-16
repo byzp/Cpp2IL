@@ -17,6 +17,32 @@ namespace Cpp2IL.Core.Tests.Isil;
 
 public class X86NonReturningCallTests
 {
+    [Test]
+    public void AProvenTerminalRaiseDoesNotNeedDiscardedTrapPadding()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        var original = keys.il2cpp_vm_exception_raise;
+        try
+        {
+            keys.il2cpp_vm_exception_raise = 0x3000;
+            var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
+                System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, []);
+            var call = Iced.Intel.Instruction.CreateBranch(Iced.Intel.Code.Call_rel32_64, 0x3000);
+            Assert.That(X86NonReturningCalls.Find(context, [call]), Is.EquivalentTo(new[] { 0 }));
+            var converted = new X86InstructionSet().ConvertMethodInstructions(context, [call]);
+            Assert.That(converted.Single(instruction => instruction.IsCall).IsNonReturning, Is.True);
+            call = Iced.Intel.Instruction.CreateBranch(Iced.Intel.Code.Call_rel32_64, 0x3500);
+            Assert.That(X86NonReturningCalls.Find(context, [call]), Is.Empty, "a terminal call still needs actual non-return evidence");
+        }
+        finally
+        {
+            keys.il2cpp_vm_exception_raise = original;
+            app.NonReturningFunctionsByAddress.TryRemove(0x3000, out _);
+            app.NonReturningFunctionsByAddress.TryRemove(0x3500, out _);
+        }
+    }
+
     [TestCase("linear", true)]
     [TestCase("tail", true)]
     [TestCase("conditional", false)]

@@ -57,7 +57,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     }
 
     internal List<ISIL.Instruction> ConvertMethodInstructions(MethodAnalysisContext context, IEnumerable<Instruction> nativeInstructions,
-        X86JumpTableRecovery.TableReader? tableReader = null)
+        X86JumpTableRecovery.TableReader? tableReader = null, X86FlagInputs? flagInputs = null)
     {
         var instructions = new List<ISIL.Instruction>();
         var addresses = new List<ulong>();
@@ -69,7 +69,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var nonReturning = X86NonReturningCalls.Find(context, native);
         var frame = X86StackFrameRecovery.Normalize(native, dispatches.Values.SelectMany(d => d.Targets), dispatches.Values.Select(d => d.Lookup + 2), nonReturning);
         native = frame.Native;
-        var stackBarriers = X86StackBarrierRecovery.Find(native);
+        var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
+            nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets));
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))

@@ -7,6 +7,55 @@ namespace Cpp2IL.Core.Tests;
 
 public class PeImageMemoryTests
 {
+    [TestCase(0x60000020u, true)]
+    [TestCase(0x40000040u, false)]
+    [TestCase(0xe0000020u, false)]
+    public void InstructionEvidenceRequiresImmutableExecutableImageBytes(uint characteristics, bool expected)
+    {
+        var (original, imageBase) = Image(false);
+        var raw = original.GetRawBinaryContent().ToArray();
+        BitConverter.GetBytes(characteristics).CopyTo(raw, 0x98 + 240 + 40 + 36);
+        using var stream = new MemoryStream(raw, 0, raw.Length, false, true);
+        var pe = new PE(stream);
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x2000, 8, out _), Is.EqualTo(expected));
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x201f, 2, out _), Is.False);
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x1020, 8, out _), Is.False);
+    }
+
+    [Test]
+    public void ExecutableInstructionEvidenceStillExcludesLoaderRelocations()
+    {
+        var (original, imageBase) = LoaderImage(false, "readonly-relocation");
+        var raw = original.GetRawBinaryContent().ToArray();
+        BitConverter.GetBytes(0x60000020u).CopyTo(raw, 0x98 + 240 + 40 + 36);
+        using var stream = new MemoryStream(raw, 0, raw.Length, false, true);
+        var pe = new PE(stream);
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x4000, 8, out _), Is.False);
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x4008, 8, out _), Is.True);
+    }
+
+    [Test]
+    public void AnImmutableFlagWriteDoesNotRequireUnrelatedLaterInstructionsToBeUnrelocated()
+    {
+        var (original, imageBase) = LoaderImage(false, "readonly-relocation");
+        var raw = original.GetRawBinaryContent().ToArray();
+        BitConverter.GetBytes(0x60000020u).CopyTo(raw, 0x98 + 240 + 40 + 36);
+        var directory = 0x98 + 112 + 5 * 8;
+        BitConverter.GetBytes(0x4100u).CopyTo(raw, directory);
+        BitConverter.GetBytes(12u).CopyTo(raw, directory + 4);
+        BitConverter.GetBytes(0x4000u).CopyTo(raw, 0x500);
+        BitConverter.GetBytes(12u).CopyTo(raw, 0x504);
+        BitConverter.GetBytes((ushort)0xa006).CopyTo(raw, 0x508);
+        BitConverter.GetBytes((ushort)0).CopyTo(raw, 0x50a);
+        Convert.FromHexString("4883C00748B80000000000000000C3").CopyTo(raw, 0x400);
+        using var stream = new MemoryStream(raw, 0, raw.Length, false, true);
+        var pe = new PE(stream);
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x4000, 4, out _), Is.True);
+        Assert.That(pe.TryReadReadOnlyExecutableBytes(imageBase + 0x4000, 15, out _), Is.False);
+        Assert.That(Cpp2IL.Core.InstructionSets.X86FlagInputs.ForBinary(pe)!.DoesNotRead(imageBase + 0x4000,
+            Iced.Intel.RflagsBits.CF), Is.True);
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void WritableImageReadsPreserveInitialBytesAndExcludeReadonlyRangesAndLoaderWrites(bool x86)

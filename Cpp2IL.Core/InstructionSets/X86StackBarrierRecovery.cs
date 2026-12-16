@@ -10,20 +10,25 @@ namespace Cpp2IL.Core.InstructionSets;
 internal static class X86StackBarrierRecovery
 {
     internal static HashSet<int> Find(IReadOnlyList<Instruction> body)
+        => FindWithCalls(body, null);
+
+    internal static HashSet<int> FindWithCalls(IReadOnlyList<Instruction> body, X86FlagInputs? flagInputs,
+        ISet<int>? nonReturningCalls = null, IReadOnlyDictionary<int, ulong[]>? switchTargets = null)
     {
         var result = new HashSet<int>();
-        if (!body.Any(IsFence) || !Frame(body, out var size, out var stackOffsets)) return result;
+        if (!body.Any(IsFence) || !FrameWithControlFlow(body, nonReturningCalls, switchTargets,
+            out var size, out var stackOffsets, out var reachable)) return result;
         var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(x => x.IP, x => x.index);
         for (var index = 0; index < body.Count; index++)
         {
             var instruction = body[index];
-            if (!IsFence(instruction) || instruction.MemoryDisplacement64 > (ulong)size
+            if (!reachable[index] || !IsFence(instruction) || instruction.MemoryDisplacement64 > (ulong)size
                 || (ulong)instruction.MemorySize.GetSize() > (ulong)size - instruction.MemoryDisplacement64) continue;
             var start = instruction.MemoryDisplacement64;
             var end = start + (ulong)instruction.MemorySize.GetSize();
-            var observed = Enumerable.Range(0, body.Count).Any(other => other != index
+            var observed = Enumerable.Range(0, body.Count).Any(other => reachable[other] && other != index
                 && !IsFence(body[other]) && Overlaps(body[other], stackOffsets[other], start, end));
-            if (!observed && FlagsUnobserved(body, index, byAddress)) result.Add(index);
+            if (!observed && FlagsUnobservedWithCalls(body, index, byAddress, flagInputs, nonReturningCalls, switchTargets)) result.Add(index);
         }
         return result;
     }
@@ -48,9 +53,14 @@ internal static class X86StackBarrierRecovery
         && instruction.SegmentPrefix is not (Register.FS or Register.GS);
 
     private static bool Frame(IReadOnlyList<Instruction> body, out int size, out int[] stackOffsets)
+        => FrameWithControlFlow(body, null, null, out size, out stackOffsets, out _);
+
+    private static bool FrameWithControlFlow(IReadOnlyList<Instruction> body, ISet<int>? nonReturningCalls,
+        IReadOnlyDictionary<int, ulong[]>? switchTargets, out int size, out int[] stackOffsets, out bool[] reachable)
     {
         size = 0;
         stackOffsets = new int[body.Count];
+        reachable = new bool[body.Count];
         var pushes = new List<Register>();
         var first = 0;
         while (first < body.Count)
@@ -78,10 +88,44 @@ internal static class X86StackBarrierRecovery
         var epilogues = new bool[body.Count];
         var exits = new bool[body.Count];
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
+        var pending = new Stack<int>(); pending.Push(0);
+        while (pending.Count != 0)
+        {
+            var index = pending.Pop();
+            if (index >= body.Count || reachable[index]) continue;
+            reachable[index] = true;
+            var instruction = body[index];
+            if (nonReturningCalls?.Contains(index) == true)
+            {
+                if (instruction.FlowControl != FlowControl.Call) return false;
+                continue;
+            }
+            if (index + 1 == body.Count && instruction.FlowControl is FlowControl.Next or FlowControl.Call
+                or FlowControl.IndirectCall or FlowControl.ConditionalBranch) return false;
+            if (switchTargets != null && switchTargets.TryGetValue(index, out var targets))
+            {
+                if (instruction.FlowControl != FlowControl.IndirectBranch || targets.Length == 0) return false;
+                foreach (var address in targets)
+                {
+                    if (!addresses.TryGetValue(address, out var target) || target <= first) return false;
+                    pending.Push(target);
+                }
+                continue;
+            }
+            if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
+            {
+                if (instruction.Op0Kind == OpKind.NearBranch64 && addresses.TryGetValue(instruction.NearBranchTarget, out var target)) pending.Push(target);
+                if (instruction.FlowControl == FlowControl.ConditionalBranch) pending.Push(index + 1);
+            }
+            else if (instruction.FlowControl is FlowControl.Next or FlowControl.Call or FlowControl.IndirectCall or FlowControl.Interrupt)
+                pending.Push(index + 1);
+        }
         var sawExit = false;
+        for (var index = 0; index < body.Count; index++)
+            sawExit |= reachable[index] && nonReturningCalls?.Contains(index) == true;
         for (var index = first + 1; index < body.Count; index++)
         {
-            if (!Restore(body[index], size)) continue;
+            if (!reachable[index] || !Restore(body[index], size)) continue;
             var next = index + 1;
             offset = size;
             for (var pop = pushes.Count - 1; pop >= 0; pop--)
@@ -110,9 +154,16 @@ internal static class X86StackBarrierRecovery
         var factory = new InstructionInfoFactory();
         for (var index = 0; index < body.Count; index++)
         {
+            if (!reachable[index]) continue;
             var instruction = body[index];
             if (instruction.IsInvalid || instruction.SegmentPrefix is Register.FS or Register.GS) return false;
-            if (instruction.FlowControl is FlowControl.IndirectBranch or FlowControl.Interrupt or FlowControl.Exception) return false;
+            if (instruction.FlowControl is FlowControl.Interrupt or FlowControl.Exception) return false;
+            if (instruction.FlowControl == FlowControl.IndirectBranch)
+            {
+                if (switchTargets == null || !switchTargets.TryGetValue(index, out var targets)) return false;
+                foreach (var address in targets)
+                    if (epilogues[addresses[address]] && !Restore(body[addresses[address]], size)) return false;
+            }
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
             {
                 if (exits[index]) continue; // A direct tailcall after a complete epilogue.
@@ -153,6 +204,10 @@ internal static class X86StackBarrierRecovery
         && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == (ulong)size;
 
     private static bool FlagsUnobserved(IReadOnlyList<Instruction> body, int fence, Dictionary<ulong, int> byAddress)
+        => FlagsUnobservedWithCalls(body, fence, byAddress, null, null, null);
+
+    private static bool FlagsUnobservedWithCalls(IReadOnlyList<Instruction> body, int fence, Dictionary<ulong, int> byAddress,
+        X86FlagInputs? flagInputs, ISet<int>? nonReturningCalls, IReadOnlyDictionary<int, ulong[]>? switchTargets)
     {
         var pending = new Stack<(int Index, RflagsBits Flags)>();
         pending.Push((fence + 1, body[fence].RflagsModified));
@@ -167,7 +222,24 @@ internal static class X86StackBarrierRecovery
             if ((instruction.RflagsRead & flags) != 0) return false;
             flags &= ~(instruction.RflagsWritten | instruction.RflagsCleared | instruction.RflagsSet);
             if (flags == 0) continue;
-            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall or FlowControl.Return
+            if (instruction.FlowControl == FlowControl.Call)
+            {
+                if (instruction.Op0Kind != OpKind.NearBranch64
+                    || flagInputs?.DoesNotRead(instruction.NearBranchTarget, flags) != true) return false;
+                if (nonReturningCalls?.Contains(index) != true) pending.Push((index + 1, flags));
+                continue;
+            }
+            if (instruction.FlowControl == FlowControl.IndirectBranch && switchTargets != null
+                && switchTargets.TryGetValue(index, out var targets))
+            {
+                foreach (var address in targets)
+                {
+                    if (!byAddress.TryGetValue(address, out var target)) return false;
+                    pending.Push((target, flags));
+                }
+                continue;
+            }
+            if (instruction.FlowControl is FlowControl.IndirectCall or FlowControl.Return
                 or FlowControl.IndirectBranch or FlowControl.Interrupt or FlowControl.Exception) return false;
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
             {
