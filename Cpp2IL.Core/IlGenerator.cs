@@ -641,6 +641,7 @@ public static class IlGenerator
 
             case OpCode.ShiftLeft:
             case OpCode.ShiftRight:
+            case OpCode.ShiftRightUnsigned:
 
             case OpCode.And:
             case OpCode.Or:
@@ -665,7 +666,7 @@ public static class IlGenerator
                 LoadOperand(instruction.Operands[2], method, locals, writeLine, comparisonType);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
-                else if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight)
+                else if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
                     instructions.Add(CilOpCodes.Conv_I4);
                 else if (integer64)
                     instructions.Add(CilOpCodes.Conv_I8);
@@ -703,6 +704,7 @@ public static class IlGenerator
 
                     case OpCode.ShiftLeft: instructions.Add(CilOpCodes.Shl); break;
                     case OpCode.ShiftRight: instructions.Add(CilOpCodes.Shr); break;
+                    case OpCode.ShiftRightUnsigned: instructions.Add(CilOpCodes.Shr_Un); break;
 
                     case OpCode.And: instructions.Add(CilOpCodes.And); break;
                     case OpCode.Or: instructions.Add(CilOpCodes.Or); break;

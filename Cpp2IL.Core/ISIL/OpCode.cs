@@ -98,6 +98,9 @@ public enum OpCode
     /// <summary>Shifts the bits of op 2 right by op 3, and moves the result into op 1</summary>
     ShiftRight,
 
+    /// <summary>Shifts the bits of op 2 right by op 3, filling with zero, into op 1.</summary>
+    ShiftRightUnsigned,
+
     /// <summary>Bitwise AND on op 2 and op 3, moves the result into op 1</summary>
     And,
 

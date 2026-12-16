@@ -447,11 +447,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Shl: // unsigned shift
             case Mnemonic.Sal: // signed shift
-                Add(instruction.IP, ISIL.OpCode.ShiftLeft, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
-                break;
             case Mnemonic.Shr: // unsigned shift
             case Mnemonic.Sar: // signed shift
-                Add(instruction.IP, ISIL.OpCode.ShiftRight, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                AddIntegerShift();
                 break;
             case Mnemonic.And:
             case Mnemonic.Andps: //Floating point and
@@ -1159,6 +1157,111 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             Add(instruction.IP, ISIL.OpCode.IntegerExtract, extended, source, Imm(sourceWidth), Imm(offset),
                 Imm(instruction.Mnemonic == Mnemonic.Movzx ? 0 : 1));
             Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, extended, Imm(destinationWidth), Imm(0));
+        }
+
+        void AddIntegerShift()
+        {
+            var width = (instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            if (width is not (8 or 16 or 32 or 64))
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var target = ConvertOperand(instruction, 0);
+            var nativeCount = ConvertOperand(instruction, 1);
+            var mask = width == 64 ? 63 : 31;
+            var knownCount = nativeCount is ISIL.Immediate immediate ? (int?)(immediate.Value & mask) : null;
+            ISIL.IOperand count = knownCount is { } constant ? Imm(constant) : new ISIL.Register(null, "TEMP_SHIFT_COUNT");
+            var old = new ISIL.Register(null, "TEMP_SHIFT_INPUT");
+            var result = new ISIL.Register(null, "TEMP_SHIFT_RESULT");
+            var condition = new ISIL.Register(null, "TEMP_SHIFT_CONDITION");
+            var carry = new ISIL.Register(null, "TEMP_SHIFT_CARRY");
+            var shift = new ISIL.Register(null, "TEMP_SHIFT_CARRY_COUNT");
+            var signed = instruction.Mnemonic == Mnemonic.Sar;
+            var left = instruction.Mnemonic is Mnemonic.Shl or Mnemonic.Sal;
+            var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+            // Capture CL before writing its containing register, and capture a
+            // faulting memory read exactly once, even for a masked zero count.
+            if (knownCount == null)
+                Add(instruction.IP, ISIL.OpCode.And, count, nativeCount, Imm(mask));
+            var input = target;
+            if (target is ISIL.MemoryOperand)
+            {
+                input = new ISIL.Register(null, "TEMP_SHIFT_MEMORY");
+                Add(instruction.IP, ISIL.OpCode.Move, input, target);
+            }
+            Add(instruction.IP, ISIL.OpCode.IntegerExtract, old, input, Imm(width), Imm(offset), Imm(signed ? 1 : 0));
+            Add(instruction.IP, left ? ISIL.OpCode.ShiftLeft : signed ? ISIL.OpCode.ShiftRight : ISIL.OpCode.ShiftRightUnsigned,
+                result, old, count);
+            if (instruction.Op0Kind == OpKind.Register)
+                Add(instruction.IP, ISIL.OpCode.IntegerInsert, target, target, result, Imm(width), Imm(offset));
+            else
+                Add(instruction.IP, ISIL.OpCode.Move, target, result);
+            if (knownCount == 0) return;
+
+            // A zero count preserves every incoming flag. Branch around the
+            // new definitions so SSA keeps their exact old values at the join.
+            var end = new ISIL.Instruction(-1, ISIL.OpCode.Nop);
+            if (knownCount == null)
+            {
+                Add(instruction.IP, ISIL.OpCode.CheckEqual, condition, count, Imm(0));
+                Add(instruction.IP, ISIL.OpCode.ConditionalJump, end, condition);
+            }
+            foreach (var (name, flag) in new[] { ("ZF", ISIL.IntegerFlag.Zero), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
+                Add(instruction.IP, ISIL.OpCode.IntegerTestFlag, new ISIL.Register(null, name), result, result, Imm(width), Imm((int)flag));
+            if (width < 32 && !signed && knownCount is >= 8 && knownCount >= width)
+                Unknown("CF");
+            else if (width < 32 && !signed && knownCount == null)
+            {
+                var validCarry = new ISIL.Instruction(-1, ISIL.OpCode.Nop);
+                var carryEnd = new ISIL.Instruction(-1, ISIL.OpCode.Nop);
+                Add(instruction.IP, ISIL.OpCode.CheckLess, condition, count, Imm(width));
+                Add(instruction.IP, ISIL.OpCode.ConditionalJump, validCarry, condition);
+                Unknown("CF");
+                Add(instruction.IP, ISIL.OpCode.Jump, carryEnd);
+                Append(validCarry);
+                Carry();
+                Append(carryEnd);
+            }
+            else
+                Carry();
+            var oneBit = new ISIL.Instruction(-1, ISIL.OpCode.Nop);
+            if (knownCount != 1)
+            {
+                if (knownCount == null)
+                {
+                    Add(instruction.IP, ISIL.OpCode.CheckEqual, condition, count, Imm(1));
+                    Add(instruction.IP, ISIL.OpCode.ConditionalJump, oneBit, condition);
+                }
+                Unknown("OF");
+                Add(instruction.IP, ISIL.OpCode.Jump, end);
+                Append(oneBit);
+            }
+            if (signed)
+                Add(instruction.IP, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "OF"), Imm(0), Imm(1));
+            else if (!left)
+                Add(instruction.IP, ISIL.OpCode.IntegerTestFlag, new ISIL.Register(null, "OF"), old, old, Imm(width), Imm((int)ISIL.IntegerFlag.Sign));
+            else
+            {
+                Add(instruction.IP, ISIL.OpCode.IntegerTestFlag, condition, result, result, Imm(width), Imm((int)ISIL.IntegerFlag.Sign));
+                Add(instruction.IP, ISIL.OpCode.Xor, new ISIL.Register(null, "OF"), condition, new ISIL.Register(null, "CF"));
+            }
+            Append(end);
+
+            void Carry()
+            {
+                Add(instruction.IP, ISIL.OpCode.Subtract, shift, left ? Imm(width) : count, left ? count : Imm(1));
+                Add(instruction.IP, ISIL.OpCode.ShiftRight, carry, old, shift);
+                Add(instruction.IP, ISIL.OpCode.And, new ISIL.Register(null, "CF"), carry, Imm(1));
+            }
+            void Unknown(string name) => Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, name),
+                new ISIL.StringLiteral("Undefined integer shift flag " + name));
+            void Append(ISIL.Instruction generated)
+            {
+                generated.Index = instructions.Count;
+                instructions.Add(generated);
+                addresses.Add(instruction.IP);
+            }
         }
 
         void AddIncrementOrDecrement(bool increment)

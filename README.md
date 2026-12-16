@@ -84,6 +84,11 @@ remain an explicit recovery failure.
 Resolved native Windows x64 calls likewise project narrow integer arguments while
 SSA still records their actual bit producers. Calls keep their receivers, results
 and reference writes; memory argument operands stay at their original position.
+Native x64 `SHL`/`SHR`/`SAR` preserve their operand width, masked count and
+partial-register writes. Logical right shifts fill with zero; arithmetic right
+shifts extend the original sign bit. Zero counts keep the incoming flags, while
+nonzero shifts recover their defined flags. An observed undefined flag remains
+an explicit recovery failure. Memory shifts retain their original read and write.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:

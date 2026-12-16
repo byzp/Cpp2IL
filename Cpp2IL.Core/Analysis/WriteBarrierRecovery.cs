@@ -437,14 +437,15 @@ public static class WriteBarrierRecovery
                 sawBitmapStore = true;
                 return true;
 
-            case OpCode.ShiftRight when instruction.Operands is [LocalVariable, _, Immediate { Value: 12 }]:
+            case OpCode.ShiftRight or OpCode.ShiftRightUnsigned when instruction.Operands is [LocalVariable, _, Immediate { Value: 12 }]:
                 sawPageShift = true;
                 return true;
 
             case OpCode.Move:
+            case OpCode.IntegerInsert or OpCode.IntegerExtract:
             case OpCode.Phi:
             case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
-            case OpCode.ShiftLeft or OpCode.ShiftRight:
+            case OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
             case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate:
             case >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag:
                 return instruction.Operands is [LocalVariable, ..];
@@ -455,17 +456,21 @@ public static class WriteBarrierRecovery
 
     private static IOperand ChaseValue(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)
     {
-        for (var n = 0; n < 64 && operand is LocalVariable local
-             && definitions.TryGetValue(local, out var definition)
-             && definition is { OpCode: OpCode.Move, Operands: [_, var source] }; n++)
-            operand = source;
+        for (var n = 0; n < 64 && operand is LocalVariable local && definitions.TryGetValue(local, out var definition); n++)
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) operand = source;
+            else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var extracted, Immediate { Value: 64 }, Immediate { Value: 0 }, _] }) operand = extracted;
+            else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 64 }, Immediate { Value: 0 }] }) operand = inserted;
+            else break;
+        }
         return operand;
     }
 
     private static bool TryDefinition(IOperand operand, OpCode opcode, Dictionary<LocalVariable, ISIL.Instruction> definitions, out ISIL.Instruction definition)
     {
         operand = ChaseValue(operand, definitions);
-        if (operand is LocalVariable local && definitions.TryGetValue(local, out definition!) && definition.OpCode == opcode)
+        if (operand is LocalVariable local && definitions.TryGetValue(local, out definition!)
+            && (definition.OpCode == opcode || opcode == OpCode.ShiftRight && definition.OpCode == OpCode.ShiftRightUnsigned))
             return true;
         definition = null!;
         return false;
@@ -592,7 +597,8 @@ public static class WriteBarrierRecovery
                     : DeadCodeEliminator.UsedLocals(instruction).ToList();
                 if (instruction.Destination is LocalVariable destination && !instruction.Operands.Any(DeadCodeEliminator.MayFault)
                     && instruction.OpCode is OpCode.Move or OpCode.Phi or OpCode.Add or OpCode.Subtract or OpCode.Multiply
-                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
+                        or OpCode.IntegerInsert or OpCode.IntegerExtract or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                        or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
                         or >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
                     dependencies[destination] = inputs;
                 else
