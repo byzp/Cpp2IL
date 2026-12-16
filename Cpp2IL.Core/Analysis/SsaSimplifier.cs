@@ -14,6 +14,9 @@ public static class SsaSimplifier
 
     public static void Run(ISILControlFlowGraph cfg, List<LocalVariable> parameterLocals)
     {
+        if (IntegerSliceRecovery.Run(cfg))
+            DeadCodeEliminator.Run(cfg);
+
         // dest -> value for every forwardable copy/constant. SSA's single-assignment property means a
         // local is defined at most once, so there is never a conflicting entry for the same key.
         var forwarded = new Dictionary<LocalVariable, IOperand>();

@@ -179,5 +179,8 @@ public enum OpCode
     /// <summary>
     /// Throws a new instance of the exception type described by op 1.
     /// </summary>
-    Throw
+    Throw,
+
+    /// <summary>Extracts op 3 bits from op 2 at bit offset op 4 into op 1; op 5 selects sign extension to 64 bits.</summary>
+    IntegerExtract,
 }

@@ -64,6 +64,11 @@ Copy simplification keeps saved values across source reassignment and writes
 through references. x86 `INC`/`DEC` retain the operand width, partial register
 writes and condition flags while preserving the incoming carry flag.
 
+x86 `MOVZX`/`MOVSX`/`MOVSXD` retain source widths, high-byte register reads and
+sign extension. Bit extraction follows the actual producing partial write, so
+`SETcc AL; MOVZX EAX, AL` does not read the unavailable old upper bits of RAX.
+An observable register value without a known source still fails recovery.
+
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
 

@@ -304,9 +304,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         switch (instruction.Mnemonic)
         {
             case Mnemonic.Mov:
-            case Mnemonic.Movzx: // For all intents and purposes we don't care about zero-extending
-            case Mnemonic.Movsx: // move with sign-extendign
-            case Mnemonic.Movsxd: // same
             case Mnemonic.Movaps: // Movaps is basically just a mov but with the potential future detail that the size is dependent on reg size
             case Mnemonic.Movups: // Movaps but unaligned
             case Mnemonic.Movd: // Mov but specifically dword
@@ -325,6 +322,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     break;
                 }
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                break;
+            case Mnemonic.Movzx:
+            case Mnemonic.Movsx:
+            case Mnemonic.Movsxd:
+                AddIntegerExtension();
                 break;
             case Mnemonic.Movss: // scalar single - as a move, but a load from a constant address is a float literal
             case Mnemonic.Movsd: // scalar double
@@ -1112,6 +1114,39 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                          ("OF", ISIL.IntegerFlag.Overflow), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
                 Add(instruction.IP, test ? ISIL.OpCode.IntegerTestFlag : ISIL.OpCode.IntegerCompareFlag,
                     new ISIL.Register(null, name), left, right, Imm(width), Imm((int)flag));
+        }
+
+        void AddIntegerExtension()
+        {
+            var sourceWidth = (instruction.Op1Kind == OpKind.Register ? instruction.Op1Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            var destinationWidth = instruction.Op0Register.GetSize() * 8;
+            if (sourceWidth is not (8 or 16 or 32) || destinationWidth is not (16 or 32 or 64) || sourceWidth > destinationWidth)
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var destination = ConvertOperand(instruction, 0);
+            var source = ConvertOperand(instruction, 1);
+            if (instruction.Op1Kind == OpKind.Memory)
+            {
+                // Typed native loads already apply their original width and
+                // sign/zero extension. A word destination additionally keeps
+                // the untouched upper register bits.
+                if (destinationWidth != 16)
+                    Add(instruction.IP, ISIL.OpCode.Move, destination, source);
+                else
+                {
+                    var loaded = new ISIL.Register(null, "TEMP_EXTENSION_SOURCE");
+                    Add(instruction.IP, ISIL.OpCode.Move, loaded, source);
+                    Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, loaded, Imm(16), Imm(0));
+                }
+                return;
+            }
+            var offset = instruction.Op1Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+            var extended = new ISIL.Register(null, "TEMP_EXTENSION_RESULT");
+            Add(instruction.IP, ISIL.OpCode.IntegerExtract, extended, source, Imm(sourceWidth), Imm(offset),
+                Imm(instruction.Mnemonic == Mnemonic.Movzx ? 0 : 1));
+            Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, extended, Imm(destinationWidth), Imm(0));
         }
 
         void AddIncrementOrDecrement(bool increment)

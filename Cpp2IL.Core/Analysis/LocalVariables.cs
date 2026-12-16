@@ -243,7 +243,7 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.AtomicOr, Operands: [LocalVariable updated, _, _, Immediate width] })
                 updated.Type = width.Value == 32 ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction is { OpCode: OpCode.IntegerInsert, Destination: LocalVariable integer })
+            if (instruction is { OpCode: OpCode.IntegerInsert or OpCode.IntegerExtract, Destination: LocalVariable integer })
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatToInteger, Operands: [LocalVariable converted, var input, Immediate precision, _] })

@@ -349,6 +349,11 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.IntegerExtract:
+                EmitIntegerExtract(instruction, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.FloatToInteger:
                 EmitFloatToInteger(instruction, context, method, locals, writeLine);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
@@ -825,6 +830,41 @@ public static class IlGenerator
         Immediate { Value: < int.MinValue or > int.MaxValue } => true,
         _ => false
     };
+
+    private static void EmitIntegerExtract(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var width = (int)((Immediate)instruction.Operands[2]).Value;
+        var offset = (int)((Immediate)instruction.Operands[3]).Value;
+        var signed = ((Immediate)instruction.Operands[4]).Value != 0;
+        if (width is not (8 or 16 or 32 or 64) || offset < 0 || width + offset > 64)
+            throw new DecompilerException("Invalid integer register extraction");
+        if (instruction.Operands[1] is not (LocalVariable or Immediate)
+            || instruction.Operands[1] is LocalVariable input && (input.Type == null
+                || input.Type is not PointerTypeAnalysisContext && !input.Type.IsEnumType
+                && input.Type.FullName is not ("System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                    or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr")))
+            throw new DecompilerException("Cannot recover integer extraction from an unavailable native register value");
+        var il = method.CilMethodBody!.Instructions;
+        LoadOperand(instruction.Operands[1], method, locals, writeLine);
+        il.Add(CilOpCodes.Conv_U8);
+        if (offset != 0)
+        {
+            il.Add(CilOpCodes.Ldc_I4, offset);
+            il.Add(CilOpCodes.Shr_Un);
+        }
+        if (width != 64)
+            il.Add((width, signed) switch
+            {
+                (8, false) => CilOpCodes.Conv_U1,
+                (8, true) => CilOpCodes.Conv_I1,
+                (16, false) => CilOpCodes.Conv_U2,
+                (16, true) => CilOpCodes.Conv_I2,
+                (32, false) => CilOpCodes.Conv_U4,
+                _ => CilOpCodes.Conv_I4,
+            });
+        il.Add(signed ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+    }
 
     private static void EmitIntegerInsert(Instruction instruction, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
