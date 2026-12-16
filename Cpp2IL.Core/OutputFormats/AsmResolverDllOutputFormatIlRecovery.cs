@@ -14,6 +14,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using Cpp2IL.Core.Utils.AsmResolver;
 
 namespace Cpp2IL.Core.OutputFormats;
 
@@ -38,7 +39,18 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         MetadataInitializationFlagRecovery.Prepare(context);
         NativeEmptyStringGetterRecovery.Prepare(context);
 
-        return base.PrepareAssemblies(context);
+        var assemblies = base.PrepareAssemblies(context);
+        // The streamed writer collects the member tree before calling the
+        // method-body callback. Its referenced helper members must exist then.
+        foreach (var assembly in assemblies)
+        {
+            var module = assembly.ManifestModule!;
+            var name = module.Name!.ToString();
+            if (name.StartsWith("System.") || name is "System.dll" or "mscorlib.dll"
+                || !RecoverUnityMethods && (name.StartsWith("UnityEngine.") || name.StartsWith("Unity."))) continue;
+            _ = IntegerDivisionEmitter.GetMethod(module, false);
+        }
+        return assemblies;
     }
 
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)

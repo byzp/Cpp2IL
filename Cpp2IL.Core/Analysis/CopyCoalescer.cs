@@ -38,6 +38,8 @@ public static class CopyCoalescer
                 var a = groups.Find(group[0]);
                 var b = groups.Find(group[i]);
 
+                if (IsIncomingValue(a) || IsIncomingValue(b))
+                    continue;
                 if (a == b || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
                     continue;
 
@@ -49,6 +51,12 @@ public static class CopyCoalescer
         {
             var a = groups.Find(destination);
             var b = groups.Find(source);
+
+            // Incoming arguments are loaded from the signature, while mutable
+            // SSA versions use local storage. Coalescing them either loses the
+            // argument binding or makes later reads ignore local assignments.
+            if (IsIncomingValue(a) || IsIncomingValue(b))
+                continue;
 
             // An unknown phi input is not evidence that its physical register
             // stores the known type. Merging it would silently type an unrelated
@@ -64,6 +72,9 @@ public static class CopyCoalescer
 
         Rewrite(cfg, groups);
     }
+
+    private static bool IsIncomingValue(LocalVariable local)
+        => local.ParameterIndex != null || local.IsThis || local.IsMethodInfo;
 
     private static List<(LocalVariable Destination, LocalVariable Source, Instruction Instruction)> FindSameSlotCopies(ISILControlFlowGraph cfg)
     {

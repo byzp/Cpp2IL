@@ -138,7 +138,9 @@ public static class IlGenerator
 
         foreach (var block in context.ControlFlowGraph!.Blocks)
         {
-            if (block == context.ControlFlowGraph.EntryBlock || block == context.ControlFlowGraph.ExitBlock)
+            // SSA destruction can put the loop's initial phi assignments in
+            // the synthetic entry. They must execute once before the body.
+            if (block == context.ControlFlowGraph.ExitBlock)
                 continue;
 
             if (block.Instructions.Count == 0)
