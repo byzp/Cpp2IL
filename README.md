@@ -47,6 +47,12 @@ prove that all original behavior has been recovered. `cs-recovery` also
 analyzes managed Unity methods; external native calls require the Unity runtime.
 Core system framework bodies remain placeholders supplied as compiler references.
 
+For Windows x64 empty-string leaf methods, recovery verifies the native metadata
+initializer, literal cache, zero-length allocation path and complete guarded
+method body. Shared slots, cache entries and guard bytes retain their identities;
+`Interlocked.CompareExchange`, `Volatile.Read`/`Write` and the publication fence
+remain in the generated C# instead of replacing the method with an empty return.
+
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
 

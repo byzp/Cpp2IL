@@ -283,6 +283,19 @@ public sealed class PE : Il2CppBinary
         return writes != null && !OverlapsLoaderWrite(writes, address, 1);
     }
 
+    /// <summary>Initial writable image bytes untouched by modeled loader writes.</summary>
+    public bool TryReadUnrelocatedWritableImageBytes(ulong address, int length, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (length <= 0 || address > ulong.MaxValue - (ulong)length || address < peImageBase
+            || loaderWrites.Value is not { } writes || OverlapsLoaderWrite(writes, address, length)) return false;
+        var rva = address - peImageBase;
+        var section = peSectionHeaders.FirstOrDefault(section => rva >= section.VirtualAddress && rva - section.VirtualAddress < section.VirtualSize
+            && (ulong)length <= section.VirtualSize - (rva - section.VirtualAddress));
+        return section != null && (section.Characteristics & 0xc0000000) == 0xc0000000
+            && (section.Characteristics & 0x20000000) == 0 && TryReadInitialImageBytes(address, length, out bytes);
+    }
+
     private static bool OverlapsLoaderWrite(IReadOnlyList<(ulong Start, ulong End)> writes, ulong address, int length)
     {
         // The ranges are sorted and disjoint. Only the preceding range and the

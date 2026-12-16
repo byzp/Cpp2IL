@@ -7,6 +7,20 @@ namespace Cpp2IL.Core.Tests;
 
 public class PeImageMemoryTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void WritableImageReadsPreserveInitialBytesAndExcludeReadonlyRangesAndLoaderWrites(bool x86)
+    {
+        var (pe, imageBase) = Image(x86);
+        Assert.That(pe.TryReadUnrelocatedWritableImageBytes(imageBase + 0x1018, 16, out var bytes), Is.True);
+        Assert.That(bytes, Is.EqualTo(new byte[] { 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0 }));
+        Assert.That(pe.TryReadUnrelocatedWritableImageBytes(imageBase + 0x2000, 8, out _), Is.False);
+        Assert.That(pe.TryReadUnrelocatedWritableImageBytes(imageBase + 0x105f, 2, out _), Is.False);
+        Assert.That(pe.TryReadUnrelocatedWritableImageBytes(ulong.MaxValue - 3, 8, out _), Is.False);
+        var (relocated, _) = LoaderImage(x86, "relocation", 10);
+        Assert.That(relocated.TryReadUnrelocatedWritableImageBytes(imageBase + 0x1300, 8, out _), Is.False);
+        Assert.That(relocated.TryReadUnrelocatedWritableImageBytes(imageBase + 0x1308, 8, out _), Is.True);
+    }
     [TestCase(0, 0)]
     [TestCase(1, 2)]
     [TestCase(2, 2)]

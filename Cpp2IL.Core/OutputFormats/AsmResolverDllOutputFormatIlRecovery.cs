@@ -36,6 +36,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
         IlGenerator.InjectHelpersType(context);
         MetadataInitializationFlagRecovery.Prepare(context);
+        NativeEmptyStringGetterRecovery.Prepare(context);
 
         return base.PrepareAssemblies(context);
     }
@@ -68,20 +69,27 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             Interlocked.Increment(ref TotalMethodCount);
 
-            methodContext.Analyze(allowLargeMethods: true);
-
-            if (methodContext.ConvertedIsil.Count == 0)
+            if (NativeEmptyStringGetterRecovery.TryFill(methodContext, methodDefinition))
             {
-                FillMethodBodyWithStub(methodDefinition);
-                methodContext.PutExtraData("IlRecoveryStatus", "NoRecoveredInstructions");
+                methodContext.PutExtraData("IlRecoveryStatus", "Recovered");
+                Interlocked.Increment(ref SuccessfulMethodCount);
             }
             else
             {
-                IlGenerator.GenerateIl(methodContext, methodDefinition);
-                var partial = methodContext.AnalysisWarnings.Count != 0 || methodDefinition.CilMethodBody!.Instructions.Any(i =>
-                    i.Operand is IMethodDescriptor descriptor && descriptor.Name == "NoteDecompilerIssue");
-                methodContext.PutExtraData("IlRecoveryStatus", partial ? "Partial" : "Recovered");
-                Interlocked.Increment(ref SuccessfulMethodCount);
+                methodContext.Analyze(allowLargeMethods: true);
+                if (methodContext.ConvertedIsil.Count == 0)
+                {
+                    FillMethodBodyWithStub(methodDefinition);
+                    methodContext.PutExtraData("IlRecoveryStatus", "NoRecoveredInstructions");
+                }
+                else
+                {
+                    IlGenerator.GenerateIl(methodContext, methodDefinition);
+                    var partial = methodContext.AnalysisWarnings.Count != 0 || methodDefinition.CilMethodBody!.Instructions.Any(i =>
+                        i.Operand is IMethodDescriptor descriptor && descriptor.Name == "NoteDecompilerIssue");
+                    methodContext.PutExtraData("IlRecoveryStatus", partial ? "Partial" : "Recovered");
+                    Interlocked.Increment(ref SuccessfulMethodCount);
+                }
             }
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));

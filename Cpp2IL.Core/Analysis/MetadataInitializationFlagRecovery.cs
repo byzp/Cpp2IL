@@ -88,6 +88,12 @@ internal static class MetadataInitializationFlagRecovery
         }
     }
 
+    internal static FieldAnalysisContext? GetField(ApplicationAnalysisContext app, ulong address)
+    {
+        var fields = app.GetExtraData<Dictionary<ulong, FieldAnalysisContext>>(StateKey);
+        return fields != null && fields.TryGetValue(address, out var field) ? field : null;
+    }
+
     // Match a complete straight initialization region through its publication
     // store. This discovers storage only: every call, branch, fence and store
     // remains at its original position in the analyzed method.
