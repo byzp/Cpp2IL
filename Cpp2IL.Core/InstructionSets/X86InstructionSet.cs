@@ -636,10 +636,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
             // The following pair of instructions does not update the Carry Flag (CF):
             case Mnemonic.Dec:
-                Add(instruction.IP, ISIL.OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), Imm(1));
+                AddIncrementOrDecrement(false);
                 break;
             case Mnemonic.Inc:
-                Add(instruction.IP, ISIL.OpCode.Add, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), Imm(1));
+                AddIncrementOrDecrement(true);
                 break;
 
             case Mnemonic.Shufps: // Packed Interleave Shuffle of Quadruplets of Single Precision Floating-Point Values
@@ -1112,6 +1112,36 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                          ("OF", ISIL.IntegerFlag.Overflow), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
                 Add(instruction.IP, test ? ISIL.OpCode.IntegerTestFlag : ISIL.OpCode.IntegerCompareFlag,
                     new ISIL.Register(null, name), left, right, Imm(width), Imm((int)flag));
+        }
+
+        void AddIncrementOrDecrement(bool increment)
+        {
+            var width = (instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            if (width is not (8 or 16 or 32 or 64))
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var target = ConvertOperand(instruction, 0);
+            var old = new ISIL.Register(null, "TEMP_INCREMENT_OLD");
+            var result = new ISIL.Register(null, "TEMP_INCREMENT_RESULT");
+            var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+            Add(instruction.IP, ISIL.OpCode.Move, old, target);
+            if (offset != 0) Add(instruction.IP, ISIL.OpCode.ShiftRight, old, old, Imm(offset));
+            if (width != 64) Add(instruction.IP, ISIL.OpCode.And, old, old, Imm((1L << width) - 1));
+            Add(instruction.IP, increment ? ISIL.OpCode.Add : ISIL.OpCode.Subtract, result, old, Imm(1));
+            if (instruction.Op0Kind == OpKind.Register)
+                Add(instruction.IP, ISIL.OpCode.IntegerInsert, target, target, result, Imm(width), Imm(offset));
+            else
+                Add(instruction.IP, ISIL.OpCode.Move, target, result);
+            foreach (var (name, flag) in new[] { ("ZF", ISIL.IntegerFlag.Zero), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
+                Add(instruction.IP, increment ? ISIL.OpCode.IntegerTestFlag : ISIL.OpCode.IntegerCompareFlag,
+                    new ISIL.Register(null, name), increment ? result : old, increment ? result : Imm(1), Imm(width), Imm((int)flag));
+            if (increment)
+                Add(instruction.IP, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "OF"), old, Imm(width == 64 ? long.MaxValue : (1L << (width - 1)) - 1));
+            else
+                Add(instruction.IP, ISIL.OpCode.IntegerCompareFlag, new ISIL.Register(null, "OF"), old, Imm(1), Imm(width), Imm((int)ISIL.IntegerFlag.Overflow));
+            // INC and DEC preserve the incoming carry flag.
         }
 
         void AddAccumulatorSignExtension(int sourceWidth, int destinationWidth)

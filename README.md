@@ -58,6 +58,12 @@ the 8/16/32/64-bit quotient, remainder and register-write rules. The division
 helper is embedded in Core and copied into recovered assemblies using their
 own corlib; the recovered project does not depend on `Cpp2IL.Runtime`.
 
+Loop and branch recovery assigns merged values only on the selected incoming
+edge, preserves parallel copies and reads call results after the call returns.
+Copy simplification keeps saved values across source reassignment and writes
+through references. x86 `INC`/`DEC` retain the operand width, partial register
+writes and condition flags while preserving the incoming carry flag.
+
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
 

@@ -278,6 +278,28 @@ public class ISILControlFlowGraph
         }
     }
 
+    internal Block SplitEdge(Block predecessor, Block successor)
+    {
+        var sourceIndex = predecessor.Successors.IndexOf(successor);
+        var targetIndex = successor.Predecessors.IndexOf(predecessor);
+        if (sourceIndex < 0 || targetIndex < 0)
+            throw new InvalidOperationException("Cannot split a missing control-flow edge");
+        idCounter = Math.Max(idCounter, Blocks.Max(block => block.ID) + 1);
+        var edge = new Block { ID = idCounter++ };
+        edge.Instructions.Add(new Instruction(-1, OpCode.Jump, successor));
+        edge.Predecessors.Add(predecessor);
+        edge.Successors.Add(successor);
+        predecessor.Successors[sourceIndex] = edge;
+        successor.Predecessors[targetIndex] = edge;
+        if (predecessor.Instructions.LastOrDefault() is { OpCode: OpCode.Jump or OpCode.ConditionalJump } jump
+            && (ReferenceEquals(jump.Operands[0], successor)
+                || jump.Operands[0] is Instruction target && successor.Instructions.Contains(target)))
+            jump.SetOperand(0, edge);
+        edge.CalculateBlockType();
+        AddBlock(edge);
+        return edge;
+    }
+
     public void MergeCallBlocks()
     {
         var toRemove = new List<Block>();
@@ -452,12 +474,15 @@ public class ISILControlFlowGraph
         int index = destination.Instructions.FindIndex(instruction => instruction == targetInstruction);
 
         var targetNode = SplitAndCreate(destination, index);
-
-        AddDirectedEdge(block, targetNode);
-        block.Dirty = false;
+        // Splitting a self-target can move the branch into the new suffix.
+        // Its outgoing edge belongs to that suffix, not the old prefix.
+        var branchOwner = FindBlockByInstruction(jump)
+            ?? throw new InvalidOperationException("The split branch has no owning block");
+        AddDirectedEdge(branchOwner, targetNode);
+        branchOwner.Dirty = false;
 
         if (removeJmp)
-            block.Instructions.Remove(jump);
+            branchOwner.Instructions.Remove(jump);
     }
 
     public Block? FindBlockByInstruction(Instruction? instruction)
@@ -531,8 +556,8 @@ public class ISILControlFlowGraph
 
     private void AddDirectedEdge(Block from, Block to)
     {
-        from.Successors.Add(to);
-        to.Predecessors.Add(from);
+        if (!from.Successors.Contains(to)) from.Successors.Add(to);
+        if (!to.Predecessors.Contains(from)) to.Predecessors.Add(from);
     }
 
     protected void AddBlock(Block block) => Blocks.Add(block);

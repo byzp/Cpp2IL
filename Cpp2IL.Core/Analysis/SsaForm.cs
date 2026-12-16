@@ -373,7 +373,8 @@ public class SsaForm
     {
         var cfg = method.ControlFlowGraph!;
 
-        foreach (var block in cfg.Blocks)
+        var temporaryIndex = 0;
+        foreach (var block in cfg.Blocks.ToArray())
         {
             var phiInstructions = block.Instructions
                 .Where(i => i.OpCode == OpCode.Phi)
@@ -386,6 +387,8 @@ public class SsaForm
             {
                 var predecessor = block.Predecessors[predIndex];
                 var moves = new List<Instruction>();
+                var snapshots = new List<Instruction>();
+                var destinationRegisters = new HashSet<int>(phiInstructions.Select(phi => ((LocalVariable)phi.Operands[0]).Register.Number));
 
                 foreach (var phi in phiInstructions)
                 {
@@ -399,10 +402,29 @@ public class SsaForm
                     if (Equals(destination, source))
                         continue;
 
+                    // Phi copies happen simultaneously. Capture sources that
+                    // can share a physical slot with any destination before
+                    // performing writes (including cycles after coalescing).
+                    if (source is LocalVariable input && destinationRegisters.Contains(input.Register.Number))
+                    {
+                        var temporary = new LocalVariable("phiSource" + temporaryIndex,
+                            new Register(null, "PHI_SOURCE_" + temporaryIndex++), input.Type);
+                        method.Locals.Add(temporary);
+                        snapshots.Add(new Instruction(-1, OpCode.Move, temporary, source));
+                        source = temporary;
+                    }
                     moves.Add(new Instruction(-1, OpCode.Move, destination, source));
                 }
 
-                InsertBeforeTerminator(predecessor, moves);
+                if (moves.Count != 0)
+                {
+                    // A branch must assign only on this edge. A call must
+                    // finish before its return value can be copied to a phi.
+                    var edge = predecessor.Successors.Count > 1 || predecessor.Instructions.LastOrDefault()?.IsCall == true
+                        ? cfg.SplitEdge(predecessor, block) : predecessor;
+                    snapshots.AddRange(moves);
+                    InsertBeforeTerminator(edge, snapshots);
+                }
             }
 
             foreach (var phi in phiInstructions)
@@ -414,6 +436,7 @@ public class SsaForm
 
         cfg.RemoveNops();
         cfg.RemoveEmptyBlocks();
+        method.DominatorInfo = new DominatorInfo(cfg);
     }
 
     /// <summary>

@@ -27,6 +27,7 @@ public static class Simplifier
     private readonly ref struct SimplifierContext(MethodAnalysisContext method)
     {
         private readonly Dictionary<Block, Dictionary<Instruction, OperandList>> _sourceCache = [];
+        private readonly HashSet<LocalVariable> _addressTakenLocals = [];
         private readonly MethodAnalysisContext _method = method;
         private readonly ISILControlFlowGraph _graph = method.ControlFlowGraph!;
 
@@ -58,6 +59,9 @@ public static class Simplifier
                 foreach (var instruction in block.Instructions)
                 {
                     sourceCache[instruction] = instruction.Sources;
+                    foreach (var operand in instruction.Operands)
+                        if (operand is AddressOf { Target: LocalVariable addressed })
+                            _addressTakenLocals.Add(addressed);
                 }
 
                 _sourceCache[block] = sourceCache;
@@ -66,7 +70,7 @@ public static class Simplifier
 
         private void UpdateSourceCache(Block block, Instruction instruction)
         {
-            _sourceCache[block][instruction] = instruction.Operands;
+            _sourceCache[block][instruction] = instruction.Sources;
         }
 
         private bool InlineConstantsSinglePass()
@@ -96,6 +100,9 @@ public static class Simplifier
                     if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable local
                         && !DeadCodeEliminator.MayFault(instruction.Operands[1]))
                     {
+                        if (_addressTakenLocals.Contains(local)
+                            || instruction.Operands[1] is LocalVariable addressedSource && _addressTakenLocals.Contains(addressedSource))
+                            continue;
                         if (IsLocalUsedAfterInstruction(block, i + 1, local, out var usedByMemory))
                         {
                             // This can't be inlined into memory operand
@@ -103,7 +110,8 @@ public static class Simplifier
 
                             // A local with several definitions is not in SSA form, so its value at a join
                             // depends on the path taken; don't carry this definition across that join.
-                            var stopAtJoins = definitionCounts.TryGetValue(local, out var defs) && defs > 1;
+                            var stopAtJoins = instruction.Operands[1] is LocalVariable
+                                || definitionCounts.TryGetValue(local, out var defs) && defs > 1;
 
                             // Replace local
                             ReplaceLocalsUntilReassignment(block, i + 1, local, instruction.Operands[1], stopAtJoins);
@@ -135,8 +143,6 @@ public static class Simplifier
 
         private void InlineLocals()
         {
-            var definitionCounts = CountDefinitions();
-
             var visited = new HashSet<Block>();
             var queue = new Queue<Block>(_method.ControlFlowGraph!.Blocks.Count);
 
@@ -158,12 +164,15 @@ public static class Simplifier
                     // If it's move and it moves local to local, replace and remove it
                     if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable local, LocalVariable source] })
                     {
-                        // A local with several definitions is not in SSA form, so its value at a join
-                        // depends on the path taken; don't carry this definition across that join.
-                        var stopAtJoins = definitionCounts.TryGetValue(local, out var defs) && defs > 1;
+                        // Either storage can be changed through an alias. A
+                        // value copy must not become a read of that storage.
+                        if (_addressTakenLocals.Contains(local) || _addressTakenLocals.Contains(source))
+                            continue;
 
-                        // Replace local with source
-                        ReplaceLocalsUntilReassignment(block, i + 1, local, source, stopAtJoins);
+                        // At a join the source may have been reassigned on a
+                        // path that stopped this traversal. Keep the saved
+                        // copy until every incoming path can be proven equal.
+                        ReplaceLocalsUntilReassignment(block, i + 1, local, source, stopAtJoins: true);
 
                         // If the replacement stopped at a join merging another definition, the local is
                         // still live there - keep its defining move rather than dropping the value on this path.
@@ -220,19 +229,23 @@ public static class Simplifier
             while (remaining.Count > 0)
             {
                 var (currentBlock, index) = remaining.Pop();
+                var reassigned = false;
 
                 // Process instructions starting at the given index
                 for (var i = index; i < currentBlock.Instructions.Count; i++)
                 {
                     var instruction = currentBlock.Instructions[i];
 
-                    // Stop on this branch when reassigned
-                    if (instruction.Destination is LocalVariable destLocal && destLocal == local)
-                        return;
+                    var writesLocal = ReferenceEquals(instruction.Destination, local);
+                    var writesSource = replacement is LocalVariable replacementLocal
+                        && ReferenceEquals(instruction.Destination, replacementLocal);
+                    var writeIndex = instruction.Destination is LocalVariable
+                        ? instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0 : -1;
 
                     // Replace operands
                     for (var j = 0; j < instruction.Operands.Count; j++)
                     {
+                        if (j == writeIndex) continue;
                         var operand = instruction.Operands[j];
 
                         if (operand is LocalVariable usedLocal && usedLocal == local)
@@ -263,8 +276,16 @@ public static class Simplifier
                             field.Local = fieldReplacement;
                         }
                     }
+                    // Reads in this instruction still see the old value. Its
+                    // assignment then invalidates this copy on this path only.
+                    if (writesLocal || writesSource)
+                    {
+                        reassigned = true;
+                        break;
+                    }
                 }
 
+                if (reassigned) continue;
                 // Process successors
                 foreach (var successor in currentBlock.Successors)
                 {
