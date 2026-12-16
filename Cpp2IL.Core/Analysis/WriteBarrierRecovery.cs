@@ -28,14 +28,21 @@ public static class WriteBarrierRecovery
         if (barrier.FlagAddress == 0 || barrier.BitmapAddress == 0)
             return;
 
+        Run(method, barrier);
+    }
+
+    internal static void Run(MethodAnalysisContext method, BarrierInfo barrier)
+    {
+        var metadataReads = StaticStorageReadRecovery.ProvenReads(method);
         Run(method.ControlFlowGraph!, barrier, () =>
         {
             CallArgumentTrimmer.Run(method);
             DeadCodeEliminator.Run(method);
-        });
+        }, metadataReads);
     }
 
-    internal static void Run(ISILControlFlowGraph cfg, BarrierInfo barrier, Action? prepareLiveValues = null)
+    internal static void Run(ISILControlFlowGraph cfg, BarrierInfo barrier, Action? prepareLiveValues = null,
+        ISet<ISIL.Instruction>? metadataReads = null)
     {
         var flagAddress = barrier.FlagAddress;
 
@@ -55,8 +62,8 @@ public static class WriteBarrierRecovery
             var first = guard.Successors[0];
             var second = guard.Successors[1];
 
-            var candidate = TryCollectRegion(cfg, guard, first, second, definitions, barrier)
-                            ?? TryCollectRegion(cfg, guard, second, first, definitions, barrier);
+            var candidate = TryCollectRegion(cfg, guard, first, second, definitions, barrier, metadataReads)
+                            ?? TryCollectRegion(cfg, guard, second, first, definitions, barrier, metadataReads);
 
             if (candidate != null)
                 candidates.Add(candidate);
@@ -274,7 +281,8 @@ public static class WriteBarrierRecovery
         return result;
     }
 
-    private static Candidate? TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block barrierEntry, Block merge, Dictionary<LocalVariable, ISIL.Instruction> definitions, BarrierInfo barrier)
+    private static Candidate? TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block barrierEntry, Block merge,
+        Dictionary<LocalVariable, ISIL.Instruction> definitions, BarrierInfo barrier, ISet<ISIL.Instruction>? metadataReads)
     {
         if (merge == cfg.EntryBlock || merge == cfg.ExitBlock || barrierEntry == merge || barrierEntry == guard)
             return null;
@@ -315,7 +323,7 @@ public static class WriteBarrierRecovery
 
             foreach (var instruction in block.Instructions)
             {
-                if (!IsBarrierInstruction(instruction, definitions, barrier, ref sawBitmapStore, ref sawPageShift))
+                if (!IsBarrierInstruction(instruction, definitions, barrier, metadataReads, ref sawBitmapStore, ref sawPageShift))
                     return null;
             }
 
@@ -408,8 +416,11 @@ public static class WriteBarrierRecovery
     }
 
     private static bool IsBarrierInstruction(ISIL.Instruction instruction, Dictionary<LocalVariable, ISIL.Instruction> definitions,
-        BarrierInfo barrier, ref bool sawBitmapStore, ref bool sawPageShift)
+        BarrierInfo barrier, ISet<ISIL.Instruction>? metadataReads, ref bool sawBitmapStore, ref bool sawPageShift)
     {
+        if (metadataReads?.Contains(instruction) == true)
+            return true;
+
         // Reads of application storage can throw or influence a result, even when
         // the instruction only assigns a scratch register. Only runtime data is allowed.
         foreach (var operand in instruction.Operands)
@@ -461,9 +472,29 @@ public static class WriteBarrierRecovery
             if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) operand = source;
             else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var extracted, Immediate { Value: 64 }, Immediate { Value: 0 }, _] }) operand = extracted;
             else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 64 }, Immediate { Value: 0 }] }) operand = inserted;
+            else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var word, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+                && FitsUnsignedDword(word, definitions)) operand = word;
             else break;
         }
         return operand;
+    }
+
+    private static bool FitsUnsignedDword(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition))
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) operand = source;
+            else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var sourceBits, Immediate { Value: 64 }, Immediate { Value: 0 }, _] }) operand = sourceBits;
+            else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 64 }, Immediate { Value: 0 }] }) operand = inserted;
+            else if (definition is { OpCode: OpCode.And, Operands: [_, var left, var right] })
+                return left is Immediate { Value: >= 0 and <= uint.MaxValue } || right is Immediate { Value: >= 0 and <= uint.MaxValue };
+            else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 8 or 16 or 32 } width, Immediate offset, Immediate { Value: 0 }] })
+                return offset.Value >= 0 && offset.Value <= 64 - width.Value;
+            else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }) return true;
+            else return false;
+        }
+        return operand is Immediate { Value: >= 0 and <= uint.MaxValue };
     }
 
     private static bool TryDefinition(IOperand operand, OpCode opcode, Dictionary<LocalVariable, ISIL.Instruction> definitions, out ISIL.Instruction definition)

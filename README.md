@@ -94,6 +94,12 @@ elimination, including matching SSA merges. Initialization checks recognize
 allocation inside that type's own static constructor and keep the requirements
 for every other type and base initializer. Metadata initialization calls remain
 at their original position.
+Inlined GC bitmap recovery follows dword copies only when the source is proven
+to fit all 32 bits. It can remove a static-storage metadata read inside the GC
+region only for an exact, initialized owner and only when the address has no
+application use. Original managed stores, initialization calls and observable
+region outputs remain subject to the existing checks. Allocation null branches
+remain live because the native allocator can return null.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:

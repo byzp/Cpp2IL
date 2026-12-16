@@ -68,6 +68,117 @@ public class WriteBarrierRecoveryTests
         WriteBarrierRecovery.Run(context.ControlFlowGraph!, Runtime);
         Assert.That(context.ControlFlowGraph!.Instructions.Any(i => i.OpCode == OpCode.CompareExchange), Is.False);
         Assert.That(context.ControlFlowGraph.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>(), Is.Empty);
+        VerifyManagedStore(context);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void NativeDwordCopiesOfMaskedPagesKeepTheOriginalStoreAndExceptions(bool indexed)
+    {
+        var (context, _, _) = Build(1, indexed);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(context.AppContext);
+        InsertPageTemporary(context, 32, 0);
+        WriteBarrierRecovery.Run(context.ControlFlowGraph!, Runtime);
+        Assert.That(context.ControlFlowGraph!.Instructions.Any(i => i.OpCode == OpCode.CompareExchange), Is.False);
+        Assert.That(context.ControlFlowGraph.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>(), Is.Empty);
+        VerifyManagedStore(context);
+    }
+
+    [TestCase(16, 0)]
+    [TestCase(8, 0)]
+    [TestCase(32, 8)]
+    public void TruncatingOrOffsetPageTemporariesCannotEraseTheAtomicUpdate(int width, int offset)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        InsertPageTemporary(context, width, offset);
+        WriteBarrierRecovery.Run(context.ControlFlowGraph!, Runtime);
+        Assert.That(context.ControlFlowGraph!.Instructions, Does.Contain(exchange));
+        Assert.That(guard.OpCode, Is.EqualTo(OpCode.ConditionalJump));
+    }
+
+    [TestCase("no initializer", true)]
+    [TestCase("initialized", true)]
+    [TestCase("uninitialized", false)]
+    [TestCase("dynamic owner", false)]
+    [TestCase("other owner", false)]
+    [TestCase("narrow read", false)]
+    [TestCase("wrong offset", false)]
+    [TestCase("indexed read", false)]
+    [TestCase("escaping storage", false)]
+    [TestCase("application read", false)]
+    [TestCase("other field", false)]
+    public void OnlyExactInitializedMetadataReadsCanDisappearInsideTheGcRegion(string kind, bool recovered)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        var app = context.AppContext;
+        var type = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "BarrierStaticOwner",
+            app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var field = new InjectedFieldAnalysisContext("Value", app.SystemTypes.SystemObjectType, FieldAttributes.Static, type);
+        type.Fields.Add(field);
+        if (kind is "initialized" or "uninitialized")
+            type.Methods.Add(new InjectedMethodAnalysisContext(type, ".cctor", app.SystemTypes.SystemVoidType, MethodAttributes.Static, []));
+        var owner = new LocalVariable("classOwner", new Register(null, "classOwner"), new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly));
+        var storage = new LocalVariable("staticStorage", new Register(null, "staticStorage"), new StaticFieldStorageTypeAnalysisContext(type, type.DeclaringAssembly));
+        var read = new Instruction(9, OpCode.Move, storage, new MemoryOperand(owner,
+            kind == "indexed read" ? context.ParameterLocals[0] : null, kind == "wrong offset" ? 0xc0 : 0xb8,
+            kind == "indexed read" ? 8 : 0) { WidthBits = kind == "narrow read" ? 32 : 64 });
+        var page = context.ControlFlowGraph!.Instructions.Single(i => i.OpCode == OpCode.ShiftRight && i.Operands[2] is Immediate { Value: 12 });
+        var block = context.ControlFlowGraph.FindBlockByInstruction(page)!;
+        block.Instructions.Insert(0, new Instruction(8, OpCode.Move, owner, kind == "dynamic owner"
+            ? new MemoryOperand(context.ParameterLocals[0]) { WidthBits = 64 } : kind == "other owner" ? app.SystemTypes.SystemObjectType : type));
+        block.Instructions.Insert(1, read);
+        page.SetOperand(1, storage);
+        InsertPageTemporary(context, 32, 0);
+        context.Locals.AddRange([owner, storage]);
+        Instruction? initializer = null;
+        if (kind == "initialized")
+        {
+            initializer = new Instruction(4, OpCode.RunClassConstructor, type);
+            var guardBlock = context.ControlFlowGraph.FindBlockByInstruction(guard)!;
+            guardBlock.Instructions.Insert(guardBlock.Instructions.IndexOf(guard), initializer);
+        }
+        var merge = context.ControlFlowGraph.FindBlockByInstruction(guard)!.Successors.Single(b => b.Instructions.Any(i => i.OpCode == OpCode.Return));
+        if (kind == "escaping storage") merge.Instructions[^1].SetOperands(storage);
+        if (kind == "application read") block.Instructions.Insert(2, new Instruction(9, OpCode.Move,
+            new LocalVariable("applicationValue", new Register(null, "applicationValue")), new MemoryOperand(storage) { WidthBits = 64 }));
+        if (kind == "other field")
+        {
+            var other = new InjectedFieldAnalysisContext("Other", app.SystemTypes.SystemObjectType, FieldAttributes.Static, app.SystemTypes.SystemObjectType);
+            merge.Instructions[^1].SetOperands(new FieldReference(other, storage, 0));
+        }
+        var store = context.ControlFlowGraph.Instructions.First(i => i.Operands[0] is ArrayAccess);
+        if (kind == "no initializer") new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        WriteBarrierRecovery.Run(context, Runtime);
+        Assert.That(context.ControlFlowGraph.Instructions.Contains(exchange), Is.EqualTo(!recovered));
+        Assert.That(context.ControlFlowGraph.Instructions.Contains(read), Is.EqualTo(!recovered));
+        Assert.That(guard.OpCode, Is.EqualTo(recovered ? OpCode.Jump : OpCode.ConditionalJump));
+        Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(store), "the original application store must survive");
+        if (initializer != null) Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(initializer));
+        if (kind == "no initializer") VerifyManagedStore(context);
+    }
+
+    private static void InsertPageTemporary(MethodAnalysisContext context, int width, int offset)
+    {
+        var word = context.ControlFlowGraph!.Instructions.Single(instruction => instruction.OpCode == OpCode.ShiftRight
+            && instruction.Operands[2] is Immediate { Value: 6 });
+        var block = context.ControlFlowGraph.FindBlockByInstruction(word)!;
+        var temporary = new LocalVariable("nativeDwordPage", new Register(null, "nativeDwordPage"), context.AppContext.SystemTypes.SystemInt64Type);
+        // MOV EAX clears the old native class pointer and retains the masked
+        // page. The surrounding full-width extraction/insertion come from SHR.
+        var extracted = new LocalVariable("nativePageBits", new Register(null, "nativePageBits"), context.AppContext.SystemTypes.SystemInt64Type);
+        var stored = new LocalVariable("nativePageCopy", new Register(null, "nativePageCopy"), context.AppContext.SystemTypes.SystemInt64Type);
+        var index = block.Instructions.IndexOf(word);
+        block.Instructions.Insert(index++, new Instruction(12, OpCode.IntegerInsert, temporary, context.AppContext.SystemTypes.SystemObjectType,
+            word.Operands[1], Imm(width), Imm(offset)));
+        block.Instructions.Insert(index++, new Instruction(12, OpCode.IntegerExtract, extracted, temporary, Imm(64), Imm(0), Imm(0)));
+        block.Instructions.Insert(index, new Instruction(12, OpCode.IntegerInsert, stored, temporary, extracted, Imm(64), Imm(0)));
+        word.SetOperand(1, stored);
+        word.OpCode = OpCode.ShiftRightUnsigned;
+        context.Locals.AddRange([temporary, extracted, stored]);
+    }
+
+    private static void VerifyManagedStore(MethodAnalysisContext context)
+    {
         var module = new ModuleDefinition("Barrier.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
         var assembly = new AssemblyDefinition("Barrier" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0)); assembly.Modules.Add(module);
         var type = new TypeDefinition("Tests", "Barrier", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(type);
