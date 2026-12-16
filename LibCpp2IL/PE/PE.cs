@@ -280,7 +280,22 @@ public sealed class PE : Il2CppBinary
             || (section.Characteristics & 0x20000000) != 0
             || rva - section.VirtualAddress < section.SizeOfRawData) return false;
         var writes = loaderWrites.Value;
-        return writes != null && !writes.Any(range => address >= range.Start && address < range.End);
+        return writes != null && !OverlapsLoaderWrite(writes, address, 1);
+    }
+
+    private static bool OverlapsLoaderWrite(IReadOnlyList<(ulong Start, ulong End)> writes, ulong address, int length)
+    {
+        // The ranges are sorted and disjoint. Only the preceding range and the
+        // first following range can overlap this access.
+        var low = 0; var high = writes.Count;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (writes[middle].Start <= address) low = middle + 1;
+            else high = middle;
+        }
+        return low > 0 && writes[low - 1].End > address
+            || low < writes.Count && writes[low].Start < address + (ulong)length;
     }
 
     private IReadOnlyList<(ulong Start, ulong End)>? GetLoaderWriteRanges()
@@ -373,9 +388,20 @@ public sealed class PE : Il2CppBinary
                 var page = BitConverter.ToUInt32(data, offset);
                 var size = BitConverter.ToUInt32(data, offset + 4);
                 if ((page & 0xfff) != 0 || size < 8 || (size & 1) != 0 || size > data.Length - offset) return null;
-                // Excluding a whole relocation page avoids guessing the width
-                // of unknown relocation kinds, including cross-page pointers.
-                if (!Add(peImageBase + page, 4096 + 8)) return null;
+                for (var entry = offset + 8; entry < offset + size; entry += 2)
+                {
+                    var fixup = BitConverter.ToUInt16(data, entry);
+                    var kind = fixup >> 12;
+                    var width = kind switch { 0 => 0, 1 or 2 or 4 => 2, 3 => 4, 10 => 8, _ => -1 };
+                    if (width < 0 || !Add(peImageBase + page + (ulong)(fixup & 0xfff), (ulong)width)) return null;
+                    // HIGHADJ consumes a second word containing an addend,
+                    // rather than another relocation entry.
+                    if (kind == 4)
+                    {
+                        entry += 2;
+                        if (entry >= offset + size) return null;
+                    }
+                }
                 offset += (int)size;
             }
         }
@@ -400,6 +426,16 @@ public sealed class PE : Il2CppBinary
         var offset = (ulong)section.PointerToRawData + rva - section.VirtualAddress;
         if (offset > (ulong)raw.Length || (ulong)length > (ulong)raw.Length - offset) return false;
         bytes = raw.AsSpan((int)offset, length).ToArray();
+        return true;
+    }
+
+    /// <summary>Reads immutable file bytes whose bits are not changed by the PE loader.</summary>
+    public bool TryReadReadOnlyUnrelocatedBytes(ulong address, int length, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (length <= 0 || address > ulong.MaxValue - (ulong)length || !TryReadReadOnlyBytes(address, length, out var initial)
+            || loaderWrites.Value is not { } writes || OverlapsLoaderWrite(writes, address, length)) return false;
+        bytes = initial;
         return true;
     }
 

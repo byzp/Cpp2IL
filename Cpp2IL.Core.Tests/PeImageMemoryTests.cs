@@ -7,6 +7,45 @@ namespace Cpp2IL.Core.Tests;
 
 public class PeImageMemoryTests
 {
+    [TestCase(0, 0)]
+    [TestCase(1, 2)]
+    [TestCase(2, 2)]
+    [TestCase(3, 4)]
+    [TestCase(4, 2)]
+    [TestCase(10, 8)]
+    public void RelocationsExcludeOnlyTheBytesTheyChange(int kind, int width)
+    {
+        var (pe, imageBase) = LoaderImage(false, "relocation", kind);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x12ff), Is.True);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x1300), Is.EqualTo(width == 0));
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x1300 + (ulong)width), Is.True);
+    }
+
+    [TestCase(5, false)]
+    [TestCase(4, true)]
+    public void UnknownAndTruncatedPairedRelocationsDoNotSupplyConstants(int kind, bool truncated)
+    {
+        var (pe, imageBase) = LoaderImage(false, "relocation", kind, truncated);
+        Assert.That(pe.IsUnwrittenWritableZeroFilledByte(imageBase + 0x3000), Is.False);
+        Assert.That(pe.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x4000, 4, out _), Is.False);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ImmutableIntegerReadsExcludeWritableZeroFilledAndRelocatedBytes(bool x86)
+    {
+        var (pe, imageBase) = Image(x86);
+        Assert.That(pe.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x2000, 8, out var bytes), Is.True);
+        Assert.That(bytes, Is.EqualTo(new byte[] { 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5 }));
+        Assert.That(pe.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x1000, 8, out _), Is.False);
+        Assert.That(pe.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x1020, 8, out _), Is.False);
+        Assert.That(pe.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x201f, 2, out _), Is.False);
+        Assert.That(pe.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x2000, 0, out _), Is.False);
+        var (relocated, _) = LoaderImage(x86, "readonly-relocation");
+        Assert.That(relocated.TryReadReadOnlyBytes(imageBase + 0x4000, 8, out _), Is.True);
+        Assert.That(relocated.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x4000, 8, out _), Is.False);
+        Assert.That(relocated.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x4008, 8, out _), Is.True);
+    }
     [TestCase(false)]
     [TestCase(true)]
     public void OnlyWritableUnwrittenVirtualBytesCanBackSharedFlags(bool x86)
@@ -84,7 +123,7 @@ public class PeImageMemoryTests
         Assert.That(truncated.TryReadInitialImageBytes(imageBase + 0x2000, 8, out _), Is.False);
     }
 
-    private static (PE Pe, ulong Base) Image(bool x86, bool truncated = false)
+    internal static (PE Pe, ulong Base) Image(bool x86, bool truncated = false)
     {
         var imageBase = x86 ? 0x400000UL : 0x180000000UL;
         var raw = new byte[truncated ? 0x220 : 0x240];
@@ -103,21 +142,21 @@ public class PeImageMemoryTests
         input.Position = 0x98 + (x86 ? 92 : 108); writer.Write(16u);
         input.Position = 0x98 + (x86 ? 224 : 240);
         Section(".data", 0x1000, 0x60, 0x200, 0x20);
-        Section(".next", 0x2000, 0x20, 0x220, 0x20);
+        Section(".next", 0x2000, 0x20, 0x220, 0x20, 0x40000040);
         input.Position = 0x200;
         for (byte i = 0; i < 32; i++) writer.Write(i);
         if (!truncated) for (var i = 0; i < 32; i++) writer.Write((byte)0xa5);
         input.Position = 0;
         return (new PE(input), imageBase);
 
-        void Section(string name, uint rva, uint virtualSize, uint offset, uint size)
+        void Section(string name, uint rva, uint virtualSize, uint offset, uint size, uint characteristics = 0xc0000040)
         {
             writer.Write(Encoding.ASCII.GetBytes(name.PadRight(8, '\0'))); writer.Write(virtualSize); writer.Write(rva);
-            writer.Write(size); writer.Write(offset); writer.Write(0u); writer.Write(0u); writer.Write((ushort)0); writer.Write((ushort)0); writer.Write(0xc0000040u);
+            writer.Write(size); writer.Write(offset); writer.Write(0u); writer.Write(0u); writer.Write((ushort)0); writer.Write((ushort)0); writer.Write(characteristics);
         }
     }
 
-    private static (PE Pe, ulong Base) LoaderImage(bool x86, string loader)
+    private static (PE Pe, ulong Base) LoaderImage(bool x86, string loader, int? relocationKind = null, bool truncatedPair = false)
     {
         var (original, imageBase) = Image(x86);
         var input = new MemoryStream();
@@ -142,8 +181,12 @@ public class PeImageMemoryTests
         {
             case "relocation":
             case "malformed-relocation":
-                Directory(5, 0x4000, 12);
-                input.Position = 0x400; writer.Write(0x1000u); writer.Write(loader == "relocation" ? 12u : 9u); writer.Write(0u);
+            case "readonly-relocation":
+                Directory(5, 0x4000, truncatedPair ? 10u : 12u);
+                input.Position = 0x400; writer.Write(loader == "readonly-relocation" ? 0x4000u : 0x1000u);
+                writer.Write(loader == "malformed-relocation" ? 9u : truncatedPair ? 10u : 12u);
+                writer.Write((ushort)(((relocationKind ?? (x86 ? 3 : 10)) << 12) | (loader == "readonly-relocation" ? 0 : 0x300)));
+                writer.Write((ushort)0);
                 break;
             case "tls":
                 Directory(9, 0x4000, x86 ? 24u : 40u);

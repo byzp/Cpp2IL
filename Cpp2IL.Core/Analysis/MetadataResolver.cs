@@ -17,6 +17,7 @@ public static class MetadataResolver
 {
     public static void ResolveAll(MethodAnalysisContext method)
     {
+        ReadOnlyIntegerRecovery.Run(method);
         ResolveCalls(method);
         ResolveGetter(method);
         ResolveMetadataUsages(method);
