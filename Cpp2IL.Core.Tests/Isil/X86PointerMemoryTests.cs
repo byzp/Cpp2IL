@@ -509,7 +509,7 @@ public unsafe class X86PointerMemoryTests
     }
 
     internal static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType,
-        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null)
+        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null, bool foldConstants = false)
     {
         var assembly = new AssemblyDefinition("Pointers" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
@@ -533,7 +533,12 @@ public unsafe class X86PointerMemoryTests
             SsaForm.Build(context); LocalVariables.CreateAll(context);
             FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context);
             LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
-            SsaSimplifier.Run(context); SsaForm.Remove(context); Simplifier.Simplify(context);
+            if (foldConstants) BooleanFlagSimplifier.Run(context);
+            SsaSimplifier.Run(context);
+            if (foldConstants)
+                for (var iteration = 0; iteration < 8 && ConstantFolder.Run(context); iteration++)
+                    SsaSimplifier.Run(context);
+            SsaForm.Remove(context); Simplifier.Simplify(context);
             if (name.StartsWith("Signed", StringComparison.Ordinal))
             {
                 var memory = context.ControlFlowGraph!.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>().Single();

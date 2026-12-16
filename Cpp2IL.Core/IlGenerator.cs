@@ -718,7 +718,7 @@ public static class IlGenerator
 
                 if (instruction.OpCode == OpCode.Negate)
                     instructions.Add(CilOpCodes.Neg);
-                else if (IsBoolean(instruction.Operands[1], context))
+                else if (IsBoolean(instruction.Operands[1], context) || IsBoolean(instruction.Operands[0], context))
                 {
                     instructions.Add(CilOpCodes.Ldc_I4_0);
                     instructions.Add(CilOpCodes.Ceq);
@@ -957,6 +957,12 @@ public static class IlGenerator
 
         var left = instruction.Operands[1];
         var right = instruction.Operands[2];
+        if (!test && flag is IntegerFlag.Carry or IntegerFlag.Overflow && IsZeroConstant(right)
+            && left is LocalVariable or Immediate)
+        {
+            il.Add(CilOpCodes.Ldc_I4_0);
+            return;
+        }
         var referenceType = ManagedReference(left is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(left))
             ?? ManagedReference(right is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(right));
         if (referenceType != null)

@@ -28,9 +28,16 @@ public static class ConstantFolder
             || instruction.Operands.Any(IsFloatingPoint))
             return false;
 
+        // x - 0 cannot borrow or overflow, independently of x's bits. The
+        // lifter captures faulting native loads before producing these flags.
+        if (instruction is { OpCode: OpCode.IntegerCompareFlag,
+                Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 8 or 16 or 32 or 64 }, Immediate flag] }
+            && flag.Value is (long)IntegerFlag.Carry or (long)IntegerFlag.Overflow)
+            return ToConstant(instruction, 0);
+
         // Unary constant folds.
-        if (instruction is { OpCode: OpCode.Not, Operands: [_, Immediate n] })
-            return ToConstant(instruction, ~n.Value);
+        if (instruction is { OpCode: OpCode.Not, Operands: [var destination, Immediate n] })
+            return ToConstant(instruction, IsBoolean(destination) ? n.Value == 0 ? 1 : 0 : ~n.Value);
         if (instruction is { OpCode: OpCode.Negate, Operands: [_, Immediate m] })
             return ToConstant(instruction, -m.Value);
 
