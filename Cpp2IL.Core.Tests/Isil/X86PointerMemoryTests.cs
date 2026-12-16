@@ -508,7 +508,7 @@ public unsafe class X86PointerMemoryTests
         }
     }
 
-    private static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType,
+    internal static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType,
         TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null)
     {
         var assembly = new AssemblyDefinition("Pointers" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
@@ -527,7 +527,7 @@ public unsafe class X86PointerMemoryTests
             var native = new List<Iced.Intel.Instruction>();
             while (decoder.IP < (ulong)Hex(program).Length) native.Add(decoder.Decode());
             context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native));
-            if (name == "StackFence") StackAnalyzer.Analyze(context);
+            if (name.Contains("StackFence", StringComparison.Ordinal)) StackAnalyzer.Analyze(context);
             context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
             context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx"), new Register(null, valueType.FullName is "System.Single" or "System.Double" ? "xmm2" : "r8")];
             SsaForm.Build(context); LocalVariables.CreateAll(context);
@@ -545,7 +545,7 @@ public unsafe class X86PointerMemoryTests
                 MethodSignature.CreateStatic(valueType.ToTypeSignature(), [pointer.ToTypeSignature(), comparand.ToTypeSignature(), valueType.ToTypeSignature()]));
             type.Methods.Add(method);
             IlGenerator.GenerateIl(context, method);
-            if (name is "Fence" or "StackFence")
+            if (name == "Fence" || name.Contains("StackFence", StringComparison.Ordinal))
                 Assert.That(method.CilMethodBody!.Instructions.Any(i => i.Operand is IMethodDescriptor { Name: var target } && target == "MemoryBarrier"), Is.True,
                     "a full fence has an effect even when it has no result");
             if (name == "StackFence")

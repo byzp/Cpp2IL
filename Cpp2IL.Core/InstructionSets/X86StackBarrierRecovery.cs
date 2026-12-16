@@ -12,7 +12,7 @@ internal static class X86StackBarrierRecovery
     internal static HashSet<int> Find(IReadOnlyList<Instruction> body)
     {
         var result = new HashSet<int>();
-        if (!body.Any(IsFence) || !Frame(body, out var size)) return result;
+        if (!body.Any(IsFence) || !Frame(body, out var size, out var stackOffsets)) return result;
         var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(x => x.IP, x => x.index);
         for (var index = 0; index < body.Count; index++)
         {
@@ -21,67 +21,108 @@ internal static class X86StackBarrierRecovery
                 || (ulong)instruction.MemorySize.GetSize() > (ulong)size - instruction.MemoryDisplacement64) continue;
             var start = instruction.MemoryDisplacement64;
             var end = start + (ulong)instruction.MemorySize.GetSize();
-            var observed = body.Where((_, other) => other != index).Any(other => Overlaps(other, start, end));
+            var observed = Enumerable.Range(0, body.Count).Any(other => other != index
+                && !IsFence(body[other]) && Overlaps(body[other], stackOffsets[other], start, end));
             if (!observed && FlagsUnobserved(body, index, byAddress)) result.Add(index);
         }
         return result;
     }
 
-    private static bool Overlaps(Instruction instruction, ulong start, ulong end)
+    private static bool Overlaps(Instruction instruction, int stackOffset, ulong start, ulong end)
     {
         if (instruction.MemoryBase != Register.RSP) return false;
         var width = instruction.MemorySize.GetSize();
         if (instruction.MemoryIndex != Register.None || width == 0) return true;
         var offset = unchecked((long)instruction.MemoryDisplacement64);
+        if (offset > long.MaxValue - stackOffset) return true;
+        offset += stackOffset;
         // Avoid unsigned wrapping for accesses that start below RSP and extend
         // into the candidate slot. Negative offsets cannot overflow here.
         return offset < (long)end && (offset >= (long)start || offset + width > (long)start);
     }
 
     private static bool IsFence(Instruction instruction) => instruction.Mnemonic == Mnemonic.Or && instruction.HasLockPrefix
+        && !instruction.HasXacquirePrefix && !instruction.HasXreleasePrefix
         && instruction.Op0Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None
         && instruction.MemorySize.GetSize() is 4 or 8 && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == 0
         && instruction.SegmentPrefix is not (Register.FS or Register.GS);
 
-    private static bool Frame(IReadOnlyList<Instruction> body, out int size)
+    private static bool Frame(IReadOnlyList<Instruction> body, out int size, out int[] stackOffsets)
     {
         size = 0;
+        stackOffsets = new int[body.Count];
+        var pushes = new List<Register>();
         var first = 0;
-        while (first < body.Count && body[first].Mnemonic == Mnemonic.Nop) first++;
+        while (first < body.Count)
+        {
+            var instruction = body[first];
+            if (instruction.Mnemonic == Mnemonic.Nop || pushes.Count == 0 && ShadowSave(instruction)) { first++; continue; }
+            if (instruction.Mnemonic != Mnemonic.Push || instruction.Op0Kind != OpKind.Register
+                || !Nonvolatile(instruction.Op0Register) || pushes.Contains(instruction.Op0Register)) break;
+            pushes.Add(instruction.Op0Register);
+            first++;
+        }
         if (first == body.Count || body[first].Mnemonic != Mnemonic.Sub || body[first].Op0Kind != OpKind.Register
             || body[first].Op0Register != Register.RSP || !body[first].Op1Kind.IsImmediate()
             || body[first].GetImmediate(1) is 0 or > 4096) return false;
         size = (int)body[first].GetImmediate(1);
+        // Offsets are measured from the fixed, fully allocated frame. Prologue
+        // shadow saves and epilogue reads use a different RSP value.
+        var offset = size + pushes.Count * 8;
+        for (var index = 0; index <= first; index++)
+        {
+            stackOffsets[index] = offset;
+            if (body[index].Mnemonic == Mnemonic.Push) offset -= 8;
+        }
+
+        var epilogues = new bool[body.Count];
+        var exits = new bool[body.Count];
+        var addresses = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
+        var sawExit = false;
+        for (var index = first + 1; index < body.Count; index++)
+        {
+            if (!Restore(body[index], size)) continue;
+            var next = index + 1;
+            offset = size;
+            for (var pop = pushes.Count - 1; pop >= 0; pop--)
+            {
+                while (next < body.Count && body[next].Mnemonic == Mnemonic.Nop)
+                    stackOffsets[next++] = offset;
+                if (next == body.Count || body[next].Mnemonic != Mnemonic.Pop
+                    || body[next].Op0Kind != OpKind.Register || body[next].Op0Register != pushes[pop]) return false;
+                stackOffsets[next++] = offset;
+                offset += 8;
+            }
+            while (next < body.Count && body[next].Mnemonic == Mnemonic.Nop)
+                stackOffsets[next++] = offset;
+            if (next == body.Count || !(body[next].Mnemonic == Mnemonic.Ret && body[next].OpCount == 0
+                || body[next].Mnemonic == Mnemonic.Jmp && body[next].Op0Kind is (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                    && !addresses.ContainsKey(body[next].NearBranchTarget)
+                    && (body[next].NearBranchTarget < body[0].IP || body[next].NearBranchTarget >= body[^1].NextIP))) return false;
+            stackOffsets[next] = offset;
+            for (var part = index; part <= next; part++) epilogues[part] = true;
+            exits[next] = true;
+            sawExit = true;
+            index = next;
+        }
+        if (!sawExit) return false;
+
         var factory = new InstructionInfoFactory();
-        var addresses = new HashSet<ulong>(body.Select(instruction => instruction.IP));
-        var returns = new HashSet<ulong>(body.Where(instruction => instruction.Mnemonic == Mnemonic.Ret).Select(instruction => instruction.IP));
-        var sawReturn = false;
         for (var index = 0; index < body.Count; index++)
         {
             var instruction = body[index];
             if (instruction.IsInvalid || instruction.SegmentPrefix is Register.FS or Register.GS) return false;
             if (instruction.FlowControl is FlowControl.IndirectBranch or FlowControl.Interrupt or FlowControl.Exception) return false;
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
+            {
+                if (exits[index]) continue; // A direct tailcall after a complete epilogue.
                 if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                     || instruction.NearBranchTarget <= body[first].IP
-                    || !addresses.Contains(instruction.NearBranchTarget)
-                    || returns.Contains(instruction.NearBranchTarget)) return false;
-            if (instruction.Mnemonic == Mnemonic.Ret)
-            {
-                var previous = index - 1;
-                while (previous >= 0 && body[previous].Mnemonic == Mnemonic.Nop) previous--;
-                if (previous < 0 || !Restore(body[previous], size)) return false;
-                sawReturn = true;
-                continue;
+                    || !addresses.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
+                if (epilogues[target] && !Restore(body[target], size)) return false;
             }
-            if (index == first) continue;
-            if (Restore(instruction, size))
-            {
-                var next = index + 1;
-                while (next < body.Count && body[next].Mnemonic == Mnemonic.Nop) next++;
-                if (next == body.Count || body[next].Mnemonic != Mnemonic.Ret) return false;
-                continue;
-            }
+            if (instruction.Mnemonic == Mnemonic.Ret && !exits[index]) return false;
+            if (index <= first || epilogues[index]) continue;
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
                 if (instruction.FlowControl == FlowControl.Call && instruction.NearBranchTarget >= body[0].IP
@@ -96,8 +137,16 @@ internal static class X86StackBarrierRecovery
                         || Enumerable.Range(0, instruction.OpCount).Any(operand => instruction.GetOpKind(operand) == OpKind.Register
                             && instruction.GetOpRegister(operand).GetFullRegister() == Register.RSP))) return false;
         }
-        return sawReturn;
+        return true;
     }
+
+    private static bool Nonvolatile(Register register) => register is Register.RBX or Register.RBP or Register.RSI or Register.RDI
+        or Register.R12 or Register.R13 or Register.R14 or Register.R15;
+
+    private static bool ShadowSave(Instruction instruction) => instruction.Mnemonic == Mnemonic.Mov
+        && instruction.Op0Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None
+        && instruction.MemorySize.GetSize() == 8 && instruction.MemoryDisplacement64 is >= 8 and <= 0x20
+        && instruction.Op1Kind == OpKind.Register && Nonvolatile(instruction.Op1Register);
 
     private static bool Restore(Instruction instruction, int size) => instruction.Mnemonic == Mnemonic.Add
         && instruction.Op0Kind == OpKind.Register && instruction.Op0Register == Register.RSP

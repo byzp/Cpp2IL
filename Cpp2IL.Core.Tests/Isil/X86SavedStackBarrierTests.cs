@@ -1,0 +1,74 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.OutputFormats;
+using Iced.Intel;
+
+namespace Cpp2IL.Core.Tests.Isil;
+
+public unsafe class X86SavedStackBarrierTests
+{
+    [TestCase("53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 c4 20 5b c3", 1)]
+    [TestCase("53 55 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 c4 20 5d 5b c3", 1)]
+    [TestCase("48 89 74 24 08 53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 8b 74 24 30 48 83 c4 20 5b c3", 1)]
+    [TestCase("53 48 83 ec 20 48 85 d2 75 0a f0 83 0c 24 00 f0 83 0c 24 00 4c 89 c0 48 83 c4 20 5b c3", 2)]
+    public void SavedRegisterFramesKeepConditionalFencesAndNativeReturnBitsInUnchangedCSharp(string program, int fences)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Native comparison requires an x64 Linux or Windows host.");
+        var body = Decode(program);
+        Assert.That(X86StackBarrierRecovery.Find(body).Count, Is.EqualTo(fences));
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var types = X86PointerMemoryTests.Compile(app, [("SavedStackFence", program)], app.SystemTypes.SystemInt64Type);
+        // Supply the caller's Windows shadow space even on a SysV host, so the
+        // real prologue's above-RSP register save writes valid caller storage.
+        var wrapper = "48 83 ec 28 e8 05 00 00 00 48 83 c4 28 c3 ";
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex(wrapper + program));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+        foreach (var type in types)
+        {
+            var recovered = (NativeCall)type.GetMethod("SavedStackFence")!.CreateDelegate(typeof(NativeCall));
+            foreach (var condition in new[] { 0L, 1L, -1L, long.MinValue })
+            foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+                Assert.That(recovered(null, condition, value), Is.EqualTo(native(null, condition, value)));
+        }
+    }
+
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b e9 00 10 00 00", 1)]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b c3", 1)]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 8b 44 24 30 48 83 c4 20 5b c3", 1)]
+    public void CompleteReturnAndTailcallEpiloguesProveThePrivateFrame(string program, int fences)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode(program)).Count, Is.EqualTo(fences));
+
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 8b 44 24 02 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 8d 0c 24 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 0f 94 c0 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5d c3")]
+    [TestCase("53 55 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b 5d c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 18 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 ec 08 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b ff e0")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 e9 00 10 00 00 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 85 c0 75 f1 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 85 c0 75 04 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 85 c0 75 05 48 83 c4 20 5b c3")]
+    [TestCase("53 48 89 74 24 08 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f2 f0 83 0c 24 00 48 83 c4 20 5b c3")]
+    [TestCase("53 48 83 ec 20 f3 f0 83 0c 24 00 48 83 c4 20 5b c3")]
+    public void ObservedEscapedOrPartiallyRestoredFramesRemainNative(string program)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode(program)), Is.Empty);
+
+    private static List<Instruction> Decode(string program)
+    {
+        var bytes = Hex(program);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        var result = new List<Instruction>();
+        while (decoder.IP < (ulong)bytes.Length) result.Add(decoder.Decode());
+        return result;
+    }
+    private static byte[] Hex(string program) => Convert.FromHexString(program.Replace(" ", ""));
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long NativeCall(byte* pointer, long condition, long value);
+}
