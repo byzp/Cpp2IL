@@ -26,14 +26,14 @@ public static class Simplifier
 
     private readonly ref struct SimplifierContext(MethodAnalysisContext method)
     {
-        private readonly Dictionary<Block, Dictionary<Instruction, OperandList>> _sourceCache = [];
+        private readonly LocalUseIndex _uses = new(method.ControlFlowGraph!);
         private readonly HashSet<LocalVariable> _addressTakenLocals = [];
         private readonly MethodAnalysisContext _method = method;
         private readonly ISILControlFlowGraph _graph = method.ControlFlowGraph!;
 
         public void Process()
         {
-            PopulateSourceCache();
+            CollectAddressTakenLocals();
 
             InlineLocals();
 
@@ -47,30 +47,22 @@ public static class Simplifier
             _graph.RemoveEmptyBlocks();
         }
 
-        private void PopulateSourceCache()
+        private void CollectAddressTakenLocals()
         {
-            #if NET5_0_OR_GREATER
-            _sourceCache.EnsureCapacity(_graph.Blocks.Count);
-            #endif
-
             foreach (var block in _graph.Blocks)
             {
-                var sourceCache = new Dictionary<Instruction, OperandList>(block.Instructions.Count);
                 foreach (var instruction in block.Instructions)
                 {
-                    sourceCache[instruction] = instruction.Sources;
                     foreach (var operand in instruction.Operands)
                         if (operand is AddressOf { Target: LocalVariable addressed })
                             _addressTakenLocals.Add(addressed);
                 }
-
-                _sourceCache[block] = sourceCache;
             }
         }
 
-        private void UpdateSourceCache(Block block, Instruction instruction)
+        private void UpdateAccessIndex(Block block, int index, Instruction instruction)
         {
-            _sourceCache[block][instruction] = instruction.Sources;
+            _uses.Update(block, index, instruction);
         }
 
         private bool InlineConstantsSinglePass()
@@ -124,7 +116,7 @@ public static class Simplifier
                             // Change that move to nop
                             instruction.OpCode = OpCode.Nop;
                             instruction.SetOperands();
-                            UpdateSourceCache(block, instruction);
+                            UpdateAccessIndex(block, i, instruction);
 
                             changed = true;
                         }
@@ -185,7 +177,7 @@ public static class Simplifier
                         // Change that move to nop
                         instruction.OpCode = OpCode.Nop;
                         instruction.SetOperands();
-                        UpdateSourceCache(block, instruction);
+                        UpdateAccessIndex(block, i, instruction);
                     }
                 }
 
@@ -251,7 +243,7 @@ public static class Simplifier
                         if (operand is LocalVariable usedLocal && usedLocal == local)
                         {
                             instruction.SetOperand(j, replacement);
-                            UpdateSourceCache(currentBlock, instruction);
+                            UpdateAccessIndex(currentBlock, i, instruction);
                         }
 
                         // A memory operand's base/index holds an address, so only a local replacement may
@@ -259,14 +251,24 @@ public static class Simplifier
                         // place - the caller sees the local is still used and keeps its defining move.
                         else if (operand is MemoryOperand memory && replacement is LocalVariable)
                         {
+                            var changed = false;
                             if (memory.Base is LocalVariable baseLocal && baseLocal == local)
+                            {
                                 memory.Base = replacement;
+                                changed = true;
+                            }
 
                             if (memory.Index is LocalVariable indexLocal && indexLocal == local)
+                            {
                                 memory.Index = replacement;
+                                changed = true;
+                            }
 
-                            instruction.SetOperand(j, memory);
-                            UpdateSourceCache(currentBlock, instruction);
+                            if (changed)
+                            {
+                                instruction.SetOperand(j, memory);
+                                UpdateAccessIndex(currentBlock, i, instruction);
+                            }
                         }
 
                         // The object a field is accessed on is an address just like a memory base.
@@ -274,6 +276,7 @@ public static class Simplifier
                                  field.Local == local)
                         {
                             field.Local = fieldReplacement;
+                            UpdateAccessIndex(currentBlock, i, instruction);
                         }
                     }
                     // Reads in this instruction still see the old value. Its
@@ -301,100 +304,6 @@ public static class Simplifier
         }
 
         private bool IsLocalUsedAfterInstruction(Block startBlock, int startIndex, LocalVariable local, out bool usedByMemory)
-        {
-            var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
-
-#if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
-#endif
-
-            visited.Add(startBlock);
-            remaining.Push((startBlock, startIndex));
-
-            usedByMemory = false;
-
-            while (remaining.Count > 0)
-            {
-                var (currentBlock, index) = remaining.Pop();
-
-                var blockSources = _sourceCache[currentBlock];
-
-                // Process instructions
-                for (var i = index; i < currentBlock.Instructions.Count; i++)
-                {
-                    var instruction = currentBlock.Instructions[i];
-                    var sources = blockSources[instruction];
-
-                    // Direct usage check
-                    if (sources.Contains(local))
-                        return true;
-
-                    // A field access reads the object it is on, whether the field is being read or written,
-                    // so the destination has to be considered too - a store is not in Sources.
-                    foreach (var operand in instruction.Operands)
-                    {
-                        if (operand is FieldReference field && field.Local == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-                        if (operand is AddressOf { Target: FieldReference addressedField } && addressedField.Local == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-
-                        // Likewise, an array element or length reads the array, and taking a slot's address reads it
-                        // however the callee uses it - none of which are in Sources when they sit in a destination position.
-                        if (operand is ArrayAccess array && (array.Array == local || array.Index == local as IOperand))
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-
-                        if (operand is ArrayLength length && length.Array == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-
-                        if (operand is AddressOf { Target: LocalVariable addressed } && addressed == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-                    }
-
-                    // Used in memory operand
-                    foreach (var source in sources)
-                    {
-                        if (source is MemoryOperand memory)
-                        {
-                            if (memory.Base is LocalVariable memLocal && memLocal == local)
-                            {
-                                usedByMemory = true;
-                                return true;
-                            }
-
-                            if (memory.Index is LocalVariable memLocal2 && memLocal2 == local)
-                            {
-                                usedByMemory = true;
-                                return true;
-                            }
-                        }
-                    }
-                }
-
-                // Process successors
-                foreach (var successor in currentBlock.Successors)
-                {
-                    if (visited.Add(successor))
-                        remaining.Push((successor, 0));
-                }
-            }
-
-            return false;
-        }
+            => _uses.IsUsedAfter(startBlock, startIndex, local, out usedByMemory);
     }
 }

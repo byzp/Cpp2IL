@@ -78,7 +78,7 @@ public static class DeadCodeEliminator
         for (var index = 0; index < instruction.Operands.Count; index++)
         {
             if (index == writeIndex) continue;
-            if (index == 1 && instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }) continue;
+            if (index == 1 && instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }) continue;
             foreach (var local in OperandLocals(instruction.Operands[index])) yield return local;
         }
     }

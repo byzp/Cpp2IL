@@ -842,7 +842,7 @@ public static class IlGenerator
         if (!IsNativeIntegerValue(instruction.Operands[1]))
             throw new DecompilerException("Cannot recover integer extraction from an unavailable native register value");
         var il = method.CilMethodBody!.Instructions;
-        LoadOperand(instruction.Operands[1], method, locals, writeLine);
+        LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
         il.Add(CilOpCodes.Conv_U8);
         if (offset != 0)
         {
@@ -875,12 +875,12 @@ public static class IlGenerator
         {
             if (!IsNativeIntegerValue(instruction.Operands[1]))
                 throw new DecompilerException("Cannot preserve partial writes to an unavailable native register value");
-            LoadOperand(instruction.Operands[1], method, locals, writeLine);
+            LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
             il.Add(CilOpCodes.Conv_U8);
             il.Add(CilOpCodes.Ldc_I8, ~(mask << offset));
             il.Add(CilOpCodes.And);
         }
-        LoadOperand(instruction.Operands[2], method, locals, writeLine);
+        LoadIntegerBits(instruction.Operands[2], method, locals, writeLine);
         il.Add(CilOpCodes.Conv_U8);
         if (width != 64)
         {
@@ -900,6 +900,17 @@ public static class IlGenerator
         || operand is LocalVariable { Type: { } type } && (type is PointerTypeAnalysisContext || type.IsEnumType
             || type.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                 or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr");
+
+    private static void LoadIntegerBits(IOperand operand, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        // Native scalar constants are 64-bit bit patterns. conv.u8 on an i4
+        // literal zero-extends it, so -1 must start as i8 before normalization.
+        if (operand is Immediate immediate)
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
+        else
+            LoadOperand(operand, method, locals, writeLine);
+    }
 
     private static void EmitFloatFlag(Instruction instruction, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
@@ -996,8 +1007,8 @@ public static class IlGenerator
             return local;
         }
         var a = Temporary(); var b = Temporary();
-        LoadOperand(left, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, a);
-        LoadOperand(right, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, b);
+        LoadIntegerBits(left, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, a);
+        LoadIntegerBits(right, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, b);
         if (flag == IntegerFlag.Carry)
         {
             il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, b); il.Add(CilOpCodes.Clt_Un);

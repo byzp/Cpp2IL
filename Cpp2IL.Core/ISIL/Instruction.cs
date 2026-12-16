@@ -178,7 +178,7 @@ public class Instruction : IOperand
     {
         var sources = OpCode switch
         {
-            OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] => [_operands[2]],
+            OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
             OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.GetType
@@ -186,7 +186,7 @@ public class Instruction : IOperand
 
             OpCode.Box or OpCode.IsInst => [_operands[2]],
             OpCode.NewArr => [_operands[2]],
-            OpCode.NullCheck => [_operands[0]],
+            OpCode.NullCheck or OpCode.Throw or OpCode.IndirectJump => [_operands[0]],
             OpCode.RunClassConstructor => [_operands[0]],
             OpCode.CompareExchange => [_operands[1], _operands[2], _operands[3]],
             OpCode.AtomicOr => [_operands[1], _operands[2]],
