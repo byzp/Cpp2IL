@@ -9,7 +9,7 @@ internal static class X86StackFrameRecovery
     internal sealed record Recovery(List<Instruction> Native, Dictionary<int, long> StackAssignments);
 
     internal static Recovery Normalize(IReadOnlyList<Instruction> body, IEnumerable<ulong> additionalEntries, IEnumerable<int> recoveredIndirectJumps,
-        ISet<int>? nonReturningCalls = null)
+        ISet<int>? nonReturningCalls = null, bool windowsAbi = true)
     {
         Recovery Unchanged() => new(body as List<Instruction> ?? body.ToList(), []);
         if (!body.Any(i => i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Register && i.Op1Register == Register.RSP
@@ -117,12 +117,22 @@ internal static class X86StackFrameRecovery
 
             foreach (var written in writes) aliases.Remove(written.Register.GetFullRegister());
             if (address is { } value && original.Op0Register != Register.RSP) aliases[original.Op0Register] = value;
-            if (original.FlowControl != FlowControl.Next) { aliases.Clear(); stack = 0; }
+            if (original.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                // A returning call leaves the caller's SP unchanged and keeps
+                // the ABI's saved registers. Volatile address aliases cannot
+                // survive an unknown callee's register writes.
+                foreach (var register in aliases.Keys.ToArray())
+                    if (!SavedRegister(register, windowsAbi)) aliases.Remove(register);
+            }
+            else if (original.FlowControl != FlowControl.Next) { aliases.Clear(); stack = 0; }
         }
         return new(native, assignments);
     }
 
     private static bool FitsOffset(long offset) => offset is >= int.MinValue and <= int.MaxValue;
+    private static bool SavedRegister(Register register, bool windowsAbi) => register is Register.RBX or Register.RBP
+        or Register.R12 or Register.R13 or Register.R14 or Register.R15 || windowsAbi && register is Register.RSI or Register.RDI;
     private static bool IsFullWidthMove(Instruction instruction) => instruction.Mnemonic is Mnemonic.Mov or Mnemonic.Movaps or Mnemonic.Movups
         or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movq or Mnemonic.Movsd
         && instruction.MemorySize.GetSize() is 8 or 16;

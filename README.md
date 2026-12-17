@@ -117,6 +117,9 @@ argument is at `RSP+0x28` at method entry and at `RSP+0x20` before an ordinary
 call. A tail jump uses the entry layout because it pushes no new return address.
 Recovery keeps those layouts distinct across saved-register frames, including
 floating-point, reference and boolean arguments.
+Returning native calls preserve the caller's stack position and saved-register
+frame addresses. Recovery keeps RBX, RBP and R12–R15 across calls, and additionally
+RSI/RDI for Windows. Volatile frame aliases end at the call.
 Value-type field loads, stores and field addresses use the original local or
 argument storage. This preserves by-value argument copies, writes through ref
 arguments, and value-type instance receivers; struct values are not boxed or

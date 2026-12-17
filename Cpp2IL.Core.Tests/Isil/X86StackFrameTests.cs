@@ -120,6 +120,87 @@ public class X86StackFrameTests
         Assert.That(normalized.Native[1].MemoryBase, Is.EqualTo(Iced.Intel.Register.RAX));
     }
 
+    [TestCase("rbp")]
+    [TestCase("rbx")]
+    [TestCase("r12")]
+    [TestCase("rsi")]
+    [TestCase("rdi")]
+    public void ACallPreservesSavedFrameAddressesAndTheAllocatedStack(string register)
+    {
+        RequireNativeHost();
+        var (push, alias, store, load, restore, pop, clobber) = register switch
+        {
+            "rbp" => ("55", "4889e5", "48894d10", "488b4510", "4889ec", "5d", "48bd"),
+            "rbx" => ("53", "4889e3", "48894b10", "488b4310", "4889dc", "5b", "48bb"),
+            "rsi" => ("56", "4889e6", "48894e10", "488b4610", "4889f4", "5e", "48be"),
+            "rdi" => ("57", "4889e7", "48894f10", "488b4710", "4889fc", "5f", "48bf"),
+            _ => ("4154", "4989e4", "49894c2410", "498b442410", "4c89e4", "415c", "49bc"),
+        };
+        var bytes = Convert.FromHexString(push + alias + "4883ec20" + store + "e800000000" + load + "4801d0" + restore + pop + "c3");
+        var call = Convert.FromHexString(push + alias + "4883ec20" + store).Length;
+        BitConverter.GetBytes(64 - call - 5).CopyTo(bytes, call + 1);
+        var targetBytes = Convert.FromHexString(push + clobber + "8877665544332211" + pop + "c3");
+        using var cpu = new NativeCode(bytes.Concat(Enumerable.Repeat((byte)0x90, 64 - bytes.Length)).Concat(targetBytes).ToArray());
+        var original = Marshal.GetDelegateForFunctionPointer<Binary>(cpu.Address);
+        Assert.That(original(11, 31), Is.EqualTo(42), "the native callee saves and restores the caller's frame register");
+        var address = (ulong)cpu.BodyAddress.ToInt64();
+        var target = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Target", app.SystemTypes.SystemVoidType,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, []);
+        Lift(target, Decode(targetBytes, address + 64));
+        var caller = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemInt64Type,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, [app.SystemTypes.SystemInt64Type, app.SystemTypes.SystemInt64Type]);
+        app.MethodsByAddress[address + 64] = [target];
+        try { Lift(caller, Decode(bytes, address)); }
+        finally { app.MethodsByAddress.Remove(address + 64); }
+        Assert.That(caller.AnalysisWarnings, Is.Empty);
+        var methods = Compile(caller, false, target);
+        foreach (var x in new[] { 0L, -1, 17, long.MinValue, long.MaxValue })
+        foreach (var y in new[] { 0L, -1, -31, long.MinValue, long.MaxValue })
+        foreach (var method in methods)
+            Assert.That(method.Invoke(null, [x, y]), Is.EqualTo(original(x, y)));
+    }
+
+    [TestCase(Iced.Intel.Register.RAX)]
+    [TestCase(Iced.Intel.Register.RCX)]
+    [TestCase(Iced.Intel.Register.R10)]
+    [TestCase(Iced.Intel.Register.R11)]
+    public void ACallEndsAVolatileFrameAlias(Iced.Intel.Register register)
+    {
+        var alias = NativeInstruction.Create(Iced.Intel.Code.Mov_r64_rm64, register, Iced.Intel.Register.RSP); alias.IP = 0x1000;
+        var call = NativeInstruction.CreateBranch(Iced.Intel.Code.Call_rel32_64, 0x2000); call.IP = 0x1003;
+        var read = NativeInstruction.Create(Iced.Intel.Code.Mov_r64_rm64, Iced.Intel.Register.RAX, new Iced.Intel.MemoryOperand(register)); read.IP = 0x1008;
+        var ret = NativeInstruction.Create(Iced.Intel.Code.Retnq); ret.IP = 0x100b;
+        var native = new List<NativeInstruction> { alias, call, read, ret };
+        var normalized = X86StackFrameRecovery.Normalize(native, [], []);
+        Assert.That(normalized.Native[2].MemoryBase, Is.EqualTo(register));
+    }
+
+    [TestCase(Iced.Intel.Register.RSI)]
+    [TestCase(Iced.Intel.Register.RDI)]
+    public void SysVCallsDoNotPreserveWindowsOnlySavedRegisters(Iced.Intel.Register register)
+    {
+        var alias = NativeInstruction.Create(Iced.Intel.Code.Mov_r64_rm64, register, Iced.Intel.Register.RSP); alias.IP = 0x1000;
+        var call = NativeInstruction.CreateBranch(Iced.Intel.Code.Call_rel32_64, 0x2000); call.IP = 0x1003;
+        var read = NativeInstruction.Create(Iced.Intel.Code.Mov_r64_rm64, Iced.Intel.Register.RAX, new Iced.Intel.MemoryOperand(register)); read.IP = 0x1008;
+        var ret = NativeInstruction.Create(Iced.Intel.Code.Retnq); ret.IP = 0x100b;
+        var native = new List<NativeInstruction> { alias, call, read, ret };
+        Assert.That(X86StackFrameRecovery.Normalize(native, [], [], windowsAbi: false).Native[2].MemoryBase, Is.EqualTo(register));
+        Assert.That(X86StackFrameRecovery.Normalize(native, [], [], windowsAbi: true).Native[2].MemoryBase, Is.EqualTo(Iced.Intel.Register.RSP));
+    }
+
+    private static void Lift(MethodAnalysisContext context, List<NativeInstruction> native)
+    {
+        var instructionSet = new X86InstructionSet();
+        context.ControlFlowGraph = new ISILControlFlowGraph(instructionSet.ConvertMethodInstructions(context, native));
+        context.ParameterOperands = instructionSet.GetParameterOperandsFromMethod(context);
+        StackAnalyzer.Analyze(context); context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
+        SsaForm.Build(context); LocalVariables.CreateAll(context); IntegerSliceRecovery.Run(context.ControlFlowGraph);
+        FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context); MetadataResolver.ResolveAll(context);
+        CallResultRecovery.Run(context); LocalVariables.ResolveTypesAndFields(context); SsaSimplifier.Run(context);
+        SsaForm.Remove(context); CopyCoalescer.Run(context); Simplifier.Simplify(context);
+        CallArgumentTrimmer.Run(context); DeadCodeEliminator.Run(context); LocalVariables.RemoveUnused(context);
+    }
+
     private static void RequireNativeHost()
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
@@ -130,11 +211,17 @@ public class X86StackFrameTests
         var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes)); decoder.IP = address;
         var result = new List<NativeInstruction>(); while (decoder.IP < address + (ulong)bytes.Length) result.Add(decoder.Decode()); return result;
     }
-    private static System.Reflection.MethodInfo[] Compile(MethodAnalysisContext context, bool flag)
+    private static System.Reflection.MethodInfo[] Compile(MethodAnalysisContext context, bool flag, MethodAnalysisContext? target = null)
     {
         var assembly = new AssemblyDefinition("Frame" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Frame.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
         var type = new TypeDefinition("Tests", "Frame", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(type);
+        if (target != null)
+        {
+            var definition = new MethodDefinition("Target", MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+            type.Methods.Add(definition); target.PutExtraData("AsmResolverMethod", definition);
+            IlGenerator.GenerateIl(target, definition); Assert.That(target.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        }
         var method = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Static,
             MethodSignature.CreateStatic(flag ? module.CorLibTypeFactory.Boolean : module.CorLibTypeFactory.Int64, [module.CorLibTypeFactory.Int64, module.CorLibTypeFactory.Int64])); type.Methods.Add(method);
         IlGenerator.GenerateIl(context, method); Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);

@@ -67,7 +67,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var dispatches = tableReader != null && native.Any(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register)
             ? X86JumpTableRecovery.Find(native, tableReader).ToDictionary(d => d.Lookup) : [];
         var nonReturning = X86NonReturningCalls.Find(context, native);
-        var frame = X86StackFrameRecovery.Normalize(native, dispatches.Values.SelectMany(d => d.Targets), dispatches.Values.Select(d => d.Lookup + 2), nonReturning);
+        var frame = X86StackFrameRecovery.Normalize(native, dispatches.Values.SelectMany(d => d.Targets), dispatches.Values.Select(d => d.Lookup + 2), nonReturning,
+            context.AppContext.Binary is LibCpp2IL.PE.PE);
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets));
