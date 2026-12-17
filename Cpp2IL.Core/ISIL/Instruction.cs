@@ -112,6 +112,7 @@ public class Instruction : IOperand
             case OpCode.IntegerInsert:
             case OpCode.IntegerExtract:
             case OpCode.FloatToInteger:
+            case OpCode.Int32ToFloatSingle:
             case OpCode.Phi:
             case OpCode.Add:
             case OpCode.Subtract:
@@ -184,7 +185,7 @@ public class Instruction : IOperand
         var sources = OpCode switch
         {
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
-            OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerExtract or OpCode.ConditionalJump
+            OpCode.Move or OpCode.FloatToInteger or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.GetType
                 => [_operands[1]],

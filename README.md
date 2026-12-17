@@ -116,6 +116,10 @@ Value-type field loads, stores and field addresses use the original local or
 argument storage. This preserves by-value argument copies, writes through ref
 arguments, and value-type instance receivers; struct values are not boxed or
 treated as object pointers. Reference receivers retain their null faults.
+Packed integer-to-float conversion can recover a scalar result when MOVD
+initialized the other vector inputs to zero and the complete native leaf has
+only straight-line flow and low-single uses. The conversion interprets the low
+32 bits as a signed integer; observed packed lanes remain unsupported.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:

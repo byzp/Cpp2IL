@@ -35,6 +35,9 @@ public enum OpCode
     /// <summary>Truncates the scalar float in op 2 (width op 3) to a signed integer (width op 4), preserving the full register bits and x86 integer-indefinite result.</summary>
     FloatToInteger,
 
+    /// <summary>Converts the signed low dword in op 2 to a single-precision value in op 1.</summary>
+    Int32ToFloatSingle,
+
     /// <summary>Moves the result of phi function into op 1, other operands are inputs</summary>
     Phi,
 

@@ -71,10 +71,15 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets));
+        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.MemoryBarrier), native[index].IP);
+            else if (scalarIntegerConversions.Contains(index))
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.Int32ToFloatSingle,
+                    new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register)),
+                    new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op1Register))), native[index].IP);
             else if (frame.StackAssignments.TryGetValue(index, out var adjustment))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.ShiftStack, Imm(adjustment)), native[index].IP);
             else if (dispatches.TryGetValue(index, out var dispatch))
@@ -310,7 +315,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Movd: // Mov but specifically dword
             case Mnemonic.Movq: // Mov but specifically qword
             case Mnemonic.Movdqa: // Movaps but multiple integers at once in theory
-            case Mnemonic.Cvtdq2ps: // Technically a convert double to single, but for analysis purposes we can just treat it as a move
             case Mnemonic.Cvtps2pd: // same, but float to double
             case Mnemonic.Cvtdq2pd: // int to double
             case Mnemonic.Cvtpd2ps: // double to float

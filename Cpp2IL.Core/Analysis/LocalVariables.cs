@@ -247,6 +247,9 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.IntegerInsert or OpCode.IntegerExtract, Destination: LocalVariable integer })
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Int32ToFloatSingle, Destination: LocalVariable convertedSingle })
+                convertedSingle.Type = method.AppContext.SystemTypes.SystemSingleType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatToInteger, Operands: [LocalVariable converted, var input, Immediate precision, _] })
             {
                 converted.Type = method.AppContext.SystemTypes.SystemInt64Type;

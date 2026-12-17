@@ -359,6 +359,11 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.Int32ToFloatSingle:
+                EmitInt32ToFloatSingle(instruction, context, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.IntegerCompareFlag:
             case OpCode.IntegerTestFlag:
                 EmitIntegerFlag(instruction, context, method, locals, writeLine);
@@ -783,6 +788,26 @@ public static class IlGenerator
         il.Add(CilOpCodes.Newobj, exception); il.Add(CilOpCodes.Throw);
         il.Add(valid); il.Add(CilOpCodes.Conv_I4);
         il.Add(CilOpCodes.Newarr, element.ToTypeSignature().ToTypeDefOrRef());
+    }
+
+    private static void EmitInt32ToFloatSingle(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var input = instruction.Operands[1];
+        var sourceType = DestinationType(input);
+        var il = method.CilMethodBody!.Instructions;
+        if (sourceType?.FullName is "System.Single" or "System.Double")
+        {
+            // MOVD transports bits even when recovery knows the scalar value's
+            // floating type. Read the actual low dword, without a numeric cast.
+            var scalar = new CilLocalVariable(sourceType.ToTypeSignature());
+            method.CilMethodBody.LocalVariables.Add(scalar);
+            LoadOperand(input, method, locals, writeLine, sourceType);
+            il.Add(CilOpCodes.Stloc, scalar); il.Add(CilOpCodes.Ldloca, scalar); il.Add(CilOpCodes.Ldind_I4);
+        }
+        else
+            LoadOperand(input, method, locals, writeLine, context.AppContext.SystemTypes.SystemInt32Type);
+        il.Add(CilOpCodes.Conv_I4); il.Add(CilOpCodes.Conv_R4);
     }
 
     private static void EmitFloatToInteger(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
