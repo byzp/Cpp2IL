@@ -79,6 +79,9 @@ public static class KeyFunctionRecovery
             while (target is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
                 && definition is { OpCode: OpCode.Move, Operands: [_, var source] }) target = source;
         }
+        // A resolved TypeInfo global is a known native class, not an instance
+        // of that class. The runtime helper tests against the represented type.
+        if (target is RuntimeClassTypeAnalysisContext knownClass) target = knownClass.RepresentedType;
         if (target is not TypeAnalysisContext type || !IsInstTarget(type)) return;
         var inputType = value switch
         {

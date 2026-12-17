@@ -135,7 +135,9 @@ public static class RgctxResolver
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CLASS or Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_TYPE:
                 {
                     var inflated = GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
-                    return new RuntimeClassTypeAnalysisContext(inflated, inflated.DeclaringAssembly);
+                    return entry.type == Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CLASS
+                        ? new RuntimeClassTypeAnalysisContext(inflated, inflated.DeclaringAssembly)
+                        : new RuntimeTypeMetadataAnalysisContext(inflated, inflated.DeclaringAssembly);
                 }
 
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_METHOD:

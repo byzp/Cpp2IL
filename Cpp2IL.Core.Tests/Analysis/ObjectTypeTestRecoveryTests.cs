@@ -82,6 +82,37 @@ public class ObjectTypeTestRecoveryTests
             }
     }
 
+    [TestCase("object", false)]
+    [TestCase("string", false)]
+    [TestCase("string", true)]
+    [TestCase("int", false)]
+    [TestCase("nullable", true)]
+    [TestCase("objects", true)]
+    [TestCase("enumerable", false)]
+    public void AResolvedNativeClassTargetKeepsTheRepresentedTypeAndObjectIdentity(string kind, bool copiedTarget)
+    {
+        var (target, runtimeType) = Target(kind);
+        var (context, call) = Context(target, copiedTarget);
+        var nativeClass = new RuntimeClassTypeAnalysisContext(target, target.DeclaringAssembly);
+        context.ControlFlowGraph!.Instructions.First().SetOperand(1, nativeClass);
+        if (!copiedTarget) call.SetOperand(3, nativeClass);
+        KeyFunctionRecovery.Run(context); LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.IsInst));
+        Assert.That(call.Operands[1], Is.SameAs(target));
+        foreach (var method in Compile(context))
+        foreach (var input in Inputs())
+            Assert.That(method.Invoke(null, [input]), Is.SameAs(runtimeType.IsInstanceOfType(input) ? input : null));
+    }
+
+    [Test]
+    public void ANativeTypeDescriptorIsNotAClassTargetForObjectIsInst()
+    {
+        var (context, call) = Context(app.SystemTypes.SystemStringType, false);
+        call.SetOperand(3, new RuntimeTypeMetadataAnalysisContext(app.SystemTypes.SystemStringType, app.AssembliesByName["mscorlib"]));
+        KeyFunctionRecovery.Run(context);
+        Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
+    }
+
     [Test]
     public void GenericTypeTestKeepsBoxedAndReferenceIdentity()
     {
