@@ -321,6 +321,12 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
+                    if (field.Field is NativeFieldSpanAnalysisContext)
+                    {
+                        LoadFieldSpanWord(instruction.Operands[1], method, locals, writeLine);
+                        StoreToOperand(field, method, locals, writeLine);
+                        break;
+                    }
                     if (!field.Field.IsStatic)
                         LoadFieldOwner(field.Local, method, locals);
 
@@ -1288,6 +1294,11 @@ public static class IlGenerator
                 LoadLocalAddress(addressed, method, locals);
                 break;
             case AddressOf { Target: FieldReference addressedField }:
+                if (addressedField.Field is NativeFieldSpanAnalysisContext)
+                {
+                    LoadFieldSpanAddress(addressedField, method, locals);
+                    break;
+                }
                 if (addressedField.Field.IsStatic)
                     instructions.Add(CilOpCodes.Ldsflda, addressedField.Field.ToFieldDescriptor());
                 else
@@ -1309,6 +1320,13 @@ public static class IlGenerator
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case FieldReference field:
+                if (field.Field is NativeFieldSpanAnalysisContext span)
+                {
+                    LoadFieldSpanAddress(field, method, locals);
+                    instructions.Add(span.FloatingRead ? CilOpCodes.Ldind_R8 : CilOpCodes.Ldind_I8);
+                    if (!span.FloatingRead) instructions.Add(CilOpCodes.Conv_U8);
+                    break;
+                }
                 if (field.Field.IsStatic)
                     instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
                 else
@@ -1515,6 +1533,34 @@ public static class IlGenerator
             LoadLocal(local, method, locals);
     }
 
+    private static void LoadFieldSpanAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var span = (NativeFieldSpanAnalysisContext)field.Field;
+        span.RequireManagedLayout();
+        LoadFieldOwner(field.Local, method, locals);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, span.First.ToFieldDescriptor());
+    }
+
+    private static void LoadFieldSpanWord(IOperand input, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var type = DestinationType(input);
+        if (type?.FullName == "System.Single" || input is FloatLiteral)
+            throw new DecompilerException("Cannot prove all word bits from a scalar single value");
+        if (type != null && type.FullName is not ("System.Int64" or "System.UInt64" or "System.Double"))
+            throw new DecompilerException("Cannot prove all native word bits from a narrower scalar value");
+        if (type?.FullName == "System.Double" || input is DoubleLiteral)
+        {
+            LoadOperand(input, method, locals, writeLine, type);
+            var factory = method.DeclaringModule!.CorLibTypeFactory;
+            var bits = factory.CorLibScope.CreateTypeReference("System", "BitConverter")
+                .CreateMemberReference("DoubleToInt64Bits", MethodSignature.CreateStatic(factory.Int64, [factory.Double]));
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, bits);
+        }
+        else
+            LoadOperand(input, method, locals, writeLine);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Conv_I8);
+    }
+
     private static void EmitCompareExchange(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
@@ -1710,6 +1756,16 @@ public static class IlGenerator
                 break;
 
             case FieldReference field:
+                if (field.Field is NativeFieldSpanAnalysisContext)
+                {
+                    var word = new CilLocalVariable(method.DeclaringModule!.CorLibTypeFactory.Int64);
+                    method.CilMethodBody!.LocalVariables.Add(word);
+                    instructions.Add(CilOpCodes.Stloc, word);
+                    LoadFieldSpanAddress(field, method, locals);
+                    instructions.Add(CilOpCodes.Ldloc, word);
+                    instructions.Add(CilOpCodes.Stind_I8);
+                    break;
+                }
                 var fieldDescriptor = field.Field.ToFieldDescriptor();
 
                 if (field.Field.IsStatic)

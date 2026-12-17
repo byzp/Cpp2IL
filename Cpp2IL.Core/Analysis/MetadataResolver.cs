@@ -145,20 +145,30 @@ public static class MetadataResolver
 
                 if (memory.Addend == 0 && addresses.TryGetValue(local, out var addressedField))
                 {
-                    instruction.SetOperand(i, addressedField);
+                    instruction.SetOperand(i, ResolveFieldAccess(addressedField, memory, i == 0 && instruction.OpCode == OpCode.Move));
                     changed = true;
                     continue;
                 }
 
                 if (FindFieldReference(local, memory.Addend) is { } resolved)
                 {
-                    instruction.SetOperand(i, resolved);
+                    instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
                     changed = true;
                 }
             }
         }
 
         return changed;
+    }
+
+    private static FieldReference ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)
+    {
+        if (memory.WidthBits == 64 && NativeFieldSpanAnalysisContext.Width(field.Field.FieldType) is < 8)
+        {
+            var span = NativeFieldSpanAnalysisContext.Create(field.Field, !store && memory.IsFloatingPoint);
+            return new FieldReference(span, field.Local, field.Offset);
+        }
+        return field;
     }
 
     private static FieldReference? FindFieldReference(LocalVariable local, long offset)

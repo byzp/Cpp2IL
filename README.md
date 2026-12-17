@@ -120,6 +120,11 @@ Packed integer-to-float conversion can recover a scalar result when MOVD
 initialized the other vector inputs to zero and the complete native leaf has
 only straight-line flow and low-single uses. The conversion interprets the low
 32 bits as a signed integer; observed packed lanes remain unsupported.
+Native 64-bit accesses spanning two adjacent 32-bit value-type fields retain
+one word read or write, including floating-point bit patterns. Recovery verifies
+both native field offsets and the emitted managed layout before using the
+address of the first field. Gaps, overlapping fields, reference storage and
+unproven layouts fail recovery instead of silently updating only one field.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
