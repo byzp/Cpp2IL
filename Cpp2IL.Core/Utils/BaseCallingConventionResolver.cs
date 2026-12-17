@@ -20,6 +20,10 @@ public abstract class BaseCallingConventionResolver
 
     public abstract IOperand[] ResolveForManaged(MethodAnalysisContext ctx);
 
+    // Most architectures keep the same SP at a call and at callee entry.
+    // ABIs with a pushed return address override the incoming stack layout.
+    public virtual IOperand[] ResolveForManagedAtEntry(MethodAnalysisContext ctx) => ResolveForManaged(ctx);
+
     protected abstract (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app);
 
     /// <summary>

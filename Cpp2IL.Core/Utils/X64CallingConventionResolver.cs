@@ -53,6 +53,12 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     protected override bool UsesShadowedArgumentSlots(ApplicationAnalysisContext app) => app.Binary is PE;
 
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
+        => Resolve(ctx, false);
+
+    public override IOperand[] ResolveForManagedAtEntry(MethodAnalysisContext ctx)
+        => Resolve(ctx, true);
+
+    private IOperand[] Resolve(MethodAnalysisContext ctx, bool atEntry)
     {
         // if (ctx.AppContext.Binary.is32Bit)
         //    throw new NotSupportedException("Resolution of 64-bit calling conventions in 32-bit binaries is not supported.");
@@ -174,7 +180,10 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                 }
                 else
                 {
-                    args.Add(new StackOffset((i - 4) * ptrSize));
+                    // The caller reserves four home slots. CALL then pushes
+                    // eight bytes, which a tail JMP does not push again.
+                    var stackBase = ctx.AppContext.Binary.is32Bit ? 0 : atEntry ? 0x28 : 0x20;
+                    args.Add(new StackOffset(stackBase + (i - 4) * ptrSize));
                 }
 
                 i++;

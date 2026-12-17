@@ -172,7 +172,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
     public override List<ISIL.IOperand> GetParameterOperandsFromMethod(MethodAnalysisContext context)
     {
-        return CallingConventions.ResolveForManaged(context).ToList();
+        return CallingConventions.ResolveForManagedAtEntry(context).ToList();
     }
 
     public override ulong GetThunkTarget(ApplicationAnalysisContext context, ulong thunkAddress)
@@ -740,7 +740,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                         else
                             call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(possibleMethods[0]));
 
-                        call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
+                        call.AddOperands(callNoReturn ? CallingConventions.ResolveForManagedAtEntry(possibleMethods[0])
+                            : CallingConventions.ResolveForManaged(possibleMethods[0]));
                         if (possibleMethods[0].IsVoid)
                             Add(instruction.IP, ISIL.OpCode.UnknownValue, CallingConventions.ReturnRegister(possibleMethods[0]), new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
                     }
@@ -771,7 +772,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                         else
                             call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(ctx));
 
-                        call.AddOperands(CallingConventions.ResolveForManaged(ctx));
+                        call.AddOperands(callNoReturn ? CallingConventions.ResolveForManagedAtEntry(ctx)
+                            : CallingConventions.ResolveForManaged(ctx));
                         if (ctx.IsVoid)
                             Add(instruction.IP, ISIL.OpCode.UnknownValue, CallingConventions.ReturnRegister(ctx), new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
                     }

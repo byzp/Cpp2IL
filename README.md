@@ -106,6 +106,11 @@ native instructions prove it is never read before an independent full write or
 return, including all reachable direct callees. Proven non-returning calls cut
 their unreachable trap padding. SIMD arguments and unproven inputs stay live;
 the original calls, results and memory effects remain in the recovered method.
+Windows x64 stack arguments include the four home slots. The first stack
+argument is at `RSP+0x28` at method entry and at `RSP+0x20` before an ordinary
+call. A tail jump uses the entry layout because it pushes no new return address.
+Recovery keeps those layouts distinct across saved-register frames, including
+floating-point, reference and boolean arguments.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
