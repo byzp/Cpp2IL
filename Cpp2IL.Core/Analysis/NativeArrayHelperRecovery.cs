@@ -95,7 +95,7 @@ public static class NativeArrayHelperRecovery
         if (instruction.Operands.Count < first + (helper.Store ? 3 : 2)
             || instruction.Operands[first] is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array
             || !CompatibleElement(arrayType.ElementType, helper)
-            || !Is32BitIndex(instruction.Operands[first + 1]))
+            || !Is32BitIndex(method, instruction, instruction.Operands[first + 1]))
             return false;
 
         var index = instruction.Operands[first + 1];
@@ -120,7 +120,8 @@ public static class NativeArrayHelperRecovery
             // stelem.ref checks covariance, while this native store does not. A
             // null value or a proven exact allocation cannot introduce that check.
             if (helper.References && value is not Immediate { Value: 0 }
-                && (!IsExactAllocation(method, array) || !AssignableValue(arrayType.ElementType, value)))
+                && (!IsExactAllocation(method, array) || !AssignableValue(arrayType.ElementType, value))
+                && !ArrayStoreTypeGuard.IsProven(method, instruction, array, value))
                 return false;
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(access, value);
@@ -156,8 +157,42 @@ public static class NativeArrayHelperRecovery
         };
     }
 
-    private static bool Is32BitIndex(IOperand index) => index is Immediate { Value: >= int.MinValue and <= uint.MaxValue }
-        or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" };
+    private static bool Is32BitIndex(MethodAnalysisContext method, Instruction call, IOperand index)
+    {
+        if (index is Immediate { Value: >= int.MinValue and <= uint.MaxValue }
+            or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" }) return true;
+        var definitions = method.ControlFlowGraph!.Instructions.Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!).Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single());
+        var graph = method.ControlFlowGraph;
+        var callBlock = graph.FindBlockByInstruction(call);
+        if (callBlock == null) return false;
+        var dominators = new Cpp2IL.Core.Graphs.DominatorInfo(graph);
+        var use = call;
+        var seen = new System.Collections.Generic.HashSet<LocalVariable>();
+        while (index is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition))
+        {
+            var block = graph.FindBlockByInstruction(definition);
+            var useBlock = graph.FindBlockByInstruction(use);
+            if (block == null || useBlock == null || !dominators.Dominates(block, useBlock)
+                || block == useBlock && block.Instructions.IndexOf(definition) >= block.Instructions.IndexOf(use)
+                || graph.Instructions.Any(instruction => instruction.Operands.Any(operand => operand is AddressOf { Target: LocalVariable target } && ReferenceEquals(target, local)))) return false;
+            if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: > 0 and <= 32 }, _, Immediate { Value: 0 or 1 }] }
+                or { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }) return true;
+            index = definition switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, var source] } => source,
+                { OpCode: OpCode.IntegerInsert, Operands: [_, _, var source, Immediate { Value: 64 }, Immediate { Value: 0 }] } => source,
+                { OpCode: OpCode.IntegerExtract, Operands: [_, var source, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] } => source,
+                _ => null!,
+            };
+            if (index == null) break;
+            use = definition;
+            if (index is Immediate { Value: >= int.MinValue and <= uint.MaxValue }
+                or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" }) return true;
+        }
+        return false;
+    }
 
     private static bool IsExactAllocation(MethodAnalysisContext method, LocalVariable array)
     {

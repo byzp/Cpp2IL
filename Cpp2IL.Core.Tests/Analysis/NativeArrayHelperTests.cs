@@ -29,7 +29,7 @@ public class NativeArrayHelperTests
     // Original Windows helper instructions, with a relocatable bounds-error call.
     private static readonly byte[] Store16 = Hex("48 83 ec 28 3b 51 18 73 0b 66 44 89 44 51 20 48 83 c4 28 c3 e8 00 00 00 00 cc");
     private static readonly byte[] LoadReference = Hex("48 83 ec 28 3b 51 18 73 0a 48 8b 44 d1 20 48 83 c4 28 c3 e8 00 00 00 00 cc");
-    private static readonly byte[] StoreReference = Hex(
+    internal static readonly byte[] StoreReference = Hex(
         "48 83 ec 28 49 8b c0 3b 51 18 73 5a 83 3d 00 00 00 00 00 " +
         "4c 8d 42 04 4e 8d 04 c1 49 89 00 74 41 49 c1 e8 0c " +
         "48 8d 0d 00 00 00 00 41 81 e0 ff ff 1f 00 41 8b c0 " +
@@ -274,7 +274,7 @@ public class NativeArrayHelperTests
         return (context, call);
     }
 
-    private static MethodInfo[] Compile(MethodAnalysisContext context)
+    internal static MethodInfo[] Compile(MethodAnalysisContext context)
     {
         var assembly = new AssemblyDefinition("ArrayTest" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));

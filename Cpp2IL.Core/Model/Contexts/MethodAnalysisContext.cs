@@ -473,6 +473,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
         DynamicArrayTypeTestRecovery.Run(this);
+        NativeArrayHelperRecovery.Run(this);
         KeyFunctionRecovery.RecoverClassInitializers(this);
         DeadCodeEliminator.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
