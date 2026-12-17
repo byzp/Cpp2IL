@@ -11,6 +11,7 @@ using Cpp2IL.Core.Il2CppApiFunctions;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils.AsmResolver;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -199,13 +200,14 @@ public class ObjectTypeTestRecoveryTests
         return result;
     }
 
-    private static MethodInfo[] Compile(MethodAnalysisContext context)
+    internal static MethodInfo[] Compile(MethodAnalysisContext context)
     {
         var assembly = new AssemblyDefinition("TypeTest" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("TypeTest.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
         var type = new TypeDefinition("Tests", "TypeTest", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(type);
         var method = new MethodDefinition("Test", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
-            MethodSignature.CreateStatic(module.CorLibTypeFactory.Object, context.GenericParameters.Count, [module.CorLibTypeFactory.Object])); type.Methods.Add(method);
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Object, context.GenericParameters.Count,
+                context.ParameterLocals.Select(parameter => parameter.Type?.ToTypeSignature() ?? module.CorLibTypeFactory.Object).ToArray())); type.Methods.Add(method);
         foreach (var generic in context.GenericParameters) method.GenericParameters.Add(new GenericParameter(generic.Name));
         IlGenerator.GenerateIl(context, method);
         Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);

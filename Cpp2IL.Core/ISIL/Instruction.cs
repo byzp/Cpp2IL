@@ -151,6 +151,8 @@ public class Instruction : IOperand
             case OpCode.Box:
             case OpCode.GetType:
             case OpCode.IsInst:
+            case OpCode.GetElementType:
+            case OpCode.DynamicIsInst:
             case OpCode.CompareExchange:
             case OpCode.AtomicOr:
                 if (newDestination != null)
@@ -192,10 +194,11 @@ public class Instruction : IOperand
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
             OpCode.Move or OpCode.FloatToInteger or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
-                or OpCode.Newobj or OpCode.GetType
+                or OpCode.Newobj or OpCode.GetType or OpCode.GetElementType
                 => [_operands[1]],
 
             OpCode.Box or OpCode.IsInst => [_operands[2]],
+            OpCode.DynamicIsInst => [_operands[1], _operands[2]],
             OpCode.NewArr => [_operands[2]],
             OpCode.NullCheck or OpCode.Throw or OpCode.IndirectJump => [_operands[0]],
             OpCode.RunClassConstructor => [_operands[0]],

@@ -432,6 +432,39 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.GetElementType:
+                if (instruction.Operands[1] is not LocalVariable { Type.FullName: "System.Type" })
+                    throw new DecompilerException("Cannot recover an array element type without its managed runtime type");
+                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                var getElementType = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type")
+                    .CreateMemberReference("GetElementType", MethodSignature.CreateInstance(
+                        module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false)));
+                instructions.Add(CilOpCodes.Callvirt, getElementType);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.DynamicIsInst:
+                if (instruction.Operands is not [_, LocalVariable { Type.FullName: "System.Type" }, _])
+                    throw new DecompilerException("Cannot recover a dynamic type test without its managed runtime type");
+                var testedValue = new CilLocalVariable(module.CorLibTypeFactory.Object);
+                method.CilMethodBody!.LocalVariables.Add(testedValue);
+                LoadOperand(instruction.Operands[2], method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
+                instructions.Add(CilOpCodes.Stloc, testedValue);
+                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                instructions.Add(CilOpCodes.Ldloc, testedValue);
+                var isInstance = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type")
+                    .CreateMemberReference("IsInstanceOfType", MethodSignature.CreateInstance(module.CorLibTypeFactory.Boolean, [module.CorLibTypeFactory.Object]));
+                instructions.Add(CilOpCodes.Callvirt, isInstance);
+                var noMatch = new CilInstruction(CilOpCodes.Ldnull);
+                var dynamicDone = new CilInstruction(CilOpCodes.Nop);
+                instructions.Add(CilOpCodes.Brfalse, noMatch.CreateLabel());
+                instructions.Add(CilOpCodes.Ldloc, testedValue);
+                instructions.Add(CilOpCodes.Br, dynamicDone.CreateLabel());
+                instructions.Add(noMatch);
+                instructions.Add(dynamicDone);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.NullCheck:
                 LoadOperand(instruction.Operands[0], method, locals, writeLine);
                 var checkedObject = new CilInstruction(CilOpCodes.Nop);

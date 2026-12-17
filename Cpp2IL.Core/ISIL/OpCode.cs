@@ -189,4 +189,10 @@ public enum OpCode
 
     /// <summary>Extracts op 3 bits from op 2 at bit offset op 4 into op 1; op 5 selects sign extension to 64 bits.</summary>
     IntegerExtract,
+
+    /// <summary>Gets the element System.Type of the array type in op 2, into op 1.</summary>
+    GetElementType,
+
+    /// <summary>Returns the original object in op 3 when the System.Type in op 2 accepts it; otherwise null.</summary>
+    DynamicIsInst,
 }

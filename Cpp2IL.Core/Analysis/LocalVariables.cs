@@ -237,11 +237,14 @@ public static class LocalVariables
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction is { OpCode: OpCode.GetType, Destination: LocalVariable reflected })
+            if (instruction is { OpCode: OpCode.GetType or OpCode.GetElementType, Destination: LocalVariable reflected })
                 reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.IsInst, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
                 result.Type = KeyFunctionRecovery.IsInstResultType(target, method.AppContext);
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.DynamicIsInst, Destination: LocalVariable dynamicResult })
+                dynamicResult.Type = method.AppContext.SystemTypes.SystemObjectType;
         CompareExchangeRecovery.ResolveResultTypes(method);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.AtomicOr, Operands: [LocalVariable updated, _, _, Immediate width] })
@@ -290,6 +293,7 @@ public static class LocalVariables
             changed |= PropagateStaticFieldStorage(method);
             changed |= TypeAddressedLocals(method);
             changed |= PropagateTypesOnce(method);
+            changed |= DynamicArrayTypeTestRecovery.Run(method);
         }
     }
 
