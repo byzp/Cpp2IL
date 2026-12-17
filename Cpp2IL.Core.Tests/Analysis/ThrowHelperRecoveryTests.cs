@@ -133,6 +133,49 @@ public class ThrowHelperRecoveryTests
             address => missing == "namespace" && address == Namespace ? "Other" : missing == "name" && address == Name ? null : ReadString(address)), Is.Null);
     }
 
+    [Test]
+    public void ReturningFactoriesRequireEveryOperationAndDoNotBecomeThrowWrappers()
+    {
+        var factory = FactoryBody();
+        var bodies = new Dictionary<ulong, IReadOnlyList<Native.Instruction>>
+        { [0x1000] = [Jump(Factory)], [Factory] = factory };
+        IReadOnlyList<Native.Instruction>? Read(ulong address) => bodies.GetValueOrDefault(address);
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(0x1000, Functions, Read, ReadString), Is.EqualTo("System.IndexOutOfRangeException"));
+        Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.Null);
+        for (var i = 0; i < factory.Count; i++)
+        {
+            var saved = factory[i]; factory[i] = Native.Instruction.Create(Native.Code.Nopd);
+            Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(0x1000, Functions, Read, ReadString), Is.Null, $"changed factory operation {i}");
+            factory[i] = saved;
+        }
+        factory.Insert(8, Call(0xA000));
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(0x1000, Functions, Read, ReadString), Is.Null);
+        bodies[0x1000] = [Jump(0x1000)];
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(0x1000, Functions, Read, ReadString), Is.Null);
+    }
+
+    [Test]
+    public void NullThrowWrappersMayInitializeOnlyProvenLocalScratchBeforeAnInputIndependentThrow()
+    {
+        const ulong scratchAddress = 0xA000;
+        var wrapper = Decode(Hex("48 83 ec 38 48 8d 4c 24 20 e8 00 00 00 00 48 8b c8 e8 00 00 00 00 cc"), 0x1000).ToList();
+        wrapper[2] = Call(scratchAddress); wrapper[4] = Call(0x1100);
+        var scratch = Decode(Hex("33 c0 48 89 01 48 89 41 08 48 8b c1 c3"), scratchAddress).ToList();
+        var thrower = ThrowBody(); var factory = FactoryBody();
+        IReadOnlyList<Native.Instruction>? Read(ulong address) => address switch
+        { 0x1000 => wrapper, 0x1100 => thrower, scratchAddress => scratch, Factory => factory, _ => null };
+        Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.EqualTo("System.IndexOutOfRangeException"));
+        foreach (var body in new[] { wrapper, scratch })
+            for (var i = 0; i < body.Count; i++)
+            {
+                var saved = body[i]; body[i] = Native.Instruction.Create(Native.Code.Nopd);
+                Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.Null, $"changed scratch operation {i}");
+                body[i] = saved;
+            }
+        thrower[2] = Move(Native.Register.RCX, Native.Register.RDX);
+        Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.Null, "the next call cannot consume the scratch object as its exception");
+    }
+
     [TestCase(false, false)]
     [TestCase(false, true)]
     [TestCase(true, false)]

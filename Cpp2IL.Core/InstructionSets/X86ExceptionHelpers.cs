@@ -19,18 +19,21 @@ internal static class X86ExceptionHelpers
     internal static string? GetThrownType(ApplicationAnalysisContext app, ulong address)
     {
         if (!Supported(app)) return null;
-        return FindThrownType(address, Cache.GetValue(app, FindFunctions), target => ReadBody(app, target), ReadString);
-
-        string? ReadString(ulong target)
-        {
-            var text = ThrowHelperRecovery.ReadCStringAtVirtualAddress(app, target);
-            // These names are baked into the helper, not writable runtime data.
-            return text != null && ((PE)app.Binary).TryReadReadOnlyBytes(target, text.Length + 1, out _) ? text : null;
-        }
+        return FindThrownType(address, Cache.GetValue(app, FindFunctions), target => ReadBody(app, target), target => ReadString(app, target));
     }
 
     internal static bool IsPureRaiser(ApplicationAnalysisContext app, ulong address) => Supported(app)
         && ProvePureRaiser(address, Cache.GetValue(app, FindFunctions).Raise, target => ReadBody(app, target));
+
+    internal static string? GetDefaultFactoryType(ApplicationAnalysisContext app, ulong address) => Supported(app)
+        ? FindDefaultFactoryType(address, Cache.GetValue(app, FindFunctions), target => ReadBody(app, target), target => ReadString(app, target)) : null;
+
+    private static string? ReadString(ApplicationAnalysisContext app, ulong target)
+    {
+        // These names are baked into the helper, not writable runtime data.
+        var text = ThrowHelperRecovery.ReadCStringAtVirtualAddress(app, target);
+        return text != null && ((PE)app.Binary).TryReadReadOnlyBytes(target, text.Length + 1, out _) ? text : null;
+    }
 
     private static bool Supported(ApplicationAnalysisContext app) => app.Binary is PE { is32Bit: false }
         && app.InstructionSet is X86InstructionSet;
@@ -106,11 +109,48 @@ internal static class X86ExceptionHelpers
             else if (body is { Count: 6 } && Stack(body[0], Mnemonic.Sub, 0x28) && Direct(body[1], Mnemonic.Call)
                 && Move(body[2], Register.RCX, Register.RAX) && ZeroEdx(body[3]) && Direct(body[4], Mnemonic.Call)
                 && body[5].Code == Code.Int3 && ProvePureRaiser(body[4].NearBranchTarget, functions.Raise, readBody))
-                return FactoryType(readBody(body[1].NearBranchTarget), functions, readString);
+                return FindDefaultFactoryType(body[1].NearBranchTarget, functions, readBody, readString);
+            else if (body is { Count: 6 } && Stack(body[0], Mnemonic.Sub, 0x38)
+                && body[1].Code == Code.Lea_r64_m && body[1].Op0Register == Register.RCX
+                && PlainMemory(body[1], Register.RSP, 0x20) && Direct(body[2], Mnemonic.Call)
+                && Move(body[3], Register.RCX, Register.RAX) && Direct(body[4], Mnemonic.Call)
+                && body[5].Code == Code.Int3
+                && IsStackScratchInitializer(readBody(body[2].NearBranchTarget)))
+            {
+                // This initializer writes only the two qwords at rsp+20/28,
+                // returns that address, and the proven factory/throw chain
+                // ignores its incoming arguments.
+                address = body[4].NearBranchTarget;
+            }
             else return null;
         }
         return null;
     }
+
+    internal static string? FindDefaultFactoryType(ulong address, Functions functions, Func<ulong, IReadOnlyList<Instruction>?> readBody,
+        Func<ulong, string?> readString)
+    {
+        var visited = new HashSet<ulong>();
+        while (address != 0 && visited.Count < 6 && visited.Add(address))
+        {
+            var body = readBody(address);
+            if (body is { Count: 1 } && Direct(body[0], Mnemonic.Jmp)) address = body[0].NearBranchTarget;
+            else return FactoryType(body, functions, readString);
+        }
+        return null;
+    }
+
+    private static bool IsStackScratchInitializer(IReadOnlyList<Instruction>? body) => body is { Count: 5 }
+        && body[0].Code is Code.Xor_rm32_r32 or Code.Xor_r32_rm32
+        && body[0].Op0Kind == OpKind.Register && body[0].Op1Kind == OpKind.Register
+        && body[0].Op0Register == Register.EAX && body[0].Op1Register == Register.EAX
+        && body[1].Code == Code.Mov_rm64_r64 && body[1].Op1Register == Register.RAX && PlainMemory(body[1], Register.RCX, 0)
+        && body[2].Code == Code.Mov_rm64_r64 && body[2].Op1Register == Register.RAX && PlainMemory(body[2], Register.RCX, 8)
+        && Move(body[3], Register.RAX, Register.RCX) && body[4].Code == Code.Retnq;
+
+    private static bool PlainMemory(Instruction instruction, Register @base, long offset) => instruction.MemoryBase == @base
+        && instruction.MemoryIndex == Register.None && instruction.MemoryDisplacement64 == unchecked((ulong)offset)
+        && instruction.SegmentPrefix == Register.None;
 
     private static string? FactoryType(IReadOnlyList<Instruction>? body, Functions functions, Func<ulong, string?> readString)
     {

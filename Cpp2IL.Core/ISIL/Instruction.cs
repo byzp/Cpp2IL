@@ -147,6 +147,7 @@ public class Instruction : IOperand
             case OpCode.IntegerTestFlag:
             case OpCode.FloatCompareFlag:
             case OpCode.Newobj:
+            case OpCode.NewException:
             case OpCode.NewArr:
             case OpCode.Box:
             case OpCode.GetType:
@@ -194,7 +195,7 @@ public class Instruction : IOperand
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
             OpCode.Move or OpCode.FloatToInteger or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
-                or OpCode.Newobj or OpCode.GetType or OpCode.GetElementType
+                or OpCode.Newobj or OpCode.NewException or OpCode.GetType or OpCode.GetElementType
                 => [_operands[1]],
 
             OpCode.Box or OpCode.IsInst => [_operands[2]],

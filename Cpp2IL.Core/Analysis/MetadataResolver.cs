@@ -284,14 +284,18 @@ public static class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
+                if (ThrowHelperRecovery.RecoverDefaultConstruction(method, callInstruction, target))
+                {
+                    if (callInstruction.OpCode == OpCode.Throw) EndAtThrow(block);
+                    continue;
+                }
                 if (X86ClassInitHelpers.IsClassInitializer(method.AppContext, target))
                 {
                     callInstruction.SetOperand(0, new StringLiteral(nameof(BaseKeyFunctionAddresses.il2cpp_runtime_class_init_actual)));
                     continue;
                 }
-                // A type name in a callee proves neither this call's behavior nor
-                // its constructor arguments. Keep factories and native throw helpers
-                // intact; only a pure forwarding raiser can become a managed throw.
+                // Other factories and wrappers remain unresolved. A pure
+                // forwarding raiser can throw the caller's original exception.
                 var raisedIndex = callInstruction.OpCode == OpCode.CallVoid ? 1 : 2;
 
                 if (callInstruction.Operands.Count > raisedIndex && ThrowHelperRecovery.IsExceptionRaiser(method.AppContext, target))
@@ -300,6 +304,7 @@ public static class MetadataResolver
 
                     callInstruction.OpCode = OpCode.Throw;
                     callInstruction.SetOperands(raised);
+                    EndAtThrow(block);
                 }
 
                 continue;
@@ -314,6 +319,16 @@ public static class MetadataResolver
         }
 
         method.ControlFlowGraph.MergeCallBlocks();
+        method.ControlFlowGraph.RemoveUnreachableBlocks();
+
+        void EndAtThrow(Block block)
+        {
+            foreach (var successor in block.Successors) successor.Predecessors.Remove(block);
+            block.Successors.Clear();
+            block.Successors.Add(method.ControlFlowGraph.ExitBlock);
+            if (!method.ControlFlowGraph.ExitBlock.Predecessors.Contains(block)) method.ControlFlowGraph.ExitBlock.Predecessors.Add(block);
+            block.CalculateBlockType();
+        }
     }
 
     /// <summary>

@@ -539,8 +539,19 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.NewException:
+                if (instruction.Operands is not [LocalVariable, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters.Count: 0, DeclaringType: { } constructedType } defaultCtor]
+                    || !IsExceptionType(constructedType))
+                    throw new DecompilerException("Cannot recover exception construction without its exact parameterless constructor");
+                instructions.Add(CilOpCodes.Newobj, defaultCtor.ToMethodDescriptor());
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.Throw:
-                if (instruction.Operands is [TypeAnalysisContext exceptionType]
+                if (instruction.Operands is [MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters.Count: 0, DeclaringType: { } defaultExceptionType } throwCtor]
+                    && IsExceptionType(defaultExceptionType))
+                    instructions.Add(CilOpCodes.Newobj, throwCtor.ToMethodDescriptor());
+                else if (instruction.Operands is [TypeAnalysisContext exceptionType]
                     && IsExceptionType(exceptionType)
                     && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
                     instructions.Add(CilOpCodes.Newobj, exceptionCtor.ToMethodDescriptor());
@@ -565,7 +576,7 @@ public static class IlGenerator
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)
-                        instructions.Add(CilOpCodes.Ldstr, $"Method not found @{targetAddress.UnsignedValue:X}");
+                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Method not found @{targetAddress.UnsignedValue:X}", method));
                     else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}", method));
 

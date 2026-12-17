@@ -195,4 +195,7 @@ public enum OpCode
 
     /// <summary>Returns the original object in op 3 when the System.Type in op 2 accepts it; otherwise null.</summary>
     DynamicIsInst,
+
+    /// <summary>Constructs an exception with the proven parameterless constructor in op 2, into op 1.</summary>
+    NewException,
 }

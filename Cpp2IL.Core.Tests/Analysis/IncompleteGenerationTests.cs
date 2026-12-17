@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using Cpp2IL.Core.Graphs;
@@ -59,5 +60,24 @@ public class IncompleteGenerationTests
         var method = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static, MethodSignature.CreateStatic(context.ReturnType.ToTypeSignature()));
         owner.Methods.Add(method);
         Assert.That(() => IlGenerator.GenerateIl(context, method), Throws.TypeOf<DecompilerException>().With.Message.Contains(error));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void EveryUnresolvedNativeCallAppearsInTheSemanticRecoveryDiagnostics(bool voidCall)
+    {
+        const long address = 0x180430990;
+        var result = new LocalVariable("result", new Register(null, "rax"), app.SystemTypes.SystemInt32Type);
+        var call = voidCall ? new Instruction(0, OpCode.CallVoid, new Immediate(address))
+            : new Instruction(0, OpCode.Call, new Immediate(address), result);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemInt32Type,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph([call, new Instruction(1, OpCode.Return, new Immediate(7))]) };
+        var module = new ModuleDefinition("MissingNativeCall.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        var owner = new TypeDefinition("Tests", "MissingNativeCall", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        var method = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static, MethodSignature.CreateStatic(module.CorLibTypeFactory.Int32)); owner.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.EqualTo(new[] { "Method not found @180430990" }));
+        Assert.That(method.CilMethodBody!.Instructions.Any(i => Equals(i.Operand, "Unresolved IL generation: see il-generation.tsv")), Is.True);
     }
 }
