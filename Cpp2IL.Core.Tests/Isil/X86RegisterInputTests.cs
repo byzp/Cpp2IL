@@ -47,7 +47,7 @@ public class X86RegisterInputTests
         var proof = Inputs(Decode(Hex(program), 0x1000));
         Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(expected));
         Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(expected), "cached proof must agree");
-        Assert.That(proof.DoesNotRead(0x1000, Native.Register.XMM0), Is.False, "SIMD arguments require their own proof");
+        Assert.That(proof.DoesNotRead(0x1000, Native.Register.XMM0), Is.False, "an unwritten floating return register must remain");
     }
 
     [TestCase(false, true)]
@@ -97,8 +97,8 @@ public class X86RegisterInputTests
         var context = Context(app, call);
         var inputs = Inputs(Decode(Hex("48 c7 01 07 00 00 00 31 d2 45 31 c0 45 31 c9 c3"), 0x1000));
         CallArgumentTrimmer.Run(context, inputs);
-        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm0", "xmm1", "xmm2", "xmm3" }));
-        Assert.That(call.Operands.Skip(voidCall ? 1 : 2), Is.EqualTo(new[] { arguments[0] }.Concat(arguments.Skip(4))));
+        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm0" }));
+        Assert.That(call.Operands.Skip(voidCall ? 1 : 2), Is.EqualTo(new[] { arguments[0], arguments[4] }));
         var before = call.Operands.ToArray();
         CallArgumentTrimmer.Run(context, inputs);
         Assert.That(call.Operands, Is.EqualTo(before));
@@ -136,7 +136,7 @@ public class X86RegisterInputTests
         CallArgumentTrimmer.Run(Context(app, call), proof);
         Assert.That(call.Operands[0], Is.EqualTo(target));
         Assert.That(call.Operands[2], Is.SameAs(actual));
-        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm0", "xmm1", "xmm2", "xmm3" }));
+        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm0" }));
     }
 
     [Test]
@@ -170,7 +170,7 @@ public class X86RegisterInputTests
         Lift(caller, Decode(callerBytes, 0));
         var call = caller.ControlFlowGraph!.Instructions.Single(instruction => instruction.IsCall);
         CallArgumentTrimmer.Run(caller, inputs);
-        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm0", "xmm1", "xmm2", "xmm3" }));
+        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm0" }));
         Assert.That(caller.ControlFlowGraph.Instructions, Does.Contain(call));
         // The actual signature is supplied only after the native non-use proof.
         call.SetOperand(0, target); CallArgumentTrimmer.Run(caller);
@@ -203,6 +203,71 @@ public class X86RegisterInputTests
         return call;
     }
 
+    [Test]
+    public void NativeSimdArgumentKeepsItsReferenceWriteAndFloatPayloadAfterTrimming()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsLinux())
+            Assert.Ignore("Requires the x64 native-code harness");
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var byref = new ByRefTypeAnalysisContext(app.SystemTypes.SystemDoubleType);
+        var parameters = new[] { byref, app.SystemTypes.SystemDoubleType };
+        var target = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Target", app.SystemTypes.SystemInt64Type,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, parameters);
+        var callerBytes = Hex("48 83 ec 28 e8 37 00 00 00 48 83 c4 28 c3");
+        var calleeBytes = Hex("f2 0f 11 09 b8 2a 00 00 00 0f 57 c0 c3");
+        var callee = Decode(calleeBytes, 64);
+        var assembly = new AssemblyDefinition("NativeSimdInputs" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("NativeSimdInputs.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        var type = new TypeDefinition("Tests", "Calls", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(type);
+        MethodDefinition Definition(string name)
+        {
+            var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static,
+                MethodSignature.CreateStatic(module.CorLibTypeFactory.Int64,
+                    [module.CorLibTypeFactory.Double.MakeByReferenceType(), module.CorLibTypeFactory.Double]));
+            type.Methods.Add(method);
+            return method;
+        }
+        var targetDefinition = Definition("Target"); target.PutExtraData("AsmResolverMethod", targetDefinition);
+        Lift(target, callee); IlGenerator.GenerateIl(target, targetDefinition);
+        var caller = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemInt64Type,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, parameters);
+        Lift(caller, Decode(callerBytes, 0));
+        var call = caller.ControlFlowGraph!.Instructions.Single(instruction => instruction.IsCall);
+        var targetOperand = call.Operands[0];
+        CallArgumentTrimmer.Run(caller, Inputs(callee));
+        Assert.That(call.Operands[0], Is.SameAs(targetOperand));
+        Assert.That(call.NativeArgumentRegisters, Is.EqualTo(new[] { "rcx", "xmm1" }));
+        Assert.That(caller.ControlFlowGraph.Instructions, Does.Contain(call));
+        // Only the two actual native inputs remain. Supplying this validation
+        // target exercises the same original write and return in managed code.
+        call.SetOperand(0, target); CallArgumentTrimmer.Run(caller); DeadCodeEliminator.Run(caller);
+        IlGenerator.GenerateIl(caller, Definition("Run"));
+        Assert.That(caller.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(target.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        var binary = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var rebuilt = MetadataInitializationFlagRecoveryTests.Recompile([assembly], [binary])[0];
+        var operations = new[] { binary, rebuilt }.Select(bytes => (DoubleWrite)System.Reflection.Assembly.Load(bytes)
+            .GetType("Tests.Calls")!.GetMethod("Run")!.CreateDelegate(typeof(DoubleWrite))).ToArray();
+        // SysV passes the double in XMM0. The original Windows body consumes
+        // XMM1 because its receiver pointer occupies the first argument slot.
+        var adapter = Hex("48 83 ec 28 48 89 f9 0f 28 c8 e8 00 00 00 00 48 83 c4 28 c3");
+        BitConverter.GetBytes(-143).CopyTo(adapter, 11);
+        using var nativeCode = new X86PointerMemoryTests.NativeProgram(callerBytes
+            .Concat(Enumerable.Repeat((byte)0x90, 64 - callerBytes.Length)).Concat(calleeBytes)
+            .Concat(Enumerable.Repeat((byte)0x90, 64 - calleeBytes.Length)).Concat(adapter).ToArray());
+        var native = Marshal.GetDelegateForFunctionPointer<DoubleWrite>(nativeCode.CodeAddress + 128);
+        foreach (var bits in new[] { 0L, long.MinValue, -1, 0x7ff8000000000042, 0x7ff0000000000000, 0x0123456789abcdef })
+        foreach (var operation in operations)
+        {
+            var value = BitConverter.Int64BitsToDouble(bits);
+            var expected = 123.0; var actual = 123.0;
+            Assert.That(operation(ref actual, value), Is.EqualTo(native(ref expected, value)));
+            Assert.That(BitConverter.DoubleToInt64Bits(actual), Is.EqualTo(BitConverter.DoubleToInt64Bits(expected)));
+            Assert.That(BitConverter.DoubleToInt64Bits(actual), Is.EqualTo(bits));
+        }
+    }
+
     private static MethodAnalysisContext Context(ApplicationAnalysisContext app, Instruction call) =>
         new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
             System.Reflection.MethodAttributes.Static, []) { ControlFlowGraph = new ISILControlFlowGraph([call, new Instruction(1, OpCode.Return)]) };
@@ -210,7 +275,7 @@ public class X86RegisterInputTests
     private static void Lift(MethodAnalysisContext context, IReadOnlyList<Native.Instruction> body)
     {
         context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, body));
-        context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx")];
+        context.ParameterOperands = new X64CallingConventionResolver().ResolveForManagedAtEntry(context).ToList();
         StackAnalyzer.Analyze(context); context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
         SsaForm.Build(context); LocalVariables.CreateAll(context); FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context);
         MetadataResolver.ResolveAll(context); LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
@@ -232,4 +297,5 @@ public class X86RegisterInputTests
     }
     private static byte[] Hex(string value) => value.Split(' ').Select(item => Convert.ToByte(item, 16)).ToArray();
     private delegate long Operation(ref long value);
+    private delegate long DoubleWrite(ref double location, double value);
 }

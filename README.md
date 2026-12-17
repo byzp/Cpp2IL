@@ -101,10 +101,11 @@ application use. Original managed stores, initialization calls and observable
 region outputs remain subject to the existing checks. Allocation null branches
 remain live because the native allocator can return null.
 Unresolved Windows x64 calls retain their argument register identities through
-SSA. Recovery discards a guessed general-register argument only when immutable
+SSA. Recovery discards a guessed general-register or SIMD argument only when immutable
 native instructions prove it is never read before an independent full write or
 return, including all reachable direct callees. Proven non-returning calls cut
-their unreachable trap padding. SIMD arguments and unproven inputs stay live;
+their unreachable trap padding. Scalar partial writes, state-save instructions,
+unproven inputs and an unwritten XMM0 return value stay live;
 the original calls, results and memory effects remain in the recovered method.
 Windows x64 stack arguments include the four home slots. The first stack
 argument is at `RSP+0x28` at method entry and at `RSP+0x20` before an ordinary

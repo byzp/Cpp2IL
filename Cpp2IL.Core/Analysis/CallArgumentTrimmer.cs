@@ -62,6 +62,10 @@ public static class CallArgumentTrimmer
                 "rdx" => Iced.Intel.Register.RDX,
                 "r8" => Iced.Intel.Register.R8,
                 "r9" => Iced.Intel.Register.R9,
+                "xmm0" => Iced.Intel.Register.XMM0,
+                "xmm1" => Iced.Intel.Register.XMM1,
+                "xmm2" => Iced.Intel.Register.XMM2,
+                "xmm3" => Iced.Intel.Register.XMM3,
                 _ => Iced.Intel.Register.None,
             };
             if (register == Iced.Intel.Register.None || !inputs.DoesNotRead(target, register)) continue;

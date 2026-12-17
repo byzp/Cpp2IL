@@ -59,7 +59,8 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
 
     internal bool DoesNotRead(ulong address, Register register)
     {
-        if (register is not (Register.RCX or Register.RDX or Register.R8 or Register.R9)) return false;
+        if (register is not (Register.RCX or Register.RDX or Register.R8 or Register.R9
+            or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)) return false;
         lock (gate)
         {
             var remaining = maximumInstructions;
@@ -92,6 +93,13 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current
                 || instruction.NextIP <= current) return Result.Unknown;
 
+            // State-save instructions can observe XMM values without listing
+            // those implicit reads in Iced's used-register information.
+            if (IsVector(register) && instruction.Mnemonic is Mnemonic.Fxsave or Mnemonic.Fxsave64
+                or Mnemonic.Xsave or Mnemonic.Xsave64 or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64
+                or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaves or Mnemonic.Xsaves64)
+                return Result.Unknown;
+
             // XOR/SUB of a full register with itself has no dependency on its
             // old bits, including the zero extension of a dword destination.
             if (instruction.Mnemonic is Mnemonic.Xor or Mnemonic.Sub && instruction.Op0Kind == OpKind.Register
@@ -99,14 +107,21 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 && instruction.Op0Register.GetFullRegister() == register && instruction.Op0Register.GetSize() is 4 or 8)
                 continue;
 
+            // A vector zero idiom defines the complete incoming XMM value.
+            // Scalar register moves and upper-lane writes still read/preserve
+            // old bits and must not be treated as independent definitions.
+            if (IsVector(register) && IsVectorZero(instruction, register)) continue;
+
             var fullWrite = false;
             foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
             {
-                if (used.Register.GetFullRegister() != register) continue;
+                if (used.Register.GetFullRegister() != register.GetFullRegister()) continue;
                 if (used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
                     return Result.Unknown;
                 if (used.Access == OpAccess.Write && instruction.Op0Kind == OpKind.Register
-                    && instruction.Op0Register.GetFullRegister() == register && instruction.Op0Register.GetSize() is 4 or 8)
+                    && instruction.Op0Register.GetFullRegister() == register.GetFullRegister()
+                    && (IsVector(register) ? used.Register.GetSize() >= 16 && instruction.Op0Register.GetSize() >= 16
+                        : instruction.Op0Register.GetSize() is 4 or 8))
                     fullWrite = true;
             }
             if (fullWrite) continue;
@@ -114,6 +129,10 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             switch (instruction.FlowControl)
             {
                 case FlowControl.Return:
+                    // Windows also returns floating-point values in XMM0.
+                    // RET can therefore expose its incoming bits even without
+                    // an explicit native register read in the method body.
+                    if (register == Register.XMM0) return Result.Unknown;
                     break;
                 case FlowControl.Call:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return Result.Unknown;
@@ -141,6 +160,23 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             }
         }
         return Result.Proven;
+    }
+
+    private static bool IsVector(Register register) => register is Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3;
+
+    private static bool IsVectorZero(Instruction instruction, Register register)
+    {
+        if (instruction.Op0Kind != OpKind.Register || instruction.Op0Register.GetSize() < 16
+            || instruction.Op0Register.GetFullRegister() != register.GetFullRegister()) return false;
+        return instruction.Mnemonic switch
+        {
+            Mnemonic.Pxor or Mnemonic.Xorps or Mnemonic.Xorpd => instruction.OpCount == 2
+                && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register,
+            Mnemonic.Vpxor or Mnemonic.Vxorps or Mnemonic.Vxorpd => instruction.OpCount == 3
+                && instruction.Op1Kind == OpKind.Register && instruction.Op2Kind == OpKind.Register
+                && instruction.Op1Register == instruction.Op2Register,
+            _ => false,
+        };
     }
 
     private enum Result { Proven, Unknown, Limit }
