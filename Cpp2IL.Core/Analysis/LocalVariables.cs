@@ -518,11 +518,21 @@ public static class LocalVariables
         if (instruction.Operands is not [LocalVariable { Type: null } destination, var left, var right])
             return false;
 
+        if (IsNativePointerDifference(instruction))
+            return SetTypeIfUnknown(destination, method.AppContext.Binary.is32Bit
+                ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type);
+
         if ((FloatOperandType(left, method) ?? FloatOperandType(right, method)) is not { } floatType)
             return false;
 
         return SetTypeIfUnknown(destination, floatType);
     }
+
+    internal static bool IsNativePointerDifference(Instruction instruction) => instruction is { OpCode: OpCode.Subtract, Operands: [_, var left, var right] }
+        && PointerOperand(left) && PointerOperand(right);
+
+    private static bool PointerOperand(IOperand operand) => operand is LocalVariable { Type: PointerTypeAnalysisContext }
+        or FieldReference { Field.FieldType: PointerTypeAnalysisContext };
 
     // An integer operand makes the result an integer. Excludes bool operands so flag logic stays boolean.
     private static bool PropagateIntegerResult(Instruction instruction, MethodAnalysisContext method)

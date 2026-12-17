@@ -729,18 +729,25 @@ public static class IlGenerator
                 // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
                 // operands are coerced to the (float) result type. A no-op when they already match.
                 var floatConversion = FloatArithmeticConversion(instruction);
-                var integer64 = floatConversion == null && (Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
+                var pointerDifference = LocalVariables.IsNativePointerDifference(instruction);
+                var pointerDifference32 = pointerDifference && context.AppContext.Binary.is32Bit;
+                var integer64 = floatConversion == null && (pointerDifference && !pointerDifference32
+                    || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
                 var comparisonType = instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
                     ? DestinationType(instruction.Operands[1]) ?? DestinationType(instruction.Operands[2]) : null;
 
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, comparisonType);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
+                else if (pointerDifference32)
+                    instructions.Add(CilOpCodes.Conv_I4);
                 else if (integer64)
                     instructions.Add(CilOpCodes.Conv_I8);
                 LoadOperand(instruction.Operands[2], method, locals, writeLine, comparisonType);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
+                else if (pointerDifference32)
+                    instructions.Add(CilOpCodes.Conv_I4);
                 else if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
                     instructions.Add(CilOpCodes.Conv_I4);
                 else if (integer64)

@@ -509,7 +509,7 @@ public unsafe class X86PointerMemoryTests
     }
 
     internal static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType,
-        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null, bool foldConstants = false)
+        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null, bool foldConstants = false, bool recoverIntegerSlices = false)
     {
         var assembly = new AssemblyDefinition("Pointers" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
@@ -528,9 +528,11 @@ public unsafe class X86PointerMemoryTests
             while (decoder.IP < (ulong)Hex(program).Length) native.Add(decoder.Decode());
             context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native));
             if (name.Contains("StackFence", StringComparison.Ordinal)) StackAnalyzer.Analyze(context);
+            if (recoverIntegerSlices) context.ControlFlowGraph.RemoveUnreachableBlocks();
             context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
             context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx"), new Register(null, valueType.FullName is "System.Single" or "System.Double" ? "xmm2" : "r8")];
             SsaForm.Build(context); LocalVariables.CreateAll(context);
+            if (recoverIntegerSlices) IntegerSliceRecovery.Run(context.ControlFlowGraph);
             FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context);
             LocalVariables.ResolveTypesAndFields(context); DeadCodeEliminator.Run(context);
             if (foldConstants) BooleanFlagSimplifier.Run(context);
@@ -562,7 +564,8 @@ public unsafe class X86PointerMemoryTests
             if (name == "Signed8")
                 Assert.That(method.CilMethodBody!.Instructions.Any(i => i.OpCode == AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_I1), Is.True,
                     string.Join(Environment.NewLine, method.CilMethodBody.Instructions));
-            Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty, name);
+            Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty,
+                name + (recoverIntegerSlices ? Environment.NewLine + string.Join(Environment.NewLine, context.ControlFlowGraph!.Instructions) : ""));
         }
         using var managed = new MemoryStream();
         assembly.WriteManifest(managed);
