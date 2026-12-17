@@ -150,39 +150,8 @@ public class ISILControlFlowGraph
             }
         }
 
-        // Build replacement map for NOPs that are safe to replace
-        var instructionReplacement = new Dictionary<Instruction, Instruction>();
-        foreach (var block in Blocks)
-        {
-            Instruction? replacement = null;
-            for (var i = block.Instructions.Count - 1; i >= 0; i--)
-            {
-                var instr = block.Instructions[i];
-                if (instr.OpCode == OpCode.Nop)
-                {
-                    if (replacement != null && !usedAsTarget.Contains(instr))
-                        instructionReplacement[instr] = replacement;
-                }
-                else
-                {
-                    replacement = instr;
-                }
-            }
-        }
-
-        // Update operands
-        foreach (var block in Blocks)
-        {
-            foreach (var instr in block.Instructions)
-            {
-                for (var i = 0; i < instr.Operands.Count; i++)
-                {
-                    if (instr.Operands[i] is Instruction target && instructionReplacement.TryGetValue(target, out var newTarget))
-                        instr.SetOperand(i, newTarget);
-                }
-            }
-        }
-
+        // Every referenced instruction is in usedAsTarget and must survive.
+        // Unreferenced NOPs have no operand references to redirect.
         // Remove NOPs
         foreach (var block in Blocks)
         {
