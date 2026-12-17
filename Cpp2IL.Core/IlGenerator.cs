@@ -322,7 +322,7 @@ public static class IlGenerator
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     if (!field.Field.IsStatic)
-                        LoadLocal(field.Local, method, locals);
+                        LoadFieldOwner(field.Local, method, locals);
 
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
                     instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
@@ -1267,10 +1267,7 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Ldsflda, addressedField.Field.ToFieldDescriptor());
                 else
                 {
-                    if (addressedField.Local.Type is { IsValueType: true } && !addressedField.Local.IsThis)
-                        instructions.Add(CilOpCodes.Ldloca, locals[addressedField.Local]);
-                    else
-                        LoadLocal(addressedField.Local, method, locals);
+                    LoadFieldOwner(addressedField.Local, method, locals);
                     instructions.Add(CilOpCodes.Ldflda, addressedField.Field.ToFieldDescriptor());
                 }
                 break;
@@ -1291,7 +1288,7 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
                 else
                 {
-                    LoadLocal(field.Local, method, locals);
+                    LoadFieldOwner(field.Local, method, locals);
                     instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 }
                 if (expectedType?.FullName is "System.Int64" or "System.UInt64" && field.Field.FieldType.FullName == "System.Byte")
@@ -1479,6 +1476,18 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldarga, parameter);
         else
             instructions.Add(CilOpCodes.Ldloca, locals[local]);
+    }
+
+    private static void LoadFieldOwner(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        // A value-type receiver lives in its local or argument storage. Loading
+        // its value cannot identify that storage for stfld/ldflda. ByRef<T> and
+        // value-type this already carry a managed address, handled by these
+        // existing loaders without boxing or taking another pointer level.
+        if (local.Type is { IsValueType: true })
+            LoadLocalAddress(local, method, locals);
+        else
+            LoadLocal(local, method, locals);
     }
 
     private static void EmitCompareExchange(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
@@ -1690,7 +1699,7 @@ public static class IlGenerator
                 method.CilMethodBody!.LocalVariables.Add(scratch);
 
                 instructions.Add(CilOpCodes.Stloc, scratch);
-                LoadLocal(field.Local, method, locals);
+                LoadFieldOwner(field.Local, method, locals);
                 instructions.Add(CilOpCodes.Ldloc, scratch);
                 instructions.Add(CilOpCodes.Stfld, fieldDescriptor);
                 break;

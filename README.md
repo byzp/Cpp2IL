@@ -112,6 +112,10 @@ argument is at `RSP+0x28` at method entry and at `RSP+0x20` before an ordinary
 call. A tail jump uses the entry layout because it pushes no new return address.
 Recovery keeps those layouts distinct across saved-register frames, including
 floating-point, reference and boolean arguments.
+Value-type field loads, stores and field addresses use the original local or
+argument storage. This preserves by-value argument copies, writes through ref
+arguments, and value-type instance receivers; struct values are not boxed or
+treated as object pointers. Reference receivers retain their null faults.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
