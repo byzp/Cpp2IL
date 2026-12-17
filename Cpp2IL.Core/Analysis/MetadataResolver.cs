@@ -143,6 +143,26 @@ public static class MetadataResolver
                 if (memory.Base is not LocalVariable local || local?.Type == null)
                     continue;
 
+                if (memory.WidthBits == 128 && memory.RequiredAlignment != 0)
+                    throw new DecompilerException("Cannot prove the native alignment of a vector memory access");
+
+                if (memory.WidthBits == 128 && memory.Addend == 0 && local.Type is PointerTypeAnalysisContext { ElementType.IsValueType: true } aggregatePointer
+                    && TypeSizes.UnboxedSize(aggregatePointer.ElementType, local.Type.AppContext.Binary.PointerSizeBytes) == 16)
+                {
+                    instruction.SetOperand(i, new FieldReference(NativeAggregateFieldAnalysisContext.Create(aggregatePointer.ElementType), local, 0));
+                    changed = true;
+                    continue;
+                }
+
+                if (memory.WidthBits == 128 && memory.Addend == 0 && local.Type is PointerTypeAnalysisContext pointer
+                    && pointer.ElementType.FullName is "System.Byte" or "System.SByte" or "System.Void" && instruction.OpCode == OpCode.Move
+                    && instruction.Operands[1 - i] is LocalVariable { Type: { IsValueType: true } } value)
+                {
+                    instruction.SetOperand(i, new FieldReference(NativeAggregateFieldAnalysisContext.Create(value.Type), local, 0));
+                    changed = true;
+                    continue;
+                }
+
                 if (memory.Addend == 0 && addresses.TryGetValue(local, out var addressedField))
                 {
                     instruction.SetOperand(i, ResolveFieldAccess(addressedField, memory, i == 0 && instruction.OpCode == OpCode.Move));
@@ -163,6 +183,14 @@ public static class MetadataResolver
 
     private static FieldReference ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)
     {
+        if (memory.WidthBits == 128)
+        {
+            if (field.Field.FieldType.IsValueType && TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) == 16)
+                return new FieldReference(NativeAggregateFieldAnalysisContext.Create(field.Field.FieldType, field.Field), field.Local, field.Offset);
+            if (field.Offset == 0 && field.Field.Offset == 0)
+                return new FieldReference(NativeAggregateFieldAnalysisContext.Create(field.Field.DeclaringType), field.Local, 0);
+            throw new DecompilerException("Cannot recover a native wide access as one scalar field");
+        }
         if (memory.WidthBits == 64 && NativeFieldSpanAnalysisContext.Width(field.Field.FieldType) is < 8)
         {
             var span = NativeFieldSpanAnalysisContext.Create(field.Field, !store && memory.IsFloatingPoint);

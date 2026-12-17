@@ -445,8 +445,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Xor:
             case Mnemonic.Xorps: //xorps is just floating point xor
+            case Mnemonic.Xorpd:
+            case Mnemonic.Pxor:
                 if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
-                    Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), Imm(0));
+                    Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), instruction.Op0Register.GetSize() == 16
+                        ? new ISIL.VectorZeroLiteral() : Imm(0));
+                else if (instruction.Mnemonic is Mnemonic.Xorpd or Mnemonic.Pxor)
+                    goto default;
                 else
                     Add(instruction.IP, ISIL.OpCode.Xor, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
@@ -1476,6 +1481,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             => new(baseRegister, indexRegister, addend, scale)
             {
                 WidthBits = isLeaAddress ? 0 : instruction.MemorySize.GetSize() * 8,
+                RequiredAlignment = !isLeaAddress && instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movdqa ? 16 : 0,
                 IsFloatingPoint = instruction.MemorySize is MemorySize.Float32 or MemorySize.Float64,
                 SignExtend = instruction.Mnemonic is Mnemonic.Movsx or Mnemonic.Movsxd,
                 ClearUpper32 = instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 4,

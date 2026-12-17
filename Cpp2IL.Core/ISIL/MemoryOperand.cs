@@ -16,6 +16,7 @@ public struct MemoryOperand(IOperand? baseRegister = null, IOperand? indexRegist
     // Actual native access width and interpretation. Zero means the operand
     // was synthesized and its managed referent supplies the storage type.
     public int WidthBits;
+    public int RequiredAlignment;
     public bool IsFloatingPoint;
     public bool SignExtend;
     public bool ClearUpper32;

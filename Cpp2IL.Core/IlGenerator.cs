@@ -321,6 +321,15 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
+                    if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
+                    {
+                        var source = instruction.Operands[1];
+                        if (source is not VectorZeroLiteral && DestinationType(source)?.FullName != aggregate.ValueType.FullName)
+                            throw new DecompilerException("Cannot prove all native aggregate bits from a scalar source");
+                        LoadOperand(source, method, locals, writeLine, aggregate.ValueType);
+                        StoreToOperand(field, method, locals, writeLine);
+                        break;
+                    }
                     if (field.Field is NativeFieldSpanAnalysisContext)
                     {
                         LoadFieldSpanWord(instruction.Operands[1], method, locals, writeLine);
@@ -1267,6 +1276,21 @@ public static class IlGenerator
 
         switch (operand)
         {
+            case VectorZeroLiteral:
+                if (expectedType is { IsValueType: true } && expectedType.FullName is not ("System.Int64" or "System.UInt64")
+                    && NativeFieldSpanAnalysisContext.Width(expectedType) == null)
+                {
+                    NativeAggregateFieldAnalysisContext.Create(expectedType).RequireManagedLayout();
+                    var value = new CilLocalVariable(expectedType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(value);
+                    instructions.Add(CilOpCodes.Ldloca, value); instructions.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Ldloc, value);
+                }
+                else if (expectedType?.FullName == "System.Single") instructions.Add(CilOpCodes.Ldc_R4, 0f);
+                else if (expectedType?.FullName == "System.Double") instructions.Add(CilOpCodes.Ldc_R8, 0d);
+                else if (expectedType?.FullName is "System.Int64" or "System.UInt64") instructions.Add(CilOpCodes.Ldc_I8, 0L);
+                else if (expectedType is { IsValueType: false } && expectedType is not PointerTypeAnalysisContext) instructions.Add(CilOpCodes.Ldnull);
+                else instructions.Add(CilOpCodes.Ldc_I4_0);
+                break;
             case Immediate { Value: >= int.MinValue and <= int.MaxValue } immediate:
                 instructions.Add(CilOpCodes.Ldc_I4, (int)immediate.Value);
                 break;
@@ -1294,6 +1318,11 @@ public static class IlGenerator
                 LoadLocalAddress(addressed, method, locals);
                 break;
             case AddressOf { Target: FieldReference addressedField }:
+                if (addressedField.Field is NativeAggregateFieldAnalysisContext)
+                {
+                    LoadAggregateAddress(addressedField, method, locals);
+                    break;
+                }
                 if (addressedField.Field is NativeFieldSpanAnalysisContext)
                 {
                     LoadFieldSpanAddress(addressedField, method, locals);
@@ -1320,6 +1349,12 @@ public static class IlGenerator
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case FieldReference field:
+                if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
+                {
+                    LoadAggregateAddress(field, method, locals);
+                    instructions.Add(CilOpCodes.Ldobj, aggregate.ValueType.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
                 if (field.Field is NativeFieldSpanAnalysisContext span)
                 {
                     LoadFieldSpanAddress(field, method, locals);
@@ -1486,7 +1521,7 @@ public static class IlGenerator
     private static bool IsBoolean(IOperand operand, MethodAnalysisContext context) =>
         operand is LocalVariable { Type: { } type } && type == context.AppContext.SystemTypes.SystemBooleanType;
 
-    private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 };
+    private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 } or VectorZeroLiteral;
     
     private static TypeAnalysisContext? DestinationType(IOperand destination) =>
         destination switch
@@ -1539,6 +1574,28 @@ public static class IlGenerator
         span.RequireManagedLayout();
         LoadFieldOwner(field.Local, method, locals);
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, span.First.ToFieldDescriptor());
+    }
+
+    private static void LoadAggregateAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var aggregate = (NativeAggregateFieldAnalysisContext)field.Field;
+        aggregate.RequireManagedLayout();
+        if (aggregate.StorageField is { } member)
+        {
+            if (member.IsStatic) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldsflda, member.ToFieldDescriptor());
+            else
+            {
+                LoadFieldOwner(field.Local, method, locals);
+                method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, member.ToFieldDescriptor());
+            }
+        }
+        else
+        {
+            if (field.Local.Type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+                && field.Local.Type?.FullName != aggregate.ValueType.FullName)
+                throw new DecompilerException("Cannot prove the native aggregate address");
+            LoadFieldOwner(field.Local, method, locals);
+        }
     }
 
     private static void LoadFieldSpanWord(IOperand input, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
@@ -1756,6 +1813,13 @@ public static class IlGenerator
                 break;
 
             case FieldReference field:
+                if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
+                {
+                    var value = new CilLocalVariable(aggregate.ValueType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(value);
+                    instructions.Add(CilOpCodes.Stloc, value); LoadAggregateAddress(field, method, locals); instructions.Add(CilOpCodes.Ldloc, value);
+                    instructions.Add(CilOpCodes.Stobj, aggregate.ValueType.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
                 if (field.Field is NativeFieldSpanAnalysisContext)
                 {
                     var word = new CilLocalVariable(method.DeclaringModule!.CorLibTypeFactory.Int64);

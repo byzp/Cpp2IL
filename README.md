@@ -133,6 +133,10 @@ one word read or write, including floating-point bit patterns. Recovery verifies
 both native field offsets and the emitted managed layout before using the
 address of the first field. Gaps, overlapping fields, reference storage and
 unproven layouts fail recovery instead of silently updating only one field.
+Complete 128-bit copies keep all four dword fields of a proven 16-byte value
+type, including copies through pointers and native struct return values.
+Native vector zero idioms retain proof that all 128 bits are zero. Scalar lane
+values, incomplete layouts and unproven aligned vector accesses fail recovery.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:
