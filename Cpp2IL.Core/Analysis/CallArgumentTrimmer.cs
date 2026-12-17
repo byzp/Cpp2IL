@@ -26,6 +26,10 @@ public static class CallArgumentTrimmer
                 continue;
             }
 
+            if (instruction.NativeArgumentRegisters != null
+                && method.AppContext.InstructionSet.CallingConventionResolver?.HasManagedArgumentLayout(instruction, called) != true)
+                throw new DecompilerException("Cannot recover a resolved call with an unproven native argument layout");
+
             // target, [return value], [this], parameters...
             var expected = 1
                 + (instruction.OpCode == OpCode.Call ? 1 : 0)

@@ -65,6 +65,12 @@ public abstract class BaseCallingConventionResolver
         if (call.Operands.Count != argBase + integerRegisters.Length + floatRegisters.Length)
             return false;
 
+        // SSA propagation replaces argument registers with copied locals or
+        // constants. The lifter's complete ordered identities still describe
+        // those values' original ABI slots; their current names do not.
+        if (call.NativeArgumentRegisters is { } identities)
+            return identities.SequenceEqual(integerRegisters.Concat(floatRegisters));
+
         for (var i = 0; i < integerRegisters.Length; i++)
             if (RegisterName(call.Operands[argBase + i]) != integerRegisters[i])
                 return false;
@@ -73,6 +79,23 @@ public abstract class BaseCallingConventionResolver
             if (RegisterName(call.Operands[argBase + integerRegisters.Length + i]) != floatRegisters[i])
                 return false;
 
+        return true;
+    }
+
+    internal bool HasManagedArgumentLayout(Instruction call, MethodAnalysisContext resolved)
+    {
+        if (call.NativeArgumentRegisters is not { } identities || call.Operands.Count != ArgBase(call) + identities.Count)
+            return false;
+        var count = resolved.Parameters.Count + (resolved.IsStatic ? 0 : 1);
+        var expected = ResolveForManaged(resolved);
+        if (identities.Count < count || expected.Length < count)
+            return false;
+        // A native non-use proof may already have removed other slots. The
+        // remaining application arguments must match the actual signature in
+        // order before its unused trailing operands can be dropped.
+        for (var index = 0; index < count; index++)
+            if (expected[index] is not Register register || identities[index] != register.Name)
+                return false;
         return true;
     }
 
@@ -123,6 +146,7 @@ public abstract class BaseCallingConventionResolver
         }
 
         call.SetOperands(operands);
+        call.NativeArgumentRegisters = null;
     }
 
     protected static int ArgBase(Instruction call) => call.OpCode is OpCode.CallVoid ? 1 : 2;

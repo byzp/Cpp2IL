@@ -107,6 +107,11 @@ return, including all reachable direct callees. Proven non-returning calls cut
 their unreachable trap padding. Scalar partial writes, state-save instructions,
 unproven inputs and an unwritten XMM0 return value stay live;
 the original calls, results and memory effects remain in the recovered method.
+Late signature resolution uses the complete saved register order even after
+SSA replaces arguments with constants or copied locals. Mixed integer and
+floating-point arguments retain their original Windows slots. If a native
+non-use proof has already removed slots, the remaining application arguments
+must match the resolved signature before trailing operands can be discarded.
 Windows x64 stack arguments include the four home slots. The first stack
 argument is at `RSP+0x28` at method entry and at `RSP+0x20` before an ordinary
 call. A tail jump uses the entry layout because it pushes no new return address.
