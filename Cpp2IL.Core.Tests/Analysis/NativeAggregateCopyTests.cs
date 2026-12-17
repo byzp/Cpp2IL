@@ -28,7 +28,7 @@ public class NativeAggregateCopyTests
 {
     [TestCase(false)]
     [TestCase(true)]
-    public unsafe void AFullNativeVectorCopyKeepsEveryFieldAndSourceValue(bool zero, string? invalid = null, bool call = false, bool pointers = false)
+    public unsafe void AFullNativeVectorCopyKeepsEveryFieldAndSourceValue(bool zero, string? invalid = null, bool call = false, bool pointers = false, bool splitReturn = false)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             Assert.Ignore("Requires native x64 execution");
@@ -68,7 +68,7 @@ public class NativeAggregateCopyTests
         calls.Methods.Add(method);
         var program = Convert.FromHexString(call ? "534883ec304c89c34989d04889ca488d4c24204531c9e8250000000f10000f11034883c4305bc3"
             : invalid == "aligned access" ? "0f28010f2902c3" : invalid == "scalar lane" ? "f30f10c10f1101c3" : zero ? "0f57c00f1102c3" : "0f10010f1102c3");
-        var targetBytes = Convert.FromHexString("4889114c8941084889c8c3");
+        var targetBytes = Convert.FromHexString(splitReturn ? "8911488bc14489410848c1ea2049c1e8208951044489410cc3" : "4889114c8941084889c8c3");
         if (call)
         {
             var target = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Target", vector,
@@ -178,6 +178,9 @@ public class NativeAggregateCopyTests
     [Test]
     public void AFullCopyReadsAllBitsOfTheNativeStructureReturnedInRax()
         => AFullNativeVectorCopyKeepsEveryFieldAndSourceValue(false, call: true);
+    [Test]
+    public void AFullCopyKeepsSeparateDwordWritesAfterTheNativeReturnAddressWasAssigned()
+        => AFullNativeVectorCopyKeepsEveryFieldAndSourceValue(false, call: true, splitReturn: true);
     [Test]
     public void NativePointersKeepUnalignedAndOverlappingCopies()
         => AFullNativeVectorCopyKeepsEveryFieldAndSourceValue(false, pointers: true);

@@ -40,6 +40,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         NativeEmptyStringGetterRecovery.Prepare(context);
 
         var assemblies = base.PrepareAssemblies(context);
+        NativeReturnBufferMethods.Prepare(context, method => !ShouldSkip(method));
         // The streamed writer collects the member tree before calling the
         // method-body callback. Its referenced helper members must exist then.
         foreach (var assembly in assemblies)
@@ -53,13 +54,17 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         return assemblies;
     }
 
+    private bool ShouldSkip(MethodDefinition method)
+    {
+        var name = method.DeclaringModule!.Name!.ToString();
+        return !RecoverUnityMethods && (name.StartsWith("UnityEngine.") || name.StartsWith("Unity."))
+            || name.StartsWith("System.") || name is "System" or "System.dll" || name.StartsWith("mscorlib");
+    }
+
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
     {
         var module = methodDefinition.DeclaringModule!;
-        var moduleName = module.Name!.ToString();
-        var unityAssembly = moduleName.StartsWith("UnityEngine.") || moduleName.StartsWith("Unity.");
-        var shouldSkip = unityAssembly && !RecoverUnityMethods || moduleName.StartsWith("System.")
-                         || moduleName == "System" || moduleName.StartsWith("mscorlib");
+        var shouldSkip = ShouldSkip(methodDefinition);
 
         if (!methodDefinition.IsManagedMethodWithBody())
         {
@@ -97,7 +102,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 else
                 {
                     IlGenerator.GenerateIl(methodContext, methodDefinition);
-                    var partial = methodContext.AnalysisWarnings.Count != 0 || methodDefinition.CilMethodBody!.Instructions.Any(i =>
+                    var partial = methodContext.AnalysisWarnings.Count != 0 || methodContext.GetExtraData<string[]>("IlGenerationIssues") is { Length: > 0 }
+                        || methodDefinition.CilMethodBody!.Instructions.Any(i =>
                         i.Operand is IMethodDescriptor descriptor && descriptor.Name == "NoteDecompilerIssue");
                     methodContext.PutExtraData("IlRecoveryStatus", partial ? "Partial" : "Recovered");
                     Interlocked.Increment(ref SuccessfulMethodCount);

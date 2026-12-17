@@ -38,6 +38,12 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        if (NativeReturnBufferMethods.UsesBuffer(context)) NativeReturnBufferMethods.Generate(context, definition);
+        else GenerateIlDirect(context, definition);
+    }
+
+    internal static void GenerateIlDirect(MethodAnalysisContext context, MethodDefinition definition)
+    {
         GenerationDiagnostics.Remove(definition);
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
@@ -321,6 +327,13 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
+                    if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
+                    {
+                        LoadScalarFieldAddress(field, method, locals);
+                        LoadScalarFieldBits(instruction.Operands[1], scalar.WidthBytes, method, locals, writeLine);
+                        instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Stind_I1, 2 => CilOpCodes.Stind_I2, 4 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 });
+                        break;
+                    }
                     if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
                     {
                         var source = instruction.Operands[1];
@@ -336,6 +349,7 @@ public static class IlGenerator
                         StoreToOperand(field, method, locals, writeLine);
                         break;
                     }
+                    if (TryStoreScalarFieldBits(field, instruction.Operands[1], method, locals, writeLine)) break;
                     if (!field.Field.IsStatic)
                         LoadFieldOwner(field.Local, method, locals);
 
@@ -526,7 +540,12 @@ public static class IlGenerator
                     break;
                 }
 
-                var importedMethod = targetMethod.ToMethodDescriptor();
+                var nativeBufferCall = NativeReturnBufferMethods.UsesBuffer(targetMethod);
+                if (instruction.HasNativeReturnBuffer && !nativeBufferCall)
+                    throw new DecompilerException("Native return-buffer call disagrees with the resolved signature");
+                if (nativeBufferCall && !instruction.HasNativeReturnBuffer)
+                    throw new DecompilerException("Cannot recover a native structure return without its hidden buffer");
+                var importedMethod = nativeBufferCall ? NativeReturnBufferMethods.GetDescriptor(targetMethod) : targetMethod.ToMethodDescriptor();
                 if (targetMethod.Name == ".ctor" && instruction.OpCode == OpCode.Call && instruction.Operands[1] is LocalVariable constructorResult
                     && context.ControlFlowGraph!.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(constructorResult)))
                     throw new DecompilerException("Cannot recover an observed void constructor result");
@@ -558,12 +577,15 @@ public static class IlGenerator
                         throw new DecompilerException("Cannot recover instance call with a missing receiver");
                 }
 
+                if (nativeBufferCall)
+                    LoadOperand(instruction.NativeReturnBuffer!, method, locals, writeLine, new ByRefTypeAnalysisContext(targetMethod.ReturnType));
+
                 // Load normal params
                 var callParamIndex = instruction.OpCode == OpCode.Call ? (targetMethod.IsStatic ? 2 : 3) : (targetMethod.IsStatic ? 1 : 2);
                 // A call whose target was only identified after lifting still carries the operands the
                 // unknown-callee convention gave it, which may be fewer than the method actually takes.
                 // A balanced stack is not evidence for an argument's value.
-                var availableArgs = instruction.Operands.Count - callParamIndex;
+                var availableArgs = instruction.Operands.Count - callParamIndex - (instruction.HasNativeReturnBuffer ? 1 : 0);
                 if (availableArgs < targetMethod.Parameters.Count)
                     throw new DecompilerException($"Cannot recover {(targetMethod.Name == ".ctor" ? "constructor" : "method")} call with missing arguments");
                 for (var i = 0; i < targetMethod.Parameters.Count; i++)
@@ -1318,6 +1340,11 @@ public static class IlGenerator
                 LoadLocalAddress(addressed, method, locals);
                 break;
             case AddressOf { Target: FieldReference addressedField }:
+                if (addressedField.Field is NativeScalarFieldAccessAnalysisContext)
+                {
+                    LoadScalarFieldAddress(addressedField, method, locals);
+                    break;
+                }
                 if (addressedField.Field is NativeAggregateFieldAnalysisContext)
                 {
                     LoadAggregateAddress(addressedField, method, locals);
@@ -1349,6 +1376,21 @@ public static class IlGenerator
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case FieldReference field:
+                if (field.Field is NativeScalarFieldAccessAnalysisContext)
+                {
+                    LoadScalarFieldAddress(field, method, locals);
+                    instructions.Add(field.Field.FieldType.FullName switch
+                    {
+                        "System.SByte" => CilOpCodes.Ldind_I1, "System.Byte" => CilOpCodes.Ldind_U1,
+                        "System.Int16" => CilOpCodes.Ldind_I2, "System.UInt16" => CilOpCodes.Ldind_U2,
+                        "System.Int32" => CilOpCodes.Ldind_I4, "System.UInt32" => CilOpCodes.Ldind_U4,
+                        "System.Single" => CilOpCodes.Ldind_R4, "System.Double" => CilOpCodes.Ldind_R8,
+                        _ => CilOpCodes.Ldind_I8,
+                    });
+                    if (expectedType?.FullName is "System.Int64" or "System.UInt64" && field.Field.FieldType.FullName is not ("System.Double" or "System.UInt64"))
+                        instructions.Add(field.Field.FieldType.FullName is "System.SByte" or "System.Int16" or "System.Int32" ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+                    break;
+                }
                 if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
                 {
                     LoadAggregateAddress(field, method, locals);
@@ -1566,6 +1608,92 @@ public static class IlGenerator
             LoadLocalAddress(local, method, locals);
         else
             LoadLocal(local, method, locals);
+    }
+
+    private static void LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var storage = ((NativeScalarFieldAccessAnalysisContext)field.Field).Storage;
+        if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+        method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
+    }
+
+    private static void LoadScalarFieldBits(IOperand source, int widthBytes, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        if (source is FloatLiteral literal)
+        {
+            if (widthBytes > 4) throw new DecompilerException("Cannot prove all field bits from a narrower floating value");
+            il.Add(CilOpCodes.Ldc_I4, System.BitConverter.ToInt32(System.BitConverter.GetBytes(literal.Value), 0));
+        }
+        else if (source is DoubleLiteral wideLiteral) il.Add(CilOpCodes.Ldc_I8, System.BitConverter.DoubleToInt64Bits(wideLiteral.Value));
+        else if (DestinationType(source) is { FullName: "System.Single" or "System.Double" } floating)
+        {
+            var sourceWidth = floating.FullName == "System.Single" ? 4 : 8;
+            if (widthBytes > sourceWidth) throw new DecompilerException("Cannot prove all field bits from a narrower floating value");
+            var temporary = new CilLocalVariable(floating.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(temporary);
+            LoadOperand(source, method, locals, writeLine, floating); il.Add(CilOpCodes.Stloc, temporary); il.Add(CilOpCodes.Ldloca, temporary);
+            il.Add(sourceWidth == 4 ? CilOpCodes.Ldind_I4 : CilOpCodes.Ldind_I8);
+        }
+        else if (IsNativeIntegerValue(source))
+        {
+            if (source is not Immediate && (DestinationType(source) is not { } integer
+                || NativeFieldSpanAnalysisContext.Width(integer) is not { } size || size < widthBytes))
+                throw new DecompilerException("Cannot prove all field bits from a narrower native integer");
+            LoadIntegerBits(source, method, locals, writeLine);
+        }
+        else throw new DecompilerException("Cannot recover a native scalar field bit store");
+        il.Add(widthBytes switch { 1 => CilOpCodes.Conv_U1, 2 => CilOpCodes.Conv_U2, 4 => CilOpCodes.Conv_I4, _ => CilOpCodes.Conv_I8 });
+    }
+
+    private static bool TryStoreScalarFieldBits(FieldReference field, IOperand source, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var destination = field.Field.FieldType;
+        var sourceType = DestinationType(source);
+        var destinationWidth = NativeFieldSpanAnalysisContext.Width(destination);
+        var sourceWidth = source is FloatLiteral ? 4 : source is DoubleLiteral ? 8 : sourceType == null ? null : NativeFieldSpanAnalysisContext.Width(sourceType);
+        var floatingDestination = destination.FullName is "System.Single" or "System.Double";
+        var floatingSource = source is FloatLiteral or DoubleLiteral || sourceType?.FullName is "System.Single" or "System.Double";
+        if (floatingDestination && source is FloatLiteral or DoubleLiteral && sourceWidth == destinationWidth)
+        {
+            Address(); LoadScalarFieldBits(source, destinationWidth!.Value, method, locals, writeLine);
+            method.CilMethodBody!.Instructions.Add(destinationWidth == 4 ? CilOpCodes.Stind_I4 : CilOpCodes.Stind_I8);
+            return true;
+        }
+        if (floatingDestination && IsNativeIntegerValue(source))
+        {
+            if (source is not Immediate && (sourceWidth == null || sourceWidth < destinationWidth))
+                throw new DecompilerException("Cannot prove all floating field bits from a narrower native integer");
+            Address(); LoadIntegerBits(source, method, locals, writeLine);
+            method.CilMethodBody!.Instructions.Add(destinationWidth == 4 ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_I8);
+            method.CilMethodBody.Instructions.Add(destinationWidth == 4 ? CilOpCodes.Stind_I4 : CilOpCodes.Stind_I8);
+            return true;
+        }
+        if (!floatingSource || destinationWidth is not (4 or 8)
+            || floatingDestination && sourceWidth == destinationWidth) return false;
+        if (sourceWidth < destinationWidth)
+            throw new DecompilerException("Cannot prove all native field bits from a narrower floating value");
+        Address(); LoadOperand(source, method, locals, writeLine, sourceType);
+        if (sourceWidth == destinationWidth)
+            method.CilMethodBody!.Instructions.Add(sourceWidth == 4 ? CilOpCodes.Stind_R4 : CilOpCodes.Stind_R8);
+        else
+        {
+            // A dword MOV takes the low 32 bits of a double's native storage.
+            var temporary = new CilLocalVariable(method.DeclaringModule!.CorLibTypeFactory.Double);
+            method.CilMethodBody!.LocalVariables.Add(temporary);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, temporary);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, temporary);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldind_I4);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Stind_I4);
+        }
+        return true;
+
+        void Address()
+        {
+            if (!field.Field.IsStatic) LoadFieldOwner(field.Local, method, locals);
+            method.CilMethodBody!.Instructions.Add(field.Field.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, field.Field.ToFieldDescriptor());
+        }
     }
 
     private static void LoadFieldSpanAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
@@ -1813,6 +1941,19 @@ public static class IlGenerator
                 break;
 
             case FieldReference field:
+                if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
+                {
+                    var value = new CilLocalVariable(scalar.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(value);
+                    if (scalar.FieldType.FullName is not ("System.Single" or "System.Double"))
+                        instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Conv_U1, 2 => CilOpCodes.Conv_U2, 4 => CilOpCodes.Conv_I4, _ => CilOpCodes.Conv_I8 });
+                    instructions.Add(CilOpCodes.Stloc, value); LoadScalarFieldAddress(field, method, locals); instructions.Add(CilOpCodes.Ldloc, value);
+                    instructions.Add(scalar.FieldType.FullName switch
+                    {
+                        "System.Single" => CilOpCodes.Stind_R4, "System.Double" => CilOpCodes.Stind_R8,
+                        _ => scalar.WidthBytes switch { 1 => CilOpCodes.Stind_I1, 2 => CilOpCodes.Stind_I2, 4 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 },
+                    });
+                    break;
+                }
                 if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
                 {
                     var value = new CilLocalVariable(aggregate.ValueType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(value);

@@ -31,7 +31,10 @@ public static class LocalVariables
         for (var i = 0; i < registers.Count; i++)
         {
             var register = registers[i];
-            locals.Add(register, new LocalVariable($"v{i}", register));
+            var local = new LocalVariable($"v{i}", register);
+            if (method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey) is { } storageTypes
+                && storageTypes.TryGetValue(register.Name, out var storageType)) local.Type = storageType;
+            locals.Add(register, local);
         }
 
         // Replace registers with locals
@@ -677,12 +680,20 @@ public static class LocalVariables
             // Return value: a constructor yields its declaring type, otherwise the declared return type.
             if (instruction.Destination is LocalVariable returnValue)
             {
-                var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
+                var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : instruction.HasNativeReturnBuffer
+                    ? new ByRefTypeAnalysisContext(calledMethod.ReturnType) : calledMethod.ReturnType;
 
                 if (producedType != null && producedType != method.AppContext.SystemTypes.SystemVoidType)
                     changed |= SetExactReturnType(returnValue, producedType);
             }
 
+
+            if (instruction.NativeReturnBuffer is { } nativeBuffer && Addressed(nativeBuffer) is { } bufferValue)
+            {
+                if (bufferValue.Register.Name.StartsWith("stack_") && !bufferValue.Register.IsStorage)
+                    throw new DecompilerException("Native stack return buffer was not bound before SSA");
+                changed |= SetTypeIfUnknown(bufferValue, calledMethod.ReturnType);
+            }
 
             // Call operands
             // 0. Target

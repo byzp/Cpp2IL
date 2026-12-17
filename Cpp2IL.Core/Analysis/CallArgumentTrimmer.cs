@@ -36,7 +36,7 @@ public static class CallArgumentTrimmer
                 + (called.IsStatic ? 0 : 1)
                 + called.Parameters.Count;
 
-            for (var i = instruction.Operands.Count - 1; i >= expected; i--)
+            for (var i = instruction.Operands.Count - 1 - (instruction.HasNativeReturnBuffer ? 1 : 0); i >= expected; i--)
                 instruction.RemoveOperandAt(i);
             instruction.NativeArgumentRegisters = null;
         }

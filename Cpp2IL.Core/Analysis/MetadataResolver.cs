@@ -196,6 +196,14 @@ public static class MetadataResolver
             var span = NativeFieldSpanAnalysisContext.Create(field.Field, !store && memory.IsFloatingPoint);
             return new FieldReference(span, field.Local, field.Offset);
         }
+        if (memory.WidthBits != 0 && NativeFieldSpanAnalysisContext.Width(field.Field.FieldType) is { } scalarWidth
+            && scalarWidth <= 8 && field.Field.FieldType.IsValueType
+            && (memory.WidthBits != scalarWidth * 8 || !store && memory.IsFloatingPoint != (field.Field.FieldType.FullName is "System.Single" or "System.Double")))
+        {
+            if (memory.WidthBits > scalarWidth * 8)
+                throw new DecompilerException("Native scalar access exceeds its field storage");
+            return new FieldReference(NativeScalarFieldAccessAnalysisContext.Create(field.Field, memory), field.Local, field.Offset);
+        }
         return field;
     }
 

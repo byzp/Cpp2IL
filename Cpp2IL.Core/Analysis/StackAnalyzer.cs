@@ -46,6 +46,7 @@ public class StackAnalyzer
 
         analyzer.ResolveFrameAliases(graph);
         analyzer.CorrectOffsets(graph);
+        NativeStackReturnBuffers.Bind(method);
         ReplaceStackWithRegisters(method);
 
         graph.RemoveNops();
@@ -91,7 +92,11 @@ public class StackAnalyzer
                 if (!aliases.TryGetValue(frameBase.Name, out var frameOffset))
                     continue;
 
-                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - state.Size)));
+                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - state.Size))
+                {
+                    WidthBits = memory.WidthBits, RequiredAlignment = memory.RequiredAlignment,
+                    IsFloatingPoint = memory.IsFloatingPoint, SignExtend = memory.SignExtend, ClearUpper32 = memory.ClearUpper32,
+                });
             }
         }
     }
@@ -130,7 +135,8 @@ public class StackAnalyzer
                         // as doing so will make the dictionary lookup impossible.
                         state ??= _instructionState[instruction].Size;
 
-                        var actual = new StackOffset(state.Value + offset.Offset);
+                        var actual = offset;
+                        actual.Offset += state.Value;
                         instruction.SetOperand(i, op is AddressOf ? new AddressOf(actual) : actual);
                     }
                 }

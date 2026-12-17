@@ -752,6 +752,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                         call.AddOperands(callNoReturn ? CallingConventions.ResolveForManagedAtEntry(possibleMethods[0])
                             : CallingConventions.ResolveForManaged(possibleMethods[0]));
+                        CallingConventions.AddNativeReturnBuffer(call, possibleMethods[0]);
                         if (possibleMethods[0].IsVoid)
                             Add(instruction.IP, ISIL.OpCode.UnknownValue, CallingConventions.ReturnRegister(possibleMethods[0]), new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
                     }
@@ -784,6 +785,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                         call.AddOperands(callNoReturn ? CallingConventions.ResolveForManagedAtEntry(ctx)
                             : CallingConventions.ResolveForManaged(ctx));
+                        CallingConventions.AddNativeReturnBuffer(call, ctx);
                         if (ctx.IsVoid)
                             Add(instruction.IP, ISIL.OpCode.UnknownValue, CallingConventions.ReturnRegister(ctx), new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
                     }
@@ -1473,7 +1475,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             return new ISIL.Immediate((long)instruction.GetImmediate(operand));
         if (kind == OpKind.Memory && instruction.MemoryBase == Register.RSP)
         {
-            var slot = new ISIL.StackOffset((int)instruction.MemoryDisplacement32);
+            var slot = new ISIL.StackOffset((int)instruction.MemoryDisplacement32)
+            {
+                WidthBits = isLeaAddress ? 0 : instruction.MemorySize.GetSize() * 8,
+                RequiredAlignment = !isLeaAddress && instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movdqa ? 16 : 0,
+                IsFloatingPoint = instruction.MemorySize is MemorySize.Float32 or MemorySize.Float64,
+                SignExtend = instruction.Mnemonic is Mnemonic.Movsx or Mnemonic.Movsxd,
+                ClearUpper32 = instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 4,
+            };
             return isLeaAddress ? new ISIL.AddressOf(slot) : slot;
         }
 

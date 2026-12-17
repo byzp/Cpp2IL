@@ -53,7 +53,7 @@ public class SsaForm
 
                 foreach (var operand in instruction.Operands)
                 {
-                    if (operand is AddressOf { Target: Register addressed } && IsReadAfter(block, i, addressed))
+                    if (operand is AddressOf { Target: Register { IsStorage: false } addressed } && IsReadAfter(block, i, addressed))
                         _clobbering.Add(instruction);
                 }
             }
@@ -269,7 +269,7 @@ public class SsaForm
                 if (instruction.OpCode != OpCode.Phi)
                     RewriteUses(instruction);
 
-                if (instruction.Destination is Register definition)
+                if (instruction.Destination is Register { IsStorage: false } definition)
                     instruction.Destination = NewName(definition, definedHere);
 
                 // Nothing to write the new version back into, but taking it off the stack is the point: reads
@@ -281,7 +281,7 @@ public class SsaForm
                 {
                     // Taking a slot's address lets the callee assign it, so the slot stops holding anything that reached this point, UNLESS
                     // nothing reads it afterwards, in which case any write is unobservable and the callee is only reading the value it has now
-                    if (instruction.Operands[i] is AddressOf { Target: Register addressed })
+                    if (instruction.Operands[i] is AddressOf { Target: Register { IsStorage: false } addressed })
                         instruction.SetOperand(i, new AddressOf(_clobbering.Contains(instruction)
                             ? NewName(addressed, definedHere)
                             : CurrentVersion(addressed.Number)));
@@ -317,15 +317,15 @@ public class SsaForm
         {
             var operand = instruction.Operands[i];
 
-            if (operand is Register register)
+            if (operand is Register { IsStorage: false } register)
             {
                 instruction.SetOperand(i, CurrentVersion(register.Number));
             }
             else if (operand is MemoryOperand memory)
             {
-                if (memory.Base is Register baseRegister)
+                if (memory.Base is Register { IsStorage: false } baseRegister)
                     memory.Base = CurrentVersion(baseRegister.Number);
-                if (memory.Index is Register indexRegister)
+                if (memory.Index is Register { IsStorage: false } indexRegister)
                     memory.Index = CurrentVersion(indexRegister.Number);
 
                 instruction.SetOperand(i, memory); // MemoryOperand is a struct, write the copy back

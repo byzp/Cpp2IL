@@ -38,6 +38,11 @@ public class Instruction : IOperand
     // SSA copies and constant propagation until a real signature is resolved.
     public List<string>? NativeArgumentRegisters;
 
+    // The last operand is the native hidden return address, after managed
+    // arguments and MethodInfo. Keeping it in Operands lets SSA track its value.
+    public bool HasNativeReturnBuffer;
+    public IOperand? NativeReturnBuffer => HasNativeReturnBuffer ? _operands[^1] : null;
+
     // A recovered vtable dispatch must remain virtual even when its declaration is known.
     public bool IsVirtualCall;
 
@@ -283,7 +288,7 @@ public class Instruction : IOperand
         if (other is null)
             return false;
 
-        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall)
+        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall || HasNativeReturnBuffer != other.HasNativeReturnBuffer)
             return false;
 
         if (Index != other.Index)

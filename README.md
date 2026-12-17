@@ -128,6 +128,8 @@ Packed integer-to-float conversion can recover a scalar result when MOVD
 initialized the other vector inputs to zero and the complete native leaf has
 only straight-line flow and low-single uses. The conversion interprets the low
 32 bits as a signed integer; observed packed lanes remain unsupported.
+Scalar native field writes preserve integer and floating-point bit patterns at
+the native access width, including low-dword copies from double storage.
 Native 64-bit accesses spanning two adjacent 32-bit value-type fields retain
 one word read or write, including floating-point bit patterns. Recovery verifies
 both native field offsets and the emitted managed layout before using the
@@ -137,6 +139,16 @@ Complete 128-bit copies keep all four dword fields of a proven 16-byte value
 type, including copies through pointers and native struct return values.
 Native vector zero idioms retain proof that all 128 bits are zero. Scalar lane
 values, incomplete layouts and unproven aligned vector accesses fail recovery.
+
+Windows x64 hidden structure returns retain the caller's buffer and the returned
+address through a managed `ref` entry point. Native calls use that entry point;
+the original value-returning API wraps it. Stack field accesses share one physical
+buffer before SSA, preserving seeded fields, partial writes and returned aliases.
+Recovery checks initialized bytes before reading stack buffers or passing them
+to a callee that may read the seed. Generic signatures, virtual dispatch and
+explicit interface mappings remain available during streamed assembly output.
+A value-returning API with unproven complete output initialization remains partial;
+the compiler cannot establish equivalence by initializing its local buffer to zero.
 
 Source export can resume from an existing complete DLL graph without analyzing the
 native game again:

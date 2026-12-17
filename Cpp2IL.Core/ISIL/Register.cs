@@ -36,12 +36,16 @@ public struct Register : IOperand, IEquatable<Register>
     /// </summary>
     public int Version;
 
+    // Addressable physical storage, shared across all accesses and calls. It
+    // is memory, so changing its contents must not rename its address in SSA.
+    public bool IsStorage;
+
     /// <summary>
     /// Creates a copy of the register with different version.
     /// </summary>
     /// <param name="version">The SSA version.</param>
     /// <returns>The register.</returns>
-    public Register Copy(int version = -1) => new(Number, Name, version);
+    public Register Copy(int version = -1) => new(Number, Name, version) { IsStorage = IsStorage };
 
     public override string ToString() => Name + (Version == -1 ? "" : $"_v{Version}");
 

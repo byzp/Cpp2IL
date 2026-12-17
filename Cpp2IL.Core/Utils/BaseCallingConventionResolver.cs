@@ -145,8 +145,21 @@ public abstract class BaseCallingConventionResolver
             }
         }
 
+        if (app.Binary.PointerSizeBytes == 8 && HiddenBufferConsumesArgumentSlot && ReturnsViaHiddenBuffer(resolved))
+        {
+            operands.Add(call.Operands[argBase]);
+            call.HasNativeReturnBuffer = true;
+        }
         call.SetOperands(operands);
         call.NativeArgumentRegisters = null;
+    }
+
+    public void AddNativeReturnBuffer(Instruction call, MethodAnalysisContext target)
+    {
+        if (target.AppContext.Binary.PointerSizeBytes != 8 || HiddenReturnBufferRegister(target) is not { } register)
+            return;
+        call.AddOperands([register]);
+        call.HasNativeReturnBuffer = true;
     }
 
     protected static int ArgBase(Instruction call) => call.OpCode is OpCode.CallVoid ? 1 : 2;
