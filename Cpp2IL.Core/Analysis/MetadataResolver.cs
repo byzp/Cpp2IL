@@ -318,6 +318,14 @@ public static class MetadataResolver
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod);
         }
 
+        // Factories may occur later in block-list order than their users. Wait
+        // until all of them have been resolved before proving fresh exceptions.
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        {
+            if (block.Instructions.LastOrDefault() is not { IsCall: true } call
+                || call.Operands[0] is not Immediate target || method.AppContext.MethodsByAddress.ContainsKey(target.UnsignedValue)) continue;
+            if (ThrowHelperRecovery.RecoverStackResetRaiser(method, call, target.UnsignedValue)) EndAtThrow(block);
+        }
         method.ControlFlowGraph.MergeCallBlocks();
         method.ControlFlowGraph.RemoveUnreachableBlocks();
 

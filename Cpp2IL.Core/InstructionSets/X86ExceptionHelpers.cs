@@ -25,6 +25,42 @@ internal static class X86ExceptionHelpers
     internal static bool IsPureRaiser(ApplicationAnalysisContext app, ulong address) => Supported(app)
         && ProvePureRaiser(address, Cache.GetValue(app, FindFunctions).Raise, target => ReadBody(app, target));
 
+    internal sealed record StackReset(long TraceOffset, long StringOffset);
+
+    internal static StackReset? GetStackResetRaiser(ApplicationAnalysisContext app, ulong address) => Supported(app)
+        ? FindStackResetRaiser(address, Cache.GetValue(app, FindFunctions).Raise, target => ReadBody(app, target)) : null;
+
+    internal static StackReset? FindStackResetRaiser(ulong address, ISet<ulong> raisers,
+        Func<ulong, IReadOnlyList<Instruction>?> readBody)
+    {
+        var visited = new HashSet<ulong>();
+        while (address != 0 && visited.Count < 6 && visited.Add(address))
+        {
+            var body = readBody(address);
+            if (body is { Count: 1 } && Direct(body[0], Mnemonic.Jmp)) { address = body[0].NearBranchTarget; continue; }
+            if (body is { Count: 3 } && Stack(body[0], Mnemonic.Sub, 0x28)
+                && Direct(body[1], Mnemonic.Call) && body[2].Code == Code.Int3)
+            { address = body[1].NearBranchTarget; continue; }
+            if (body is not { Count: 9 } || !Stack(body[0], Mnemonic.Sub, 0x28)
+                || !Move(body[1], Register.RAX, Register.RCX)
+                || body[2].Code != Code.Add_rm64_imm8 || body[2].Op0Kind != OpKind.Register
+                || body[2].Op0Register != Register.RCX || body[2].Immediate8to64 <= 0
+                || !Direct(body[3], Mnemonic.Call) || !ZeroStore(readBody(body[3].NearBranchTarget))
+                || body[4].Code != Code.Lea_r64_m || body[4].Op0Register != Register.RCX
+                || body[4].MemoryDisplacement64 is 0 or > int.MaxValue
+                || !PlainMemory(body[4], Register.RAX, (long)body[4].MemoryDisplacement64)
+                || !Direct(body[5], Mnemonic.Call) || !ZeroStore(readBody(body[5].NearBranchTarget))
+                || !Move(body[6], Register.RCX, Register.RAX) || !Direct(body[7], Mnemonic.Call)
+                || !ProvePureRaiser(body[7].NearBranchTarget, raisers, readBody) || body[8].Code != Code.Int3) return null;
+            return new StackReset(body[2].Immediate8to64, (long)body[4].MemoryDisplacement64);
+        }
+        return null;
+
+        static bool ZeroStore(IReadOnlyList<Instruction>? body) => body is { Count: 2 }
+            && body[0].Code == Code.Mov_rm64_imm32 && body[0].Op0Kind == OpKind.Memory
+            && PlainMemory(body[0], Register.RCX, 0) && body[0].Immediate32to64 == 0 && body[1].Code == Code.Retnq;
+    }
+
     internal static string? GetDefaultFactoryType(ApplicationAnalysisContext app, ulong address) => Supported(app)
         ? FindDefaultFactoryType(address, Cache.GetValue(app, FindFunctions), target => ReadBody(app, target), target => ReadString(app, target)) : null;
 

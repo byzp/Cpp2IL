@@ -80,6 +80,23 @@ public class ThrowGenerationTests
             Assert.That(Thrown("Array", [null, 0]), Is.TypeOf<NullReferenceException>());
             Assert.That(Thrown("Array", [new Exception[] { null! }, 0]), Is.TypeOf<NullReferenceException>());
             Assert.That(Thrown("Null", null), Is.TypeOf<NullReferenceException>());
+
+            // Native reset raisers discard the local stack/cache while keeping
+            // the original exception and its unrelated managed state.
+            var stale = new InvalidOperationException("original reset message");
+            try { throw stale; } catch (Exception) { }
+            var cachedStack = typeof(Exception).GetField("_stackTraceString", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var remoteStack = typeof(Exception).GetField("_remoteStackTraceString", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            cachedStack.SetValue(stale, "stale local stack"); remoteStack.SetValue(stale, "original remote stack\n");
+            stale.Data["original"] = 17; stale.HelpLink = "original help";
+            var reset = Thrown("Local", [stale])!;
+            Assert.That(reset, Is.SameAs(stale));
+            Assert.That(cachedStack.GetValue(reset), Is.Null);
+            Assert.That(remoteStack.GetValue(reset), Is.EqualTo("original remote stack\n"));
+            Assert.That(reset.StackTrace, Does.Not.Contain("stale local stack"));
+            Assert.That(reset.Message, Is.EqualTo("original reset message"));
+            Assert.That(reset.Data["original"], Is.EqualTo(17));
+            Assert.That(reset.HelpLink, Is.EqualTo("original help"));
             Exception? Thrown(string name, object?[]? arguments) => Assert.Throws<TargetInvocationException>(() => type.GetMethod(name)!.Invoke(null, arguments))!.InnerException;
         }
     }

@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Reflection;
 using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -18,6 +20,84 @@ public static class ThrowHelperRecovery
     private const int MaxStringLength = 64;
     internal sealed record DefaultConstruction(MethodAnalysisContext Constructor, bool Throws);
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, DefaultConstruction?>> Constructions = new();
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, X86ExceptionHelpers.StackReset?>> StackResets = new();
+
+    internal static bool RecoverStackResetRaiser(MethodAnalysisContext method, Instruction call, ulong address)
+    {
+        var reset = StackResets.GetValue(method.AppContext, _ => new()).GetOrAdd(address,
+            target => X86ExceptionHelpers.GetStackResetRaiser(method.AppContext, target));
+        if (reset == null || !MatchesStackResetLayout(method.AppContext.SystemTypes.SystemExceptionType, reset)
+            || FindFreshException(method, call) is not { } type) return false;
+        var argument = (LocalVariable)call.Operands[call.OpCode == OpCode.CallVoid ? 1 : 2];
+        argument.Type = type;
+        // A normal CLR throw clears these same local stack fields. This is
+        // deliberately separate from pure forwarding: the native helper faults
+        // on null before reaching Raise, so an arbitrary nullable value is unsafe.
+        call.OpCode = OpCode.Throw;
+        call.SetOperands(argument);
+        return true;
+    }
+
+    internal static bool MatchesStackResetLayout(TypeAnalysisContext exceptionType, X86ExceptionHelpers.StackReset reset)
+    {
+        var trace = exceptionType.Fields.Where(f => f.DefaultName == "_stackTrace").ToArray();
+        var text = exceptionType.Fields.Where(f => f.DefaultName == "_stackTraceString").ToArray();
+        return trace is [{ IsStatic: false, FieldType.FullName: "System.Object" } a] && a.Offset == reset.TraceOffset
+            && text is [{ IsStatic: false, FieldType.FullName: "System.String" } b] && b.Offset == reset.StringOffset;
+    }
+
+    internal static TypeAnalysisContext? FindFreshException(MethodAnalysisContext method, Instruction call)
+    {
+        var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (!call.IsCall || call.HasNativeReturnBuffer || call.IsVirtualCall || call.Operands.Count <= first
+            || call.Operands[first] is not LocalVariable argument
+            || call.NativeArgumentRegisters is { } registers && (registers.Count == 0 || registers[0] != "rcx")) return null;
+        var cfg = method.ControlFlowGraph!;
+        var instructions = cfg.Instructions;
+        var definitions = instructions.Where(i => i.Destination is LocalVariable).GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(group => group.Count() == 1).ToDictionary(group => group.Key, group => group.Single());
+        var dominators = new DominatorInfo(cfg);
+        var seen = new HashSet<LocalVariable>();
+        var use = call;
+        var local = argument;
+        while (seen.Add(local) && definitions.TryGetValue(local, out var definition))
+        {
+            var block = cfg.FindBlockByInstruction(definition); var useBlock = cfg.FindBlockByInstruction(use);
+            if (block == null || useBlock == null || !dominators.Dominates(block, useBlock)
+                || block == useBlock && block.Instructions.IndexOf(definition) >= block.Instructions.IndexOf(use)) return null;
+            if (definition is { OpCode: OpCode.NewException, Operands: [_, MethodAnalysisContext { DeclaringType: { } type } constructor] })
+            {
+                if (constructor.Name != ".ctor" || constructor.IsStatic || !constructor.IsVoid || constructor.Parameters.Count != 0
+                    || !IsException(type) || !HasExclusiveExceptionUses(local, call, instructions, definitions)) return null;
+                return type;
+            }
+            if (definition is not { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) return null;
+            local = source; use = definition;
+        }
+        return null;
+    }
+
+    private static bool HasExclusiveExceptionUses(LocalVariable root, Instruction raise, IEnumerable<Instruction> instructions,
+        IDictionary<LocalVariable, Instruction> definitions)
+    {
+        var copies = new HashSet<LocalVariable> { root };
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var pair in definitions)
+                if (pair.Value is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } && copies.Contains(source))
+                    changed |= copies.Add(pair.Key);
+        }
+        foreach (var instruction in instructions)
+        {
+            if (ReferenceEquals(instruction, raise)) continue; // the proven native helper consumes only RCX
+            if (!DeadCodeEliminator.UsedLocals(instruction).Any(copies.Contains)) continue;
+            if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                || !copies.Contains(source) || !copies.Contains(destination)) return false;
+        }
+        return true;
+    }
 
     internal static DefaultConstruction? GetDefaultConstruction(ApplicationAnalysisContext app, ulong address) =>
         Constructions.GetValue(app, _ => new()).GetOrAdd(address, target =>
