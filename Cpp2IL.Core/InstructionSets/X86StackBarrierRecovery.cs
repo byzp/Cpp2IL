@@ -139,10 +139,7 @@ internal static class X86StackBarrierRecovery
             }
             while (next < body.Count && body[next].Mnemonic == Mnemonic.Nop)
                 stackOffsets[next++] = offset;
-            if (next == body.Count || !(body[next].Mnemonic == Mnemonic.Ret && body[next].OpCount == 0
-                || body[next].Mnemonic == Mnemonic.Jmp && body[next].Op0Kind is (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
-                    && !addresses.ContainsKey(body[next].NearBranchTarget)
-                    && (body[next].NearBranchTarget < body[0].IP || body[next].NearBranchTarget >= body[^1].NextIP))) return false;
+            if (next == body.Count || !FrameExit(body[next])) return false;
             stackOffsets[next] = offset;
             for (var part = index; part <= next; part++) epilogues[part] = true;
             exits[next] = true;
@@ -160,6 +157,10 @@ internal static class X86StackBarrierRecovery
             if (instruction.FlowControl is FlowControl.Interrupt or FlowControl.Exception) return false;
             if (instruction.FlowControl == FlowControl.IndirectBranch)
             {
+                // A complete epilogue has already ended this frame's lifetime.
+                // Its tail target need not be known to prove the earlier private
+                // word and dead flags. Jumps inside the live frame still fail.
+                if (exits[index]) continue;
                 if (switchTargets == null || !switchTargets.TryGetValue(index, out var targets)) return false;
                 foreach (var address in targets)
                     if (epilogues[addresses[address]] && !Restore(body[addresses[address]], size)) return false;
@@ -189,6 +190,21 @@ internal static class X86StackBarrierRecovery
                             && instruction.GetOpRegister(operand).GetFullRegister() == Register.RSP))) return false;
         }
         return true;
+
+        bool FrameExit(Instruction instruction)
+        {
+            if (instruction.Mnemonic == Mnemonic.Ret && instruction.OpCount == 0) return true;
+            if (instruction.Mnemonic != Mnemonic.Jmp) return false;
+            return instruction.Op0Kind switch
+            {
+                OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64 =>
+                    !addresses.ContainsKey(instruction.NearBranchTarget)
+                    && (instruction.NearBranchTarget < body[0].IP || instruction.NearBranchTarget >= body[^1].NextIP),
+                OpKind.Register => instruction.Op0Register.GetFullRegister() != Register.RSP,
+                OpKind.Memory => instruction.MemoryBase != Register.RSP && instruction.MemoryIndex != Register.RSP,
+                _ => false,
+            };
+        }
     }
 
     private static bool Nonvolatile(Register register) => register is Register.RBX or Register.RBP or Register.RSI or Register.RDI

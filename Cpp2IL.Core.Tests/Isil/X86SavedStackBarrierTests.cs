@@ -40,6 +40,8 @@ public unsafe class X86SavedStackBarrierTests
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b e9 00 10 00 00", 1)]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b c3", 1)]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 8b 44 24 30 48 83 c4 20 5b c3", 1)]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b ff e0", 1)]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b 41 ff a0 c8 01 00 00", 1)]
     public void CompleteReturnAndTailcallEpiloguesProveThePrivateFrame(string program, int fences)
         => Assert.That(X86StackBarrierRecovery.Find(Decode(program)).Count, Is.EqualTo(fences));
 
@@ -50,7 +52,10 @@ public unsafe class X86SavedStackBarrierTests
     [TestCase("53 55 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b 5d c3")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 18 5b c3")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 ec 08 48 83 c4 20 5b c3")]
-    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b ff e0")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 ff e0")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 18 5b ff e0")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b ff e4")]
+    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b ff 24 24")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 e9 00 10 00 00 48 83 c4 20 5b c3")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 85 c0 75 f1 48 83 c4 20 5b c3")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 85 c0 75 04 48 83 c4 20 5b c3")]
@@ -60,6 +65,38 @@ public unsafe class X86SavedStackBarrierTests
     [TestCase("53 48 83 ec 20 f3 f0 83 0c 24 00 48 83 c4 20 5b c3")]
     public void ObservedEscapedOrPartiallyRestoredFramesRemainNative(string program)
         => Assert.That(X86StackBarrierRecovery.Find(Decode(program)), Is.Empty);
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void CompleteIndirectTailcallsKeepPrivateFencesAndNativeReturnBits(bool virtualTarget)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Native comparison requires an x64 host.");
+        // Both targets really return through the original caller's return address.
+        var targetCode = Hex("4c 89 c0 c3");
+        using var target = new X86PointerMemoryTests.NativeProgram(targetCode);
+        var table = (nint*)Marshal.AllocHGlobal(sizeof(nint)); *table = target.CodeAddress;
+        try
+        {
+            var program = "53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 48 83 c4 20 5b "
+                + (virtualTarget ? "ff 21" : "ff e1");
+            Assert.That(X86StackBarrierRecovery.Find(Decode(program)), Has.Count.EqualTo(1));
+            var wrapper = "48 83 ec 28 e8 05 00 00 00 48 83 c4 28 c3 ";
+            using var original = new X86PointerMemoryTests.NativeProgram(Hex(wrapper + program));
+            var bytes = Hex(program); Hex("0f ae f0 90 90").CopyTo(bytes, 10); // same-width mfence + padding
+            using var changed = new X86PointerMemoryTests.NativeProgram(Hex(wrapper).Concat(bytes).ToArray());
+            var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(original.Address);
+            var recovered = Marshal.GetDelegateForFunctionPointer<NativeCall>(changed.Address);
+            foreach (var condition in new[] { 0L, 1L, -1L })
+            foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+            {
+                var address = virtualTarget ? (byte*)table : (byte*)target.CodeAddress;
+                Assert.That(recovered(address, condition, value), Is.EqualTo(native(address, condition, value)));
+                Assert.That(recovered(address, condition, value), Is.EqualTo(value));
+            }
+        }
+        finally { Marshal.FreeHGlobal((nint)table); }
+    }
 
     private static List<Instruction> Decode(string program)
     {
