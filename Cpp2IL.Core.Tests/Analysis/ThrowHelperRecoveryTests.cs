@@ -155,6 +155,34 @@ public class ThrowHelperRecoveryTests
     }
 
     [Test]
+    public void EmptyLocalStringsRequireAProvenCapacityBranchAndTheCompleteTakenReturnPath()
+    {
+        var bytes = Hex("40 53 48 83 ec 40 33 c0 48 89 44 24 20 48 89 44 24 30 48 c7 44 24 38 07 00 00 00 66 89 44 24 20 " +
+            "4c 8d 05 00 00 00 00 48 8d 15 00 00 00 00 48 8b 0d 00 00 00 00 e8 00 00 00 00 48 8b c8 e8 00 00 00 00 " +
+            "48 8b d8 33 d2 48 8b c8 e8 00 00 00 00 90 48 8b 54 24 38 48 83 fa 08 72 34");
+        Relocate(bytes, Factory, 35, Name); Relocate(bytes, Factory, 42, Namespace); Relocate(bytes, Factory, 49, Corlib);
+        Relocate(bytes, Factory, 54, ClassFromName); Relocate(bytes, Factory, 62, ObjectNew); Relocate(bytes, Factory, 75, Initialize);
+        var prefix = Decode(bytes, Factory).ToList();
+        var epilogueAddress = prefix[^1].NearBranchTarget;
+        var epilogue = Decode(Hex("48 8b c3 48 83 c4 40 5b c3"), epilogueAddress).ToList();
+        IReadOnlyList<Native.Instruction>? Read(ulong address) => address == Factory ? prefix : address == epilogueAddress ? epilogue : null;
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(Factory, Functions, Read, ReadString), Is.EqualTo("System.IndexOutOfRangeException"));
+        foreach (var body in new[] { prefix, epilogue })
+            for (var i = 0; i < body.Count; i++)
+            {
+                var saved = body[i]; body[i] = saved.Mnemonic == Native.Mnemonic.Nop ? Call(0xA000) : Native.Instruction.Create(Native.Code.Nopd);
+                Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(Factory, Functions, Read, ReadString), Is.Null, $"changed local-string operation {i}");
+                body[i] = saved;
+            }
+        var capacity = prefix[5];
+        bytes[23] = 8; prefix[5] = Decode(bytes, Factory)[5];
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(Factory, Functions, Read, ReadString), Is.Null, "a heap-capacity string may execute cleanup");
+        prefix[5] = capacity;
+        prefix[15] = Move(Native.Register.RCX, Native.Register.RSP);
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(Factory, Functions, Read, ReadString), Is.Null, "the initializer cannot receive the local string's address");
+    }
+
+    [Test]
     public void NullThrowWrappersMayInitializeOnlyProvenLocalScratchBeforeAnInputIndependentThrow()
     {
         const ulong scratchAddress = 0xA000;
@@ -174,6 +202,38 @@ public class ThrowHelperRecoveryTests
             }
         thrower[2] = Move(Native.Register.RCX, Native.Register.RDX);
         Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.Null, "the next call cannot consume the scratch object as its exception");
+    }
+
+    [Test]
+    public void MessageFactoriesMayUseTheDefaultConstructorOnlyAfterTheCallerProvesAnEmptySpan()
+    {
+        const ulong scratchAddress = 0xB000, sharedAddress = 0xA000, epilogueAddress = 0xA100;
+        var wrapper = Decode(Hex("48 83 ec 38 48 8d 4c 24 20 e8 00 00 00 00 48 8b c8 e8 00 00 00 00 cc"), 0x1000).ToList();
+        wrapper[2] = Call(scratchAddress); wrapper[4] = Call(0x1100);
+        var scratch = Decode(Hex("33 c0 48 89 01 48 89 41 08 48 8b c1 c3"), scratchAddress).ToList();
+        var namedBytes = Hex("4c 8b c9 4c 8d 05 00 00 00 00 48 8b 0d 00 00 00 00 48 8d 15 00 00 00 00 e9 00 00 00 00");
+        Relocate(namedBytes, Factory, 6, Name); Relocate(namedBytes, Factory, 13, Corlib);
+        Relocate(namedBytes, Factory, 20, Namespace); Relocate(namedBytes, Factory, 25, sharedAddress);
+        var named = Decode(namedBytes, Factory).ToList();
+        var sharedBytes = Hex("48 89 6c 24 18 57 48 83 ec 20 49 8b f9 e8 00 00 00 00 48 8b c8 e8 00 00 00 00 " +
+            "33 d2 48 8b c8 48 8b e8 e8 00 00 00 00 48 83 7f 08 00 0f 86 00 00 00 00");
+        Relocate(sharedBytes, sharedAddress, 14, ClassFromName); Relocate(sharedBytes, sharedAddress, 22, ObjectNew);
+        Relocate(sharedBytes, sharedAddress, 35, Initialize); Relocate(sharedBytes, sharedAddress, 46, epilogueAddress);
+        var shared = Decode(sharedBytes, sharedAddress).ToList();
+        var epilogue = Decode(Hex("48 8b c5 48 8b 6c 24 40 48 83 c4 20 5f c3"), epilogueAddress).ToList();
+        var thrower = ThrowBody();
+        IReadOnlyList<Native.Instruction>? Read(ulong address) => address switch
+        { 0x1000 => wrapper, 0x1100 => thrower, Factory => named, sharedAddress => shared, epilogueAddress => epilogue, scratchAddress => scratch, _ => null };
+        Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.EqualTo("System.IndexOutOfRangeException"));
+        Assert.That(X86ExceptionHelpers.FindThrownType(0x1100, Functions, Read, ReadString), Is.Null, "an arbitrary incoming message may be nonempty");
+        Assert.That(X86ExceptionHelpers.FindDefaultFactoryType(Factory, Functions, Read, ReadString), Is.Null, "do not erase returning factories' message inputs");
+        foreach (var body in new[] { wrapper, scratch, named, shared, epilogue })
+            for (var i = 0; i < body.Count; i++)
+            {
+                var saved = body[i]; body[i] = Native.Instruction.Create(Native.Code.Nopd);
+                Assert.That(X86ExceptionHelpers.FindThrownType(0x1000, Functions, Read, ReadString), Is.Null, $"changed empty-message operation {i}");
+                body[i] = saved;
+            }
     }
 
     [TestCase(false, false)]
