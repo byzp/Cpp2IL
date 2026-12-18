@@ -37,6 +37,88 @@ public unsafe class X86SavedStackBarrierTests
         }
     }
 
+    [TestCase("44 88 44 24 18", "0f b6 44 24 40", 8)]
+    [TestCase("66 44 89 44 24 18", "0f b7 44 24 40", 16)]
+    [TestCase("44 89 44 24 18", "8b 44 24 40", 32)]
+    [TestCase("4c 89 44 24 18", "48 8b 44 24 40", 64)]
+    public void ParameterHomeStoresKeepWidthsValuesAndConditionalFencesInUnchangedCSharp(string store, string load, int bits)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Native comparison requires an x64 Linux or Windows host.");
+        var program = "48 89 5c 24 08 89 54 24 10 " + store
+            + " 53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 45 33 c0 "
+            + load + " 48 83 c4 20 5b c3";
+        Assert.That(X86StackBarrierRecovery.Find(Decode(program)), Has.Count.EqualTo(1));
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var types = X86PointerMemoryTests.Compile(app, [("ParameterHomeStackFence", program)], app.SystemTypes.SystemInt64Type);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex("48 83 ec 28 e8 05 00 00 00 48 83 c4 28 c3 " + program));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+        foreach (var type in types)
+        {
+            var recovered = (NativeCall)type.GetMethod("ParameterHomeStackFence")!.CreateDelegate(typeof(NativeCall));
+            foreach (var condition in new[] { 0L, 1L, -1L, long.MinValue })
+            foreach (var value in new[] { 0L, 1L, -1L, 0x123456789abcdefL, long.MinValue, long.MaxValue })
+            {
+                var expected = bits == 64 ? value : (long)((ulong)value & ((1UL << bits) - 1));
+                Assert.That(native(null, condition, value), Is.EqualTo(expected));
+                Assert.That(recovered(null, condition, value), Is.EqualTo(expected));
+            }
+        }
+    }
+
+    [TestCase("48 89 4c 24 08")]
+    [TestCase("48 89 54 24 10")]
+    [TestCase("4c 89 44 24 18")]
+    [TestCase("4c 89 4c 24 20")]
+    public void WindowsIntegerArgumentHomesCanPrecedeTheFixedFrame(string store)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode(store + " 48 83 ec 28 f0 83 0c 24 00 48 83 c4 28 c3")), Has.Count.EqualTo(1));
+
+    [Test]
+    public void ExistingUnalignedNonvolatileShadowSavesStillEstablishTheFixedFrame()
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("48 89 5c 24 09 48 83 ec 28 f0 83 0c 24 00 48 83 c4 28 c3")), Has.Count.EqualTo(1));
+
+    [TestCase("48 89 4c 24 00")]
+    [TestCase("48 89 4c 24 28")]
+    [TestCase("48 89 4c 24 09")]
+    [TestCase("65 48 89 4c 24 08")]
+    [TestCase("48 89 44 24 08")]
+    [TestCase("89 5c 24 08")]
+    [TestCase("48 89 64 24 08")]
+    [TestCase("48 89 4c 14 08")]
+    public void UnprovenHomeStoresCannotEstablishAPrivateFrame(string store)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode(store + " 48 83 ec 28 f0 83 0c 24 00 48 83 c4 28 c3")), Is.Empty);
+
+    [TestCase("48 0f be 44 24 40", 8, false)]
+    [TestCase("0f be 44 24 40", 8, true)]
+    [TestCase("48 0f bf 44 24 40", 16, false)]
+    [TestCase("0f bf 44 24 40", 16, true)]
+    [TestCase("48 63 44 24 40", 32, false)]
+    public void SignedStackLoadsKeepTheirSignAndDwordRegisterZeroExtension(string load, int bits, bool clearUpper)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Native comparison requires an x64 Linux or Windows host.");
+        var program = "4c 89 44 24 18 53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 "
+            + load + " 48 83 c4 20 5b c3";
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var types = X86PointerMemoryTests.Compile(app, [("HomeSignedStackFence", program)], app.SystemTypes.SystemInt64Type);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex("48 83 ec 28 e8 05 00 00 00 48 83 c4 28 c3 " + program));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+        foreach (var type in types)
+        {
+            var recovered = (NativeCall)type.GetMethod("HomeSignedStackFence")!.CreateDelegate(typeof(NativeCall));
+            foreach (var condition in new[] { 0L, 1L, -1L })
+            foreach (var value in new[] { 0L, 1L, -1L, 0x80L, 0x8000L, 0x80000000L, 0x123456789abcdefL, long.MinValue, long.MaxValue })
+            {
+                var expected = value << (64 - bits) >> (64 - bits);
+                if (clearUpper) expected = (uint)expected;
+                Assert.That(native(null, condition, value), Is.EqualTo(expected));
+                Assert.That(recovered(null, condition, value), Is.EqualTo(expected));
+            }
+        }
+    }
+
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b e9 00 10 00 00", 1)]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b c3", 1)]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 8b 44 24 30 48 83 c4 20 5b c3", 1)]

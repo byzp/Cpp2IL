@@ -210,10 +210,22 @@ internal static class X86StackBarrierRecovery
     private static bool Nonvolatile(Register register) => register is Register.RBX or Register.RBP or Register.RSI or Register.RDI
         or Register.R12 or Register.R13 or Register.R14 or Register.R15;
 
-    private static bool ShadowSave(Instruction instruction) => instruction.Mnemonic == Mnemonic.Mov
-        && instruction.Op0Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None
-        && instruction.MemorySize.GetSize() == 8 && instruction.MemoryDisplacement64 is >= 8 and <= 0x20
-        && instruction.Op1Kind == OpKind.Register && Nonvolatile(instruction.Op1Register);
+    private static bool ShadowSave(Instruction instruction)
+    {
+        // Parameter home stores precede SUB RSP just like nonvolatile saves.
+        // They touch the caller-provided shadow space, above this frame's
+        // private fence word. Keep their instructions and original widths.
+        if (instruction.Mnemonic != Mnemonic.Mov || instruction.Op0Kind != OpKind.Memory
+            || instruction.MemoryBase != Register.RSP || instruction.MemoryIndex != Register.None
+            || instruction.SegmentPrefix is Register.FS or Register.GS
+            || instruction.Op1Kind != OpKind.Register) return false;
+        var width = instruction.MemorySize.GetSize();
+        var register = instruction.Op1Register;
+        return width == 8 && Nonvolatile(register) && instruction.MemoryDisplacement64 is >= 8 and <= 0x20
+            || instruction.MemoryDisplacement64 is 8 or 16 or 24 or 32
+                && width is 1 or 2 or 4 or 8 && register.GetSize() == width
+                && register.GetFullRegister() is Register.RCX or Register.RDX or Register.R8 or Register.R9;
+    }
 
     private static bool Restore(Instruction instruction, int size) => instruction.Mnemonic == Mnemonic.Add
         && instruction.Op0Kind == OpKind.Register && instruction.Op0Register == Register.RSP

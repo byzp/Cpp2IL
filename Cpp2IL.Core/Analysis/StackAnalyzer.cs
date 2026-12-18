@@ -212,6 +212,22 @@ public class StackAnalyzer
 
     private static void ReplaceStackWithRegisters(MethodAnalysisContext method)
     {
+        // A local holds a scalar value, while a native stack load consumes only
+        // its access-width bits. In particular MOVZX and dword loads must not
+        // inherit the sign or high bits of the value saved in the slot.
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        foreach (var instruction in block.Instructions.ToArray())
+        {
+            if (instruction is not { OpCode: OpCode.Move, Operands: [Register destination,
+                StackOffset { WidthBits: 8 or 16 or 32, IsFloatingPoint: false } loaded] }) continue;
+            instruction.OpCode = OpCode.IntegerExtract;
+            instruction.SetOperands(destination, new Register(null, NameForSlot(loaded)),
+                new Immediate(loaded.WidthBits), new Immediate(0), new Immediate(loaded.SignExtend ? 1 : 0));
+            if (loaded.SignExtend && loaded.ClearUpper32)
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction) + 1,
+                    new Instruction(instruction.Index, OpCode.IntegerInsert, destination, destination, destination,
+                        new Immediate(32), new Immediate(0)));
+        }
         var instructions = method.ControlFlowGraph!.Instructions;
 
         // Replace stack offset operands
