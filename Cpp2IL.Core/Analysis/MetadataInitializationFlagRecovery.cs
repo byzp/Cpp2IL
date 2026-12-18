@@ -38,8 +38,8 @@ internal static class MetadataInitializationFlagRecovery
             var next = app.GetAddressOfNextFunctionStart(address);
             if (next > address) length = (int)Math.Min((ulong)length, next - address);
             var body = X86Utils.Disassemble(raw.Slice((int)offset, length), address, false);
-            var flag = Find(body, initializer);
-            if (flag != 0 && pe.IsUnwrittenWritableZeroFilledByte(flag)) addresses.Add(flag);
+            foreach (var flag in FindAll(body, initializer))
+                if (pe.IsUnwrittenWritableZeroFilledByte(flag)) addresses.Add(flag);
         }
         Install(app, addresses);
     }
@@ -148,6 +148,24 @@ internal static class MetadataInitializationFlagRecovery
             return 0;
         }
         return 0;
+    }
+
+    internal static HashSet<ulong> FindAll(IReadOnlyList<Instruction> body, ulong initializer)
+    {
+        var flags = new HashSet<ulong>();
+        if (initializer == 0) return flags;
+        // Inlined getters can introduce additional independent guards after
+        // a previous merge. Each complete call/fence/publication region must
+        // supply its own proof; an earlier branch is not part of that region.
+        for (var index = 0; index < body.Count; index++)
+        {
+            var instruction = body[index];
+            if (instruction.Mnemonic != Mnemonic.Cmp || instruction.Op0Kind != OpKind.Memory
+                || !instruction.Op1Kind.IsImmediate() || instruction.GetImmediate(1) != 0 || !ByteGlobal(instruction)) continue;
+            var flag = Find(body.Skip(index).ToArray(), initializer);
+            if (flag != 0) flags.Add(flag);
+        }
+        return flags;
     }
 
     private static bool ByteGlobal(Instruction instruction) => instruction.MemoryBase == Register.RIP

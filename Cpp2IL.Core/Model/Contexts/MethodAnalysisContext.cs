@@ -475,6 +475,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         DynamicArrayTypeTestRecovery.Run(this);
         NativeArrayHelperRecovery.Run(this);
         KeyFunctionRecovery.RecoverClassInitializers(this);
+        // Late call/result simplification can make an initializer's target
+        // exact. Revisit its guard and static storage before emitting pointers.
+        ClassInitializationGuardRecovery.Run(this);
+        StaticStorageReadRecovery.Run(this);
         DeadCodeEliminator.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 

@@ -36,6 +36,24 @@ public unsafe class MetadataInitializationFlagRecoveryTests
         Assert.That(MetadataInitializationFlagRecovery.Find(Decode(Program), 0x3000), Is.EqualTo(Flag));
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void IndependentInlinedGuardsEachRequireACompletePublicationProtocol(bool brokenSecondFence)
+    {
+        var first = Hex(Program).Take(0x25).ToArray();
+        var second = Hex(Program);
+        // Both byte tables use the same instruction layout. Relocate the
+        // second region's call while giving it a distinct shared flag byte.
+        var displacement = first.Length - 4;
+        BitConverter.GetBytes(0x2000 - displacement - 0xb).CopyTo(second, 6);
+        BitConverter.GetBytes(0x2000 - displacement - 0x25).CopyTo(second, 0x20);
+        BitConverter.GetBytes(0x3000 - displacement - 0x19).CopyTo(second, 0x15);
+        if (brokenSecondFence) Array.Fill(second, (byte)0x90, 0x19, 5);
+        var body = Decode(Convert.ToHexString(first.Concat(second.Skip(4)).ToArray()));
+        var flags = MetadataInitializationFlagRecovery.FindAll(body, 0x3000);
+        Assert.That(flags, Is.EquivalentTo(brokenSecondFence ? new[] { Flag } : new[] { Flag, Flag + 0x1000 }));
+    }
+
     [TestCase("75 18", "74 18")]
     [TestCase("e8 e7 2f 00 00", "e8 e8 2f 00 00")]
     [TestCase("f0 83 0c 24 00", "90 90 90 90 90")]

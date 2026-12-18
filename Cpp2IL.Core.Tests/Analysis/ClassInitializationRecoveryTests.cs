@@ -22,15 +22,17 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class ClassInitializationRecoveryTests
 {
-    [TestCase(false, false, false)]
-    [TestCase(false, true, false)]
-    [TestCase(true, false, false)]
-    [TestCase(true, true, false)]
-    [TestCase(false, false, true)]
-    [TestCase(false, true, true)]
-    [TestCase(true, false, true)]
-    [TestCase(true, true, true)]
-    public void ClassInitializationKeepsOneTimeEffectsAndCachedFailures(bool throws, bool copiedType, bool guarded)
+    [TestCase(false, false, false, false)]
+    [TestCase(false, true, false, false)]
+    [TestCase(true, false, false, false)]
+    [TestCase(true, true, false, false)]
+    [TestCase(false, false, true, false)]
+    [TestCase(false, true, true, false)]
+    [TestCase(true, false, true, false)]
+    [TestCase(true, true, true, false)]
+    [TestCase(false, true, true, true)]
+    [TestCase(true, true, true, true)]
+    public void ClassInitializationKeepsOneTimeEffectsAndCachedFailures(bool throws, bool copiedType, bool guarded, bool lateResolution)
     {
         var app = TestGameLoader.LoadSimple2019Game();
         new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
@@ -91,9 +93,16 @@ public class ClassInitializationRecoveryTests
             ]);
             context.Locals.AddRange([status, condition, effectsClass, storage]);
         }
+        if (lateResolution)
+        {
+            var unused = new LocalVariable("unusedReturn", new Register(null, "unusedReturn"));
+            var block = context.ControlFlowGraph!.FindBlockByInstruction(call)!;
+            block.Instructions.Insert(block.Instructions.IndexOf(call) + 1, new Instruction(40, OpCode.Move, unused, result));
+        }
         KeyFunctionRecovery.Run(context);
-        Assert.That(call.OpCode, Is.EqualTo(OpCode.RunClassConstructor));
+        Assert.That(call.OpCode, Is.EqualTo(lateResolution ? OpCode.Call : OpCode.RunClassConstructor));
         MetadataInitGuardRemover.Run(context); DeadCodeEliminator.Run(context);
+        if (lateResolution) KeyFunctionRecovery.RecoverClassInitializers(context);
         if (guarded)
         {
             ClassInitializationGuardRecovery.Run(context, 0xe0);
