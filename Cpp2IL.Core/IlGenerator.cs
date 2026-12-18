@@ -38,6 +38,7 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        NativeScalarStackStorage.VerifyInitialized(context);
         if (NativeReturnBufferMethods.UsesBuffer(context)) NativeReturnBufferMethods.Generate(context, definition);
         else GenerateIlDirect(context, definition);
     }
@@ -48,6 +49,7 @@ public static class IlGenerator
         var assembly = context.DeclaringType!.DeclaringAssembly;
         var module = definition.DeclaringModule!;
         var factory = module.CorLibTypeFactory;
+        NativeScalarStackStorage.VerifyInitialized(context);
 
         var noteIssueContext = assembly
             .GetTypeByFullName($"{HelpersNamespace}.{HelpersTypeName}")?.Methods.FirstOrDefault(m => m.Name == NoteIssueMethodName);
@@ -91,6 +93,8 @@ public static class IlGenerator
 
             if (operand is MemoryOperand memory && memory.Base is LocalVariable local3)
                 local = local3;
+            if (operand is AddressOf { Target: MemoryOperand { Base: LocalVariable storage } })
+                local = storage;
 
             var elementOperand = operand is AddressOf { Target: ArrayAccess elementAddress } ? elementAddress : operand;
 
@@ -119,7 +123,9 @@ public static class IlGenerator
             TypeSignature ilType;
 
             // Use object if type couldn't be determined, or if it's void, which no locals sig can hold
-            if (local.Type != null && local.Type != context.AppContext.SystemTypes.SystemVoidType)
+            if (local.Register.LocalStorageSizeBytes > 8)
+                ilType = ScalarStackStorageType(module, local.Register.LocalStorageSizeBytes).ToTypeSignature();
+            else if (local.Type != null && local.Type != context.AppContext.SystemTypes.SystemVoidType)
                 ilType = local.Type.ToTypeSignature();
             else
                 ilType = module.CorLibTypeFactory.Object;
@@ -325,6 +331,17 @@ public static class IlGenerator
             case OpCode.UnknownValue:
                 if (instruction.OpCode == OpCode.UnknownValue)
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
+                if (instruction.Operands[0] is MemoryOperand { IsLocalStorage: true } stackStorage)
+                {
+                    LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, context.AppContext.SystemTypes.SystemByteType);
+                    LoadScalarFieldBits(instruction.Operands[1], stackStorage.WidthBits / 8, method, locals, writeLine);
+                    instructions.Add(stackStorage.WidthBits switch
+                    {
+                        8 => CilOpCodes.Stind_I1, 16 => CilOpCodes.Stind_I2, 32 => CilOpCodes.Stind_I4, 64 => CilOpCodes.Stind_I8,
+                        _ => throw new DecompilerException("Cannot recover a non-scalar native stack store"),
+                    });
+                    break;
+                }
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
                     if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
@@ -1390,6 +1407,12 @@ public static class IlGenerator
             case AddressOf { Target: LocalVariable addressed }:
                 LoadLocalAddress(addressed, method, locals);
                 break;
+            case AddressOf { Target: MemoryOperand { IsLocalStorage: true } stackAddress }:
+                var addressType = expectedType is ByRefTypeAnalysisContext reference ? reference.ElementType
+                    : expectedType is PointerTypeAnalysisContext pointer ? pointer.ElementType : expectedType?.AppContext.SystemTypes.SystemByteType
+                        ?? ((LocalVariable)stackAddress.Base!).Type!.AppContext.SystemTypes.SystemByteType;
+                LoadNativeMemoryAddress(stackAddress, method, locals, writeLine, addressType);
+                break;
             case AddressOf { Target: FieldReference addressedField }:
                 if (addressedField.Field is NativeScalarFieldAccessAnalysisContext)
                 {
@@ -1895,6 +1918,25 @@ public static class IlGenerator
 
     private static TypeAnalysisContext? NativeMemoryStorageType(MemoryOperand memory)
     {
+        if (memory.IsLocalStorage)
+        {
+            if (memory.Base is not LocalVariable { Register.LocalStorageSizeBytes: > 0, Type: { } localType }
+                || memory.Index != null || memory.Scale != 0 || memory.WidthBits is not (8 or 16 or 32 or 64))
+                throw new DecompilerException("Cannot prove native scalar local storage");
+            var local = (LocalVariable)memory.Base;
+            if (memory.Addend < 0 || memory.Addend + memory.WidthBits / 8 > local.Register.LocalStorageSizeBytes)
+                throw new DecompilerException("Native scalar local access exceeds its byte storage");
+            var system = localType.AppContext.SystemTypes;
+            return (memory.WidthBits, memory.IsFloatingPoint, memory.SignExtend) switch
+            {
+                (8, false, false) => system.SystemByteType, (8, false, true) => system.SystemSByteType,
+                (16, false, false) => system.SystemUInt16Type, (16, false, true) => system.SystemInt16Type,
+                (32, false, false) => system.SystemUInt32Type, (32, false, true) => system.SystemInt32Type,
+                (64, false, _) => system.SystemInt64Type,
+                (32, true, _) => system.SystemSingleType, (64, true, _) => system.SystemDoubleType,
+                _ => throw new DecompilerException("Cannot interpret native scalar local bits"),
+            };
+        }
         var referent = memory.Base switch
         {
             LocalVariable { Type: PointerTypeAnalysisContext pointer } => pointer.ElementType,
@@ -1925,7 +1967,18 @@ public static class IlGenerator
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, TypeAnalysisContext storageType)
     {
         var instructions = method.CilMethodBody!.Instructions;
-        LoadOperand(memory.Base!, method, locals, writeLine);
+        if (memory.IsLocalStorage)
+        {
+            if (memory.Base is not LocalVariable local || local.Register.LocalStorageSizeBytes <= 0
+                || memory.Index != null || memory.Scale != 0 || memory.Addend < 0
+                || memory.Addend + memory.WidthBits / 8 > local.Register.LocalStorageSizeBytes)
+                throw new DecompilerException("Cannot address a native scalar local byte range");
+            LoadLocalAddress(local, method, locals);
+            // This reference-free stack storage cannot move during a GC.
+            // Byte-pointer arithmetic needs no modern Unsafe.AddByteOffset.
+            instructions.Add(CilOpCodes.Conv_U);
+        }
+        else LoadOperand(memory.Base!, method, locals, writeLine);
         if (memory.Index != null)
         {
             LoadOperand(memory.Index, method, locals, writeLine);
@@ -1944,7 +1997,7 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Conv_I);
             instructions.Add(CilOpCodes.Add);
         }
-        if (memory.Base is LocalVariable { Type: PointerTypeAnalysisContext pointer } && pointer.ElementType.FullName != storageType.FullName)
+        if (memory.IsLocalStorage || memory.Base is LocalVariable { Type: PointerTypeAnalysisContext pointer } && pointer.ElementType.FullName != storageType.FullName)
         {
             // Carry the actual access type into C# decompilation. ILSpy can
             // otherwise infer a byte* dereference for ldind.i1 and lose its sign.
@@ -1954,6 +2007,26 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Stloc, typedAddress);
             instructions.Add(CilOpCodes.Ldloc, typedAddress);
         }
+    }
+
+    private static TypeDefinition ScalarStackStorageType(ModuleDefinition module, int size)
+    {
+        if (size is <= 8 or > 4096) throw new DecompilerException("Invalid scalar stack byte storage size");
+        var name = "NativeScalarStackBytes_" + size.ToString("X");
+        var existing = module.TopLevelTypes.FirstOrDefault(type => type.Namespace == HelpersNamespace && type.Name == name);
+        if (existing != null)
+        {
+            if (existing.ClassLayout?.ClassSize != size || !existing.IsExplicitLayout || existing.Fields.Count != 0
+                || existing.BaseType?.FullName != "System.ValueType")
+                throw new DecompilerException("Native scalar stack storage type name collision");
+            return existing;
+        }
+        var storage = new TypeDefinition(HelpersNamespace, name, AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.NotPublic
+            | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Sealed | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.ExplicitLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"))
+            { ClassLayout = new ClassLayout(1, (uint)size) };
+        module.TopLevelTypes.Add(storage);
+        return storage;
     }
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)

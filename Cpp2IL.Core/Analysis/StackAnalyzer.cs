@@ -47,6 +47,7 @@ public class StackAnalyzer
         analyzer.ResolveFrameAliases(graph);
         analyzer.CorrectOffsets(graph);
         NativeStackReturnBuffers.Bind(method);
+        NativeScalarStackStorage.Bind(method);
         ReplaceStackWithRegisters(method);
 
         graph.RemoveNops();

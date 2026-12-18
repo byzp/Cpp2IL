@@ -21,6 +21,10 @@ public struct MemoryOperand(IOperand? baseRegister = null, IOperand? indexRegist
     public bool SignExtend;
     public bool ClearUpper32;
 
+    // A bounded byte access inside an addressable, reference-free local.
+    // Base denotes the storage itself rather than a pointer held in that local.
+    public bool IsLocalStorage;
+
     public bool IsConstant => Base == null && Index == null && Scale == 0;
 
     public override string ToString()

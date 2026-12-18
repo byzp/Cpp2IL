@@ -156,7 +156,7 @@ public class SsaForm
                 yield return register;
             else if (operand is AddressOf { Target: Register addressed })
                 yield return addressed;
-            else if (operand is MemoryOperand memory)
+            else if ((operand is AddressOf address ? address.Target : operand) is MemoryOperand memory)
             {
                 if (memory.Base is Register baseRegister)
                     yield return baseRegister;
@@ -321,14 +321,14 @@ public class SsaForm
             {
                 instruction.SetOperand(i, CurrentVersion(register.Number));
             }
-            else if (operand is MemoryOperand memory)
+            else if ((operand is AddressOf address ? address.Target : operand) is MemoryOperand memory)
             {
                 if (memory.Base is Register { IsStorage: false } baseRegister)
                     memory.Base = CurrentVersion(baseRegister.Number);
                 if (memory.Index is Register { IsStorage: false } indexRegister)
                     memory.Index = CurrentVersion(indexRegister.Number);
 
-                instruction.SetOperand(i, memory); // MemoryOperand is a struct, write the copy back
+                instruction.SetOperand(i, operand is AddressOf ? new AddressOf(memory) : memory);
             }
         }
     }

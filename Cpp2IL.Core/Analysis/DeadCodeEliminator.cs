@@ -31,11 +31,26 @@ public static class DeadCodeEliminator
             changed = false;
 
             var useCounts = CountUses(cfg);
+            var readStorage = new HashSet<string>();
+            foreach (var instruction in cfg.Instructions)
+            for (var index = 0; index < instruction.Operands.Count; index++)
+            {
+                var operand = instruction.Operands[index];
+                var memory = (operand is AddressOf address ? address.Target : operand) as MemoryOperand?;
+                if (memory is not { IsLocalStorage: true, Base: LocalVariable storage }) continue;
+                if (index != 0 || instruction.OpCode != OpCode.Move || operand is AddressOf)
+                    readStorage.Add(storage.Register.Name);
+            }
 
             foreach (var block in cfg.Blocks)
             {
                 foreach (var instruction in block.Instructions)
                 {
+                    if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable storage }, var value] }
+                        && !readStorage.Contains(storage.Register.Name) && !MayFault(value))
+                    {
+                        instruction.OpCode = OpCode.Nop; instruction.SetOperands(); changed = true; continue;
+                    }
                     if (!IsRemovable(instruction.OpCode) || instruction.Operands.Any(MayFault))
                         continue;
 
@@ -117,6 +132,7 @@ public static class DeadCodeEliminator
     // Static field loads can also run a type initializer. Keep them in order.
     internal static bool MayFault(IOperand operand) => operand switch
     {
+        MemoryOperand { IsLocalStorage: true } => false,
         MemoryOperand or FieldReference or ArrayAccess or ArrayLength => true,
         AddressOf address => MayFault(address.Target),
         _ => false,

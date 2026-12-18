@@ -133,7 +133,7 @@ public static class MetadataResolver
             {
                 var operand = instruction.Operands[i];
 
-                if (operand is not MemoryOperand memory)
+                if (operand is not MemoryOperand memory || memory.IsLocalStorage)
                     continue;
 
                 // Has to be [base (local) + addend (field offset)]

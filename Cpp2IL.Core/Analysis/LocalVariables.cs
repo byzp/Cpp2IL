@@ -32,6 +32,7 @@ public static class LocalVariables
         {
             var register = registers[i];
             var local = new LocalVariable($"v{i}", register);
+            if (register.LocalStorageSizeBytes > 0) local.Type = method.AppContext.SystemTypes.SystemInt64Type;
             if (method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey) is { } storageTypes
                 && storageTypes.TryGetValue(register.Name, out var storageType)) local.Type = storageType;
             locals.Add(register, local);
@@ -50,7 +51,8 @@ public static class LocalVariables
                 if (operand is AddressOf { Target: Register addressed })
                     instruction.SetOperand(i, new AddressOf(locals[addressed]));
 
-                if (operand is MemoryOperand memory)
+                var nested = operand is AddressOf address ? address.Target : operand;
+                if (nested is MemoryOperand memory)
                 {
                     if (memory.Base != null)
                     {
@@ -64,7 +66,7 @@ public static class LocalVariables
                         memory.Index = locals[index];
                     }
 
-                    instruction.SetOperand(i, memory);
+                    instruction.SetOperand(i, operand is AddressOf ? new AddressOf(memory) : memory);
                 }
             }
         }
@@ -193,7 +195,7 @@ public static class LocalVariables
                     registers.Add(register);
             }
 
-            if (operand is MemoryOperand memory)
+            if ((operand is AddressOf address ? address.Target : operand) is MemoryOperand memory)
             {
                 if (memory.Base != null)
                 {
@@ -582,6 +584,16 @@ public static class LocalVariables
     {
         var destination = move.Operands[0];
         var source = move.Operands[1];
+
+        if (destination is LocalVariable pointerToStorage
+            && source is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: LocalVariable storageOwner } })
+            return SetTypeIfUnknown(pointerToStorage, new PointerTypeAnalysisContext(storageOwner.Type!.AppContext.SystemTypes.SystemByteType));
+
+        if (destination is LocalVariable localStorageLoad
+            && source is MemoryOperand { IsLocalStorage: true, Base: LocalVariable storage } scalarMemory)
+            return SetTypeIfUnknown(localStorageLoad, scalarMemory.IsFloatingPoint
+                ? scalarMemory.WidthBits == 32 ? storage.Type!.AppContext.SystemTypes.SystemSingleType : storage.Type!.AppContext.SystemTypes.SystemDoubleType
+                : storage.Type!.AppContext.SystemTypes.SystemInt64Type);
 
         // Move local, local: copy a known type in whichever direction is missing it.
         if (destination is LocalVariable destLocal && source is LocalVariable sourceLocal)
