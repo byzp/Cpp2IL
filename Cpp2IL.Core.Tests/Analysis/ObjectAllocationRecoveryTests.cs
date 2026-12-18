@@ -165,6 +165,38 @@ public class ObjectAllocationRecoveryTests
             Throws.TypeOf<DecompilerException>().With.Message.Contains("initialization order is not proven"));
     }
 
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void ProvenNativeAllocationKeepsInitializationBeforeLaterEffectsAndCachesFailures(bool throws, bool beforeFieldInit)
+    {
+        var fixture = new Fixture(app, false, false); fixture.AddClassInitializer(throws);
+        if (beforeFieldInit) fixture.TargetDefinition.Attributes |= IlAttributes.TypeAttributes.BeforeFieldInit;
+        var allocation = fixture.Allocation(); allocation.NativeAllocatorInitializesClass = true;
+        var unused = new LocalVariable("recorded", new Register(null, "recorded"), app.SystemTypes.SystemInt32Type);
+        var context = fixture.Context([allocation, new Instruction(1, OpCode.Call, fixture.Record, unused), fixture.Return()], unused);
+        foreach (var assembly in fixture.Compile(context, true))
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                if (throws)
+                {
+                    var failure = Assert.Throws<TargetInvocationException>(() => fixture.Run(assembly, 51));
+                    Assert.That(failure!.InnerException, Is.TypeOf<TypeInitializationException>());
+                    Assert.That(failure.InnerException!.InnerException, Is.TypeOf<InvalidOperationException>());
+                    Assert.That(fixture.Trace(assembly), Is.EqualTo(1), "failed initialization prevents subsequent effects");
+                }
+                else
+                {
+                    var value = fixture.Run(assembly, 51)!;
+                    Assert.That(fixture.Value(value), Is.Zero, "native allocation does not run an instance constructor");
+                    Assert.That(fixture.Trace(assembly), Is.EqualTo(attempt == 0 ? 12 : 122), "type initialization precedes the original next call once");
+                }
+            }
+        }
+    }
+
     [Test]
     public void MissingConstructorArgumentsNeverBecomeDefaultValues()
     {
@@ -506,13 +538,21 @@ public class ObjectAllocationRecoveryTests
             TraceEvent(record.CilMethodBody.Instructions, 2); record.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, 41); record.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         }
 
-        public void AddClassInitializer()
+        public void AddClassInitializer(bool throws = false)
         {
             Owner.Methods.Add(new InjectedMethodAnalysisContext(Owner, ".cctor", app.SystemTypes.SystemVoidType, MethodAttributes.Private | MethodAttributes.Static, []));
             var initializer = new MethodDefinition(".cctor", IlAttributes.MethodAttributes.Private | IlAttributes.MethodAttributes.Static
                 | IlAttributes.MethodAttributes.SpecialName | IlAttributes.MethodAttributes.RuntimeSpecialName, MethodSignature.CreateStatic(Module.CorLibTypeFactory.Void));
             TargetDefinition.Methods.Add(initializer); initializer.CilMethodBody = new CilMethodBody();
-            TraceEvent(initializer.CilMethodBody.Instructions, 1); initializer.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+            TraceEvent(initializer.CilMethodBody.Instructions, 1);
+            if (throws)
+            {
+                var failure = Module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "InvalidOperationException")
+                    .CreateMemberReference(".ctor", MethodSignature.CreateInstance(Module.CorLibTypeFactory.Void, [Module.CorLibTypeFactory.String]));
+                initializer.CilMethodBody.Instructions.Add(CilOpCodes.Ldstr, "original static constructor failure");
+                initializer.CilMethodBody.Instructions.Add(CilOpCodes.Newobj, failure); initializer.CilMethodBody.Instructions.Add(CilOpCodes.Throw);
+            }
+            else initializer.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         }
 
         public void UseReferenceConstructor()

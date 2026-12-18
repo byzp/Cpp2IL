@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Il2CppApiFunctions;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -51,7 +52,7 @@ public static class KeyFunctionRecovery
                 continue;
 
             if (ObjectNewFunctions.Contains(keyFunction))
-                RewriteObjectNew(instruction);
+                RewriteObjectNew(instruction, method, keyFunction);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_codegen_write_barrier))
                 RemoveWriteBarrier(instruction);
             else if (RaiseExceptionFunctions.Contains(keyFunction))
@@ -354,7 +355,7 @@ public static class KeyFunctionRecovery
         return byParameterCount.Count == 1 ? byParameterCount[0] : null;
     }
 
-    private static void RewriteObjectNew(Instruction instruction)
+    private static void RewriteObjectNew(Instruction instruction, MethodAnalysisContext method, string name)
     {
         // Needs the function name, the result, and the class argument.
         if (instruction.OpCode != OpCode.Call || instruction.Operands.Count < 3)
@@ -362,6 +363,9 @@ public static class KeyFunctionRecovery
 
         var result = instruction.Operands[1];
         var klass = instruction.Operands[2];
+
+        var address = method.AppContext.GetOrCreateKeyFunctionAddresses().Pairs.FirstOrDefault(pair => pair.Key == name).Value;
+        instruction.NativeAllocatorInitializesClass = X86ObjectAllocatorInitialization.Prove(method.AppContext, address);
 
         instruction.OpCode = OpCode.Newobj;
         instruction.SetOperands(result, klass);

@@ -58,6 +58,7 @@ internal static class ObjectAllocationRecovery
                 throw new DecompilerException("Cannot recover native COM object allocation as managed uninitialized allocation");
             var definition = current is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : current;
             if (definition.Methods.Any(m => m.Name == ".cctor")
+                && !(allocation.NativeAllocatorInitializesClass && SameType(current, type))
                 && !IsExecutingOwnInitializer(context, current)
                 && !InitializedOnEveryPath(block, block.Instructions.IndexOf(allocation), current))
                 throw new DecompilerException("Object allocation class initialization order is not proven");

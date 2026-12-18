@@ -517,6 +517,17 @@ public static class IlGenerator
             case OpCode.Newobj:
                 var allocatedType = ObjectAllocationRecovery.ResolveType(context, instruction);
                 ObjectAllocationRecovery.RequireInitializedHierarchy(context, instruction, allocatedType);
+                if (instruction.NativeAllocatorInitializesClass)
+                {
+                    // The native API runs this cctor within allocation. CLR
+                    // allocators can defer BeforeFieldInit types; retain the
+                    // managed initialization effects at the original position.
+                    instructions.Add(CilOpCodes.Ldtoken, allocatedType.ToTypeSignature().ToTypeDefOrRef());
+                    var allocationInitializer = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                        .CreateMemberReference("RunClassConstructor", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
+                            [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+                    instructions.Add(CilOpCodes.Call, allocationInitializer);
+                }
                 if (ObjectAllocationRecovery.FindConstructorCall(context, instruction, allocatedType) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
                 {
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as

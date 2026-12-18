@@ -34,6 +34,10 @@ public class Instruction : IOperand
     // An unavailable native value belongs to this exact producing call.
     public Instruction? NativeValueProducer;
 
+    // A completely recognized runtime allocator initializes its exact class
+    // before returning the object, without invoking an instance constructor.
+    public bool NativeAllocatorInitializesClass;
+
     // Register identities for the guessed native arguments, retained across
     // SSA copies and constant propagation until a real signature is resolved.
     public List<string>? NativeArgumentRegisters;
