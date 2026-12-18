@@ -136,7 +136,7 @@ public class MetadataUsage(MetadataUsageType type, ulong offset, uint value, Lib
                 case MetadataUsageType.MethodRef:
                     var methodSpec = context.Metadata.GetMethodSpec((int)value);
 
-                    _cachedGenericMethod = new Cpp2IlMethodRef(methodSpec);
+                    _cachedGenericMethod = context.Binary.GetRegisteredGenericMethod((int)value) ?? new Cpp2IlMethodRef(methodSpec);
                     _cachedName = _cachedGenericMethod.ToString();
                     break;
                 default:

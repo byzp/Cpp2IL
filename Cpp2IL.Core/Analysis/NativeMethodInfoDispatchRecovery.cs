@@ -1,0 +1,154 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using LibCpp2IL.PE;
+using NativeRegister = Iced.Intel.Register;
+
+namespace Cpp2IL.Core.Analysis;
+
+// MethodInfo entry pointers identify a specific method. They are not object
+// vtable dispatch and must not introduce callvirt or a different override.
+internal static class NativeMethodInfoDispatchRecovery
+{
+    internal static bool Run(MethodAnalysisContext method, X86RegisterInputs? inputs = null)
+    {
+        if (method.AppContext.Binary is not PE { is32Bit: false } || method.AppContext.InstructionSet is not X86InstructionSet) return false;
+        var cfg = method.ControlFlowGraph!;
+        if (!cfg.Instructions.Any(instruction => instruction.OpCode == OpCode.IndirectCall)) return false;
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
+            .ToDictionary(pair => pair.instruction, pair => pair.block);
+        var dominators = new DominatorInfo(cfg);
+        var changed = false;
+        foreach (var call in cfg.Instructions)
+        {
+            if (call.OpCode != OpCode.IndirectCall || call.IsVirtualCall || call.HasNativeReturnBuffer || call.IsNonReturning) continue;
+            if (call.Operands.Count < 2) continue;
+            var pointer = call.Operands[0];
+            var consumer = call;
+            Instruction? load = null;
+            var seen = new HashSet<LocalVariable>();
+            while (pointer is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
+                && definition is { OpCode: OpCode.Move, Operands: [_, var source] } && Dominates(definition, consumer))
+            {
+                pointer = source;
+                consumer = definition;
+                if (source is MemoryOperand) load = definition;
+            }
+            if (pointer is not MemoryOperand { Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false,
+                    SignExtend: false, ClearUpper32: false, IsLocalStorage: false, RequiredAlignment: 0 } memory
+                || memory.Addend is not (0 or 8) || Origin(memory.Base, consumer, new HashSet<LocalVariable>()) is not { } info) continue;
+            var target = info.RepresentedMethod;
+            if (target.UnderlyingPointer == 0 || target.IsAbstract || target.DeclaringType == null
+                || target.GenericParameters.Count != 0 || !MetadataValueProof.IsClosedClassToken(target.DeclaringType)
+                || target is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }) continue;
+            // Ordinary CSharp cannot express a non-virtual call to an
+            // overridable method on an arbitrary receiver.
+            if (target.IsVirtual && !target.IsFinal) continue;
+            if (!target.IsStatic && target.DeclaringType.IsValueType) continue;
+            // 31.1 changes code registration, retaining the same MethodInfo
+            // entry fields as 29/31. Later layouts need independent proof.
+            if (memory.Addend == 8 && (method.AppContext.MetadataVersion is < 29 or > 31.1f || target.DeclaringType.IsValueType
+                || target is ConcreteGenericMethodAnalysisContext { MethodRef.AdjustorThunkPtr: not 0 })) continue;
+
+            var convention = method.AppContext.InstructionSet.CallingConventionResolver;
+            if (convention == null || convention.ReturnsViaHiddenBuffer(target)) continue;
+            // The lifter guesses RAX for an indirect call. It cannot stand in
+            // for an XMM return or a different physical result register.
+            if (!target.IsVoid && (call.Operands[1] is not LocalVariable result
+                || result.Register.Name != convention.ReturnRegister(target).Name)) continue;
+            // Raw indirect calls only capture register arguments. Do not infer
+            // absent stack arguments, including a stack-passed MethodInfo.
+            var expected = convention.ResolveForManaged(target);
+            if (expected.Any(argument => argument is not Register)) continue;
+            // A local typed as MethodInfo is not sufficient evidence, and an
+            // observed write to its entry fields invalidates the binding.
+            if (cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand storage, _] }
+                && Origin(storage.Base, instruction, new HashSet<LocalVariable>()) is { } written
+                && ReferenceEquals(written.RepresentedMethod, target))) continue;
+            var rebound = new Instruction(call.Index, OpCode.Call, call.Operands.ToList())
+            { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList() };
+            if (convention.HasRawArgumentLayout(rebound, method.AppContext))
+                convention.RemapRawArguments(rebound, target);
+            else
+            {
+                if (!convention.HasManagedArgumentLayout(rebound, target)
+                    || rebound.NativeArgumentRegisters is not { } identities || identities.Count > expected.Length
+                    || !identities.SequenceEqual(expected.Take(identities.Count).Cast<Register>().Select(register => register.Name))) continue;
+            }
+            var count = target.Parameters.Count + (target.IsStatic ? 0 : 1);
+            if (rebound.Operands.Count < 2 + count) continue;
+            if (!target.IsStatic && !Compatible(rebound.Operands[2], target.DeclaringType)) continue;
+            if (target.Parameters.Where((parameter, index) => !Compatible(rebound.Operands[2 + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)).Any()) continue;
+            var hidden = 2 + count;
+            var supplied = hidden < rebound.Operands.Count ? rebound.Operands[hidden] : null;
+            if (supplied == null || supplied is Immediate { Value: 0 })
+            {
+                // A null/missing hidden MethodInfo is valid only when its actual
+                // native entry never reads that incoming argument register.
+                if (convention.ResolveForManaged(target).LastOrDefault() is not Register register
+                    || Native(register.Name) is not { } native
+                    || (inputs ??= X86RegisterInputs.ForApplication(method.AppContext))?.DoesNotRead(target.UnderlyingPointer, native) != true) continue;
+            }
+            else if (Origin(supplied, call, new HashSet<LocalVariable>()) is not { } suppliedInfo
+                || !ReferenceEquals(suppliedInfo.RepresentedMethod, target)) continue;
+            rebound.SetOperand(0, target);
+            call.OpCode = OpCode.Call;
+            call.SetOperands(rebound.Operands.ToList());
+            call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
+            if (load != null) load.IsRuntimeDispatchLookup = true;
+            changed = true;
+        }
+        return changed;
+
+        bool Dominates(Instruction producer, Instruction consumer) => homes[producer] == homes[consumer]
+            ? homes[producer].Instructions.IndexOf(producer) < homes[consumer].Instructions.IndexOf(consumer)
+            : dominators.Dominates(homes[producer], homes[consumer]);
+
+        RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer, HashSet<LocalVariable> seen)
+        {
+            if (value is RuntimeMethodInfoAnalysisContext direct) return direct;
+            if (value is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var definition)
+                || !Dominates(definition, consumer) || definition is not { OpCode: OpCode.Move, Operands: [_, var source] }) return null;
+            return Origin(source, definition, seen);
+        }
+    }
+
+    private static NativeRegister? Native(string name) => name switch
+    { "rcx" => NativeRegister.RCX, "rdx" => NativeRegister.RDX, "r8" => NativeRegister.R8, "r9" => NativeRegister.R9, _ => null };
+
+    private static bool Compatible(IOperand value, TypeAnalysisContext expected)
+    {
+        if (expected is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
+        if (value is Immediate immediate) return !expected.IsValueType ? immediate.Value == 0
+            : expected.FullName == "System.Boolean" ? immediate.Value is 0 or 1
+            : expected.IsEnumType || expected.FullName is "System.Byte" or "System.SByte" or "System.Char" or "System.Int16"
+                or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
+        if (value is FloatLiteral) return ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemSingleType);
+        if (value is DoubleLiteral) return ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemDoubleType);
+        var actual = value switch { LocalVariable local => local.Type, FieldReference field => field.Field.FieldType,
+            StringLiteral => expected.AppContext.SystemTypes.SystemStringType, _ => null };
+        if (actual == null || actual is RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+            || actual is ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext)) return false;
+        if (SameType(actual, expected)) return true;
+        if (actual.IsValueType || expected.IsValueType) return false;
+        if (ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemObjectType)) return true;
+        for (var current = actual; current != null; current = current.BaseType)
+            if (SameType(current, expected) || current.InterfaceContexts.Any(type => SameType(type, expected))) return true;
+        return false;
+    }
+
+    private static bool SameType(TypeAnalysisContext actual, TypeAnalysisContext expected)
+    {
+        if (ReferenceEquals(actual, expected)) return true;
+        if (actual is GenericInstanceTypeAnalysisContext a && expected is GenericInstanceTypeAnalysisContext b)
+            return SameType(a.GenericType, b.GenericType) && a.GenericArguments.Count == b.GenericArguments.Count
+                && a.GenericArguments.Zip(b.GenericArguments, SameType).All(equal => equal);
+        return false;
+    }
+}

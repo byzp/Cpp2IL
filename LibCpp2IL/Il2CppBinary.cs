@@ -22,6 +22,12 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
     public InstructionSetId InstructionSetId = null!;
     public readonly Dictionary<Il2CppMethodDefinition, List<Cpp2IlMethodRef>> ConcreteGenericMethods = new();
     public readonly Dictionary<ulong, List<Cpp2IlMethodRef>> ConcreteGenericImplementationsByAddress = new();
+    private readonly Dictionary<int, Cpp2IlMethodRef?> _genericMethodsBySpec = new();
+
+    // A metadata MethodRef names an exact method-spec index. A different
+    // specialization, even one sharing its native body, cannot supply it.
+    public Cpp2IlMethodRef? GetRegisteredGenericMethod(int methodSpecIndex)
+        => _genericMethodsBySpec.TryGetValue(methodSpecIndex, out var method) ? method : null;
     public ulong[] TypeDefinitionSizePointers = [];
 
     private long _maxMetadataUsages = 0;
@@ -348,6 +354,13 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
             if (genericMethodPointerIndex < _genericMethodPointers.Length)
                 genericMethodRef.GenericVariantPtr = _genericMethodPointers[genericMethodPointerIndex];
         }
+
+        if (!_genericMethodsBySpec.TryGetValue(genericMethodIndex, out var registered))
+            _genericMethodsBySpec.Add(genericMethodIndex, genericMethodRef);
+        else if (registered == null || registered.GenericVariantPtr != genericMethodRef.GenericVariantPtr
+                 || registered.AdjustorThunkPtr != genericMethodRef.AdjustorThunkPtr)
+            // Conflicting registrations provide no unambiguous entry point.
+            _genericMethodsBySpec[genericMethodIndex] = null;
 
         if (!ConcreteGenericMethods.ContainsKey(genericMethodRef.BaseMethod))
             ConcreteGenericMethods[genericMethodRef.BaseMethod] = [];

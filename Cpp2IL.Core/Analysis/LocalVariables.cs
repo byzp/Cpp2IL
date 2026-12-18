@@ -288,6 +288,7 @@ public static class LocalVariables
 
             changed = false;
             changed |= KeyFunctionRecovery.RecoverDynamicTypeObjects(method);
+            changed |= NativeMethodInfoDispatchRecovery.Run(method);
             changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
             changed |= MetadataResolver.ResolveAmbiguousCalls(method);
             changed |= MetadataResolver.ResolveVirtualCalls(method);
