@@ -144,7 +144,7 @@ public unsafe class NativeScalarStackStorageTests
         return new[] { image, rebuilt }.Select(b => Reflection.Assembly.Load(b).GetType("Tests.Calls")!.GetMethod("Run")!).ToArray();
     }
 
-    private static byte[] Recompile(byte[] image)
+    internal static byte[] Recompile(byte[] image)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var resolver = new UniversalAssemblyResolver("ScalarStack.dll", false, ".NETCoreApp,Version=v10.0"); resolver.AddSearchDirectory(runtime);

@@ -334,7 +334,7 @@ public static class IlGenerator
                 if (instruction.Operands[0] is MemoryOperand { IsLocalStorage: true } stackStorage)
                 {
                     LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, context.AppContext.SystemTypes.SystemByteType);
-                    LoadScalarFieldBits(instruction.Operands[1], stackStorage.WidthBits / 8, method, locals, writeLine);
+                    LoadScalarStackBits(instruction.Operands[1], stackStorage.WidthBits / 8, method, locals, writeLine);
                     instructions.Add(stackStorage.WidthBits switch
                     {
                         8 => CilOpCodes.Stind_I1, 16 => CilOpCodes.Stind_I2, 32 => CilOpCodes.Stind_I4, 64 => CilOpCodes.Stind_I8,
@@ -1718,6 +1718,22 @@ public static class IlGenerator
         }
         else throw new DecompilerException("Cannot recover a native scalar field bit store");
         il.Add(widthBytes switch { 1 => CilOpCodes.Conv_U1, 2 => CilOpCodes.Conv_U2, 4 => CilOpCodes.Conv_I4, _ => CilOpCodes.Conv_I8 });
+    }
+
+    private static void LoadScalarStackBits(IOperand source, int widthBytes, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (DestinationType(source) is { IsValueType: true, IsEnumType: false } value
+            && NativeScalarValueLayout.Width(value) == null)
+        {
+            NativeScalarValueLayout.RequireCopy(value, widthBytes);
+            var temporary = new CilLocalVariable(value.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(temporary);
+            LoadOperand(source, method, locals, writeLine, value);
+            var il = method.CilMethodBody.Instructions;
+            il.Add(CilOpCodes.Stloc, temporary); il.Add(CilOpCodes.Ldloca, temporary);
+            il.Add(widthBytes switch { 1 => CilOpCodes.Ldind_U1, 2 => CilOpCodes.Ldind_U2, 4 => CilOpCodes.Ldind_U4, _ => CilOpCodes.Ldind_I8 });
+        }
+        else LoadScalarFieldBits(source, widthBytes, method, locals, writeLine);
     }
 
     private static bool TryStoreScalarFieldBits(FieldReference field, IOperand source, MethodDefinition method,
