@@ -87,6 +87,40 @@ public class MetadataTypePointerTests
             Throws.TypeOf<DecompilerException>().With.Message.Contains("concrete reference type"));
     }
 
+    [TestCase("closed", true)]
+    [TestCase("open", false)]
+    [TestCase("type pointer", false)]
+    [TestCase("class pointer", false)]
+    [TestCase("byref", false)]
+    [TestCase("pointer", false)]
+    [TestCase("mixed phi", false)]
+    public void ConstructedClassTokensKeepTheirIdentityAndDoNotAuthorizeOtherPointerKinds(string kind, bool exact)
+    {
+        var definition = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.List`1")!;
+        var type = new GenericInstanceTypeAnalysisContext(definition, [kind == "open" ? definition.GenericParameters[0] : app.SystemTypes.SystemStringType]);
+        IOperand value = kind switch
+        {
+            "type pointer" => new RuntimeTypeMetadataAnalysisContext(type, type.DeclaringAssembly),
+            "class pointer" => new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly),
+            "byref" => new ByRefTypeAnalysisContext(type),
+            "pointer" => new PointerTypeAnalysisContext(type),
+            _ => type,
+        };
+        var klass = new LocalVariable("class", new Register(null, "class"));
+        var copy = new LocalVariable("copy", new Register(null, "copy"));
+        var call = new Instruction(2, OpCode.CallVoid, new StringLiteral("il2cpp_runtime_class_init_export"), copy);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Move, klass, value),
+            new Instruction(1, kind == "mixed phi" ? OpCode.Phi : OpCode.Move,
+                kind == "mixed phi" ? [copy, klass, app.SystemTypes.SystemObjectType] : [copy, klass]), call,
+            new Instruction(3, OpCode.Return)]) };
+        var proven = MetadataValueProof.ExactType(copy, MetadataValueProof.Definitions(context.ControlFlowGraph.Instructions));
+        Assert.That(proven, exact ? Is.SameAs(type) : Is.Null);
+        KeyFunctionRecovery.Run(context);
+        Assert.That(call.OpCode, Is.EqualTo(exact ? OpCode.RunClassConstructor : OpCode.CallVoid));
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void TypeMetadataBecomesTheCorrectReflectionTypeOrHandle(bool handle)

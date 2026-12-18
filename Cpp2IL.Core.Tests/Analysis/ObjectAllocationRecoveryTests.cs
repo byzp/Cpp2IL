@@ -207,9 +207,11 @@ public class ObjectAllocationRecoveryTests
             }
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public void ClosedGenericAllocationPreservesItsExactType(bool valueArgument)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void ClosedGenericAllocationPreservesItsExactType(bool valueArgument, bool initialize)
     {
         var fixture = new Fixture(app, false, false);
         fixture.Owner.Name = "Allocated`1"; fixture.TargetDefinition.Name = "Allocated`1";
@@ -225,11 +227,32 @@ public class ObjectAllocationRecoveryTests
                     instruction.Operand = new MemberReference(selfType, field.Name, new FieldSignature(field.Signature!.FieldType));
         var type = new GenericInstanceTypeAnalysisContext(fixture.Owner, [valueArgument ? app.SystemTypes.SystemInt32Type : app.SystemTypes.SystemStringType]);
         var allocation = fixture.Allocation(); allocation.SetOperand(1, type); fixture.Object.Type = type;
-        foreach (var assembly in fixture.Compile(fixture.Context([allocation, fixture.Return()]), true))
+        var instructions = new List<Instruction>();
+        Instruction? initializer = null;
+        if (initialize)
+        {
+            fixture.AddClassInitializer();
+            var klass = new LocalVariable("klass", new Register(null, "klass"), new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly));
+            initializer = new Instruction(1, OpCode.CallVoid, new StringLiteral("il2cpp_runtime_class_init_export"), klass);
+            instructions.Add(new Instruction(0, OpCode.Move, klass, type)); instructions.Add(initializer);
+            allocation.SetOperand(1, klass);
+        }
+        instructions.Add(allocation); instructions.Add(fixture.Return());
+        for (var index = 0; index < instructions.Count; index++) instructions[index].Index = index;
+        var context = fixture.Context(instructions);
+        if (initialize)
+        {
+            KeyFunctionRecovery.Run(context);
+            Assert.That(initializer!.OpCode, Is.EqualTo(OpCode.RunClassConstructor));
+            ObjectAllocationRecovery.ResolveKnownTypes(context);
+            Assert.That(allocation.Operands[1], Is.SameAs(type));
+            DeadCodeEliminator.Run(context);
+        }
+        foreach (var assembly in fixture.Compile(context, true))
         {
             var result = fixture.Run(assembly, 123)!;
             Assert.That(result.GetType().GetGenericArguments(), Is.EqualTo(new[] { valueArgument ? typeof(int) : typeof(string) }));
-            Assert.That(fixture.Value(result), Is.Zero); Assert.That(fixture.Trace(assembly), Is.Zero);
+            Assert.That(fixture.Value(result), Is.Zero); Assert.That(fixture.Trace(assembly), Is.EqualTo(initialize ? 1 : 0));
         }
     }
 

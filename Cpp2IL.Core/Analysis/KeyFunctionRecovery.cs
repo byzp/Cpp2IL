@@ -128,7 +128,7 @@ public static class KeyFunctionRecovery
 
         // A class read from an object's header can be a derived runtime type.
         // Only a real constant metadata type establishes this exact target.
-        if (argument is not TypeAnalysisContext type || type is ReferencedTypeAnalysisContext || type.GenericParameters.Count != 0)
+        if (argument is not TypeAnalysisContext type || !MetadataValueProof.IsClosedClassToken(type))
             return;
         if (instruction.Destination is LocalVariable result && instructions.Any(reader => !ReferenceEquals(reader, instruction)
             && reader.Operands.Any(o => !(o is LocalVariable destination && ReferenceEquals(destination, reader.Destination))

@@ -27,7 +27,7 @@ internal static class MetadataValueProof
         while (pending.Count != 0)
         {
             var value = pending.Pop();
-            if (value is TypeAnalysisContext type && type is not ReferencedTypeAnalysisContext && KeyFunctionRecovery.IsInstTarget(type))
+            if (value is TypeAnalysisContext type && IsClosedClassToken(type))
             {
                 if (result != null && !ReferenceEquals(result, type)) return null;
                 result = type;
@@ -45,6 +45,18 @@ internal static class MetadataValueProof
         }
         return result; // cycles alone do not establish a type
     }
+
+    internal static bool IsClosedClassToken(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type)
+        && (type is not ReferencedTypeAnalysisContext || type is GenericInstanceTypeAnalysisContext)
+        && !HasGenericVariable(type);
+
+    private static bool HasGenericVariable(TypeAnalysisContext type) => type switch
+    {
+        GenericParameterTypeAnalysisContext => true,
+        GenericInstanceTypeAnalysisContext generic => generic.GenericArguments.Any(HasGenericVariable),
+        WrappedTypeAnalysisContext wrapped => HasGenericVariable(wrapped.ElementType),
+        _ => type.GenericParameters.Count != 0,
+    };
 
     internal static bool SameValue(IOperand left, IOperand right, Dictionary<LocalVariable, Instruction> definitions)
     {
