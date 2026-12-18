@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Text;
 using LibCpp2IL.Logging;
 
 namespace LibCpp2IL.PE;
@@ -18,6 +19,7 @@ public sealed class PE : Il2CppBinary
     private readonly OptionalHeader64? peOptionalHeader64;
     private readonly OptionalHeader? peOptionalHeader32;
     private readonly Lazy<IReadOnlyList<(ulong Start, ulong End)>?> loaderWrites;
+    private readonly Lazy<IReadOnlyDictionary<ulong, (string Module, string Name)>?> imports;
 
     //Disable null check because this stuff is initialized post-constructor
 #pragma warning disable 8618
@@ -65,6 +67,7 @@ public sealed class PE : Il2CppBinary
 
         peSectionHeaders = ReadReadableArrayAtRawAddr<SectionHeader>(-1, fileHeader.NumberOfSections);
         loaderWrites = new Lazy<IReadOnlyList<(ulong Start, ulong End)>?>(GetLoaderWriteRanges);
+        imports = new Lazy<IReadOnlyDictionary<ulong, (string Module, string Name)>?>(ReadImports);
 
         LibLogger.VerboseNewline($"OK ({(DateTime.Now - start).TotalMilliseconds} ms)");
         LibLogger.VerboseNewline($"\t\tImage Base at 0x{peImageBase:X}");
@@ -242,6 +245,61 @@ public sealed class PE : Il2CppBinary
     public override ulong GetRva(ulong pointer)
     {
         return pointer - peImageBase;
+    }
+
+    /// <summary>Identifies a normal import by its loader-populated IAT slot, using the original lookup table.</summary>
+    public (string Module, string Name)? GetImportByAddress(ulong address)
+        => imports.Value is { } table && table.TryGetValue(address, out var symbol) ? symbol : null;
+
+    private IReadOnlyDictionary<ulong, (string Module, string Name)>? ReadImports()
+    {
+        var directories = peOptionalHeader64?.DataDirectory ?? peOptionalHeader32?.DataDirectory;
+        var result = new Dictionary<ulong, (string Module, string Name)>();
+        var slots = new HashSet<ulong>();
+        if (directories == null || directories.Length < 2) return result;
+        var directory = directories[1];
+        if (directory.VirtualAddress == 0 && directory.Size == 0) return result;
+        if (directory.VirtualAddress == 0 || directory.Size < 20 || directory.Size > 1 << 20
+            || !TryReadReadOnlyUnrelocatedBytes(peImageBase + directory.VirtualAddress, (int)directory.Size, out var descriptors)) return null;
+        string? Name(uint rva)
+        {
+            var bytes = new List<byte>();
+            for (var index = 0; index < 1024; index++)
+            {
+                if ((ulong)rva + (uint)index > uint.MaxValue
+                    || !TryReadReadOnlyUnrelocatedBytes(peImageBase + rva + (uint)index, 1, out var value)) return null;
+                if (value[0] == 0) return bytes.Count == 0 ? null : Encoding.ASCII.GetString(bytes.ToArray());
+                if (value[0] > 127) return null;
+                bytes.Add(value[0]);
+            }
+            return null;
+        }
+        for (var offset = 0; offset <= descriptors.Length - 20; offset += 20)
+        {
+            var lookup = BitConverter.ToUInt32(descriptors, offset);
+            var name = BitConverter.ToUInt32(descriptors, offset + 12);
+            var destination = BitConverter.ToUInt32(descriptors, offset + 16);
+            if (descriptors.Skip(offset).Take(20).All(value => value == 0)) return result;
+            // A bound IAT without an original lookup table cannot identify its symbols.
+            if (lookup == 0 || destination == 0 || Name(name) is not { } module) return null;
+            var terminated = false;
+            for (var index = 0; index < 65536; index++)
+            {
+                var displacement = (ulong)(index * PointerSizeBytes);
+                if (lookup + displacement > uint.MaxValue || destination + displacement > uint.MaxValue
+                    || !TryReadReadOnlyUnrelocatedBytes(peImageBase + lookup + displacement, PointerSizeBytes, out var bytes)) return null;
+                var token = is32Bit ? BitConverter.ToUInt32(bytes, 0) : BitConverter.ToUInt64(bytes, 0);
+                if (token == 0) { terminated = true; break; }
+                var slot = peImageBase + destination + displacement;
+                if (!TryMapVirtualAddressToRaw(slot, out var first) || !TryMapVirtualAddressToRaw(slot + (uint)PointerSizeBytes - 1, out var last)
+                    || last - first != PointerSizeBytes - 1 || !slots.Add(slot)) return null;
+                if ((token & (is32Bit ? 1UL << 31 : 1UL << 63)) != 0) continue;
+                if (token > uint.MaxValue - 2 || Name((uint)token + 2) is not { } symbol || result.ContainsKey(slot)) return null;
+                result.Add(slot, (module, symbol));
+            }
+            if (!terminated) return null;
+        }
+        return null;
     }
 
     /// <summary>

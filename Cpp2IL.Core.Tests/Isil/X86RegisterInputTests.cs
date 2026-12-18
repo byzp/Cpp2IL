@@ -55,8 +55,54 @@ public class X86RegisterInputTests
     public void ACallCanPreserveTheIncomingRegisterAfterItsCalleeIgnoresIt(bool readAfterCall, bool ignored)
     {
         var caller = Decode(Hex("e8 fb 0f 00 00 " + (readAfterCall ? "48 89 d0 " : "") + "c3"), 0x1000);
-        var callee = Decode(Hex("31 d2 c3"), 0x2000);
+        var callee = Decode(Hex("c3"), 0x2000);
         Assert.That(Inputs(caller.Concat(callee)).DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(ignored));
+    }
+
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    public void OnlyAnIndependentWriteOnEveryReturningPathKillsTheOldCallerRegister(bool preservedPath, bool ignored)
+    {
+        var callerBytes = Hex("e8 0b 00 00 00 48 89 d0 c3");
+        var calleeBytes = Hex(preservedPath ? "85 c9 74 03 31 d2 c3 c3" : "31 d2 c3");
+        var program = callerBytes.Concat(Enumerable.Repeat((byte)0x90, 16 - callerBytes.Length)).Concat(calleeBytes).ToArray();
+        var proof = Inputs(Decode(program, 0x1000));
+        Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(ignored));
+        Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(ignored), "cached dependency summaries agree");
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Requires native x64 execution.");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<IncomingRegisterCall>(cpu.Address);
+        foreach (var incoming in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+        {
+            Assert.That(native(1, incoming, 0), Is.Zero);
+            Assert.That(native(0, incoming, 0), Is.EqualTo(preservedPath ? incoming : 0));
+        }
+    }
+
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    public void AZeroArgumentImportStillCanPreserveAnObservedIncomingRegister(bool readAfterCall, bool ignored)
+    {
+        var caller = Decode(Hex("ff 15 00 00 00 00 " + (readAfterCall ? "48 89 d0 " : "") + "c3"), 0x1000);
+        var map = caller.ToDictionary(instruction => instruction.IP);
+        Native.Instruction? Read(ulong address) => map.TryGetValue(address, out var instruction) ? instruction : null;
+        Assert.That(new X86RegisterInputs(Read).DoesNotRead(0x1000, Native.Register.RDX), Is.False);
+        var proof = new X86RegisterInputs(Read, importedCallDoesNotRead: (instruction, register) => instruction.IP == 0x1000);
+        Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(ignored));
+        Assert.That(caller[0].Mnemonic, Is.EqualTo(Native.Mnemonic.Call));
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    public void ImportedTailCallsRequireTheCalleeToHaveKilledItsInputBeforeReturning(bool written, bool ignored)
+    {
+        var caller = Decode(Hex("e8 fb 0f 00 00 48 89 d0 c3"), 0x1000);
+        var callee = Decode(Hex((written ? "31 d2 " : "") + "ff 25 00 00 00 00"), 0x2000);
+        var map = caller.Concat(callee).ToDictionary(instruction => instruction.IP);
+        Native.Instruction? Read(ulong address) => map.TryGetValue(address, out var instruction) ? instruction : null;
+        var proof = new X86RegisterInputs(Read, importedCallDoesNotRead: (instruction, register) => instruction.IP == callee[^1].IP);
+        Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.EqualTo(ignored));
     }
 
     [Test]
@@ -298,4 +344,5 @@ public class X86RegisterInputTests
     private static byte[] Hex(string value) => value.Split(' ').Select(item => Convert.ToByte(item, 16)).ToArray();
     private delegate long Operation(ref long value);
     private delegate long DoubleWrite(ref double location, double value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long IncomingRegisterCall(long condition, long incoming, long unused);
 }

@@ -44,7 +44,7 @@ public class X86SimdRegisterInputTests
     public void AReturningCalleeDoesNotProveThatItClobberedTheVectorInput(bool readAfterCall, bool ignored)
     {
         var caller = Decode("e8 fb 0f 00 00 " + (readAfterCall ? "66 48 0f 7e c8 " : "") + "c3", 0x1000);
-        var callee = Decode("0f 57 c9 c3", 0x2000);
+        var callee = Decode("c3", 0x2000);
         Assert.That(Inputs(caller.Concat(callee)).DoesNotRead(0x1000, Register.XMM1), Is.EqualTo(ignored));
     }
 

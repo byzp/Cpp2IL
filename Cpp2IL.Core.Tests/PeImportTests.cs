@@ -1,0 +1,118 @@
+using System;
+using System.IO;
+using System.Text;
+using Cpp2IL.Core.InstructionSets;
+using Iced.Intel;
+using LibCpp2IL.PE;
+
+namespace Cpp2IL.Core.Tests;
+
+public class PeImportTests
+{
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ImportsUseOriginalNamesAndExactIatSlotsRatherThanBoundPointers(bool x86)
+    {
+        var (pe, imageBase) = Image(x86);
+        Assert.That(pe.GetImportByAddress(imageBase + 0x1008), Is.EqualTo(("KERNEL32.dll", "GetCurrentThreadId")));
+        Assert.That(pe.GetImportByAddress(imageBase + 0x1008), Is.EqualTo(("KERNEL32.dll", "GetCurrentThreadId")), "cached names agree");
+        Assert.That(pe.GetImportByAddress(imageBase + 0x1009), Is.Null);
+        Assert.That(pe.GetImportByAddress(imageBase + 0x1010), Is.Null);
+        Assert.That(pe.GetImportByAddress(0x12345678), Is.Null);
+        Assert.That(pe.GetImportByAddress(ulong.MaxValue), Is.Null);
+    }
+
+    [TestCase("bound")]
+    [TestCase("ordinal")]
+    [TestCase("lookup")]
+    [TestCase("unterminated")]
+    [TestCase("duplicate")]
+    [TestCase("relocation")]
+    public void UnidentifiedOrMalformedImportsCannotSupplyAnArgumentContract(string mismatch)
+    {
+        var (pe, imageBase) = Image(false, mismatch: mismatch);
+        Assert.That(pe.GetImportByAddress(imageBase + 0x1008), Is.Null);
+    }
+
+    [TestCase("KERNEL32.dll", "GetCurrentThreadId", true)]
+    [TestCase("kernel32.DLL", "GetCurrentThreadId", true)]
+    [TestCase("baselib.dll", "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ", true)]
+    [TestCase("KERNEL32.dll", "SetThreadAffinityMask", false)]
+    [TestCase("application.dll", "GetCurrentThreadId", false)]
+    [TestCase("baselib.dll", "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JH@Z", false)]
+    public void OnlyTheKnownZeroArgumentImportSignaturesProveNonObservation(string module, string name, bool expected)
+    {
+        var (pe, imageBase) = Image(false, module, name);
+        var bytes = Convert.FromHexString("ff1502000000");
+        var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(bytes)); decoder.IP = imageBase + 0x1000;
+        var instruction = decoder.Decode();
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction), Is.EqualTo(expected));
+        instruction.MemoryDisplacement64++;
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction), Is.False);
+    }
+
+    [TestCase("?Baselib_SystemSemaphore_Acquire@il2cpp_baselib@@YAXUBaselib_SystemSemaphore_Handle@1@@Z")]
+    [TestCase("?Baselib_SystemSemaphore_Release@il2cpp_baselib@@YAXUBaselib_SystemSemaphore_Handle@1@I@Z")]
+    public void SemaphoresKeepTheirHandleArgumentAndDoNotConsumeHigherIntegerSlots(string name)
+    {
+        var (pe, imageBase) = Image(false, "baselib.dll", name);
+        var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("ff1502000000"))); decoder.IP = imageBase + 0x1000;
+        var instruction = decoder.Decode();
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.RCX), Is.False);
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
+    }
+
+    [Test]
+    public void HeapAllocationKeepsItsSizeArgumentAndDoesNotConsumeTheFourthIntegerSlot()
+    {
+        var (pe, imageBase) = Image(false, "KERNEL32.dll", "HeapAlloc");
+        var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("ff1502000000"))); decoder.IP = imageBase + 0x1000;
+        var instruction = decoder.Decode();
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R8), Is.False);
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
+    }
+
+    [TestCase("EnterCriticalSection")]
+    [TestCase("InitializeCriticalSectionAndSpinCount")]
+    public void CriticalSectionContractsApplyToOrdinaryCallsAndTailCalls(string name)
+    {
+        var (pe, imageBase) = Image(false, "KERNEL32.dll", name);
+        foreach (var bytes in new[] { "ff1502000000", "ff2502000000" })
+        {
+            var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(bytes))); decoder.IP = imageBase + 0x1000;
+            var instruction = decoder.Decode();
+            Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.RCX), Is.False);
+            Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
+        }
+    }
+
+    private static (PE Pe, ulong Base) Image(bool x86, string module = "KERNEL32.dll", string name = "GetCurrentThreadId", string mismatch = "")
+    {
+        var (original, imageBase) = PeImageMemoryTests.Image(x86);
+        var input = new MemoryStream(); input.Write(original.GetRawBinaryContent()); input.SetLength(0x1000);
+        using var writer = new BinaryWriter(input, Encoding.ASCII, leaveOpen: true);
+        var section = 0x98 + (x86 ? 224 : 240) + 40;
+        input.Position = section + 8; writer.Write(0x600u); writer.Write(0x2000u); writer.Write(0x600u); writer.Write(0x400u);
+        var directories = 0x98 + (x86 ? 96 : 112);
+        input.Position = directories + 8; writer.Write(0x2000u); writer.Write(mismatch == "unterminated" ? 20u : mismatch == "duplicate" ? 60u : 40u);
+        input.Position = 0x400; writer.Write(mismatch == "bound" ? 0u : mismatch == "lookup" ? 0xfffffff0u : 0x2060u);
+        input.Position = 0x40c; writer.Write(0x20c0u); writer.Write(0x1008u);
+        if (mismatch == "duplicate")
+        {
+            input.Position = 0x414; writer.Write(0x2060u);
+            input.Position = 0x420; writer.Write(0x20c0u); writer.Write(0x1008u);
+        }
+        input.Position = 0x460;
+        if (x86) writer.Write(0x2120u); else writer.Write(mismatch == "ordinal" ? (1UL << 63) | 7 : 0x2120UL);
+        input.Position = 0x4c0; writer.Write(Encoding.ASCII.GetBytes(module + '\0'));
+        input.Position = 0x522; writer.Write(Encoding.ASCII.GetBytes(name + '\0'));
+        input.Position = 0x208; writer.Write(0x12345678u); // An IAT is overwritten by the loader.
+        if (mismatch == "relocation")
+        {
+            input.Position = directories + 5 * 8; writer.Write(0x2300u); writer.Write(12u);
+            input.Position = 0x700; writer.Write(0x2000u); writer.Write(12u); writer.Write((ushort)0xa060); writer.Write((ushort)0);
+        }
+        input.Position = 0;
+        return (new PE(input), imageBase);
+    }
+}

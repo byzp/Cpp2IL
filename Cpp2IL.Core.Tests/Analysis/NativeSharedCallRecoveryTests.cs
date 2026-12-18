@@ -1,0 +1,221 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Tests.Isil;
+using Cpp2IL.Core.Utils.AsmResolver;
+using Native = Iced.Intel;
+using Reflection = System.Reflection;
+using A = AsmResolver.PE.DotNet.Metadata.Tables;
+
+namespace Cpp2IL.Core.Tests.Analysis;
+
+public class NativeSharedCallRecoveryTests
+{
+    [TestCase(false, "string")]
+    [TestCase(true, "string")]
+    [TestCase(false, "array")]
+    [TestCase(false, "matrix")]
+    [TestCase(false, "generic")]
+    public void SharedReferenceDeclarationsKeepIdentityInNativeIlAndUnchangedCSharp(bool rawLayout, string referenceKind)
+    {
+        RequireNative();
+        var program = Convert.FromHexString("4889d0c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<ReferenceCall>(cpu.Address);
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var owner = Owner(app);
+        var canonical = new NativeMethod(owner, (ulong)cpu.CodeAddress, "Echo", app.SystemTypes.SystemObjectType, [app.SystemTypes.SystemObjectType]);
+        var alternateType = referenceKind switch
+        {
+            "array" => new SzArrayTypeAnalysisContext(app.SystemTypes.SystemObjectType),
+            "matrix" => new ArrayTypeAnalysisContext(app.SystemTypes.SystemObjectType, 2),
+            "generic" => new GenericInstanceTypeAnalysisContext(app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.List`1")!,
+                [app.SystemTypes.SystemObjectType]),
+            _ => app.SystemTypes.SystemStringType,
+        };
+        var alternate = new NativeMethod(owner, canonical.UnderlyingPointer, "EchoReference", app.SystemTypes.SystemObjectType, [alternateType]);
+        var (caller, call) = Caller(owner, canonical.ReturnType, [app.SystemTypes.SystemObjectType]);
+        call.SetOperand(0, new Immediate(unchecked((long)canonical.UnderlyingPointer)));
+        if (rawLayout)
+        {
+            call.AddOperands([new Immediate(99), new FloatLiteral(1), new FloatLiteral(2), new FloatLiteral(3), new FloatLiteral(4)]);
+            call.NativeArgumentRegisters = ["rcx", "rdx", "r8", "r9", "xmm0", "xmm1", "xmm2", "xmm3"];
+        }
+        app.MethodsByAddress[canonical.UnderlyingPointer] = [alternate, canonical];
+        Assert.That(MetadataResolver.ResolveAmbiguousCalls(caller, Inputs(program, canonical.UnderlyingPointer)), Is.True);
+        Assert.That(call.Operands[0], Is.SameAs(canonical));
+        CallArgumentTrimmer.Run(caller);
+        var images = Emit(caller, canonical);
+        object?[] values = [null, new object(), "same", new string(['s', 'a', 'm', 'e']), new object[] { 1 }, new object[1, 2], new List<object>()];
+        foreach (var image in images)
+        {
+            var type = Reflection.Assembly.Load(image).GetType("Tests.Calls")!;
+            var receiver = Activator.CreateInstance(type)!;
+            for (var index = 0; index < values.Length; index++)
+            {
+                var token = index == 0 ? 0 : index * 16;
+                Assert.That(native(55, token, 0), Is.EqualTo(token));
+                Assert.That(ReferenceEquals(type.GetMethod("Run")!.Invoke(null, [receiver, values[index]]), values[index]), Is.True);
+            }
+        }
+    }
+
+    [Test]
+    public void SharedEnumAndDwordDeclarationsKeepEveryInputBitThroughRecompilation()
+    {
+        RequireNative();
+        var program = Convert.FromHexString("4489c0c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<DwordCall>(cpu.Address);
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var owner = Owner(app); var enumeration = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.DayOfWeek")!;
+        var canonical = new NativeMethod(owner, (ulong)cpu.CodeAddress, "Key", app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(owner, canonical.UnderlyingPointer, "EnumKey", canonical.ReturnType, [app.SystemTypes.SystemObjectType, enumeration]);
+        var (caller, call) = Caller(owner, canonical.ReturnType, [app.SystemTypes.SystemObjectType, enumeration]);
+        call.SetOperand(0, new Immediate(unchecked((long)canonical.UnderlyingPointer)));
+        app.MethodsByAddress[canonical.UnderlyingPointer] = [alternate, canonical];
+        Assert.That(MetadataResolver.ResolveAmbiguousCalls(caller, Inputs(program, canonical.UnderlyingPointer)), Is.True);
+        Assert.That(call.Operands[0], Is.SameAs(canonical)); CallArgumentTrimmer.Run(caller);
+        foreach (var image in Emit(caller, canonical))
+        {
+            var type = Reflection.Assembly.Load(image).GetType("Tests.Calls")!; var receiver = Activator.CreateInstance(type)!;
+            var method = type.GetMethod("Run")!; var enumType = method.GetParameters()[2].ParameterType;
+            foreach (var bits in new[] { 0, 1, -1, int.MinValue, int.MaxValue, unchecked((int)0xdeadbeef) })
+                Assert.That(method.Invoke(null, [receiver, new object(), Enum.ToObject(enumType, bits)]), Is.EqualTo(native(55, 16, bits, 0)));
+        }
+    }
+
+    [TestCase("metadata")]
+    [TestCase("pointer")]
+    [TestCase("unknown")]
+    [TestCase("numeric")]
+    [TestCase("layout")]
+    public void UnprovenInputsOrAReadOfHiddenMetadataCannotChooseACommonReferenceSignature(string mismatch)
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var owner = Owner(app);
+        const ulong address = 0x1000;
+        var first = new NativeMethod(owner, address, "Echo", app.SystemTypes.SystemObjectType, [app.SystemTypes.SystemObjectType]);
+        var secondType = mismatch == "pointer" ? new PointerTypeAnalysisContext(app.SystemTypes.SystemByteType) : app.SystemTypes.SystemStringType;
+        var second = new NativeMethod(owner, address, "Other", first.ReturnType, [secondType]);
+        var (caller, call) = Caller(owner, first.ReturnType, [app.SystemTypes.SystemObjectType]); call.SetOperand(0, new Immediate((long)address));
+        if (mismatch == "unknown") ((LocalVariable)call.Operands[3]).Type = null;
+        if (mismatch == "numeric") call.SetOperand(3, new Immediate(7));
+        if (mismatch == "layout") call.NativeArgumentRegisters = ["rdx", "rcx", "r8"];
+        var program = Convert.FromHexString(mismatch == "metadata" ? "4c89c0c3" : "4889d0c3");
+        app.MethodsByAddress[address] = [first, second];
+        Assert.That(NativeSharedCallRecovery.Find(caller, call, [first, second], Inputs(program, address)), Is.Null);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+    }
+
+    [Test]
+    public void MatchingManagedSignaturesDoNotMakeAnObservedMethodInfoInterchangeable()
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var owner = Owner(app);
+        var first = new NativeMethod(owner, 0x1000, "First", app.SystemTypes.SystemObjectType, [app.SystemTypes.SystemObjectType]);
+        var second = new NativeMethod(owner, 0x1000, "Second", first.ReturnType, [app.SystemTypes.SystemObjectType]);
+        var (caller, call) = Caller(owner, first.ReturnType, [app.SystemTypes.SystemObjectType]);
+        app.MethodsByAddress[0x1000] = [first, second];
+        Assert.That(MetadataResolver.ResolveAmbiguousCalls(caller, Inputs(Convert.FromHexString("4c89c0c3"), 0x1000)), Is.False);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+    }
+
+    [Test]
+    public void ManagedSemanticInputsIncludeTheHiddenMethodInfoSlot()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var method = app.SystemTypes.SystemObjectType.Methods.First(method => method.Name == "Equals" && !method.IsStatic && method.Parameters.Count == 1);
+        Assert.That(method.UnderlyingPointer, Is.Not.Zero);
+        app.MethodsByAddress[method.UnderlyingPointer] = [method];
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.RCX), Is.False);
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.RDX), Is.False);
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.R8), Is.False, "MethodInfo is a real semantic input");
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.R9), Is.True);
+    }
+
+    [Test]
+    public void AManagedStructureReturnKeepsBothItsBufferAndItsMethodInfoInput()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var method = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Decimal")!.Methods.First(method => method.IsStatic
+            && method.ReturnType.FullName == "System.Decimal" && method.Parameters.Count == 1 && method.UnderlyingPointer != 0);
+        app.MethodsByAddress[method.UnderlyingPointer] = [method];
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.RCX), Is.False, "return buffer");
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.RDX), Is.False, "argument");
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.R8), Is.False, "MethodInfo");
+        Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.R9), Is.True);
+    }
+
+    private static InjectedTypeAnalysisContext Owner(ApplicationAnalysisContext app)
+        => app.AssembliesByName["Assembly-CSharp"].InjectType("Tests", "Calls", app.SystemTypes.SystemObjectType, Reflection.TypeAttributes.Public);
+
+    private static (InjectedMethodAnalysisContext Caller, Instruction Call) Caller(TypeAnalysisContext owner, TypeAnalysisContext returned, TypeAnalysisContext[] parameters)
+    {
+        var context = new InjectedMethodAnalysisContext(owner, "Run", returned, Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static,
+            new[] { owner }.Concat(parameters).ToArray());
+        var result = new LocalVariable("result", new Register(null, "rax"), returned);
+        var receiver = new LocalVariable("receiver", new Register(null, "rcx"), owner) { ParameterIndex = 0 };
+        var arguments = parameters.Select((type, index) => (IOperand)new LocalVariable("value" + index,
+            new Register(null, index == 0 ? "rdx" : "r8"), type) { ParameterIndex = index + 1 }).ToArray();
+        var call = new Instruction(0, OpCode.Call, new Immediate(0x1000), result, receiver);
+        call.AddOperands(arguments); call.AddOperands([new Immediate(0)]);
+        context.ControlFlowGraph = new ISILControlFlowGraph([call, new Instruction(1, OpCode.Return, result)]);
+        return (context, call);
+    }
+
+    private static byte[][] Emit(InjectedMethodAnalysisContext caller, NativeMethod target)
+    {
+        var assembly = new AssemblyDefinition("SharedCalls" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("SharedCalls.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        caller.DeclaringType!.PutExtraData("AsmResolverType", owner);
+        var constructor = new MethodDefinition(".ctor", A.MethodAttributes.Public | A.MethodAttributes.SpecialName | A.MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void)); owner.Methods.Add(constructor); constructor.CilMethodBody = new CilMethodBody();
+        constructor.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        constructor.CilMethodBody.Instructions.Add(CilOpCodes.Call, module.CorLibTypeFactory.Object.Type.CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void)));
+        constructor.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        var method = new MethodDefinition(target.Name, A.MethodAttributes.Public,
+            MethodSignature.CreateInstance(target.ReturnType.ToTypeSignature(), target.Parameters.Select(parameter => parameter.ParameterType.ToTypeSignature()).ToArray())); owner.Methods.Add(method);
+        target.PutExtraData("AsmResolverMethod", method);
+        var parameter = new LocalVariable("value", new Register(null, target.Parameters.Count == 1 ? "rdx" : "r8"), target.ReturnType) { ParameterIndex = target.Parameters.Count - 1 };
+        target.ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Return, parameter)]);
+        IlGenerator.GenerateIl(target, method);
+        var run = new MethodDefinition("Run", A.MethodAttributes.Public | A.MethodAttributes.Static,
+            MethodSignature.CreateStatic(caller.ReturnType.ToTypeSignature(), caller.Parameters.Select(parameter => parameter.ParameterType.ToTypeSignature()).ToArray())); owner.Methods.Add(run);
+        IlGenerator.GenerateIl(caller, run);
+        Assert.That(caller.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        return [image, NativeScalarStackStorageTests.Recompile(image)];
+    }
+
+    private static X86RegisterInputs Inputs(byte[] program, ulong address)
+    {
+        var decoder = Native.Decoder.Create(64, new Native.ByteArrayCodeReader(program)); decoder.IP = address;
+        var map = new Dictionary<ulong, Native.Instruction>();
+        while (decoder.IP < address + (ulong)program.Length) { var instruction = decoder.Decode(); map.Add(instruction.IP, instruction); }
+        return new X86RegisterInputs(pointer => map.TryGetValue(pointer, out var instruction) ? instruction : null);
+    }
+
+    private sealed class NativeMethod(TypeAnalysisContext owner, ulong address, string name, TypeAnalysisContext returned, TypeAnalysisContext[] parameters)
+        : InjectedMethodAnalysisContext(owner, name, returned, Reflection.MethodAttributes.Public, parameters)
+    {
+        public override ulong UnderlyingPointer => address;
+    }
+    private static void RequireNative()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows())) Assert.Ignore("Requires native x64 execution.");
+    }
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long ReferenceCall(long receiver, long value, long metadata);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int DwordCall(long receiver, long value, int bits, long metadata);
+}

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Model.Contexts;
 using Iced.Intel;
 using LibCpp2IL;
@@ -12,11 +13,12 @@ namespace Cpp2IL.Core.InstructionSets;
 // A guessed argument can disappear only when its original register is never
 // read, on any path or in any direct callee, before a full independent write.
 internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maximumInstructions = 1024,
-    Func<ulong, bool>? nonReturning = null)
+    Func<ulong, bool>? nonReturning = null, Func<Instruction, Register, bool>? importedCallDoesNotRead = null,
+    Func<ulong, Register, bool>? semanticCallDoesNotRead = null)
 {
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, X86RegisterInputs> Cache = new();
     private readonly Dictionary<ulong, Instruction?> instructions = [];
-    private readonly Dictionary<(ulong, Register), bool> results = [];
+    private readonly Dictionary<(ulong, Register), Result> results = [];
     private readonly InstructionInfoFactory info = new();
     private readonly object gate = new();
 
@@ -53,8 +55,69 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 context.NonReturningFunctionsByAddress.TryAdd(address, proven);
                 return proven;
             }
-            return new X86RegisterInputs(Read, nonReturning: DoesNotReturn);
+            return new X86RegisterInputs(Read, maximumInstructions: 8192, nonReturning: DoesNotReturn,
+                importedCallDoesNotRead: (instruction, register) => ImportedCallDoesNotRead(pe, instruction, register),
+                semanticCallDoesNotRead: (address, register) => SemanticCallDoesNotRead(context, address, register));
         });
+    }
+
+    // Recovered managed behavior uses its complete signature, including the
+    // IL2CPP MethodInfo and structure-return slots. Unspecified extra native
+    // registers are not additional managed arguments. Runtime APIs below have
+    // their documented C ABI rather than an implicit managed MethodInfo slot.
+    internal static bool SemanticCallDoesNotRead(ApplicationAnalysisContext app, ulong address, Register register)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
+        if (register is Register.R8 or Register.R9)
+        {
+            var keys = app.GetOrCreateKeyFunctionAddresses();
+            if (X86ClassInitHelpers.IsClassInitializer(app, address) || address == keys.il2cpp_vm_object_is_inst
+                || address == keys.il2cpp_object_new || address == keys.il2cpp_vm_object_new || address == keys.il2cpp_codegen_object_new
+                || address == keys.il2cpp_raise_exception || address == keys.il2cpp_vm_exception_raise
+                || address == keys.il2cpp_value_box || address == keys.il2cpp_vm_object_box) return true;
+        }
+        if (!app.MethodsByAddress.TryGetValue(address, out var methods) || methods is not [{ } method]
+            || method.UnderlyingPointer != address || method.Definition == null || method.GenericParameters.Count != 0
+            || method.Definition.IsUnmanagedCallersOnly
+            || (method.Attributes & (System.Reflection.MethodAttributes.PinvokeImpl | System.Reflection.MethodAttributes.Abstract)) != 0
+            || (method.Definition.MethodImplAttributes & (System.Reflection.MethodImplAttributes.CodeTypeMask
+                | System.Reflection.MethodImplAttributes.ManagedMask | System.Reflection.MethodImplAttributes.InternalCall)) != 0
+            || method.DeclaringType is not { GenericParameters.Count: 0 } || method is ConcreteGenericMethodAnalysisContext
+            || method.ReturnType.IsValueType && !method.ReturnType.IsEnumType && NativeScalarValueLayout.Width(method.ReturnType) == null
+                && Utils.TypeSizes.UnboxedSize(method.ReturnType, 8) == 0
+            || app.InstructionSet.CallingConventionResolver is not Utils.X64CallingConventionResolver resolver) return false;
+        var name = register.ToString().ToLowerInvariant();
+        return resolver.HiddenReturnBufferRegister(method)?.Name != name
+            && resolver.ResolveForManagedAtEntry(method).All(operand => operand is not ISIL.Register formal || formal.Name != name);
+    }
+
+    internal static bool ImportedCallDoesNotRead(PE pe, Instruction instruction, Register register = Register.None)
+    {
+        if (pe.is32Bit || instruction.Mnemonic is not (Mnemonic.Call or Mnemonic.Jmp) || instruction.Op0Kind != OpKind.Memory
+            || !instruction.IsIPRelativeMemoryOperand || instruction.MemoryIndex != Register.None
+            || instruction.SegmentPrefix is Register.FS or Register.GS || instruction.HasLockPrefix
+            || pe.GetImportByAddress(instruction.IPRelativeMemoryAddress) is not { } symbol) return false;
+        // These documented zero-argument thread-ID APIs have no incoming argument
+        // values. Keep the call and continue tracking registers after it: the ABI
+        // does not promise that the callee overwrites their previous contents.
+        var threadId = string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase) && symbol.Name == "GetCurrentThreadId"
+            || string.Equals(symbol.Module, "baselib.dll", StringComparison.OrdinalIgnoreCase)
+                && symbol.Name == "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ";
+        if (threadId) return true;
+        if (register == Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
+            && symbol.Name == "HeapAlloc") return true; // HANDLE, DWORD and SIZE_T occupy RCX, RDX and R8.
+        if (register is Register.R8 or Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
+            && symbol.Name is "InitializeCriticalSection" or "InitializeCriticalSectionAndSpinCount"
+                or "EnterCriticalSection" or "LeaveCriticalSection" or "DeleteCriticalSection" or "TryEnterCriticalSection") return true;
+        // The native semaphore contracts take one handle and, for release or a
+        // timed acquisition, one UInt32. Their effects remain real calls; R8/R9
+        // are outside these two integer argument slots.
+        return register is Register.R8 or Register.R9
+            && string.Equals(symbol.Module, "baselib.dll", StringComparison.OrdinalIgnoreCase)
+            && symbol.Name is "?Baselib_SystemSemaphore_Acquire@il2cpp_baselib@@YAXUBaselib_SystemSemaphore_Handle@1@@Z"
+                or "?Baselib_SystemSemaphore_Release@il2cpp_baselib@@YAXUBaselib_SystemSemaphore_Handle@1@I@Z"
+                or "?Baselib_SystemSemaphore_TryAcquire@il2cpp_baselib@@YA_NUBaselib_SystemSemaphore_Handle@1@@Z"
+                or "?Baselib_SystemSemaphore_TryTimedAcquire@il2cpp_baselib@@YA_NUBaselib_SystemSemaphore_Handle@1@I@Z";
     }
 
     internal bool DoesNotRead(ulong address, Register register)
@@ -64,18 +127,25 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         lock (gate)
         {
             var remaining = maximumInstructions;
-            return Prove(address, register, new HashSet<(ulong, Register)>(), 0, ref remaining) == Result.Proven;
+            var result = Prove(address, register, new HashSet<(ulong, Register)>(), 0, ref remaining);
+            return result is Result.Proven or Result.Independent;
         }
     }
 
     private Result Prove(ulong address, Register register, HashSet<(ulong, Register)> active, int depth, ref int remaining)
     {
         var key = (address, register);
-        if (results.TryGetValue(key, out var cached)) return cached ? Result.Proven : Result.Unknown;
+        if (results.TryGetValue(key, out var cached)) return cached;
         if (depth >= 16 || !active.Add(key)) return Result.Limit;
         var result = Walk(address, register, active, depth, ref remaining);
+        if (result == Result.Proven)
+        {
+            if (IndependentReturns(address, register, active, depth, ref remaining)) result = Result.Independent;
+        }
         active.Remove(key);
-        if (result != Result.Limit) results[key] = result == Result.Proven;
+        // A weak non-use result can have encountered an incomplete return
+        // summary in a nested query. Allow a later fresh budget to strengthen it.
+        if (result is Result.Independent or Result.Unknown) results[key] = result;
         return result;
     }
 
@@ -134,10 +204,26 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                     // an explicit native register read in the method body.
                     if (register == Register.XMM0) return Result.Unknown;
                     break;
+                case FlowControl.IndirectBranch:
+                    if (importedCallDoesNotRead?.Invoke(instruction, register) != true) return Result.Unknown;
+                    break;
+                case FlowControl.IndirectCall:
+                    if (importedCallDoesNotRead?.Invoke(instruction, register) != true) return Result.Unknown;
+                    pending.Push(instruction.NextIP);
+                    break;
                 case FlowControl.Call:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return Result.Unknown;
+                    if (semanticCallDoesNotRead?.Invoke(instruction.NearBranchTarget, register) == true)
+                    {
+                        if (nonReturning?.Invoke(instruction.NearBranchTarget) != true) pending.Push(instruction.NextIP);
+                        break;
+                    }
                     var called = Prove(instruction.NearBranchTarget, register, active, depth + 1, ref remaining);
-                    if (called != Result.Proven) return called;
+                    if (called is Result.Unknown or Result.Limit) return called;
+                    // Every path eliminated the incoming dependency before a
+                    // normal return, so later caller reads see a new value.
+                    // A mere non-use result can still preserve the old value.
+                    if (called == Result.Independent) break;
                     if (nonReturning?.Invoke(instruction.NearBranchTarget) == true) break;
                     // The callee may preserve this register. Its non-use does
                     // not prove a clobber, so keep tracking it after return.
@@ -162,6 +248,79 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         return Result.Proven;
     }
 
+    private bool IndependentReturns(ulong address, Register register, HashSet<(ulong, Register)> active, int depth, ref int remaining)
+    {
+        var pending = new Stack<(ulong Address, bool Written)>();
+        var seen = new HashSet<(ulong, bool)>();
+        var returned = false;
+        pending.Push((address, false));
+        while (pending.Count != 0)
+        {
+            var (current, written) = pending.Pop();
+            if (!seen.Add((current, written))) continue;
+            if (remaining-- <= 0) return false;
+            if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
+            if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current || instruction.NextIP <= current) return false;
+            written |= IndependentWrite(instruction, register);
+            switch (instruction.FlowControl)
+            {
+                case FlowControl.Return:
+                    if (!written) return false;
+                    returned = true;
+                    break;
+                case FlowControl.Call:
+                    if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                    if (nonReturning?.Invoke(instruction.NearBranchTarget) == true) break;
+                    if (!written)
+                    {
+                        if (semanticCallDoesNotRead?.Invoke(instruction.NearBranchTarget, register) != true)
+                        {
+                            var called = Prove(instruction.NearBranchTarget, register, active, depth + 1, ref remaining);
+                            if (called is Result.Unknown or Result.Limit) return false;
+                            written = called == Result.Independent;
+                        }
+                    }
+                    pending.Push((instruction.NextIP, written));
+                    break;
+                case FlowControl.IndirectCall:
+                    if (!written && importedCallDoesNotRead?.Invoke(instruction, register) != true) return false;
+                    pending.Push((instruction.NextIP, written));
+                    break;
+                case FlowControl.IndirectBranch:
+                    if (!written || importedCallDoesNotRead?.Invoke(instruction, register) != true) return false;
+                    returned = true;
+                    break;
+                case FlowControl.ConditionalBranch:
+                    if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                    pending.Push((instruction.NearBranchTarget, written)); pending.Push((instruction.NextIP, written));
+                    break;
+                case FlowControl.UnconditionalBranch:
+                    if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                    pending.Push((instruction.NearBranchTarget, written));
+                    break;
+                case FlowControl.Next:
+                    pending.Push((instruction.NextIP, written));
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return returned;
+    }
+
+    private bool IndependentWrite(Instruction instruction, Register register)
+    {
+        if (instruction.Mnemonic is Mnemonic.Xor or Mnemonic.Sub && instruction.Op0Kind == OpKind.Register
+            && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register
+            && instruction.Op0Register.GetFullRegister() == register && instruction.Op0Register.GetSize() is 4 or 8) return true;
+        if (IsVector(register) && IsVectorZero(instruction, register)) return true;
+        return info.GetInfo(instruction).GetUsedRegisters().Any(used => used.Access == OpAccess.Write
+            && used.Register.GetFullRegister() == register.GetFullRegister() && instruction.Op0Kind == OpKind.Register
+            && instruction.Op0Register.GetFullRegister() == register.GetFullRegister()
+            && (IsVector(register) ? used.Register.GetSize() >= 16 && instruction.Op0Register.GetSize() >= 16
+                : instruction.Op0Register.GetSize() is 4 or 8));
+    }
+
     private static bool IsVector(Register register) => register is Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3;
 
     private static bool IsVectorZero(Instruction instruction, Register register)
@@ -179,5 +338,5 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         };
     }
 
-    private enum Result { Proven, Unknown, Limit }
+    private enum Result { Proven, Independent, Unknown, Limit }
 }

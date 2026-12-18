@@ -350,6 +350,9 @@ public static class MetadataResolver
     /// pass, or left unresolved - it never guesses.
     /// </summary>
     public static bool ResolveAmbiguousCalls(MethodAnalysisContext method)
+        => ResolveAmbiguousCalls(method, X86RegisterInputs.ForApplication(method.AppContext));
+
+    internal static bool ResolveAmbiguousCalls(MethodAnalysisContext method, X86RegisterInputs? inputs)
     {
         var changed = false;
 
@@ -365,9 +368,19 @@ public static class MetadataResolver
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates) || candidates.Count < 2)
                 continue;
 
+            if (NativeSharedCallRecovery.Find(method, instruction, candidates, inputs) is { } canonical)
+            {
+                instruction.SetOperand(0, canonical);
+                canonical.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, canonical);
+                changed = true;
+                continue;
+            }
+
             // e.g. string.Equals and string.op_Equality, identical params, instance type, and bodies are shared
             // we can't differentiate which is being called but it doesn't matter
-            if (AreInterchangeable(candidates))
+            if (AreInterchangeable(candidates)
+                && (method.AppContext.Binary is not LibCpp2IL.PE.PE { is32Bit: false }
+                    || NativeSharedCallRecovery.MethodInfoNotRead(candidates[0], inputs)))
             {
                 var preferred = PreferredOf(candidates);
                 instruction.SetOperand(0, preferred);
