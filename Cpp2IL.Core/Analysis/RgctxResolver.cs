@@ -153,7 +153,8 @@ public static class RgctxResolver
 
                     var inflatedMethod = specTypeArguments.Length == 0 && specMethodArguments.Length == 0
                         ? baseContext
-                        : new ConcreteGenericMethodAnalysisContext(baseContext, specTypeArguments, specMethodArguments);
+                        : RuntimeGenericMethodResolution.Resolve(baseContext, specTypeArguments, specMethodArguments)
+                            ?? new ConcreteGenericMethodAnalysisContext(baseContext, specTypeArguments, specMethodArguments);
 
                     return new RuntimeMethodInfoAnalysisContext(inflatedMethod, declaringType.DeclaringAssembly);
                 }

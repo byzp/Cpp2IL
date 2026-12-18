@@ -10,6 +10,11 @@ namespace Cpp2IL.Core.Model.Contexts;
 public class ConcreteGenericMethodAnalysisContext : MethodAnalysisContext
 {
     public readonly Cpp2IlMethodRef? MethodRef;
+    // A runtime reference-sharing lookup can select registered code for
+    // different native type arguments. The managed signature remains this
+    // context's actual instantiation, including its own hidden MethodInfo.
+    public Cpp2IlMethodRef? NativeBodyRegistration { get; }
+    public Cpp2IlMethodRef? NativeEntryRegistration => NativeBodyRegistration ?? MethodRef;
     public readonly MethodAnalysisContext BaseMethodContext;
 
     /// <summary>
@@ -33,7 +38,7 @@ public class ConcreteGenericMethodAnalysisContext : MethodAnalysisContext
     /// </summary>
     public bool IsPartialInstantiation => MethodGenericParameters.Count == 0 && BaseMethodContext.GenericParameters.Count > 0;
 
-    public sealed override ulong UnderlyingPointer => MethodRef?.GenericVariantPtr ?? default;
+    public sealed override ulong UnderlyingPointer => NativeEntryRegistration?.GenericVariantPtr ?? default;
 
     public override string DefaultName => BaseMethodContext.DefaultName;
 
@@ -81,12 +86,23 @@ public class ConcreteGenericMethodAnalysisContext : MethodAnalysisContext
     }
 
     private ConcreteGenericMethodAnalysisContext(MethodAnalysisContext baseMethod, TypeAnalysisContext[] typeGenericParameters, TypeAnalysisContext[] methodGenericParameters)
+        : this(baseMethod, typeGenericParameters, methodGenericParameters, null)
+    {
+    }
+
+    internal static ConcreteGenericMethodAnalysisContext WithNativeBody(MethodAnalysisContext baseMethod,
+        TypeAnalysisContext[] typeArguments, TypeAnalysisContext[] methodArguments, Cpp2IlMethodRef registration)
+        => new(baseMethod, typeArguments, methodArguments, registration);
+
+    private ConcreteGenericMethodAnalysisContext(MethodAnalysisContext baseMethod, TypeAnalysisContext[] typeGenericParameters,
+        TypeAnalysisContext[] methodGenericParameters, Cpp2IlMethodRef? nativeBodyRegistration)
         : this(
               null,
               baseMethod,
               typeGenericParameters.Length > 0 ? baseMethod.DeclaringType!.MakeGenericInstanceType(typeGenericParameters) : baseMethod.DeclaringType!,
               typeGenericParameters,
-              methodGenericParameters)
+              methodGenericParameters,
+              nativeBodyRegistration)
     {
         if (baseMethod.DeclaringType!.GenericParameters.Count != typeGenericParameters.Length)
             throw new ArgumentException("The number of type generic parameters must match the number of generic parameters on the declaring type.");
@@ -95,10 +111,12 @@ public class ConcreteGenericMethodAnalysisContext : MethodAnalysisContext
             throw new ArgumentException("The number of method generic parameters must match the number of generic parameters on the base method.");
     }
 
-    private ConcreteGenericMethodAnalysisContext(Cpp2IlMethodRef? methodRef, MethodAnalysisContext baseMethodContext, TypeAnalysisContext declaringType, TypeAnalysisContext[] typeGenericParameters, TypeAnalysisContext[] methodGenericParameters)
+    private ConcreteGenericMethodAnalysisContext(Cpp2IlMethodRef? methodRef, MethodAnalysisContext baseMethodContext, TypeAnalysisContext declaringType,
+        TypeAnalysisContext[] typeGenericParameters, TypeAnalysisContext[] methodGenericParameters, Cpp2IlMethodRef? nativeBodyRegistration = null)
         : base(null, declaringType)
     {
         MethodRef = methodRef;
+        NativeBodyRegistration = nativeBodyRegistration;
         BaseMethodContext = baseMethodContext;
 
         TypeGenericParameters = typeGenericParameters;

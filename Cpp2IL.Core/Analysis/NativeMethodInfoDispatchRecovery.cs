@@ -53,7 +53,7 @@ internal static class NativeMethodInfoDispatchRecovery
             // 31.1 changes code registration, retaining the same MethodInfo
             // entry fields as 29/31. Later layouts need independent proof.
             if (memory.Addend == 8 && (method.AppContext.MetadataVersion is < 29 or > 31.1f || target.DeclaringType.IsValueType
-                || target is ConcreteGenericMethodAnalysisContext { MethodRef.AdjustorThunkPtr: not 0 })) continue;
+                || target is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration.AdjustorThunkPtr: not 0 })) continue;
 
             var convention = method.AppContext.InstructionSet.CallingConventionResolver;
             if (convention == null || convention.ReturnsViaHiddenBuffer(target)) continue;
