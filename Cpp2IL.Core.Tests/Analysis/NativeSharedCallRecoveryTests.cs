@@ -97,6 +97,75 @@ public class NativeSharedCallRecoveryTests
         }
     }
 
+    [TestCase("insert")]
+    [TestCase("insert block")]
+    [TestCase("extract")]
+    [TestCase("signed extract")]
+    public void ProvenDwordTemporariesKeepTheirBitsThroughSharedCalls(string projection)
+    {
+        RequireNative();
+        var program = Convert.FromHexString("4489c0c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<DwordCall>(cpu.Address);
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var owner = Owner(app); var enumeration = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.DayOfWeek")!;
+        var canonical = new NativeMethod(owner, (ulong)cpu.CodeAddress, "Key", app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(owner, canonical.UnderlyingPointer, "EnumKey", canonical.ReturnType, [app.SystemTypes.SystemObjectType, enumeration]);
+        var (caller, call) = Caller(owner, canonical.ReturnType, [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt64Type]);
+        call.SetOperand(0, new Immediate(unchecked((long)canonical.UnderlyingPointer)));
+        var projected = new LocalVariable("bits", new Register(null, "bits"), app.SystemTypes.SystemInt64Type);
+        var source = call.Operands[4];
+        var instruction = projection.StartsWith("insert", StringComparison.Ordinal)
+            ? new Instruction(0, OpCode.IntegerInsert, projected, new Immediate(-1), source, new Immediate(32), new Immediate(0))
+            : new Instruction(0, OpCode.IntegerExtract, projected, source, new Immediate(32), new Immediate(0), new Immediate(projection == "signed extract" ? 1 : 0));
+        call.SetOperand(4, projected); call.Index = projection == "insert block" ? 2 : 1;
+        var body = new List<Instruction> { instruction };
+        if (projection == "insert block") body.Add(new Instruction(1, OpCode.Jump, call));
+        body.Add(call); body.Add(new Instruction(call.Index + 1, OpCode.Return, call.Operands[1]));
+        caller.ControlFlowGraph = new ISILControlFlowGraph(body);
+        app.MethodsByAddress[canonical.UnderlyingPointer] = [alternate, canonical];
+        Assert.That(MetadataResolver.ResolveAmbiguousCalls(caller, Inputs(program, canonical.UnderlyingPointer)), Is.True);
+        Assert.That(call.Operands[0], Is.SameAs(canonical));
+        IntegerCallArgumentRecovery.Run(caller); CallArgumentTrimmer.Run(caller);
+        foreach (var image in Emit(caller, canonical))
+        {
+            var type = Reflection.Assembly.Load(image).GetType("Tests.Calls")!; var receiver = Activator.CreateInstance(type)!;
+            var method = type.GetMethod("Run")!;
+            foreach (var bits in new[] { 0L, -1L, long.MinValue, long.MaxValue, 0x1234567889abcdefL, 0x7fffffff80000000L })
+                Assert.That(method.Invoke(null, [receiver, new object(), bits]), Is.EqualTo(native(55, 16, unchecked((int)bits), 0)));
+        }
+    }
+
+    [TestCase("unprojected")]
+    [TestCase("width")]
+    [TestCase("offset")]
+    [TestCase("pointer")]
+    [TestCase("multiple definitions")]
+    [TestCase("after call")]
+    [TestCase("conditional")]
+    public void ASharedDwordDeclarationRequiresAUniqueValidIntegerProjection(string mismatch)
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var owner = Owner(app);
+        var canonical = new NativeMethod(owner, 0x1000, "Key", app.SystemTypes.SystemInt32Type, [app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(owner, 0x1000, "Other", canonical.ReturnType, [app.SystemTypes.SystemUInt32Type]);
+        var (caller, call) = Caller(owner, canonical.ReturnType, [app.SystemTypes.SystemInt64Type]);
+        var argument = (LocalVariable)call.Operands[3];
+        if (mismatch == "pointer") argument.Type = app.SystemTypes.SystemIntPtrType;
+        var definition = new Instruction(0, OpCode.IntegerInsert, argument, new Immediate(0), new Immediate(7),
+            new Immediate(mismatch == "width" ? 64 : 32), new Immediate(mismatch == "offset" ? 8 : 0));
+        var instructions = new List<Instruction>();
+        if (mismatch == "conditional") instructions.Add(new Instruction(0, OpCode.ConditionalJump, call, new Immediate(1)));
+        if (mismatch != "unprojected" && mismatch != "after call") instructions.Add(definition);
+        if (mismatch == "multiple definitions") instructions.Add(new Instruction(1, OpCode.Move, argument, new Immediate(8)));
+        instructions.Add(call);
+        if (mismatch == "after call") instructions.Add(definition);
+        for (var index = 0; index < instructions.Count; index++) instructions[index].Index = index;
+        caller.ControlFlowGraph = new ISILControlFlowGraph(instructions);
+        Assert.That(NativeSharedCallRecovery.Find(caller, call, [canonical, alternate], Inputs(Convert.FromHexString("89d0c3"), 0x1000)), Is.Null);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+    }
+
     [TestCase("metadata")]
     [TestCase("pointer")]
     [TestCase("unknown")]

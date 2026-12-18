@@ -50,9 +50,18 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             var trusted = new HashSet<ulong>(new[] { keys.il2cpp_vm_exception_raise, keys.il2cpp_raise_exception }.Where(address => address != 0));
             bool DoesNotReturn(ulong address)
             {
-                if (context.NonReturningFunctionsByAddress.TryGetValue(address, out var cached)) return cached;
+                var hasCached = context.NonReturningFunctionsByAddress.TryGetValue(address, out var cached);
+                if (hasCached && cached) return true;
+                // Complete exception construction/raise proofs can establish a
+                // non-returning path beyond the generic shallow call walk.
+                if (ThrowHelperRecovery.GetThrownException(context, address) != null)
+                {
+                    context.NonReturningFunctionsByAddress[address] = true;
+                    return true;
+                }
+                if (hasCached) return false;
                 var proven = X86NonReturningCalls.Prove(address, trusted, Body);
-                context.NonReturningFunctionsByAddress.TryAdd(address, proven);
+                context.NonReturningFunctionsByAddress[address] = proven;
                 return proven;
             }
             return new X86RegisterInputs(Read, maximumInstructions: 8192, nonReturning: DoesNotReturn,
@@ -75,6 +84,16 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || address == keys.il2cpp_object_new || address == keys.il2cpp_vm_object_new || address == keys.il2cpp_codegen_object_new
                 || address == keys.il2cpp_raise_exception || address == keys.il2cpp_vm_exception_raise
                 || address == keys.il2cpp_value_box || address == keys.il2cpp_vm_object_box) return true;
+            // A completely matched checked access has two input slots for a
+            // load and three for a store. Its bounds exception and GC barrier
+            // remain effects; extra registers are not managed array inputs.
+            if (NativeArrayHelperRecovery.Find(app, address) is { } helper
+                && (register == Register.R9 || !helper.Store)) return true;
+            // These complete proofs construct a fresh default exception from
+            // fixed class data (or a proven private empty string). They retain
+            // construction/raise effects and have no incoming managed inputs.
+            if (ThrowHelperRecovery.GetThrownException(app, address) != null
+                || X86ExceptionHelpers.GetDefaultFactoryType(app, address) != null) return true;
         }
         if (!app.MethodsByAddress.TryGetValue(address, out var methods) || methods is not [{ } method]
             || method.UnderlyingPointer != address || method.Definition == null || method.GenericParameters.Count != 0

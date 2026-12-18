@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -47,7 +48,7 @@ internal static class NativeSharedCallRecovery
                     "System.Object" => candidates.All(method => Reference(method.Parameters[index].ParameterType))
                         && (argument is Immediate { Value: 0 } || Reference(TypeOf(argument, caller.AppContext))),
                     "System.Int32" => candidates.All(method => Dword(method.Parameters[index].ParameterType))
-                        && (argument is Immediate || Dword(TypeOf(argument, caller.AppContext))),
+                        && DwordInput(caller, call, argument),
                     _ => false,
                 };
             }
@@ -67,6 +68,25 @@ internal static class NativeSharedCallRecovery
 
     private static bool Dword(TypeAnalysisContext? type) => type != null && NativeScalarValueLayout.Width(type) == 4
         && (type.IsEnumType || type.FullName is "System.Int32" or "System.UInt32");
+
+    private static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument)
+    {
+        if (argument is Immediate || Dword(TypeOf(argument, caller.AppContext))) return true;
+        // EAX-style writes and explicit bit extracts have Int64 temporaries in
+        // ISIL. Their unique definition still proves the actual dword bits;
+        // an arbitrary wide, pointer or unknown value supplies no such proof.
+        if (argument is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } local) return false;
+        var definitions = caller.ControlFlowGraph!.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).Take(2).ToArray();
+        if (definitions is not ([{ OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }]
+            or [{ OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }])) return false;
+        var graph = caller.ControlFlowGraph;
+        var definitionBlock = graph.Blocks.FirstOrDefault(block => block.Instructions.Contains(definitions[0]));
+        var callBlock = graph.Blocks.FirstOrDefault(block => block.Instructions.Contains(call));
+        if (definitionBlock == null || callBlock == null) return false;
+        return definitionBlock == callBlock
+            ? definitionBlock.Instructions.IndexOf(definitions[0]) < callBlock.Instructions.IndexOf(call)
+            : new DominatorInfo(graph).Dominates(definitionBlock, callBlock);
+    }
 
     private static bool Reference(TypeAnalysisContext? type) => type is { IsValueType: false }
         && (type is not ReferencedTypeAnalysisContext

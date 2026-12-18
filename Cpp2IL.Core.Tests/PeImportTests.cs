@@ -11,6 +11,15 @@ public class PeImportTests
 {
     [TestCase(false)]
     [TestCase(true)]
+    public void AnImageWithoutAnExportDirectoryHasNoNamedEntryPoints(bool x86)
+    {
+        var (pe, _) = PeImageMemoryTests.Image(x86);
+        Assert.That(pe.GetVirtualAddressOfExportedFunctionByName("il2cpp_get_corlib"), Is.Zero);
+        Assert.That(pe.GetVirtualAddressOfExportedFunctionByName("il2cpp_class_from_name"), Is.Zero, "cached empty exports agree");
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
     public void ImportsUseOriginalNamesAndExactIatSlotsRatherThanBoundPointers(bool x86)
     {
         var (pe, imageBase) = Image(x86);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -15,6 +16,7 @@ internal static class X86ExceptionHelpers
         ISet<ulong> InitializeObject, ISet<ulong> Raise);
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Functions> Cache = new();
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, string?>> DefaultFactories = new();
 
     internal static string? GetThrownType(ApplicationAnalysisContext app, ulong address)
     {
@@ -62,7 +64,8 @@ internal static class X86ExceptionHelpers
     }
 
     internal static string? GetDefaultFactoryType(ApplicationAnalysisContext app, ulong address) => Supported(app)
-        ? FindDefaultFactoryType(address, Cache.GetValue(app, FindFunctions), target => ReadBody(app, target), target => ReadString(app, target)) : null;
+        ? DefaultFactories.GetValue(app, _ => new()).GetOrAdd(address, target =>
+            FindDefaultFactoryType(target, Cache.GetValue(app, FindFunctions), entry => ReadBody(app, entry), entry => ReadString(app, entry))) : null;
 
     private static string? ReadString(ApplicationAnalysisContext app, ulong target)
     {

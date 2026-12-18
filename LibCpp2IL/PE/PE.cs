@@ -144,6 +144,16 @@ public sealed class PE : Il2CppBinary
             addrExportTable = peOptionalHeader64.DataDirectory.First().VirtualAddress;
         }
 
+        // A normal PE may have no exports. Zero is an absent directory, not
+        // an RVA pointing at an export descriptor in the image headers.
+        if (addrExportTable == 0)
+        {
+            peExportedFunctionPointers = [];
+            peExportedFunctionNamePtrs = [];
+            peExportedFunctionOrdinals = [];
+            return;
+        }
+
         try
         {
             //Non-virtual addresses for these
