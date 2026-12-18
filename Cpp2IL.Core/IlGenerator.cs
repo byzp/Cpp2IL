@@ -2038,22 +2038,7 @@ public static class IlGenerator
 
     private static TypeDefinition ScalarStackStorageType(ModuleDefinition module, int size)
     {
-        if (size is <= 8 or > 4096) throw new DecompilerException("Invalid scalar stack byte storage size");
-        var name = "NativeScalarStackBytes_" + size.ToString("X");
-        var existing = module.TopLevelTypes.FirstOrDefault(type => type.Namespace == HelpersNamespace && type.Name == name);
-        if (existing != null)
-        {
-            if (existing.ClassLayout?.ClassSize != size || !existing.IsExplicitLayout || existing.Fields.Count != 0
-                || existing.BaseType?.FullName != "System.ValueType")
-                throw new DecompilerException("Native scalar stack storage type name collision");
-            return existing;
-        }
-        var storage = new TypeDefinition(HelpersNamespace, name, AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.NotPublic
-            | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Sealed | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.ExplicitLayout,
-            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"))
-            { ClassLayout = new ClassLayout(1, (uint)size) };
-        module.TopLevelTypes.Add(storage);
-        return storage;
+        return NativeScalarStackTypes.Get(module, size);
     }
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)

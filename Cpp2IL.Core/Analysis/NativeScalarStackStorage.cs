@@ -12,6 +12,37 @@ namespace Cpp2IL.Core.Analysis;
 internal static class NativeScalarStackStorage
 {
     internal const string SizesKey = "NativeScalarStackStorageSizes";
+
+    // The streamed metadata writer needs every local's value type before it
+    // starts filling method bodies. Run only the same native stack binding
+    // stage that determines those byte extents, then restore the caller's
+    // analysis state. No SSA, type propagation or IL bodies are retained.
+    internal static int[] CollectSizes(MethodAnalysisContext method)
+    {
+        var graph = method.ControlFlowGraph;
+        var parameters = method.ParameterOperands;
+        var warnings = method.AnalysisWarnings;
+        var sizes = method.GetExtraData<Dictionary<string, int>>(SizesKey);
+        var buffers = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey);
+        try
+        {
+            method.AnalysisWarnings = [];
+            method.ParameterOperands = method.AppContext.InstructionSet.GetParameterOperandsFromMethod(method);
+            method.ControlFlowGraph = new ISILControlFlowGraph(method.AppContext.InstructionSet.GetIsilFromMethod(method));
+            method.RemoveExtraData(SizesKey);
+            method.RemoveExtraData(NativeStackReturnBuffers.TypesKey);
+            StackAnalyzer.Analyze(method);
+            return method.GetExtraData<Dictionary<string, int>>(SizesKey)?.Values.Where(size => size > 8).Distinct().ToArray() ?? [];
+        }
+        finally
+        {
+            method.ControlFlowGraph = graph;
+            method.ParameterOperands = parameters;
+            method.AnalysisWarnings = warnings;
+            if (sizes == null) method.RemoveExtraData(SizesKey); else method.PutExtraData(SizesKey, sizes);
+            if (buffers == null) method.RemoveExtraData(NativeStackReturnBuffers.TypesKey); else method.PutExtraData(NativeStackReturnBuffers.TypesKey, buffers);
+        }
+    }
     private sealed record Region(int Start, int Size, Register Storage)
     {
         internal long End => (long)Start + Size;
