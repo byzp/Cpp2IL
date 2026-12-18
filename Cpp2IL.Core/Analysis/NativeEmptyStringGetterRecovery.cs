@@ -36,7 +36,9 @@ internal static class NativeEmptyStringGetterRecovery
         var candidates = new List<(MethodAnalysisContext Method, ulong Address, uint Index, FieldAnalysisContext Guard)>();
         foreach (var method in app.Assemblies.SelectMany(assembly => assembly.Types).SelectMany(type => type.Methods).ToArray())
         {
-            if (method.Definition == null || !method.IsStatic || method.IsAbstract || method.ReturnType.FullName != "System.String"
+            // The complete matched body never reads the receiver. Instance
+            // methods therefore retain that body without adding a null check.
+            if (method.Definition == null || method.IsAbstract || method.ReturnType.FullName != "System.String"
                 || method.GenericParameters.Count != 0 || method.DeclaringType is not { GenericParameters.Count: 0 } owner
                 || owner.Methods.Any(candidate => candidate.Name == ".cctor")) continue;
             method.EnsureRawBytes();
@@ -81,6 +83,7 @@ internal static class NativeEmptyStringGetterRecovery
             }
         }
         app.PutExtraData(StateKey, matches);
+        NativeEmptyStringInitializationRecovery.Install(app, matches.Values.Select(storage => (storage.Slot, storage.Cache)));
     }
 
     internal static (ulong Flag, ulong Slot)? Match(IReadOnlyList<NativeInstruction> body, ulong initializer)
@@ -117,6 +120,29 @@ internal static class NativeEmptyStringGetterRecovery
         var module = method.DeclaringModule!;
         method.CilMethodBody = new CilMethodBody();
         var il = method.CilMethodBody.Instructions;
+        var returnSlot = new CilInstruction(CilOpCodes.Ldsfld, storage.Slot.ToFieldDescriptor());
+        il.Add(CilOpCodes.Ldsfld, storage.Guard.ToFieldDescriptor()); il.Add(CilOpCodes.Brtrue, returnSlot.CreateLabel());
+        EmitInitialization(method, storage.Slot, storage.Cache);
+        var barrier = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Thread")
+            .CreateMemberReference("MemoryBarrier", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        il.Add(CilOpCodes.Call, barrier); il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Stsfld, storage.Guard.ToFieldDescriptor());
+        il.Add(returnSlot); il.Add(CilOpCodes.Ret);
+    }
+
+    // The initializer returns its captured/published value. A native getter
+    // instead rereads the slot after its separate fence and guard publication.
+    internal static void FillInitializer(MethodDefinition method, FieldAnalysisContext slot, FieldAnalysisContext cache)
+    {
+        method.CilMethodBody = new CilMethodBody();
+        var current = EmitInitialization(method, slot, cache);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloc, current);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+    }
+
+    private static CilLocalVariable EmitInitialization(MethodDefinition method, FieldAnalysisContext slot, FieldAnalysisContext cache)
+    {
+        var module = method.DeclaringModule!;
+        var il = method.CilMethodBody!.Instructions;
         var current = new CilLocalVariable(module.CorLibTypeFactory.String); method.CilMethodBody.LocalVariables.Add(current);
         var t = new GenericParameterSignature(GenericParameterType.Method, 0);
         var exchange = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Interlocked")
@@ -129,25 +155,20 @@ internal static class NativeEmptyStringGetterRecovery
         var volatileWrite = new MethodSpecification(write, new GenericInstanceMethodSignature([module.CorLibTypeFactory.String]));
         var empty = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "String")
             .CreateMemberReference("Empty", new FieldSignature(module.CorLibTypeFactory.String));
-        var returnSlot = new CilInstruction(CilOpCodes.Ldsfld, storage.Slot.ToFieldDescriptor());
         var initialized = new CilInstruction(CilOpCodes.Nop);
-        var publish = new CilInstruction(CilOpCodes.Ldsflda, storage.Slot.ToFieldDescriptor());
+        var publish = new CilInstruction(CilOpCodes.Ldsflda, slot.ToFieldDescriptor());
         var oldCache = new CilInstruction(CilOpCodes.Stloc, current);
-        il.Add(CilOpCodes.Ldsfld, storage.Guard.ToFieldDescriptor()); il.Add(CilOpCodes.Brtrue, returnSlot.CreateLabel());
-        il.Add(CilOpCodes.Ldsflda, storage.Slot.ToFieldDescriptor()); il.Add(CilOpCodes.Ldnull); il.Add(CilOpCodes.Ldnull);
+        il.Add(CilOpCodes.Ldsflda, slot.ToFieldDescriptor()); il.Add(CilOpCodes.Ldnull); il.Add(CilOpCodes.Ldnull);
         il.Add(CilOpCodes.Call, compareExchange); il.Add(CilOpCodes.Stloc, current);
         il.Add(CilOpCodes.Ldloc, current); il.Add(CilOpCodes.Brtrue, initialized.CreateLabel());
-        il.Add(CilOpCodes.Ldsflda, storage.Cache.ToFieldDescriptor()); il.Add(CilOpCodes.Call, volatileRead); il.Add(CilOpCodes.Stloc, current);
+        il.Add(CilOpCodes.Ldsflda, cache.ToFieldDescriptor()); il.Add(CilOpCodes.Call, volatileRead); il.Add(CilOpCodes.Stloc, current);
         il.Add(CilOpCodes.Ldloc, current); il.Add(CilOpCodes.Brtrue, publish.CreateLabel());
-        il.Add(CilOpCodes.Ldsflda, storage.Cache.ToFieldDescriptor()); il.Add(CilOpCodes.Ldsfld, empty); il.Add(CilOpCodes.Ldnull);
+        il.Add(CilOpCodes.Ldsflda, cache.ToFieldDescriptor()); il.Add(CilOpCodes.Ldsfld, empty); il.Add(CilOpCodes.Ldnull);
         il.Add(CilOpCodes.Call, compareExchange); il.Add(CilOpCodes.Dup); il.Add(CilOpCodes.Brtrue, oldCache.CreateLabel());
         il.Add(CilOpCodes.Pop); il.Add(CilOpCodes.Ldsfld, empty); il.Add(oldCache);
         il.Add(publish); il.Add(CilOpCodes.Ldloc, current); il.Add(CilOpCodes.Call, volatileWrite);
         il.Add(initialized);
-        var barrier = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Thread")
-            .CreateMemberReference("MemoryBarrier", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
-        il.Add(CilOpCodes.Call, barrier); il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Stsfld, storage.Guard.ToFieldDescriptor());
-        il.Add(returnSlot); il.Add(CilOpCodes.Ret);
+        return current;
     }
 
     private static bool Stack(NativeInstruction instruction, Mnemonic mnemonic) => instruction.Mnemonic == mnemonic

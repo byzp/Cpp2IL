@@ -56,6 +56,8 @@ public class NativeEmptyStringGetterTests
              (second, distinctSlots ? Slot + 8 : Slot, 0, MetadataInitializationFlagRecovery.GetField(app, SecondFlag)!)]);
         new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
         var output = new Emitter(); output.Fill(first); output.Fill(second);
+        foreach (var initializer in assemblyContext.Types.SelectMany(type => type.Methods).Where(method => method.Name.StartsWith("InitializeSlot_")))
+            output.Fill(initializer);
         foreach (var context in new[] { first, second })
         {
             var method = context.GetExtraData<MethodDefinition>("AsmResolverMethod")!;

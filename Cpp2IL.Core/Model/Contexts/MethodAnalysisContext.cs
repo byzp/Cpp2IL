@@ -446,6 +446,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         IntegerCallArgumentRecovery.Run(this);
         ObjectAllocationRecovery.ResolveKnownTypes(this);
         NativeListClearRecovery.Run(this);
+        NativeEmptyStringInitializationRecovery.Run(this);
         DeadCodeEliminator.Run(this);
         SsaForm.Remove(this);
 

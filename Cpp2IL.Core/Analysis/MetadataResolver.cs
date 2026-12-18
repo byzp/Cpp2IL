@@ -20,6 +20,7 @@ public static class MetadataResolver
         ReadOnlyIntegerRecovery.Run(method);
         ResolveCalls(method);
         ResolveGetter(method);
+        NativeEmptyStringInitializationRecovery.Run(method);
         ResolveMetadataUsages(method);
         MetadataInitializationFlagRecovery.Resolve(method);
     }
@@ -52,6 +53,11 @@ public static class MetadataResolver
             };
 
             if (address == 0)
+                continue;
+
+            // Its shared cache/storage protocol must be kept, including reads
+            // for which initialization has not been proven on every path.
+            if (NativeEmptyStringInitializationRecovery.IsSlot(method.AppContext, address))
                 continue;
 
             // String literal.

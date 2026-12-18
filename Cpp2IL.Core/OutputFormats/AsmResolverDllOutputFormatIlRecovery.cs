@@ -86,7 +86,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             Interlocked.Increment(ref TotalMethodCount);
 
-            if (NativeEmptyStringGetterRecovery.TryFill(methodContext, methodDefinition))
+            if (NativeEmptyStringGetterRecovery.TryFill(methodContext, methodDefinition)
+                || NativeEmptyStringInitializationRecovery.TryFill(methodContext, methodDefinition))
             {
                 methodContext.PutExtraData("IlRecoveryStatus", "Recovered");
                 Interlocked.Increment(ref SuccessfulMethodCount);
