@@ -13,21 +13,25 @@ internal static class X86StackBarrierRecovery
         => FindWithCalls(body, null);
 
     internal static HashSet<int> FindWithCalls(IReadOnlyList<Instruction> body, X86FlagInputs? flagInputs,
-        ISet<int>? nonReturningCalls = null, IReadOnlyDictionary<int, ulong[]>? switchTargets = null)
+        ISet<int>? nonReturningCalls = null, IReadOnlyDictionary<int, ulong[]>? switchTargets = null, bool windowsAbi = true)
     {
         var result = new HashSet<int>();
-        if (!body.Any(IsFence) || !FrameWithControlFlow(body, nonReturningCalls, switchTargets,
+        if (!body.Any(instruction => IsFence(instruction) || IsRegisterOr(instruction)) || !FrameWithControlFlow(body, nonReturningCalls, switchTargets,
             out var size, out var stackOffsets, out var reachable)) return result;
         var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(x => x.IP, x => x.index);
+        var zeros = body.Any(IsRegisterOr)
+            ? X86ZeroRegisters.Find(body, reachable, nonReturningCalls, switchTargets, windowsAbi) : null;
+        var fences = body.Select((instruction, index) => IsFence(instruction)
+            || IsRegisterOr(instruction) && zeros != null && X86ZeroRegisters.Contains(zeros[index], instruction.Op1Register)).ToArray();
         for (var index = 0; index < body.Count; index++)
         {
             var instruction = body[index];
-            if (!reachable[index] || !IsFence(instruction) || instruction.MemoryDisplacement64 > (ulong)size
+            if (!reachable[index] || !fences[index] || instruction.MemoryDisplacement64 > (ulong)size
                 || (ulong)instruction.MemorySize.GetSize() > (ulong)size - instruction.MemoryDisplacement64) continue;
             var start = instruction.MemoryDisplacement64;
             var end = start + (ulong)instruction.MemorySize.GetSize();
             var observed = Enumerable.Range(0, body.Count).Any(other => reachable[other] && other != index
-                && !IsFence(body[other]) && Overlaps(body[other], stackOffsets[other], start, end));
+                && !fences[other] && Overlaps(body[other], stackOffsets[other], start, end));
             if (!observed && FlagsUnobservedWithCalls(body, index, byAddress, flagInputs, nonReturningCalls, switchTargets)) result.Add(index);
         }
         return result;
@@ -46,11 +50,17 @@ internal static class X86StackBarrierRecovery
         return offset < (long)end && (offset >= (long)start || offset + width > (long)start);
     }
 
-    private static bool IsFence(Instruction instruction) => instruction.Mnemonic == Mnemonic.Or && instruction.HasLockPrefix
+    private static bool StackOr(Instruction instruction) => instruction.Mnemonic == Mnemonic.Or && instruction.HasLockPrefix
         && !instruction.HasXacquirePrefix && !instruction.HasXreleasePrefix
         && instruction.Op0Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None
-        && instruction.MemorySize.GetSize() is 4 or 8 && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == 0
+        && instruction.MemorySize.GetSize() is 4 or 8
         && instruction.SegmentPrefix is not (Register.FS or Register.GS);
+
+    private static bool IsFence(Instruction instruction) => StackOr(instruction)
+        && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == 0;
+
+    private static bool IsRegisterOr(Instruction instruction) => StackOr(instruction) && instruction.Op1Kind == OpKind.Register
+        && instruction.Op1Register.GetSize() == instruction.MemorySize.GetSize();
 
     private static bool Frame(IReadOnlyList<Instruction> body, out int size, out int[] stackOffsets)
         => FrameWithControlFlow(body, null, null, out size, out stackOffsets, out _);

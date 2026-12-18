@@ -71,7 +71,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             context.AppContext.Binary is LibCpp2IL.PE.PE);
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
-            nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets));
+            nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
         for (var index = 0; index < native.Count; index++)
         {

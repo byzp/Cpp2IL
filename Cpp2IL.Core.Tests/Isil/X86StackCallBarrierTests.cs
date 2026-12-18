@@ -53,8 +53,9 @@ public class X86StackCallBarrierTests
         Assert.That(proof.DoesNotRead(0x3000, Flags), Is.False);
     }
 
-    [Test]
-    public void ACallKeepsItsNativeReturnAndReferenceWriteAcrossTheRecoveredFence()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ACallKeepsItsNativeReturnAndReferenceWriteAcrossTheRecoveredFence(bool registerZero)
     {
         RequireNative();
         var app = TestGameLoader.LoadSimple2019Game();
@@ -63,12 +64,16 @@ public class X86StackCallBarrierTests
         var target = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Target", app.SystemTypes.SystemInt64Type,
             System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, [app.SystemTypes.SystemInt64Type, byref]);
         app.MethodsByAddress[64] = [target];
-        var callerBytes = Hex("48 83 ec 28 48 83 f9 01 f0 83 0c 24 00 e8 2e 00 00 00 48 83 c4 28 c3");
-        var calleeBytes = Hex("48 83 c1 0d 48 ff 02 48 89 c8 c3");
+        var callerBytes = Hex(registerZero ? "53 48 83 ec 20 33 db e8 34 00 00 00 f0 09 1c 24 48 83 c4 20 5b c3"
+            : "48 83 ec 28 48 83 f9 01 f0 83 0c 24 00 e8 2e 00 00 00 48 83 c4 28 c3");
+        // The callee can use the saved register internally; its normal return
+        // restores the caller's proven zero without losing the original write.
+        var calleeBytes = Hex(registerZero ? "53 48 83 ec 20 bb 77 00 00 00 48 83 c1 0d 48 ff 02 48 89 c8 48 83 c4 20 5b c3"
+            : "48 83 c1 0d 48 ff 02 48 89 c8 c3");
         var caller = Decode(callerBytes, 0);
         var callee = Decode(calleeBytes, 64);
         var inputs = Inputs(callee);
-        Assert.That(X86StackBarrierRecovery.Find(caller), Is.Empty, "the old analysis stops at the call");
+        if (!registerZero) Assert.That(X86StackBarrierRecovery.Find(caller), Is.Empty, "the original flag analysis stops at the call");
         Assert.That(X86StackBarrierRecovery.FindWithCalls(caller, inputs), Has.Count.EqualTo(1));
         var assembly = new AssemblyDefinition("StackCall" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("StackCall.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);

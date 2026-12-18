@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using Cpp2IL;
 
@@ -16,7 +17,10 @@ public class LowMemoryHeapTests
         if (childCase == null)
         {
             var info = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true, RedirectStandardError = true };
-            info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+            // An apphost already selects this assembly; the dotnet host needs
+            // its path explicitly. Both runners execute the same child checks.
+            if (string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath), "dotnet", StringComparison.OrdinalIgnoreCase))
+                info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
             info.ArgumentList.Add("--progress"); info.ArgumentList.Add("off");
             info.ArgumentList.Add("--filter"); info.ArgumentList.Add("FullyQualifiedName~HeapBudgetAppliesToRuntimeAndPreservesExplicitLimits");
             info.Environment["CPP2IL_GC_POLICY_CHILD"] = configured ? "configured" : "default";
