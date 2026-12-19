@@ -51,6 +51,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 return null;
             }
             var keys = context.GetOrCreateKeyFunctionAddresses();
+            var memoryCallbacks = X86MemoryCallbackInputs.ForBinary(pe);
             var trusted = new HashSet<ulong>(new[] { keys.il2cpp_vm_exception_raise, keys.il2cpp_raise_exception }.Where(address => address != 0));
             bool DoesNotReturn(ulong address)
             {
@@ -70,7 +71,8 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 return proven;
             }
             return new X86RegisterInputs(Read, maximumInstructions: 8192, nonReturning: DoesNotReturn,
-                importedCallDoesNotRead: (instruction, register) => ImportedCallDoesNotRead(pe, instruction, register),
+                importedCallDoesNotRead: (instruction, register) => ImportedCallDoesNotRead(pe, instruction, register)
+                    || memoryCallbacks.DoesNotRead(instruction, register),
                 semanticCallDoesNotRead: (address, register) => SemanticCallDoesNotRead(context, address, register),
                 functionBranchTargets: X86NativeSwitchTargets.ForBinary(pe).TargetsForFunction,
                 branchFunctionEntry: X86NativeSwitchTargets.ForBinary(pe).EntryForBranch);

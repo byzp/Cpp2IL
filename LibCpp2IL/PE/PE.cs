@@ -438,6 +438,17 @@ public sealed class PE : Il2CppBinary
         bytes = Array.Empty<byte>();
         if (length <= 0 || address > ulong.MaxValue - (ulong)length || address < peImageBase
             || loaderWrites.Value is not { } writes || OverlapsLoaderWrite(writes, address, length)) return false;
+        return TryReadInitialWritableImageBytes(address, length, out bytes);
+    }
+
+    /// <summary>
+    /// Initial readable, writable, non-executable image storage. Relocations
+    /// and runtime writes may change its contents; this proves only the span.
+    /// </summary>
+    public bool TryReadInitialWritableImageBytes(ulong address, int length, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (length <= 0 || address > ulong.MaxValue - (ulong)length || address < peImageBase) return false;
         var rva = address - peImageBase;
         var section = peSectionHeaders.FirstOrDefault(section => rva >= section.VirtualAddress && rva - section.VirtualAddress < section.VirtualSize
             && (ulong)length <= section.VirtualSize - (rva - section.VirtualAddress));
