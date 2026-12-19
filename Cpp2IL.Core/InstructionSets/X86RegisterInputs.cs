@@ -123,15 +123,16 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             || !instruction.IsIPRelativeMemoryOperand || instruction.MemoryIndex != Register.None
             || instruction.SegmentPrefix is Register.FS or Register.GS || instruction.HasLockPrefix
             || pe.GetImportByAddress(instruction.IPRelativeMemoryAddress) is not { } symbol) return false;
-        // These documented zero-argument thread-ID APIs have no incoming argument
+        // These documented zero-argument thread-ID/error APIs have no incoming argument
         // values. Keep the call and continue tracking registers after it: the ABI
         // does not promise that the callee overwrites their previous contents.
-        var threadId = string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase) && symbol.Name == "GetCurrentThreadId"
+        var noArguments = string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
+                && symbol.Name is "GetCurrentThreadId" or "GetLastError"
             || string.Equals(symbol.Module, "baselib.dll", StringComparison.OrdinalIgnoreCase)
                 && symbol.Name == "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ";
-        if (threadId) return true;
+        if (noArguments) return true;
         if (register == Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
-            && symbol.Name == "HeapAlloc") return true; // HANDLE, DWORD and SIZE_T occupy RCX, RDX and R8.
+            && symbol.Name is "HeapAlloc" or "HeapFree") return true; // HANDLE, DWORD and size/pointer occupy RCX, RDX and R8.
         // SRW synchronization APIs take only the lock address. Their real
         // synchronization/return effects remain; an ignored input is not a clobber.
         if (register is Register.RDX or Register.R8 or Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)

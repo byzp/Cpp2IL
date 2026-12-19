@@ -46,6 +46,11 @@ public class PeImportTests
 
     [TestCase("KERNEL32.dll", "GetCurrentThreadId", true)]
     [TestCase("kernel32.DLL", "GetCurrentThreadId", true)]
+    [TestCase("KERNEL32.dll", "GetLastError", true)]
+    [TestCase("kernel32.DLL", "GetLastError", true)]
+    [TestCase("application.dll", "GetLastError", false)]
+    [TestCase("KERNEL32.dll", "getlasterror", false)]
+    [TestCase("KERNEL32.dll", "GetLastErrorEx", false)]
     [TestCase("baselib.dll", "?Baselib_Thread_GetCurrentThreadId@il2cpp_baselib@@YA_JXZ", true)]
     [TestCase("KERNEL32.dll", "SetThreadAffinityMask", false)]
     [TestCase("application.dll", "GetCurrentThreadId", false)]
@@ -72,14 +77,49 @@ public class PeImportTests
         Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
     }
 
-    [Test]
-    public void HeapAllocationKeepsItsSizeArgumentAndDoesNotConsumeTheFourthIntegerSlot()
+    [TestCase("HeapAlloc")]
+    [TestCase("HeapFree")]
+    public void HeapOperationsKeepTheirThreeActualArgumentsAndExcludeOnlyTheFourthIntegerSlot(string name)
     {
-        var (pe, imageBase) = Image(false, "KERNEL32.dll", "HeapAlloc");
-        var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("ff1502000000"))); decoder.IP = imageBase + 0x1000;
-        var instruction = decoder.Decode();
-        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R8), Is.False);
-        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
+        var (pe, imageBase) = Image(false, "KERNEL32.dll", name);
+        foreach (var bytes in new[] { "ff1502000000", "ff2502000000" })
+        {
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(bytes))); decoder.IP = imageBase + 0x1000;
+            var instruction = decoder.Decode();
+            foreach (var register in new[] { Register.RCX, Register.RDX, Register.R8, Register.XMM0, Register.None })
+                Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, register), Is.False);
+            Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
+            Assert.That(instruction.Mnemonic, Is.EqualTo(bytes == "ff1502000000" ? Mnemonic.Call : Mnemonic.Jmp));
+        }
+    }
+
+    [TestCase("application.dll", "HeapFree")]
+    [TestCase("KERNEL32.dll", "HeapFreeEx")]
+    [TestCase("KERNEL32.dll", "RtlFreeHeap")]
+    [TestCase("KERNEL32.dll", "SetLastError")]
+    public void OtherImportsCannotBorrowHeapOrZeroArgumentErrorContracts(string module, string name)
+    {
+        var (pe, imageBase) = Image(false, module, name);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("ff1502000000"))); decoder.IP = imageBase + 0x1000;
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, decoder.Decode(), Register.R9), Is.False);
+    }
+
+    [TestCase("HeapFree", false, false)]
+    [TestCase("HeapFree", true, true)]
+    [TestCase("GetLastError", false, false)]
+    [TestCase("GetLastError", true, true)]
+    public void ReturningHeapAndErrorCallsDoNotInventAClobberOfAnIgnoredInput(string name, bool overwritten, bool expected)
+    {
+        var (pe, imageBase) = Image(false, "KERNEL32.dll", name);
+        var bytes = Convert.FromHexString("ff1502000000" + (overwritten ? "4531c9" : "") + "498bc1c3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes)); decoder.IP = imageBase + 0x1000;
+        var native = new System.Collections.Generic.Dictionary<ulong, Instruction>();
+        while (decoder.IP < imageBase + 0x1000 + (ulong)bytes.Length)
+        { var instruction = decoder.Decode(); native.Add(instruction.IP, instruction); }
+        var proof = new X86RegisterInputs(address => native.TryGetValue(address, out var instruction) ? instruction : null,
+            importedCallDoesNotRead: (instruction, register) => X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, register));
+        Assert.That(proof.DoesNotRead(imageBase + 0x1000, Register.R9), Is.EqualTo(expected));
+        Assert.That(native[imageBase + 0x1000].Mnemonic, Is.EqualTo(Mnemonic.Call), "memory release and error-state reads remain calls");
     }
 
     [TestCase("EnterCriticalSection")]
