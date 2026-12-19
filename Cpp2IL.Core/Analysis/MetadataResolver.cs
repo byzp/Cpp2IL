@@ -380,7 +380,10 @@ public static class MetadataResolver
                 continue;
 
             if (NativeGenericMethodCallRecovery.IsSupported(method.AppContext) && candidates.Any(candidate => candidate is ConcreteGenericMethodAnalysisContext))
+            {
+                changed |= NativeOrdinarySharedCallRecovery.TryResolve(method, instruction, candidates, inputs);
                 continue;
+            }
 
             if (NativeSharedCallRecovery.Find(method, instruction, candidates, inputs) is { } canonical)
             {
@@ -482,7 +485,7 @@ public static class MetadataResolver
     // Concrete generic method contexts build their declaring type fresh rather than via the
     // GetOrCreate cache, so generic instances also need comparing structurally.
     // TODO Fix this, concrete generic methods should use GetOrCreate
-    private static bool IsSameType(TypeAnalysisContext? a, TypeAnalysisContext? b)
+    internal static bool IsSameType(TypeAnalysisContext? a, TypeAnalysisContext? b)
     {
         if (ReferenceEquals(a, b))
             return true;

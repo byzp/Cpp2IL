@@ -447,6 +447,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // handling and unused metadata/argument cleanup.
         NativeMethodInfoDispatchRecovery.Run(this);
         NativeGenericMethodCallRecovery.Run(this);
+        NativeOrdinarySharedCallRecovery.Run(this);
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
         ObjectAllocationRecovery.ResolveKnownTypes(this);
