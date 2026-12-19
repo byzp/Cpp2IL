@@ -127,7 +127,8 @@ internal static class NativeReturnBufferInitialization
                 && !(instruction.Destination is Register or LocalVariable && instruction.OpCode is
                     OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.IntegerInsert or OpCode.IntegerExtract
-                    or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.Int32ToFloatSingle or OpCode.FloatToInteger or OpCode.PackFloat32Pair))
+                    or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.Int32ToFloatSingle or OpCode.FloatToInteger or OpCode.PackFloat32Pair)
+                && !IsFloatingDivision(instruction))
             || !body.Any(instruction => instruction.OpCode == OpCode.Return)) return Unknown(size);
         var aliases = new HashSet<IOperand> { buffer };
         foreach (var operand in body.SelectMany(instruction => instruction.Operands).OfType<LocalVariable>())
@@ -175,6 +176,21 @@ internal static class NativeReturnBufferInitialization
         }
         var summary = new Summary(required, written); method.PutExtraData(Key, summary); return summary;
     }
+
+    private static bool IsFloatingDivision(Instruction instruction) => instruction is
+        { OpCode: OpCode.Divide, Operands: [LocalVariable { Type: { FullName: "System.Single" or "System.Double" } } result, var first, var second] }
+        && FloatingPrecision(first) == result.Type!.FullName && FloatingPrecision(second) == result.Type.FullName;
+
+    private static string? FloatingPrecision(IOperand operand) => operand switch
+    {
+        FloatLiteral => "System.Single",
+        DoubleLiteral => "System.Double",
+        LocalVariable local => local.Type?.FullName,
+        FieldReference field => field.Field.FieldType.FullName,
+        MemoryOperand { IsFloatingPoint: true, SignExtend: false, WidthBits: 32 } => "System.Single",
+        MemoryOperand { IsFloatingPoint: true, SignExtend: false, WidthBits: 64 } => "System.Double",
+        _ => null,
+    };
 
     private static bool IsPrivateScalarStorage(MemoryOperand memory)
     {

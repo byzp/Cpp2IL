@@ -329,7 +329,7 @@ public class NativeReturnBufferMethodTests
         internal void Fill(MethodDefinition definition, MethodAnalysisContext method) => base.FillMethodBody(definition, method);
     }
 
-    private static void Lift(MethodAnalysisContext method, byte[] bytes)
+    internal static void Lift(MethodAnalysisContext method, byte[] bytes)
     {
         var decoder = Native.Decoder.Create(64, new Native.ByteArrayCodeReader(bytes)); var native = new List<Native.Instruction>();
         while (decoder.IP < (ulong)bytes.Length) native.Add(decoder.Decode());

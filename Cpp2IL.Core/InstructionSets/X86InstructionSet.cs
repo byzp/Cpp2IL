@@ -80,6 +80,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
+        var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))
@@ -93,6 +94,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 var destination = new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register));
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.PackFloat32Pair, destination, destination,
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op1Register))), native[index].IP);
+            }
+            else if (scalarDoubleDivisions.Contains(index))
+            {
+                var destination = ConvertOperand(native[index], 0);
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.Divide, destination, destination,
+                    ConvertScalarFloatOperand(native[index], 1, false, context)), native[index].IP);
             }
             else if (frame.StackAssignments.TryGetValue(index, out var adjustment))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.ShiftStack, Imm(adjustment)), native[index].IP);
