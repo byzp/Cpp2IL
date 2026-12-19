@@ -453,6 +453,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ObjectAllocationRecovery.ResolveKnownTypes(this);
         NativeListClearRecovery.Run(this);
         NativeEmptyStringInitializationRecovery.Run(this);
+        ExactTypeIdentityRecovery.Run(this);
         DeadCodeEliminator.Run(this);
         SsaForm.Remove(this);
 
@@ -487,6 +488,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // exact. Revisit its guard and static storage before emitting pointers.
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);
+        ExactTypeIdentityRecovery.Run(this);
         DeadCodeEliminator.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 
