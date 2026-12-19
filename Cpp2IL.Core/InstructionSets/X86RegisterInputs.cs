@@ -14,7 +14,9 @@ namespace Cpp2IL.Core.InstructionSets;
 // read, on any path or in any direct callee, before a full independent write.
 internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maximumInstructions = 1024,
     Func<ulong, bool>? nonReturning = null, Func<Instruction, Register, bool>? importedCallDoesNotRead = null,
-    Func<ulong, Register, bool>? semanticCallDoesNotRead = null, Func<ulong, IReadOnlyList<ulong>?>? indirectBranchTargets = null)
+    Func<ulong, Register, bool>? semanticCallDoesNotRead = null, Func<ulong, IReadOnlyList<ulong>?>? indirectBranchTargets = null,
+    Func<ulong, ulong, IReadOnlyList<ulong>?>? functionBranchTargets = null,
+    Func<ulong, ulong, ulong>? branchFunctionEntry = null)
 {
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, X86RegisterInputs> Cache = new();
     private readonly Dictionary<ulong, Instruction?> instructions = [];
@@ -70,7 +72,8 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             return new X86RegisterInputs(Read, maximumInstructions: 8192, nonReturning: DoesNotReturn,
                 importedCallDoesNotRead: (instruction, register) => ImportedCallDoesNotRead(pe, instruction, register),
                 semanticCallDoesNotRead: (address, register) => SemanticCallDoesNotRead(context, address, register),
-                indirectBranchTargets: X86NativeSwitchTargets.ForBinary(pe).Targets);
+                functionBranchTargets: X86NativeSwitchTargets.ForBinary(pe).TargetsForFunction,
+                branchFunctionEntry: X86NativeSwitchTargets.ForBinary(pe).EntryForBranch);
         });
     }
 
@@ -176,12 +179,12 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         {
             var entry = functions.Dequeue();
             if (!collected.Add(entry) || closedNonUses.Contains((entry, register))) continue;
-            var pending = new Stack<ulong>(); pending.Push(entry);
-            var seen = new HashSet<ulong>();
+            var pending = new Stack<(ulong Address, ulong Entry)>(); pending.Push((entry, entry));
+            var seen = new HashSet<(ulong, ulong)>();
             while (pending.Count != 0)
             {
-                var current = pending.Pop();
-                if (!seen.Add(current)) continue;
+                var (current, owner) = pending.Pop();
+                if (!seen.Add((current, owner))) continue;
                 if (remaining-- <= 0) return false;
                 if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
                 if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current || instruction.NextIP <= current) return false;
@@ -205,27 +208,28 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                         var target = instruction.NearBranchTarget;
                         if (results.TryGetValue((target, register), out var known) && known == Result.Independent) break;
                         if (semanticCallDoesNotRead?.Invoke(target, register) != true) functions.Enqueue(target);
-                        if (nonReturning?.Invoke(target) != true) pending.Push(instruction.NextIP);
+                        if (nonReturning?.Invoke(target) != true) pending.Push((instruction.NextIP, owner));
                         break;
                     case FlowControl.IndirectCall:
                         if (importedCallDoesNotRead?.Invoke(instruction, register) != true) return false;
-                        pending.Push(instruction.NextIP);
+                        pending.Push((instruction.NextIP, owner));
                         break;
                     case FlowControl.IndirectBranch:
                         if (importedCallDoesNotRead?.Invoke(instruction, register) == true) break;
-                        if (indirectBranchTargets?.Invoke(current) is not { Count: > 0 } closedTargets) return false;
-                        foreach (var destination in closedTargets) pending.Push(destination);
+                        if (Targets(owner, current) is not { Count: > 0 } closedTargets) return false;
+                        foreach (var destination in closedTargets) pending.Push((destination, owner));
                         break;
                     case FlowControl.ConditionalBranch:
                         if (instruction.Op0Kind != OpKind.NearBranch64) return false;
-                        pending.Push(instruction.NearBranchTarget); pending.Push(instruction.NextIP);
+                        pending.Push((instruction.NearBranchTarget, Entry(owner, instruction.NearBranchTarget)));
+                        pending.Push((instruction.NextIP, owner));
                         break;
                     case FlowControl.UnconditionalBranch:
                         if (instruction.Op0Kind != OpKind.NearBranch64) return false;
-                        pending.Push(instruction.NearBranchTarget);
+                        pending.Push((instruction.NearBranchTarget, Entry(owner, instruction.NearBranchTarget)));
                         break;
                     case FlowControl.Next:
-                        pending.Push(instruction.NextIP);
+                        pending.Push((instruction.NextIP, owner));
                         break;
                     default:
                         return false;
@@ -256,13 +260,13 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
 
     private Result Walk(ulong address, Register register, HashSet<(ulong, Register)> active, int depth, ref int remaining)
     {
-        var pending = new Stack<ulong>();
-        var seen = new HashSet<ulong>();
-        pending.Push(address);
+        var pending = new Stack<(ulong Address, ulong Entry)>();
+        var seen = new HashSet<(ulong, ulong)>();
+        pending.Push((address, address));
         while (pending.Count != 0)
         {
-            var current = pending.Pop();
-            if (!seen.Add(current)) continue;
+            var (current, owner) = pending.Pop();
+            if (!seen.Add((current, owner))) continue;
             if (remaining-- <= 0) return Result.Limit;
             if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
             if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current
@@ -311,18 +315,18 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                     break;
                 case FlowControl.IndirectBranch:
                     if (importedCallDoesNotRead?.Invoke(instruction, register) == true) break;
-                    if (indirectBranchTargets?.Invoke(current) is not { Count: > 0 } targets) return Result.Unknown;
-                    foreach (var destination in targets) pending.Push(destination);
+                    if (Targets(owner, current) is not { Count: > 0 } targets) return Result.Unknown;
+                    foreach (var destination in targets) pending.Push((destination, owner));
                     break;
                 case FlowControl.IndirectCall:
                     if (importedCallDoesNotRead?.Invoke(instruction, register) != true) return Result.Unknown;
-                    pending.Push(instruction.NextIP);
+                    pending.Push((instruction.NextIP, owner));
                     break;
                 case FlowControl.Call:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return Result.Unknown;
                     if (semanticCallDoesNotRead?.Invoke(instruction.NearBranchTarget, register) == true)
                     {
-                        if (nonReturning?.Invoke(instruction.NearBranchTarget) != true) pending.Push(instruction.NextIP);
+                        if (nonReturning?.Invoke(instruction.NearBranchTarget) != true) pending.Push((instruction.NextIP, owner));
                         break;
                     }
                     var called = Prove(instruction.NearBranchTarget, register, active, depth + 1, ref remaining);
@@ -334,19 +338,19 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                     if (nonReturning?.Invoke(instruction.NearBranchTarget) == true) break;
                     // The callee may preserve this register. Its non-use does
                     // not prove a clobber, so keep tracking it after return.
-                    pending.Push(instruction.NextIP);
+                    pending.Push((instruction.NextIP, owner));
                     break;
                 case FlowControl.ConditionalBranch:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return Result.Unknown;
-                    pending.Push(instruction.NearBranchTarget);
-                    pending.Push(instruction.NextIP);
+                    pending.Push((instruction.NearBranchTarget, Entry(owner, instruction.NearBranchTarget)));
+                    pending.Push((instruction.NextIP, owner));
                     break;
                 case FlowControl.UnconditionalBranch:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return Result.Unknown;
-                    pending.Push(instruction.NearBranchTarget);
+                    pending.Push((instruction.NearBranchTarget, Entry(owner, instruction.NearBranchTarget)));
                     break;
                 case FlowControl.Next:
-                    pending.Push(instruction.NextIP);
+                    pending.Push((instruction.NextIP, owner));
                     break;
                 default:
                     return Result.Unknown;
@@ -357,14 +361,14 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
 
     private bool IndependentReturns(ulong address, Register register, HashSet<(ulong, Register)> active, int depth, ref int remaining)
     {
-        var pending = new Stack<(ulong Address, bool Written)>();
-        var seen = new HashSet<(ulong, bool)>();
+        var pending = new Stack<(ulong Address, bool Written, ulong Entry)>();
+        var seen = new HashSet<(ulong, bool, ulong)>();
         var returned = false;
-        pending.Push((address, false));
+        pending.Push((address, false, address));
         while (pending.Count != 0)
         {
-            var (current, written) = pending.Pop();
-            if (!seen.Add((current, written))) continue;
+            var (current, written, owner) = pending.Pop();
+            if (!seen.Add((current, written, owner))) continue;
             if (remaining-- <= 0) return false;
             if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
             if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current || instruction.NextIP <= current) return false;
@@ -387,28 +391,29 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                             written = called == Result.Independent;
                         }
                     }
-                    pending.Push((instruction.NextIP, written));
+                    pending.Push((instruction.NextIP, written, owner));
                     break;
                 case FlowControl.IndirectCall:
                     if (!written && importedCallDoesNotRead?.Invoke(instruction, register) != true) return false;
-                    pending.Push((instruction.NextIP, written));
+                    pending.Push((instruction.NextIP, written, owner));
                     break;
                 case FlowControl.IndirectBranch:
                     if (importedCallDoesNotRead?.Invoke(instruction, register) == true)
                     { if (!written) return false; returned = true; break; }
-                    if (indirectBranchTargets?.Invoke(current) is not { Count: > 0 } targets) return false;
-                    foreach (var destination in targets) pending.Push((destination, written));
+                    if (Targets(owner, current) is not { Count: > 0 } targets) return false;
+                    foreach (var destination in targets) pending.Push((destination, written, owner));
                     break;
                 case FlowControl.ConditionalBranch:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return false;
-                    pending.Push((instruction.NearBranchTarget, written)); pending.Push((instruction.NextIP, written));
+                    pending.Push((instruction.NearBranchTarget, written, Entry(owner, instruction.NearBranchTarget)));
+                    pending.Push((instruction.NextIP, written, owner));
                     break;
                 case FlowControl.UnconditionalBranch:
                     if (instruction.Op0Kind != OpKind.NearBranch64) return false;
-                    pending.Push((instruction.NearBranchTarget, written));
+                    pending.Push((instruction.NearBranchTarget, written, Entry(owner, instruction.NearBranchTarget)));
                     break;
                 case FlowControl.Next:
-                    pending.Push((instruction.NextIP, written));
+                    pending.Push((instruction.NextIP, written, owner));
                     break;
                 default:
                     return false;
@@ -429,6 +434,11 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             && (IsVector(register) ? used.Register.GetSize() >= 16 && instruction.Op0Register.GetSize() >= 16
                 : instruction.Op0Register.GetSize() is 4 or 8));
     }
+
+    private IReadOnlyList<ulong>? Targets(ulong entry, ulong address)
+        => functionBranchTargets?.Invoke(entry, address) ?? indirectBranchTargets?.Invoke(address);
+
+    private ulong Entry(ulong entry, ulong destination) => branchFunctionEntry?.Invoke(entry, destination) ?? entry;
 
     private static bool IsVector(Register register) => register is Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3;
 

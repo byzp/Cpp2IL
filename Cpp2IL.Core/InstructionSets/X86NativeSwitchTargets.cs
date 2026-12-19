@@ -10,6 +10,7 @@ internal sealed class X86NativeSwitchTargets(PE pe)
 {
     private static readonly ConditionalWeakTable<PE, X86NativeSwitchTargets> Cache = new();
     private readonly Dictionary<ulong, Dictionary<ulong, ulong[]>> functions = [];
+    private readonly Dictionary<ulong, X86LeafSwitchTargets.Graph> leaves = [];
     private readonly object gate = new();
 
     internal static X86NativeSwitchTargets ForBinary(PE pe) => Cache.GetValue(pe, binary => new(binary));
@@ -22,6 +23,30 @@ internal sealed class X86NativeSwitchTargets(PE pe)
             if (!functions.TryGetValue(range.Start, out var targets)) functions[range.Start] = targets = Read(range.Start, range.End);
             return targets.TryGetValue(address, out var branch) ? branch : null;
         }
+    }
+
+    internal IReadOnlyList<ulong>? TargetsForFunction(ulong entry, ulong address)
+    {
+        if (pe.GetRuntimeFunctionRange(address) is { } range) return entry == range.Start ? Targets(address) : null;
+        if (address < entry || address - entry >= 32768) return null;
+        lock (gate)
+        {
+            var graph = Leaf(entry);
+            return graph.Targets.TryGetValue(address, out var branch) ? branch : null;
+        }
+    }
+
+    internal ulong EntryForBranch(ulong entry, ulong destination)
+    {
+        if (pe.GetRuntimeFunctionRange(entry) is { } range)
+            return destination >= range.Start && destination < range.End ? entry : destination;
+        lock (gate) return Leaf(entry).Addresses.Contains(destination) ? entry : destination;
+    }
+
+    private X86LeafSwitchTargets.Graph Leaf(ulong entry)
+    {
+        if (!leaves.TryGetValue(entry, out var graph)) leaves[entry] = graph = X86LeafSwitchTargets.ReadGraph(pe, entry);
+        return graph;
     }
 
     private Dictionary<ulong, ulong[]> Read(ulong start, ulong end)
