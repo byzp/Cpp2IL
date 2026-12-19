@@ -19,6 +19,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, X86RegisterInputs> Cache = new();
     private readonly Dictionary<ulong, Instruction?> instructions = [];
     private readonly Dictionary<(ulong, Register), Result> results = [];
+    private readonly HashSet<(ulong, Register)> closedNonUses = [];
     private readonly InstructionInfoFactory info = new();
     private readonly object gate = new();
 
@@ -145,10 +146,85 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)) return false;
         lock (gate)
         {
+            if (closedNonUses.Contains((address, register))) return true;
             var remaining = maximumInstructions;
             var result = Prove(address, register, new HashSet<(ulong, Register)>(), 0, ref remaining);
-            return result is Result.Proven or Result.Independent;
+            if (result is Result.Proven or Result.Independent) return true;
+            // Recursion can prevent the return/clobber summary from settling.
+            // Prove non-use separately over a closed graph, assuming callees
+            // preserve the input unless an existing independent proof says otherwise.
+            if (result != Result.Limit || !ClosedNonUse(address, register)) return false;
+            closedNonUses.Add((address, register));
+            return true;
         }
+    }
+
+    private bool ClosedNonUse(ulong address, Register register)
+    {
+        var functions = new Queue<ulong>(); functions.Enqueue(address);
+        var collected = new HashSet<ulong>();
+        var remaining = maximumInstructions;
+        while (functions.Count != 0)
+        {
+            var entry = functions.Dequeue();
+            if (!collected.Add(entry) || closedNonUses.Contains((entry, register))) continue;
+            var pending = new Stack<ulong>(); pending.Push(entry);
+            var seen = new HashSet<ulong>();
+            while (pending.Count != 0)
+            {
+                var current = pending.Pop();
+                if (!seen.Add(current)) continue;
+                if (remaining-- <= 0) return false;
+                if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
+                if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current || instruction.NextIP <= current) return false;
+                if (IsVector(register) && instruction.Mnemonic is Mnemonic.Fxsave or Mnemonic.Fxsave64
+                    or Mnemonic.Xsave or Mnemonic.Xsave64 or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64
+                    or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaves or Mnemonic.Xsaves64) return false;
+                if (instruction.Mnemonic is Mnemonic.Xor or Mnemonic.Sub && instruction.Op0Kind == OpKind.Register
+                    && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register
+                    && instruction.Op0Register.GetFullRegister() == register && instruction.Op0Register.GetSize() is 4 or 8
+                    || IsVector(register) && IsVectorZero(instruction, register)) continue;
+                if (info.GetInfo(instruction).GetUsedRegisters().Any(used => used.Register.GetFullRegister() == register.GetFullRegister()
+                    && used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite)) return false;
+                if (IndependentWrite(instruction, register)) continue;
+                switch (instruction.FlowControl)
+                {
+                    case FlowControl.Return:
+                        if (register == Register.XMM0) return false;
+                        break;
+                    case FlowControl.Call:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                        var target = instruction.NearBranchTarget;
+                        if (results.TryGetValue((target, register), out var known) && known == Result.Independent) break;
+                        if (semanticCallDoesNotRead?.Invoke(target, register) != true) functions.Enqueue(target);
+                        if (nonReturning?.Invoke(target) != true) pending.Push(instruction.NextIP);
+                        break;
+                    case FlowControl.IndirectCall:
+                        if (importedCallDoesNotRead?.Invoke(instruction, register) != true) return false;
+                        pending.Push(instruction.NextIP);
+                        break;
+                    case FlowControl.IndirectBranch:
+                        if (importedCallDoesNotRead?.Invoke(instruction, register) != true) return false;
+                        break;
+                    case FlowControl.ConditionalBranch:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                        pending.Push(instruction.NearBranchTarget); pending.Push(instruction.NextIP);
+                        break;
+                    case FlowControl.UnconditionalBranch:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                        pending.Push(instruction.NearBranchTarget);
+                        break;
+                    case FlowControl.Next:
+                        pending.Push(instruction.NextIP);
+                        break;
+                    default:
+                        return false;
+                }
+            }
+        }
+        // No provisional summaries are cached. Every dependency, including
+        // recursive back edges, has been checked before this graph succeeds.
+        return true;
     }
 
     private Result Prove(ulong address, Register register, HashSet<(ulong, Register)> active, int depth, ref int remaining)

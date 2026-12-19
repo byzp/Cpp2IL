@@ -114,7 +114,8 @@ public class X86RegisterInputTests
         var proof = new X86RegisterInputs(address => map.TryGetValue(address, out var instruction) ? instruction : null, 1);
         Assert.That(proof.DoesNotRead(0x1000, Native.Register.RDX), Is.False);
         Assert.That(proof.DoesNotRead(0x2000, Native.Register.RDX), Is.True);
-        Assert.That(Inputs(Decode(Hex("e8 fb ff ff ff c3"), 0x1000)).DoesNotRead(0x1000, Native.Register.RDX), Is.False);
+        Assert.That(Inputs(Decode(Hex("e8 fb ff ff ff c3"), 0x1000)).DoesNotRead(0x1000, Native.Register.RDX), Is.True,
+            "a fully checked recursive graph can ignore a register without proving termination or clobbering");
         Assert.That(proof.DoesNotRead(0x3000, Native.Register.RDX), Is.False);
     }
 
