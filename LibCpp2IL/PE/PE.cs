@@ -265,6 +265,21 @@ public sealed class PE : Il2CppBinary
     public (string Module, string Name)? GetImportByAddress(ulong address)
         => imports.Value is { } table && table.TryGetValue(address, out var symbol) ? symbol : null;
 
+    /// <summary>Finds the containing immutable AMD64 RUNTIME_FUNCTION interval. Missing or malformed tables return no interval.</summary>
+    public (ulong Start, ulong End)? GetRuntimeFunctionRange(ulong address)
+    {
+        if (is32Bit || !TryReadReadOnlyExecutableBytes(address, 1, out _) || functionRanges.Value is not { } ranges) return null;
+        var low = 0; var high = ranges.Count - 1;
+        while (low <= high)
+        {
+            var middle = low + (high - low) / 2; var range = ranges[middle];
+            if (address < range.Start) high = middle - 1;
+            else if (address >= range.End) low = middle + 1;
+            else return (range.Start, range.End);
+        }
+        return null;
+    }
+
     /// <summary>Whether immutable AMD64 unwind evidence excludes a local exception handler. Unknown or chained records reject.</summary>
     public bool IsExceptionHandlerFree(ulong address)
     {

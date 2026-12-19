@@ -58,15 +58,20 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     }
 
     internal List<ISIL.Instruction> ConvertMethodInstructions(MethodAnalysisContext context, IEnumerable<Instruction> nativeInstructions,
-        X86JumpTableRecovery.TableReader? tableReader = null, X86FlagInputs? flagInputs = null)
+        X86JumpTableRecovery.TableReader? tableReader = null, X86FlagInputs? flagInputs = null, bool? windows64HoistedImage = null)
     {
         var instructions = new List<ISIL.Instruction>();
         var addresses = new List<ulong>();
 
         var native = nativeInstructions.ToList();
-        tableReader ??= context.AppContext.Binary is LibCpp2IL.PE.PE pe && !pe.is32Bit ? pe.TryReadReadOnlyBytes : null;
-        var dispatches = tableReader != null && native.Any(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register)
-            ? X86JumpTableRecovery.Find(native, tableReader).ToDictionary(d => d.Lookup) : [];
+        tableReader ??= context.AppContext.Binary is LibCpp2IL.PE.PE pe && !pe.is32Bit ? pe.TryReadReadOnlyUnrelocatedBytes : null;
+        var hasRegisterJump = native.Any(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register);
+        var hoistedImage = windows64HoistedImage ?? (context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false } windows
+            && hasRegisterJump && windows.IsExceptionHandlerFree(context.UnderlyingPointer)
+            && native.All(instruction => windows.IsExceptionHandlerFree(instruction.IP)
+                && windows.TryReadReadOnlyExecutableBytes(instruction.IP, instruction.Length, out _)));
+        var dispatches = tableReader != null && hasRegisterJump
+            ? X86JumpTableRecovery.Find(native, tableReader, hoistedImage).ToDictionary(d => d.Lookup) : [];
         var nonReturning = X86NonReturningCalls.Find(context, native);
         var frame = X86StackFrameRecovery.Normalize(native, dispatches.Values.SelectMany(d => d.Targets), dispatches.Values.Select(d => d.Lookup + 2), nonReturning,
             context.AppContext.Binary is LibCpp2IL.PE.PE);

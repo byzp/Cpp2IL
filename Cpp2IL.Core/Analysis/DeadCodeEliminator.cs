@@ -13,7 +13,8 @@ namespace Cpp2IL.Core.Analysis;
 /// that follows only consumes one of them.
 ///
 /// Must run while the graph is still in SSA form (every local is assigned exactly once), so that a
-/// global use count of zero is sufficient to prove a definition dead. Instructions are turned into
+/// global use count of zero is sufficient to prove a definition dead. A dependency walk also removes
+/// pure cycles that feed no observable operation. Instructions are turned into
 /// nops rather than spliced out; the structural cleanup happens later, out of SSA, where it is safe
 /// for phi nodes.
 /// </summary>
@@ -67,7 +68,43 @@ public static class DeadCodeEliminator
                     changed = true;
                 }
             }
+            changed |= RemoveUnusedCycles(cfg);
         }
+    }
+
+    private static bool RemoveUnusedCycles(ISILControlFlowGraph cfg)
+    {
+        var instructions = cfg.Blocks.SelectMany(block => block.Instructions).Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
+        var definitions = new Dictionary<LocalVariable, List<Instruction>>();
+        var live = new HashSet<Instruction>();
+        var pending = new Queue<Instruction>();
+        foreach (var instruction in instructions)
+        {
+            if (instruction.Destination is LocalVariable destination)
+            {
+                if (!definitions.TryGetValue(destination, out var producers)) definitions[destination] = producers = [];
+                producers.Add(instruction);
+            }
+            // Keep every effect, potentially faulting operand and control-flow
+            // operation, then keep all definitions supplying their actual reads.
+            if (!IsRemovable(instruction.OpCode) || instruction.Destination is not LocalVariable || instruction.Operands.Any(MayFault))
+            { live.Add(instruction); pending.Enqueue(instruction); }
+        }
+        while (pending.Count != 0)
+            foreach (var local in UsedLocals(pending.Dequeue()))
+                if (definitions.TryGetValue(local, out var producers))
+                    foreach (var producer in producers)
+                        if (live.Add(producer)) pending.Enqueue(producer);
+
+        var changed = false;
+        foreach (var instruction in instructions)
+            if (!live.Contains(instruction))
+            {
+                instruction.OpCode = OpCode.Nop;
+                instruction.SetOperands();
+                changed = true;
+            }
+        return changed;
     }
 
     private static Dictionary<LocalVariable, int> CountUses(ISILControlFlowGraph cfg)

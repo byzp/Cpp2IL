@@ -13,23 +13,25 @@ internal static class X86JumpTableRecovery
         ulong ImageBase, ulong DefaultTarget, uint[] Rvas, ulong[] Targets);
     internal delegate bool TableReader(ulong address, int size, out byte[] bytes);
 
-    internal static List<Dispatch> Find(IReadOnlyList<Instruction> body, TableReader readTable)
+    internal static List<Dispatch> Find(IReadOnlyList<Instruction> body, TableReader readTable, bool windows64HoistedImage = false)
     {
         var result = new List<Dispatch>();
+        var hoisted = new HashSet<Dispatch>();
         var boundaries = new HashSet<ulong>(body.Select(i => i.IP));
         for (var lookup = 2; lookup + 2 < body.Count; lookup++)
         {
             var load = body[lookup]; var add = body[lookup + 1]; var jump = body[lookup + 2]; var image = body[lookup - 1];
             if (load.Mnemonic != Mnemonic.Mov || load.Op0Kind != OpKind.Register || load.Op0Register.GetSize() != 4
                 || load.Op1Kind != OpKind.Memory || load.MemorySize.GetSize() != 4 || load.MemoryIndexScale != 4
+                || load.SegmentPrefix != Register.None
                 || load.MemoryIndex == Register.None || load.MemoryBase == Register.None
-                || image.Mnemonic != Mnemonic.Lea || image.Op0Register != load.MemoryBase || image.Op0Register.GetSize() != 8
-                || !image.IsIPRelativeMemoryOperand || image.MemoryIndex != Register.None
                 || add.Mnemonic != Mnemonic.Add || add.Op0Register != load.Op0Register.GetFullRegister() || add.Op1Register != load.MemoryBase
                 || jump.Mnemonic != Mnemonic.Jmp || jump.Op0Kind != OpKind.Register || jump.Op0Register != add.Op0Register
                 || load.MemoryBase == add.Op0Register || load.MemoryBase == load.MemoryIndex)
                 continue;
-            var branch = lookup - 2;
+            var adjacentImage = Image(image, load.MemoryBase);
+            if (!adjacentImage && (!windows64HoistedImage || !Nonvolatile(load.MemoryBase))) continue;
+            var branch = lookup - (adjacentImage ? 2 : 1);
             var extendedAfterGuard = body[branch].Mnemonic == Mnemonic.Cdqe && load.MemoryIndex == Register.RAX;
             if (extendedAfterGuard) branch--;
             if (branch < 1 || body[branch].Mnemonic != Mnemonic.Ja || body[branch].Op0Kind != OpKind.NearBranch64) continue;
@@ -51,7 +53,12 @@ internal static class X86JumpTableRecovery
             if (body.Any(i => i.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
                 && i.NearBranchTarget > body[guardStart].IP && i.NearBranchTarget <= jump.IP)) continue;
             var count = checked((int)compare.GetImmediate(1) + 1);
-            var imageBase = image.IPRelativeMemoryAddress;
+            if (!adjacentImage && count > 4096) continue;
+            var images = adjacentImage ? new[] { image } : body.Where(candidate => Image(candidate, load.MemoryBase)).ToArray();
+            // Different possible constants need separate state proofs. Avoid
+            // choosing a base merely because one table happens to look valid.
+            if (images.Length == 0 || images.Select(candidate => candidate.IPRelativeMemoryAddress).Distinct().Count() != 1) continue;
+            var imageBase = images[0].IPRelativeMemoryAddress;
             var tableAddress = unchecked(imageBase + load.MemoryDisplacement64);
             if (!readTable(tableAddress, count * 4, out var table) || table.Length != count * 4) continue;
             var rvas = new uint[count]; var targets = new ulong[count];
@@ -64,12 +71,74 @@ internal static class X86JumpTableRecovery
                 if (!boundaries.Contains(targets[index]) || targets[index] > body[guardStart].IP && targets[index] <= jump.IP) valid = false;
             }
             if (!valid) continue;
-            result.Add(new(lookup, guardStart, load.MemoryIndex, load.Op0Register, imageBase, body[branch].NearBranchTarget, rvas, targets));
+            var dispatch = new Dispatch(lookup, guardStart, load.MemoryIndex, load.Op0Register, imageBase, body[branch].NearBranchTarget, rvas, targets);
+            result.Add(dispatch); if (!adjacentImage) hoisted.Add(dispatch);
         }
         // Other proven switches are also incoming CFG edges. They must not
         // enter the middle of a dispatch and bypass its range/width proof.
         var tableTargets = result.SelectMany(d => d.Targets).ToArray();
-        return result.Where(d => !tableTargets.Any(target => target > body[d.GuardStart].IP && target <= body[d.Lookup + 2].IP)).ToList();
+        result = result.Where(d => !tableTargets.Any(target => target > body[d.GuardStart].IP && target <= body[d.Lookup + 2].IP)).ToList();
+        // All provisional switch edges form a closed graph. Every hoisted
+        // base must be established before any such graph can be committed.
+        if (result.Where(hoisted.Contains).Any(dispatch => !ConstantImage(body, dispatch, result)))
+            result.RemoveAll(hoisted.Contains);
+        return result;
+    }
+
+    private static bool Image(Instruction instruction, Register register) => instruction.Mnemonic == Mnemonic.Lea
+        && instruction.Op0Kind == OpKind.Register && instruction.Op0Register == register && register.GetSize() == 8
+        && instruction.IsIPRelativeMemoryOperand && instruction.MemoryIndex == Register.None && instruction.SegmentPrefix == Register.None;
+
+    private static bool Nonvolatile(Register register) => register is Register.RBX or Register.RBP or Register.RSI or Register.RDI
+        or Register.R12 or Register.R13 or Register.R14 or Register.R15;
+
+    private static bool ConstantImage(IReadOnlyList<Instruction> body, Dispatch dispatch, IReadOnlyList<Dispatch> switches)
+    {
+        if (body.Count == 0 || body.Count > 4096) return false;
+        var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
+        var jumps = switches.ToDictionary(candidate => candidate.Lookup + 2, candidate => candidate.Targets);
+        if (body.Select((instruction, index) => (instruction, index)).Any(pair => pair.instruction.FlowControl == FlowControl.IndirectBranch
+            && !jumps.ContainsKey(pair.index))) return false;
+        var register = body[dispatch.Lookup].MemoryBase;
+        var pending = new Stack<(int Index, bool Initialized)>(); pending.Push((0, false));
+        var seen = new HashSet<(int, bool)>(); var info = new InstructionInfoFactory(); var reached = false;
+        while (pending.Count != 0)
+        {
+            var (index, initialized) = pending.Pop();
+            if (index < 0 || index >= body.Count) return false;
+            if (!seen.Add((index, initialized))) continue;
+            var instruction = body[index]; if (instruction.IsInvalid) return false;
+            if (index == dispatch.Lookup) { if (!initialized) return false; reached = true; }
+            if (Image(instruction, register)) initialized = instruction.IPRelativeMemoryAddress == dispatch.ImageBase;
+            else if (instruction.FlowControl is not (FlowControl.Call or FlowControl.IndirectCall)
+                && info.GetInfo(instruction).GetUsedRegisters().Any(used => used.Register.GetFullRegister() == register
+                    && used.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite)) initialized = false;
+            // Windows x64 callees preserve this nonvolatile register. Calls
+            // remain real operations; this is a register-value/edge proof.
+            switch (instruction.FlowControl)
+            {
+                case FlowControl.Next:
+                case FlowControl.Call:
+                case FlowControl.IndirectCall: pending.Push((index + 1, initialized)); break;
+                case FlowControl.ConditionalBranch:
+                    if (instruction.Op0Kind != OpKind.NearBranch64 || !byAddress.TryGetValue(instruction.NearBranchTarget, out var conditional)) return false;
+                    pending.Push((conditional, initialized)); pending.Push((index + 1, initialized)); break;
+                case FlowControl.UnconditionalBranch:
+                    if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                    if (byAddress.TryGetValue(instruction.NearBranchTarget, out var direct)) pending.Push((direct, initialized));
+                    break;
+                case FlowControl.IndirectBranch:
+                    if (!jumps.TryGetValue(index, out var targets)) return false;
+                    foreach (var target in targets)
+                    { if (!byAddress.TryGetValue(target, out var destination)) return false; pending.Push((destination, initialized)); }
+                    break;
+                case FlowControl.Return:
+                case FlowControl.Interrupt:
+                case FlowControl.Exception: break;
+                default: return false;
+            }
+        }
+        return reached;
     }
 
     private static bool Writes(Instruction instruction, Register register) => instruction.Op0Kind == OpKind.Register

@@ -20,6 +20,9 @@ public class PeUnwindTests
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x200f), Is.EqualTo(expected), "the entire function has the same handler evidence");
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.EqualTo(expected), "cached evidence agrees");
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2010), Is.True, "the exclusive end does not borrow the prior handler");
+        Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x2000), Is.EqualTo((imageBase + 0x2000, imageBase + 0x2010)));
+        Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x200f), Is.EqualTo((imageBase + 0x2000, imageBase + 0x2010)));
+        Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x2010), Is.Null);
     }
 
     [TestCase(0, false)]
@@ -54,9 +57,11 @@ public class PeUnwindTests
     {
         var (pe, imageBase) = Image("absent");
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.True);
+        Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x2000), Is.Null);
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x1000), Is.False);
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x3000), Is.False);
         Assert.That(pe.IsExceptionHandlerFree(ulong.MaxValue), Is.False);
+        Assert.That(pe.GetRuntimeFunctionRange(ulong.MaxValue), Is.Null);
         var (x86, x86Base) = PeImageMemoryTests.Image(true);
         Assert.That(x86.IsExceptionHandlerFree(x86Base + 0x2000), Is.False);
     }

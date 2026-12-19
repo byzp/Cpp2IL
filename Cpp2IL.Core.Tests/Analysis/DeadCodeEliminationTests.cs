@@ -98,4 +98,42 @@ public class DeadCodeEliminationTests
         Assert.That(Live(graph).Any(i => i.OpCode == OpCode.Move && ReferenceEquals(i.Operands[0], index)), Is.True,
             "index definition is used inside the array operands and must survive");
     }
+
+    [TestCase("unused", false)]
+    [TestCase("return", true)]
+    [TestCase("call", true)]
+    [TestCase("store", true)]
+    [TestCase("faulting load", true)]
+    [TestCase("divide", true)]
+    [TestCase("branch", true)]
+    public void CyclicPhiValuesSurviveOnlyWhenTheySupplyAnObservableOperation(string consumer, bool expected)
+    {
+        var seed = new LocalVariable("seed", new Register(null, "seed"));
+        var merged = new LocalVariable("merged", new Register(null, "merged"));
+        var next = new LocalVariable("next", new Register(null, "next"));
+        var result = new LocalVariable("result", new Register(null, "result"));
+        var address = new LocalVariable("address", new Register(null, "address"));
+        var exit = new Instruction(4, OpCode.Return, Imm(0));
+        var effect = consumer switch
+        {
+            "return" => new Instruction(3, OpCode.Return, merged),
+            "call" => new Instruction(3, OpCode.CallVoid, Imm(0x1000), merged),
+            "store" => new Instruction(3, OpCode.Move, new MemoryOperand(address), merged),
+            "faulting load" => new Instruction(3, OpCode.Move, result, new MemoryOperand(merged)),
+            "divide" => new Instruction(3, OpCode.Divide, result, merged, Imm(0)),
+            "branch" => new Instruction(3, OpCode.ConditionalJump, exit, merged),
+            _ => new Instruction(3, OpCode.Nop),
+        };
+        var definitions = new Instruction[]
+        {
+            new(0, OpCode.Move, seed, Imm(0)),
+            new(1, OpCode.Phi, merged, seed, next),
+            new(2, OpCode.Add, next, merged, Imm(1)),
+        };
+        var graph = new ISILControlFlowGraph([.. definitions, effect, exit]);
+        DeadCodeEliminator.Run(graph);
+        Assert.That(definitions.All(instruction => instruction.OpCode != OpCode.Nop), Is.EqualTo(expected));
+        if (!expected) Assert.That(definitions.All(instruction => instruction.OpCode == OpCode.Nop), Is.True);
+        else Assert.That(effect.OpCode, Is.Not.EqualTo(OpCode.Nop), "effects, faults and branches remain");
+    }
 }
