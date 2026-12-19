@@ -127,7 +127,7 @@ internal static class NativeReturnBufferInitialization
                 && !(instruction.Destination is Register or LocalVariable && instruction.OpCode is
                     OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.IntegerInsert or OpCode.IntegerExtract
-                    or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.Int32ToFloatSingle or OpCode.FloatToInteger))
+                    or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.Int32ToFloatSingle or OpCode.FloatToInteger or OpCode.PackFloat32Pair))
             || !body.Any(instruction => instruction.OpCode == OpCode.Return)) return Unknown(size);
         var aliases = new HashSet<IOperand> { buffer };
         foreach (var operand in body.SelectMany(instruction => instruction.Operands).OfType<LocalVariable>())
@@ -149,6 +149,10 @@ internal static class NativeReturnBufferInitialization
                 };
                 if (access is not { } range)
                 {
+                    // Bound private scalar storage has its own address and
+                    // byte-initialization proof. It cannot alias the caller's
+                    // output buffer. Opaque pointers still need its seed.
+                    if (instruction.Operands[index] is MemoryOperand memory && IsPrivateScalarStorage(memory)) continue;
                     // An untracked pointer can alias the return buffer. This
                     // also covers interior addresses produced by LEA.
                     if (instruction.Operands[index] is MemoryOperand { Base: not null }
@@ -170,6 +174,19 @@ internal static class NativeReturnBufferInitialization
             }
         }
         var summary = new Summary(required, written); method.PutExtraData(Key, summary); return summary;
+    }
+
+    private static bool IsPrivateScalarStorage(MemoryOperand memory)
+    {
+        if (!memory.IsLocalStorage || memory.Index != null || memory.Scale != 0 || memory.WidthBits is not (8 or 16 or 32 or 64)) return false;
+        var register = memory.Base switch
+        {
+            Register storage => storage,
+            LocalVariable local => local.Register,
+            _ => default,
+        };
+        return register.IsStorage && register.LocalStorageSizeBytes > 0 && memory.Addend >= 0
+            && memory.Addend <= register.LocalStorageSizeBytes - memory.WidthBits / 8;
     }
 
     private static int FieldSize(FieldReference field) => field.Field.FieldType.FullName switch

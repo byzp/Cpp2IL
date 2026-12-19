@@ -183,6 +183,7 @@ public static class DeadCodeEliminator
         opCode switch
         {
             OpCode.Move or OpCode.UnknownValue or OpCode.IntegerInsert or OpCode.IntegerExtract or OpCode.Phi
+                or OpCode.PackFloat32Pair
                 or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                 or OpCode.And or OpCode.Or or OpCode.Xor

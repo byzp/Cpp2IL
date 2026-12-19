@@ -410,6 +410,19 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.PackFloat32Pair:
+                LoadScalarFieldBits(instruction.Operands[1], 4, method, locals, writeLine);
+                instructions.Add(CilOpCodes.Conv_U4); instructions.Add(CilOpCodes.Conv_U8);
+                LoadScalarFieldBits(instruction.Operands[2], 4, method, locals, writeLine);
+                instructions.Add(CilOpCodes.Conv_U4); instructions.Add(CilOpCodes.Conv_U8);
+                instructions.Add(CilOpCodes.Ldc_I4, 32); instructions.Add(CilOpCodes.Shl); instructions.Add(CilOpCodes.Or);
+                var packedBits = new CilLocalVariable(module.CorLibTypeFactory.UInt64);
+                method.CilMethodBody!.LocalVariables.Add(packedBits);
+                instructions.Add(CilOpCodes.Stloc, packedBits); instructions.Add(CilOpCodes.Ldloca, packedBits);
+                instructions.Add(CilOpCodes.Ldind_R8);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.IntegerCompareFlag:
             case OpCode.IntegerTestFlag:
                 EmitIntegerFlag(instruction, context, method, locals, writeLine);
@@ -1706,7 +1719,8 @@ public static class IlGenerator
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
         var il = method.CilMethodBody!.Instructions;
-        if (source is FloatLiteral literal)
+        if (source is VectorZeroLiteral) il.Add(CilOpCodes.Ldc_I4_0);
+        else if (source is FloatLiteral literal)
         {
             if (widthBytes > 4) throw new DecompilerException("Cannot prove all field bits from a narrower floating value");
             il.Add(CilOpCodes.Ldc_I4, System.BitConverter.ToInt32(System.BitConverter.GetBytes(literal.Value), 0));
@@ -1756,6 +1770,16 @@ public static class IlGenerator
         var sourceWidth = source is FloatLiteral ? 4 : source is DoubleLiteral ? 8 : sourceType == null ? null : NativeFieldSpanAnalysisContext.Width(sourceType);
         var floatingDestination = destination.FullName is "System.Single" or "System.Double";
         var floatingSource = source is FloatLiteral or DoubleLiteral || sourceType?.FullName is "System.Single" or "System.Double";
+        if (floatingDestination && source is MemoryOperand { IsLocalStorage: true } memory)
+        {
+            if (destinationWidth is not (4 or 8) || memory.WidthBits < destinationWidth * 8)
+                throw new DecompilerException("Cannot prove all floating field bits from narrower native stack storage");
+            Address();
+            LoadNativeMemoryAddress(memory, method, locals, writeLine, destination);
+            method.CilMethodBody!.Instructions.Add(destinationWidth == 4 ? CilOpCodes.Ldind_I4 : CilOpCodes.Ldind_I8);
+            method.CilMethodBody.Instructions.Add(destinationWidth == 4 ? CilOpCodes.Stind_I4 : CilOpCodes.Stind_I8);
+            return true;
+        }
         if (floatingDestination && source is FloatLiteral or DoubleLiteral && sourceWidth == destinationWidth)
         {
             Address(); LoadScalarFieldBits(source, destinationWidth!.Value, method, locals, writeLine);

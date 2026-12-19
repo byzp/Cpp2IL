@@ -1,0 +1,243 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Signatures;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Tests.Analysis;
+using IlAttributes = AsmResolver.PE.DotNet.Metadata.Tables;
+using Native = Iced.Intel;
+
+namespace Cpp2IL.Core.Tests.Isil;
+
+public class X86PackedSinglePairTests
+{
+    private ApplicationAnalysisContext app = null!;
+
+    [OneTimeSetUp]
+    public void Setup()
+    {
+        app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    [TestCase(false, false, true)]
+    [TestCase(true, false, true)]
+    public void PackedSinglesKeepBothOriginalBitPatternsThroughIlAndRecompiledSource(bool reverse, bool alias, bool firstZero = false)
+    {
+        var program = Convert.FromHexString((firstZero ? "0f57c0" : "f30f1002") + "f3410f1008" + (reverse ? "0f14c8f20f1109" : "0f14c1f20f1101") + "c3");
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static,
+            [new ByRefTypeAnalysisContext(app.SystemTypes.SystemDoubleType), new ByRefTypeAnalysisContext(app.SystemTypes.SystemSingleType), new ByRefTypeAnalysisContext(app.SystemTypes.SystemSingleType)]);
+        Lift(context, program);
+        var methods = NativeArrayHelperTests.Compile(context, allowUnsafe: true);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires Linux x64 native execution.");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<Pack>(cpu.Address);
+        var storage = Marshal.AllocHGlobal(16);
+        try
+        {
+            uint[] values = [0, 1, 0x80000000, 0x3f800000, 0x7f800000, 0xff800000, 0x7fc12345, 0xffc12345,
+                0x7f812345, 0xff812345, 0x12345678, uint.MaxValue];
+            foreach (var first in values)
+            foreach (var second in values)
+            {
+                var offset = alias ? 0 : 8;
+                Marshal.WriteInt32(storage, offset, unchecked((int)first));
+                Marshal.WriteInt32(storage, offset + 4, unchecked((int)second));
+                native(storage, storage + offset, storage + offset + 4);
+                var low = firstZero ? 0 : first;
+                var expected = reverse ? second | (ulong)low << 32 : low | (ulong)second << 32;
+                Assert.That(unchecked((ulong)Marshal.ReadInt64(storage)), Is.EqualTo(expected));
+                foreach (var method in methods)
+                {
+                    if (alias)
+                    {
+                        var pair = new Pair { First = BitConverter.Int32BitsToSingle(unchecked((int)first)), Second = BitConverter.Int32BitsToSingle(unchecked((int)second)) };
+                        ((PackRefs)method.CreateDelegate(typeof(PackRefs)))(ref pair.Word, ref pair.First, ref pair.Second);
+                        Assert.That(unchecked((ulong)BitConverter.DoubleToInt64Bits(pair.Word)), Is.EqualTo(expected));
+                    }
+                    else
+                    {
+                        object[] arguments = [0d, BitConverter.Int32BitsToSingle(unchecked((int)first)), BitConverter.Int32BitsToSingle(unchecked((int)second))];
+                        method.Invoke(null, arguments);
+                        Assert.That(unchecked((ulong)BitConverter.DoubleToInt64Bits((double)arguments[0])), Is.EqualTo(expected));
+                        Assert.That(unchecked((uint)BitConverter.SingleToInt32Bits((float)arguments[1])), Is.EqualTo(first));
+                        Assert.That(unchecked((uint)BitConverter.SingleToInt32Bits((float)arguments[2])), Is.EqualTo(second));
+                    }
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(storage); }
+    }
+
+    [TestCase("0f14c10f1101c3")]
+    [TestCase("0f14c1f20f11010f1101c3")]
+    [TestCase("0f14c1f30f1101c3")]
+    [TestCase("0f14c1f20f58c1c3")]
+    [TestCase("0f14c1f30f58c1c3")]
+    [TestCase("0f14c10f28c8c3")]
+    [TestCase("0f14c17400f20f1101c3")]
+    [TestCase("0f14c1e800000000c3")]
+    [TestCase("0f14c1ffd0c3")]
+    [TestCase("0f14c10fae01c3")]
+    [TestCase("0f14c1480fae21c3")]
+    [TestCase("0f1401f20f1101c3")]
+    [TestCase("0f14c164f20f1101c3")]
+    [TestCase("0f14c1f20f1101")]
+    [TestCase("0f14c1c3", true)]
+    public void UnprovenConsumersCannotReplaceTheWholeVectorWithItsLowWord(string program, bool singleReturn = false)
+    {
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run",
+            singleReturn ? app.SystemTypes.SystemSingleType : app.SystemTypes.SystemVoidType, MethodAttributes.Public | MethodAttributes.Static, []);
+        var native = Decode(Convert.FromHexString(program));
+        Assert.That(X86PackedSinglePairs.Find(native, context), Is.Empty);
+        Assert.That(new X86InstructionSet().ConvertMethodInstructions(context, native).Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.True);
+    }
+
+    [TestCase("0f14c1f20f11010f57c00f1101c3")]
+    [TestCase("0f14c1f20f1101f30f10010f1101c3")]
+    [TestCase("0f14c1f20f1109c3")]
+    [TestCase("0f14c1f20f1101c3e800000000c3")]
+    [TestCase("0f14c1f20f1101c3cc0f1101c3")]
+    public void IndependentWritesAndOtherRegistersDoNotObserveTheDiscardedHighWord(string program)
+    {
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, []);
+        Assert.That(X86PackedSinglePairs.Find(Decode(Convert.FromHexString(program)), context), Is.EquivalentTo(new[] { 0 }));
+    }
+
+    [TestCase("complete")]
+    [TestCase("uninitialized")]
+    [TestCase("partial-output")]
+    [TestCase("foreign-read")]
+    public void OutputProofKeepsPrivateStackByteInitializationSeparateFromUnknownAliases(string kind)
+    {
+        var vector = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Vector3")!;
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", vector,
+            MethodAttributes.Public | MethodAttributes.Static, [vector, vector]);
+        var spill = kind == "uninitialized" ? "c744240c0000803f488b442408" : kind == "foreign-read" ? "418b01" : "48c74424080000803f8b442408";
+        var program = Convert.FromHexString("4883ec28f30f1002f3410f10080f14c1f20f1101" + spill
+            + (kind == "partial-output" ? "" : "894108") + "4889c84883c428c3");
+        Lift(context, program);
+        if (kind == "uninitialized")
+        {
+            Assert.That(() => NativeScalarStackStorage.VerifyInitialized(context),
+                Throws.TypeOf<DecompilerException>().With.Message.Contains("uninitialized byte"));
+            return;
+        }
+        NativeScalarStackStorage.VerifyInitialized(context);
+        Assert.That(NativeReturnBufferInitialization.HasCompleteValueOutput(context), Is.EqualTo(kind == "complete"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ReturnBuffersKeepValueParameterOwnersAndStackBits(bool spill)
+    {
+        var vector = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Vector3")!;
+        var fields = vector.Fields.Where(field => !field.IsStatic).OrderBy(field => field.Offset).ToArray();
+        var assembly = new AssemblyDefinition("PackedVector" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("PackedVector.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var value = new TypeDefinition("Tests", "Value", IlAttributes.TypeAttributes.Public | IlAttributes.TypeAttributes.SequentialLayout | IlAttributes.TypeAttributes.Sealed,
+            new TypeReference(module, module.CorLibTypeFactory.CorLibScope, "System", "ValueType"));
+        module.TopLevelTypes.Add(value); vector.PutExtraData("AsmResolverType", value);
+        foreach (var field in fields)
+        {
+            var member = new FieldDefinition(field.Name, IlAttributes.FieldAttributes.Public, module.CorLibTypeFactory.Single);
+            value.Fields.Add(member); field.PutExtraData("AsmResolverField", member);
+        }
+        var owner = new TypeDefinition("Tests", "Calls", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", vector,
+            MethodAttributes.Public | MethodAttributes.Static, [vector, vector]);
+        var definition = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(value.ToTypeSignature(), [value.ToTypeSignature(), value.ToTypeSignature()]));
+        owner.Methods.Add(definition); context.PutExtraData("AsmResolverMethod", definition);
+        var program = Convert.FromHexString("4883ec28f30f1002f3410f1008f30f1052080f14c1f20f1101"
+            + (spill ? "f30f115424088b442408894108" : "f30f115108") + "4889c84883c428c3");
+        Lift(context, program);
+        Assert.That(context.ParameterLocals.All(context.Locals.Contains), Is.True, "Field-only parameter owners must survive local cleanup.");
+        IlGenerator.GenerateIl(context, definition);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
+        var binary = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var images = new[] { binary, NativeReturnBufferMethodTests.Recompile(binary) }.Select(System.Reflection.Assembly.Load).ToArray();
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires Linux x64 native execution.");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<Pack>(cpu.Address); var memory = Marshal.AllocHGlobal(48);
+        try
+        {
+            uint[] values = [0, 1, 0x80000000, 0x3f800000, 0x7f800000, 0xff800000, 0x7fc12345, 0x7f812345, uint.MaxValue];
+            foreach (var first in values) foreach (var second in values)
+            {
+                uint[] a = [first, ~first, first]; uint[] b = [second, ~second, second];
+                for (var index = 0; index < 3; index++) { Marshal.WriteInt32(memory, 16 + index * 4, unchecked((int)a[index])); Marshal.WriteInt32(memory, 32 + index * 4, unchecked((int)b[index])); }
+                native(memory, memory + 16, memory + 32);
+                foreach (var image in images)
+                {
+                    var type = image.GetType("Tests.Value")!;
+                    object Make(uint[] bits)
+                    {
+                        var result = Activator.CreateInstance(type)!;
+                        for (var index = 0; index < 3; index++) type.GetField(fields[index].Name)!.SetValue(result, BitConverter.Int32BitsToSingle(unchecked((int)bits[index])));
+                        return result;
+                    }
+                    var result = image.GetType("Tests.Calls")!.GetMethod("Run")!.Invoke(null, [Make(a), Make(b)])!;
+                    for (var index = 0; index < 3; index++)
+                        Assert.That(BitConverter.SingleToInt32Bits((float)type.GetField(fields[index].Name)!.GetValue(result)!), Is.EqualTo(Marshal.ReadInt32(memory, index * 4)));
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(memory); }
+    }
+
+    private void Lift(MethodAnalysisContext context, byte[] program)
+    {
+        var native = Decode(program);
+        var instructionSet = new X86InstructionSet();
+        context.ControlFlowGraph = new ISILControlFlowGraph(instructionSet.ConvertMethodInstructions(context, native));
+        context.ParameterOperands = instructionSet.GetParameterOperandsFromMethod(context);
+        StackAnalyzer.Analyze(context); context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
+        SsaForm.Build(context); LocalVariables.CreateAll(context); IntegerSliceRecovery.Run(context.ControlFlowGraph);
+        FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context); LocalVariables.ResolveTypesAndFields(context);
+        SsaSimplifier.Run(context); SsaForm.Remove(context); CopyCoalescer.Run(context); Simplifier.Simplify(context);
+        FloatLiteralRecovery.Run(context); DeadCodeEliminator.Run(context); LocalVariables.RemoveUnused(context);
+    }
+
+    private static List<Native.Instruction> Decode(byte[] program)
+    {
+        var decoder = Native.Decoder.Create(64, new Native.ByteArrayCodeReader(program));
+        var native = new List<Native.Instruction>();
+        while (decoder.IP < (ulong)program.Length) native.Add(decoder.Decode());
+        return native;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct Pair
+    {
+        [FieldOffset(0)] public double Word;
+        [FieldOffset(0)] public float First;
+        [FieldOffset(4)] public float Second;
+    }
+
+    private delegate void PackRefs(ref double destination, ref float first, ref float second);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void Pack(IntPtr destination, IntPtr first, IntPtr second);
+}

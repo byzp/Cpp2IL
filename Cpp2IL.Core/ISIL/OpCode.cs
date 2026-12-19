@@ -38,6 +38,9 @@ public enum OpCode
     /// <summary>Converts the signed low dword in op 2 to a single-precision value in op 1.</summary>
     Int32ToFloatSingle,
 
+    /// <summary>The low 32 bits of op 2 and op 3 packed, in that order, into a double bit view in op 1.</summary>
+    PackFloat32Pair,
+
     /// <summary>Moves the result of phi function into op 1, other operands are inputs</summary>
     Phi,
 

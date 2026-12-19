@@ -274,7 +274,7 @@ public class NativeArrayHelperTests
         return (context, call);
     }
 
-    internal static MethodInfo[] Compile(MethodAnalysisContext context)
+    internal static MethodInfo[] Compile(MethodAnalysisContext context, bool allowUnsafe = false)
     {
         var assembly = new AssemblyDefinition("ArrayTest" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
@@ -296,7 +296,7 @@ public class NativeArrayHelperTests
         var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
         var compilation = CSharpCompilation.Create("ArraySource" + Guid.NewGuid().ToString("N"), [CSharpSyntaxTree.ParseText(source)],
             new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(p => MetadataReference.CreateFromFile(Path.Combine(root, p))),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: allowUnsafe));
         using var output = new MemoryStream();
         var emit = compilation.Emit(output);
         Assert.That(emit.Success, Is.True, string.Join(Environment.NewLine, emit.Diagnostics));

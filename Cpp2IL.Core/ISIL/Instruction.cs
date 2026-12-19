@@ -125,6 +125,7 @@ public class Instruction : IOperand
             case OpCode.IntegerExtract:
             case OpCode.FloatToInteger:
             case OpCode.Int32ToFloatSingle:
+            case OpCode.PackFloat32Pair:
             case OpCode.Phi:
             case OpCode.Add:
             case OpCode.Subtract:
@@ -215,6 +216,7 @@ public class Instruction : IOperand
             OpCode.DivideWideUnsigned or OpCode.DivideWideSigned => [_operands[1], _operands[2], _operands[3]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
+                or OpCode.PackFloat32Pair
                 or OpCode.IntegerInsert or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                 or OpCode.And or OpCode.Or or OpCode.Xor

@@ -172,6 +172,12 @@ public static class LocalVariables
 
             foreach (var definedVar in block.Def.OfType<LocalVariable>())
                 usedLocals.Add(definedVar);
+
+            // Field, array and memory operands still read their owners. Keep
+            // those locals before native entry-point parameter remapping;
+            // adding them back during IL generation is already too late.
+            foreach (var instruction in block.Instructions)
+                usedLocals.UnionWith(DeadCodeEliminator.UsedLocals(instruction));
         }
 
         method.Locals.RemoveAll(x => !usedLocals.Contains(x));
@@ -260,6 +266,9 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.Int32ToFloatSingle, Destination: LocalVariable convertedSingle })
                 convertedSingle.Type = method.AppContext.SystemTypes.SystemSingleType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.PackFloat32Pair, Destination: LocalVariable pair })
+                pair.Type = method.AppContext.SystemTypes.SystemDoubleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatToInteger, Operands: [LocalVariable converted, var input, Immediate precision, _] })
             {

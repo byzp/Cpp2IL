@@ -341,7 +341,7 @@ public class NativeReturnBufferMethodTests
         CallArgumentTrimmer.Run(method); DeadCodeEliminator.Run(method); LocalVariables.RemoveUnused(method);
     }
 
-    private static byte[] Recompile(byte[] image)
+    internal static byte[] Recompile(byte[] image)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var resolver = new UniversalAssemblyResolver("NativeReturnBuffer.dll", false, ".NETCoreApp,Version=v10.0"); resolver.AddSearchDirectory(runtime);

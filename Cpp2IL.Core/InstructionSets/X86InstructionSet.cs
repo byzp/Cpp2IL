@@ -79,6 +79,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
+        var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))
@@ -87,6 +88,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.Int32ToFloatSingle,
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register)),
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op1Register))), native[index].IP);
+            else if (packedSinglePairs.Contains(index))
+            {
+                var destination = new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register));
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.PackFloat32Pair, destination, destination,
+                    new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op1Register))), native[index].IP);
+            }
             else if (frame.StackAssignments.TryGetValue(index, out var adjustment))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.ShiftStack, Imm(adjustment)), native[index].IP);
             else if (dispatches.TryGetValue(index, out var dispatch))
@@ -704,36 +711,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
 
             case Mnemonic.Unpcklps: // Unpack and Interleave Low Packed Single Precision Floating-Point Values
-                {
-                    if (instruction.Op1Kind == OpKind.Memory)
-                        goto default;
-
-                    var src1 = X86Utils.GetRegisterName(instruction.Op0Register);
-                    var src2 = X86Utils.GetRegisterName(instruction.Op1Register);
-
-                    // Interleaving lanes
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, (string?)"XMM_TEMP" + "_0"),
-                        new ISIL.Register(null, $"{src1}_0")); // SRC1[31:0]
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, (string?)"XMM_TEMP" + "_1"),
-                        new ISIL.Register(null, $"{src2}_0")); // SRC2[31:0]
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, (string?)"XMM_TEMP" + "_2"),
-                        new ISIL.Register(null, $"{src1}_1")); // SRC1[63:32]
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, (string?)"XMM_TEMP" + "_3"),
-                        new ISIL.Register(null, $"{src2}_1")); // SRC2[63:32]
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        ConvertOperand(instruction, 0),
-                        new ISIL.Register(null, (string?)"XMM_TEMP"));
-
-                    break;
-                }
+                // Other consumers require an actual packed-vector value;
+                // disconnected synthetic lane registers cannot represent it.
+                goto default;
 
             case Mnemonic.Call:
                 // We don't try and resolve which method is being called, but we do need to know how many parameters it has
