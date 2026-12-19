@@ -25,6 +25,64 @@ namespace Cpp2IL.Core.Tests.Isil;
 
 public class X86IntegerCallArgumentTests
 {
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void ProvenEffectiveAddressBitsReachOrdinaryAndTailCallsWithoutLosingEffects(bool wide, bool tail)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux()))
+            Assert.Ignore("Native call comparison requires x64 Windows or Linux");
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var reference = new ByRefTypeAnalysisContext(app.SystemTypes.SystemInt32Type);
+        var target = Context(app, "Target", app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemInt64Type, reference, app.SystemTypes.SystemInt32Type]);
+        var targetBytes = Hex("ff 02 44 89 c0 c3"); Lift(target, targetBytes, 64);
+        var assembly = new AssemblyDefinition("AddressCalls" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("Calls.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        var owner = new TypeDefinition("Tests", "Calls", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        var callee = Definition(target); owner.Methods.Add(callee); target.PutExtraData("AsmResolverMethod", callee); IlGenerator.GenerateIl(target, callee);
+        var programs = new List<(string Name, int Displacement, byte[] Bytes)>();
+        app.MethodsByAddress[64] = [target];
+        try
+        {
+            foreach (var displacement in new[] { int.MinValue, -128, -1, 0, 1, 127, int.MaxValue })
+            {
+                var name = "Run" + programs.Count;
+                var bytes = Hex("45 31 c9 " + (wide ? "4d" : "45") + " 8d 81").Concat(BitConverter.GetBytes(displacement)).ToList();
+                var callOffset = bytes.Count; bytes.AddRange(Hex(tail ? "e9 00 00 00 00" : "e8 00 00 00 00 c3"));
+                BitConverter.GetBytes(64 - callOffset - 5).CopyTo(CollectionsMarshal.AsSpan(bytes)[(callOffset + 1)..]);
+                var context = Context(app, name, app.SystemTypes.SystemInt32Type, [app.SystemTypes.SystemInt64Type, reference]);
+                context.RawBytes = new BinarySlice(bytes.ToArray()); Lift(context, bytes.ToArray(), 0);
+                var definition = Definition(context); owner.Methods.Add(definition); IlGenerator.GenerateIl(context, definition);
+                Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+                Assert.That(context.AnalysisWarnings, Is.Empty);
+                programs.Add((name, displacement, bytes.ToArray()));
+            }
+        }
+        finally { app.MethodsByAddress.Remove(64); }
+        Assert.That(target.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        using var stream = new MemoryStream(); assembly.WriteManifest(stream);
+        var types = Compile(stream.ToArray());
+        foreach (var (name, displacement, bytes) in programs)
+        {
+            using var cpu = new X86PointerMemoryTests.NativeProgram(bytes.Concat(Enumerable.Repeat((byte)0x90, 64 - bytes.Length)).Concat(targetBytes).ToArray());
+            var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+            foreach (var type in types)
+            foreach (var value in new long[] { 0, 1, -1, int.MinValue, int.MaxValue, long.MinValue, long.MaxValue, 255, 65536 })
+            foreach (var incoming in new long[] { 0, -1, long.MinValue, 0x1234567890abcdef })
+            foreach (var initial in new[] { 0, -1, int.MaxValue })
+            {
+                var expectedCount = initial; var expected = native(value, ref expectedCount, incoming);
+                Assert.That(unchecked((int)expected), Is.EqualTo(displacement));
+                object[] arguments = [value, initial]; var actual = type.GetMethod(name)!.Invoke(null, arguments);
+                Assert.That(actual, Is.EqualTo(unchecked((int)expected)));
+                Assert.That(arguments[1], Is.EqualTo(expectedCount));
+                Assert.That(expectedCount, Is.EqualTo(unchecked(initial + 1)));
+            }
+        }
+    }
+
     [TestCase("System.Boolean")]
     [TestCase("System.Byte")]
     [TestCase("System.SByte")]

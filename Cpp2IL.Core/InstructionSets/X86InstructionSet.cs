@@ -79,6 +79,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
+        Func<Instruction, bool>? constantCode = null;
+        if (context.UnderlyingPointer != 0)
+            constantCode = context.AppContext.Binary is LibCpp2IL.PE.PE constantPe
+                ? instruction => constantPe.TryReadReadOnlyExecutableBytes(instruction.IP, instruction.Length, out _)
+                    && constantPe.TryReadReadOnlyUnrelocatedBytes(instruction.IP, instruction.Length, out _)
+                : _ => false;
+        var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
         var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context);
@@ -86,6 +93,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         {
             if (stackBarriers.Contains(index))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.MemoryBarrier), native[index].IP);
+            else if (constantAddresses.TryGetValue(index, out var addressBits))
+            {
+                var destination = ConvertOperand(native[index], 0);
+                Append(native[index].Op0Register.GetSize() == 4
+                    ? new ISIL.Instruction(-1, ISIL.OpCode.IntegerInsert, destination, destination, Imm(addressBits), Imm(32), Imm(0))
+                    : new ISIL.Instruction(-1, ISIL.OpCode.Move, destination, Imm(addressBits)), native[index].IP);
+            }
             else if (scalarIntegerConversions.Contains(index))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.Int32ToFloatSingle,
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register)),

@@ -90,6 +90,9 @@ public static class Simplifier
 
                     // If it's move and it moves something to local, replace and remove it
                     if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable local
+                        // A bounded local-storage read cannot fault, but its
+                        // bytes can change before a later use of this capture.
+                        && instruction.Operands[1] is not MemoryOperand
                         && !DeadCodeEliminator.MayFault(instruction.Operands[1]))
                     {
                         if (_addressTakenLocals.Contains(local)

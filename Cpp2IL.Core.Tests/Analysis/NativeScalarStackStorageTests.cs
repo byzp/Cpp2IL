@@ -94,6 +94,62 @@ public unsafe class NativeScalarStackStorageTests
         => Assert.That(() => Compile("48 83 ec 28 89 54 24 08 48 8b 44 24 08 48 83 c4 28 c3", app.SystemTypes.SystemInt64Type),
             Throws.TypeOf<DecompilerException>().With.Message.Contains("uninitialized byte"));
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void CapturedIntegerStackBitsSurviveLaterOverlappingWrites(bool wide)
+    {
+        RequireNative();
+        var program = "48 83 ec 28 48 89 54 24 08 "
+            + (wide ? "48 8b 44 24 08 44 89 44 24 08" : "8b 44 24 08 4c 89 44 24 08")
+            + " 48 83 c4 28 c3";
+        var runs = Compile(program, app.SystemTypes.SystemInt64Type);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex(program));
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerCall>(cpu.Address);
+        long[] values = [0, 1, -1, int.MinValue, uint.MaxValue, long.MinValue, long.MaxValue, 0x123456789abcdefL];
+        foreach (var value in values) foreach (var replacement in values)
+        {
+            var expected = native(null, value, replacement);
+            Assert.That(expected, Is.EqualTo(wide ? value : unchecked((long)(uint)value)));
+            foreach (var run in runs)
+                Assert.That(((IntegerCall)run.CreateDelegate(typeof(IntegerCall)))(null, value, replacement), Is.EqualTo(expected));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void CapturedFloatingStackBitsSurviveLaterOverlappingWrites(bool single)
+    {
+        RequireNative();
+        var program = "48 83 ec 28 48 89 54 24 08 "
+            + (single ? "f3 0f 10 44 24 08 4c 89 44 24 08" : "f2 0f 10 44 24 08 44 89 44 24 08")
+            + " 48 83 c4 28 c3";
+        var runs = Compile(program, single ? app.SystemTypes.SystemSingleType : app.SystemTypes.SystemDoubleType, app.SystemTypes.SystemInt64Type);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex(program));
+        ulong[] bits = single ? [0, 1, 0x80000000, 0x3f800000, 0x7f800000, 0xff800000, 0x7fc12345, 0x7f812345]
+            : [0, 1, 0x8000000000000000, 0x3ff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8123456789abc, 0x7ff0123456789abc];
+        foreach (var value in bits) foreach (var replacement in bits)
+        {
+            if (single)
+            {
+                var native = Marshal.GetDelegateForFunctionPointer<CapturedSingleCall>(cpu.Address);
+                var expected = unchecked((uint)BitConverter.SingleToInt32Bits(native(null, unchecked((long)value), unchecked((long)replacement))));
+                Assert.That(expected, Is.EqualTo((uint)value));
+                foreach (var run in runs)
+                    Assert.That(unchecked((uint)BitConverter.SingleToInt32Bits(((CapturedSingleCall)run.CreateDelegate(typeof(CapturedSingleCall)))(null,
+                        unchecked((long)value), unchecked((long)replacement)))), Is.EqualTo(expected));
+            }
+            else
+            {
+                var native = Marshal.GetDelegateForFunctionPointer<CapturedDoubleCall>(cpu.Address);
+                var expected = unchecked((ulong)BitConverter.DoubleToInt64Bits(native(null, unchecked((long)value), unchecked((long)replacement))));
+                Assert.That(expected, Is.EqualTo(value));
+                foreach (var run in runs)
+                    Assert.That(unchecked((ulong)BitConverter.DoubleToInt64Bits(((CapturedDoubleCall)run.CreateDelegate(typeof(CapturedDoubleCall)))(null,
+                        unchecked((long)value), unchecked((long)replacement)))), Is.EqualTo(expected));
+            }
+        }
+    }
+
     [Test]
     public void AnOpaqueCalleeCannotTreatABoundedByteRegionAsTheWholeNativeFrame()
         => Assert.That(() => Compile("48 83 ec 28 48 89 54 24 08 8b 44 24 0c 48 8d 4c 24 08 e8 00 10 00 00 48 83 c4 28 c3", app.SystemTypes.SystemInt64Type),
@@ -168,4 +224,6 @@ public unsafe class NativeScalarStackStorageTests
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float SingleCall(byte* pointer, long x, float y);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double DoubleCall(byte* pointer, long x, double y);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long MixedCall(byte* pointer, long x, float y);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate float CapturedSingleCall(byte* pointer, long x, long y);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double CapturedDoubleCall(byte* pointer, long x, long y);
 }
