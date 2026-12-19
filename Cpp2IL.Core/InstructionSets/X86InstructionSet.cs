@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Api;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Il2CppApiFunctions;
@@ -741,7 +742,22 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
                 else if (context.AppContext.MethodsByAddress.TryGetValue(target, out var possibleMethods))
                 {
-                    if (possibleMethods.Count == 1)
+                    if (NativeGenericMethodCallRecovery.IsSupported(context.AppContext)
+                        && possibleMethods.Any(method => method is ConcreteGenericMethodAnalysisContext))
+                    {
+                        // Even a unique shared registration has the canonical
+                        // signature. Preserve physical inputs for the actual
+                        // MethodInfo, including floating and outgoing stack slots.
+                        var returns = possibleMethods.Where(method => !method.IsVoid).Select(CallingConventions.ReturnRegister).ToArray();
+                        var result = returns.Length != 0 && returns.All(register => register.Name == returns[0].Name)
+                            ? returns[0] : new ISIL.Register(null, "rax");
+                        var call = returns.Length == 0 ? Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(target))
+                            : Add(instruction.IP, ISIL.OpCode.Call, Imm(target), result);
+                        CallingConventions.AddUnmanagedArguments(call, context.AppContext, target);
+                        if (returns.Length == 0)
+                            Add(instruction.IP, ISIL.OpCode.UnknownValue, result, new ISIL.StringLiteral("return register of a void call")).NativeValueProducer = call;
+                    }
+                    else if (possibleMethods.Count == 1)
                     {
                         ISIL.Instruction call;
 

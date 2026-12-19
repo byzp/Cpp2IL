@@ -69,7 +69,7 @@ internal static class NativeSharedCallRecovery
     private static bool Dword(TypeAnalysisContext? type) => type != null && NativeScalarValueLayout.Width(type) == 4
         && (type.IsEnumType || type.FullName is "System.Int32" or "System.UInt32");
 
-    private static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument)
+    internal static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument)
     {
         if (argument is Immediate || Dword(TypeOf(argument, caller.AppContext))) return true;
         // EAX-style writes and explicit bit extracts have Int64 temporaries in

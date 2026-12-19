@@ -446,6 +446,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Bind while definitions still have SSA identity, before void-result
         // handling and unused metadata/argument cleanup.
         NativeMethodInfoDispatchRecovery.Run(this);
+        NativeGenericMethodCallRecovery.Run(this);
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
         ObjectAllocationRecovery.ResolveKnownTypes(this);

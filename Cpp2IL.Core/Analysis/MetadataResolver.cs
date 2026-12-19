@@ -320,6 +320,11 @@ public static class MetadataResolver
             if (targetMethods is not [{ } singleTargetMethod])
                 continue;
 
+            // A shared generic registration alone names its native code. Keep
+            // the actual metadata and raw ABI until its specialization is proven.
+            if (NativeGenericMethodCallRecovery.IsSupported(method.AppContext) && singleTargetMethod is ConcreteGenericMethodAnalysisContext)
+                continue;
+
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod);
         }
@@ -372,6 +377,9 @@ public static class MetadataResolver
                 continue;
 
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates) || candidates.Count < 2)
+                continue;
+
+            if (NativeGenericMethodCallRecovery.IsSupported(method.AppContext) && candidates.Any(candidate => candidate is ConcreteGenericMethodAnalysisContext))
                 continue;
 
             if (NativeSharedCallRecovery.Find(method, instruction, candidates, inputs) is { } canonical)
@@ -580,7 +588,7 @@ public static class MetadataResolver
     /// </summary>
     public static bool ResolveCallsViaMethodInfo(MethodAnalysisContext method)
     {
-        var changed = false;
+        var changed = NativeGenericMethodCallRecovery.Run(method);
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -593,6 +601,9 @@ public static class MetadataResolver
 
             if (GetMethodInfoArgument(instruction) is not { RepresentedMethod: { } representedMethod })
                 //No MethodInfo to work with
+                continue;
+
+            if (NativeGenericMethodCallRecovery.IsSupported(method.AppContext) && representedMethod is ConcreteGenericMethodAnalysisContext)
                 continue;
 
             var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;

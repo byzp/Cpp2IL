@@ -123,7 +123,7 @@ internal static class NativeMethodInfoDispatchRecovery
     private static NativeRegister? Native(string name) => name switch
     { "rcx" => NativeRegister.RCX, "rdx" => NativeRegister.RDX, "r8" => NativeRegister.R8, "r9" => NativeRegister.R9, _ => null };
 
-    private static bool Compatible(IOperand value, TypeAnalysisContext expected)
+    internal static bool Compatible(IOperand value, TypeAnalysisContext expected)
     {
         if (expected is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
         if (value is Immediate immediate) return !expected.IsValueType ? immediate.Value == 0
