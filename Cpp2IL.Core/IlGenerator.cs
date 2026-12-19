@@ -1412,10 +1412,14 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
                 break;
             case FloatLiteral f:
-                instructions.Add(CilOpCodes.Ldc_R4, f.Value);
+                if (float.IsNaN(f.Value))
+                    LoadFloatingConstantBits(System.BitConverter.ToInt32(System.BitConverter.GetBytes(f.Value), 0), false, method);
+                else instructions.Add(CilOpCodes.Ldc_R4, f.Value);
                 break;
             case DoubleLiteral d:
-                instructions.Add(CilOpCodes.Ldc_R8, d.Value);
+                if (double.IsNaN(d.Value))
+                    LoadFloatingConstantBits(System.BitConverter.DoubleToInt64Bits(d.Value), true, method);
+                else instructions.Add(CilOpCodes.Ldc_R8, d.Value);
                 break;
             case StringLiteral s:
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
@@ -1694,6 +1698,22 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldarga, parameter);
         else
             instructions.Add(CilOpCodes.Ldloca, locals[local]);
+    }
+
+    private static void LoadFloatingConstantBits(long bits, bool wide, MethodDefinition method)
+    {
+        // Source decompilers canonicalize floating NaN literals. An integer
+        // local and a bitwise load retain the sign, payload and signaling bit
+        // without arithmetic, allocations or framework initialization.
+        var body = method.CilMethodBody!;
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        var storage = new CilLocalVariable(wide ? factory.Int64 : factory.Int32);
+        body.LocalVariables.Add(storage);
+        if (wide) body.Instructions.Add(CilOpCodes.Ldc_I8, bits);
+        else body.Instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)bits));
+        body.Instructions.Add(CilOpCodes.Stloc, storage);
+        body.Instructions.Add(CilOpCodes.Ldloca, storage);
+        body.Instructions.Add(wide ? CilOpCodes.Ldind_R8 : CilOpCodes.Ldind_R4);
     }
 
     private static void LoadFieldOwner(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
