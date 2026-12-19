@@ -3,14 +3,17 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Tests.Isil;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -155,6 +158,245 @@ public class WriteBarrierRecoveryTests
         Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(store), "the original application store must survive");
         if (initializer != null) Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(initializer));
         if (kind == "no initializer") VerifyManagedStore(context);
+    }
+
+    [TestCase("no initializer", true)]
+    [TestCase("initialized", true)]
+    [TestCase("own initializer", true)]
+    [TestCase("uninitialized", false)]
+    [TestCase("late initializer", false)]
+    [TestCase("conditional initializer", false)]
+    [TestCase("other initializer", false)]
+    [TestCase("other owner", false)]
+    [TestCase("raw owner", false)]
+    [TestCase("instance field", false)]
+    [TestCase("literal field", false)]
+    [TestCase("escaping return", false)]
+    [TestCase("escaping call", false)]
+    [TestCase("escaping phi", false)]
+    [TestCase("escaping memory", false)]
+    [TestCase("escaping address", false)]
+    public void OnlyInitializedStaticFieldAddressesConfinedToGcBookkeepingCanDisappear(string kind, bool recovered)
+    {
+        var (context, exchange, guard, _, address, store, initializer) = BuildStaticFieldBarrier(kind);
+        var cfg = context.ControlFlowGraph!;
+        WriteBarrierRecovery.Run(context, Runtime);
+        Assert.That(cfg.Instructions.Contains(exchange), Is.EqualTo(!recovered));
+        Assert.That(cfg.Instructions.Contains(address), Is.EqualTo(!recovered));
+        Assert.That(guard.OpCode, Is.EqualTo(recovered ? OpCode.Jump : OpCode.ConditionalJump));
+        Assert.That(cfg.Instructions, Does.Contain(store), "the application reference write must remain");
+        if (initializer != null)
+            Assert.That(cfg.Instructions, Does.Contain(initializer), "initialization must keep its original position and effects");
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void RecoveredStaticStoresKeepReferenceIdentityAndOneTimeInitializationInIlAndCSharp(bool throws, bool ownInitializer)
+    {
+        var (context, exchange, _, owner, _, store, _) = BuildStaticFieldBarrier(ownInitializer ? "own initializer" : "initialized");
+        var app = context.AppContext;
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var assembly = new AssemblyDefinition("StaticBarrier" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("Barrier.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var target = new TypeDefinition("Tests", "StaticBarrier", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        var effects = new TypeDefinition("Tests", "Effects", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(target); module.TopLevelTypes.Add(effects);
+        owner.PutExtraData("AsmResolverType", target);
+        var value = new FieldDefinition("Value", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, module.CorLibTypeFactory.Object);
+        target.Fields.Add(value); owner.Fields.Single().PutExtraData("AsmResolverField", value);
+        var count = new FieldDefinition("Count", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, module.CorLibTypeFactory.Int32);
+        var seed = new FieldDefinition("Seed", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, module.CorLibTypeFactory.Object);
+        effects.Fields.Add(count); effects.Fields.Add(seed);
+        var cctor = new MethodDefinition(".cctor", IlAttributes.MethodAttributes.Private | IlAttributes.MethodAttributes.Static
+            | IlAttributes.MethodAttributes.SpecialName | IlAttributes.MethodAttributes.RuntimeSpecialName, MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        target.Methods.Add(cctor);
+        if (ownInitializer)
+        {
+            var effectsContext = new InjectedTypeAnalysisContext(owner.DeclaringAssembly, "Tests", "Effects", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+            effectsContext.PutExtraData("AsmResolverType", effects);
+            var countContext = effectsContext.InjectFieldContext("Count", app.SystemTypes.SystemInt32Type, FieldAttributes.Public | FieldAttributes.Static);
+            var seedContext = effectsContext.InjectFieldContext("Seed", app.SystemTypes.SystemObjectType, FieldAttributes.Public | FieldAttributes.Static);
+            countContext.PutExtraData("AsmResolverField", count); seedContext.PutExtraData("AsmResolverField", seed);
+            var effectsLocal = new LocalVariable("effects", new Register(null, "effects"), new StaticFieldStorageTypeAnalysisContext(effectsContext, owner.DeclaringAssembly));
+            var countReference = new FieldReference(countContext, effectsLocal, 0);
+            var increment = new LocalVariable("increment", new Register(null, "increment"), app.SystemTypes.SystemInt32Type);
+            var block = context.ControlFlowGraph!.FindBlockByInstruction(store)!;
+            block.Instructions.Insert(0, new Instruction(0, OpCode.Add, increment, countReference, Imm(1)));
+            block.Instructions.Insert(1, new Instruction(0, OpCode.Move, countReference, increment));
+            store.SetOperand(1, new FieldReference(seedContext, effectsLocal, 0));
+            context.ControlFlowGraph.Instructions.Single(i => i.OpCode == OpCode.Return).SetOperands();
+            context.Locals.AddRange([effectsLocal, increment]);
+        }
+        else
+        {
+            cctor.CilMethodBody = new CilMethodBody();
+            var il = cctor.CilMethodBody.Instructions;
+            il.Add(CilOpCodes.Ldsfld, count); il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Add); il.Add(CilOpCodes.Stsfld, count);
+            if (throws)
+            {
+                var failure = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "InvalidOperationException")
+                    .CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.String]));
+                il.Add(CilOpCodes.Ldstr, "original initializer failure"); il.Add(CilOpCodes.Newobj, failure); il.Add(CilOpCodes.Throw);
+            }
+            else il.Add(CilOpCodes.Ret);
+        }
+        WriteBarrierRecovery.Run(context, Runtime);
+        Assert.That(context.ControlFlowGraph!.Instructions, Does.Not.Contain(exchange));
+        Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(store));
+        var generated = cctor;
+        if (!ownInitializer)
+        {
+            var caller = new TypeDefinition("Tests", "Caller", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+            module.TopLevelTypes.Add(caller);
+            generated = new MethodDefinition("Store", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+                MethodSignature.CreateStatic(module.CorLibTypeFactory.Object, [new SzArrayTypeSignature(module.CorLibTypeFactory.Object), module.CorLibTypeFactory.Object]));
+            caller.Methods.Add(generated);
+        }
+        IlGenerator.GenerateIl(context, generated);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        using var output = new MemoryStream(); assembly.WriteManifest(output);
+        foreach (var loaded in LoadAndCompile(output.ToArray()))
+        {
+            var runtimeEffects = loaded.GetType("Tests.Effects")!;
+            var runtimeCount = runtimeEffects.GetField("Count")!;
+            var runtimeValue = loaded.GetType("Tests.StaticBarrier")!.GetField("Value")!;
+            var original = new object(); runtimeEffects.GetField("Seed")!.SetValue(null, original);
+            if (ownInitializer)
+            {
+                Assert.That(runtimeValue.GetValue(null), Is.SameAs(original));
+                runtimeEffects.GetField("Seed")!.SetValue(null, new object());
+                Assert.That(runtimeValue.GetValue(null), Is.SameAs(original), "a completed initializer must not run again");
+                Assert.That(runtimeCount.GetValue(null), Is.EqualTo(1));
+                continue;
+            }
+            var run = loaded.GetType("Tests.Caller")!.GetMethod("Store")!;
+            foreach (var reference in new object?[] { original, "original reference", null })
+            {
+                if (throws)
+                {
+                    var failure = Assert.Throws<TargetInvocationException>(() => run.Invoke(null, [null, reference]));
+                    Assert.That(failure!.InnerException, Is.TypeOf<TypeInitializationException>());
+                    Assert.That(failure.InnerException!.InnerException, Is.TypeOf<InvalidOperationException>());
+                    Assert.That(failure.InnerException.InnerException!.Message, Is.EqualTo("original initializer failure"));
+                }
+                else
+                {
+                    Assert.That(run.Invoke(null, [null, reference]), Is.SameAs(reference));
+                    Assert.That(runtimeValue.GetValue(null), Is.SameAs(reference));
+                    GC.Collect(); GC.WaitForPendingFinalizers();
+                    Assert.That(runtimeValue.GetValue(null), Is.SameAs(reference));
+                    VerifyNativeStaticStore(reference);
+                }
+                Assert.That(runtimeCount.GetValue(null), Is.EqualTo(1), "both successful and failed initializers run exactly once");
+            }
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate long NativeStaticStore(long* arguments);
+
+    private static unsafe void VerifyNativeStaticStore(object? value)
+    {
+        Assert.That(RuntimeInformation.ProcessArchitecture, Is.EqualTo(Architecture.X64));
+        // Windows register ABI; the complete caller writes the application slot,
+        // then performs the same guarded page/bitmap/atomic-retry bookkeeping.
+        using var program = new X86PointerMemoryTests.NativeProgram(Convert.FromHexString(
+            "4989CA498B0A498B520848891141837A100074324C8BC149C1E80C4181E0FFFF1F00418BC048C1E8064183E03F4D8B5A18498D14C3"
+            + "488B024C8BC84D0FABC1F04C0FB10A75EF498B0A488B01C3"));
+        var call = Marshal.GetDelegateForFunctionPointer<NativeStaticStore>(program.Address);
+        var handle = value == null ? default : GCHandle.Alloc(value);
+        try
+        {
+            var token = value == null ? 0 : GCHandle.ToIntPtr(handle).ToInt64();
+            long slot = 0;
+            var bitmap = new ulong[0x8000];
+            fixed (ulong* cards = bitmap)
+            {
+                long* arguments = stackalloc long[4]; arguments[0] = (long)&slot; arguments[1] = token; arguments[3] = (long)cards;
+                foreach (var enabled in new[] { 0, 1 })
+                {
+                    arguments[2] = enabled;
+                    Assert.That(call(arguments), Is.EqualTo(token));
+                    Assert.That(slot, Is.EqualTo(token));
+                    var page = ((ulong)&slot >> 12) & 0x1fffff;
+                    Assert.That(cards[page >> 6], Is.EqualTo(enabled == 0 ? 0UL : 1UL << (int)(page & 63)));
+                    if (token != 0) Assert.That(GCHandle.FromIntPtr((IntPtr)slot).Target, Is.SameAs(value));
+                }
+            }
+        }
+        finally { if (handle.IsAllocated) handle.Free(); }
+    }
+
+    private static (MethodAnalysisContext Context, Instruction Exchange, Instruction Guard, TypeAnalysisContext Owner,
+        Instruction Address, Instruction Store, Instruction? Initializer) BuildStaticFieldBarrier(string kind)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        var app = context.AppContext;
+        var owner = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "StaticBarrier",
+            app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var attributes = FieldAttributes.Public | FieldAttributes.Static;
+        if (kind == "instance field") attributes &= ~FieldAttributes.Static;
+        if (kind == "literal field") attributes |= FieldAttributes.Literal;
+        var field = owner.InjectFieldContext("Value", app.SystemTypes.SystemObjectType, attributes);
+        if (kind != "no initializer")
+            owner.Methods.Add(new InjectedMethodAnalysisContext(owner, ".cctor", app.SystemTypes.SystemVoidType, MethodAttributes.Static, []));
+        var storage = new LocalVariable("storage", new Register(null, "storage"), kind == "raw owner"
+            ? app.SystemTypes.SystemInt64Type : new StaticFieldStorageTypeAnalysisContext(
+                kind == "other owner" ? app.SystemTypes.SystemObjectType : owner, owner.DeclaringAssembly));
+        var reference = new FieldReference(field, storage, 0);
+        var cfg = context.ControlFlowGraph!;
+        var store = cfg.Instructions.First(); store.SetOperand(0, reference);
+        var address = cfg.Instructions.Single(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, AddressOf] });
+        address.SetOperand(1, new AddressOf(reference));
+        cfg.FindBlockByInstruction(address)!.Instructions.Remove(address);
+        var page = cfg.Instructions.Single(i => i is { OpCode: OpCode.ShiftRight, Operands: [_, _, Immediate { Value: 12 }] });
+        var region = cfg.FindBlockByInstruction(page)!;
+        var bits = new LocalVariable("addressBits", new Register(null, "addressBits"), app.SystemTypes.SystemInt64Type);
+        region.Instructions.Insert(0, address);
+        region.Instructions.Insert(1, new Instruction(9, OpCode.IntegerExtract, bits, address.Destination!, Imm(64), Imm(0), Imm(0)));
+        page.SetOperand(1, bits);
+        InsertPageTemporary(context, 32, 0);
+        context.Locals.AddRange([storage, bits]);
+        var merge = cfg.FindBlockByInstruction(guard)!.Successors.Single(b => b.Instructions.Any(i => i.OpCode == OpCode.Return));
+        merge.Instructions[^1].SetOperands(reference);
+        Instruction? initializer = null;
+        if (kind is "initialized" or "late initializer" or "conditional initializer" or "other initializer")
+        {
+            initializer = new Instruction(4, OpCode.RunClassConstructor, kind == "other initializer" ? app.SystemTypes.SystemObjectType : owner);
+            if (kind == "late initializer") merge.Instructions.Insert(0, initializer);
+            else if (kind == "conditional initializer") region.Instructions.Insert(0, initializer);
+            else
+            {
+                var block = cfg.FindBlockByInstruction(store)!;
+                block.Instructions.Insert(block.Instructions.IndexOf(store), initializer);
+            }
+        }
+        if (kind == "own initializer")
+            context = new InjectedMethodAnalysisContext(owner, ".cctor", app.SystemTypes.SystemVoidType, MethodAttributes.Static, [])
+                { ControlFlowGraph = cfg, Locals = context.Locals, ParameterLocals = [] };
+        var pointer = (LocalVariable)address.Destination!;
+        if (kind == "escaping return") merge.Instructions[^1].SetOperands(pointer);
+        if (kind == "escaping call")
+        {
+            var call = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Observe", app.SystemTypes.SystemVoidType,
+                MethodAttributes.Static, [pointer.Type!]);
+            merge.Instructions.Insert(0, new Instruction(40, OpCode.CallVoid, call, pointer));
+        }
+        if (kind == "escaping phi")
+        {
+            var result = new LocalVariable("observedAddress", new Register(null, "observedAddress"), pointer.Type);
+            var phi = new Instruction(40, OpCode.Phi, result);
+            foreach (var predecessor in merge.Predecessors)
+                phi.AddOperands([predecessor.Instructions.Contains(guard) ? context.ParameterLocals[1] : pointer]);
+            merge.Instructions.Insert(0, phi); merge.Instructions[^1].SetOperands(result); context.Locals.Add(result);
+        }
+        if (kind == "escaping memory")
+            merge.Instructions[^1].SetOperands(new MemoryOperand(pointer) { WidthBits = 64 });
+        if (kind == "escaping address")
+            merge.Instructions[^1].SetOperands(new AddressOf(new MemoryOperand(pointer) { WidthBits = 64 }));
+        return (context, exchange, guard, owner, address, store, initializer);
     }
 
     private static void InsertPageTemporary(MethodAnalysisContext context, int width, int offset)

@@ -34,6 +34,16 @@ public static class WriteBarrierRecovery
     internal static void Run(MethodAnalysisContext method, BarrierInfo barrier)
     {
         var metadataReads = StaticStorageReadRecovery.ProvenReads(method);
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, AddressOf { Target: FieldReference field }] }
+                && field.Field.IsStatic && (field.Field.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+                && field.Local.Type is StaticFieldStorageTypeAnalysisContext storage
+                && ReferenceEquals(field.Field.DeclaringType, storage.OwnerType)
+                && ObjectAllocationRecovery.IsInitializedBefore(method, instruction, storage.OwnerType))
+                // Taking an already initialized static field's address adds no
+                // managed read or null fault. Its uses must still remain wholly
+                // inside the proven native GC region before it can disappear.
+                metadataReads.Add(instruction);
         Run(method.ControlFlowGraph!, barrier, () =>
         {
             CallArgumentTrimmer.Run(method);
