@@ -65,9 +65,11 @@ public class X86StackArgumentTests
         }
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public void OrdinaryAndTailCallsForwardTheActualStackSlot(bool tail)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void OrdinaryAndTailCallsForwardTheActualStackSlot(bool tail, bool adjacent)
     {
         RequireNative();
         var fixture = new Fixture(app);
@@ -77,19 +79,22 @@ public class X86StackArgumentTests
             module => Enumerable.Repeat<TypeSignature>(module.CorLibTypeFactory.Int64, 5).ToArray());
         callee.PutExtraData("AsmResolverMethod", calleeDefinition);
         var calleeBytes = Hex("48 8b 44 24 28 48 01 c8 c3");
-        Lift(callee, calleeBytes, 64); AssertBinding(callee, 4); IlGenerator.GenerateIl(callee, calleeDefinition);
         var callerBytes = tail ? Hex("48 8b 44 24 28 48 83 c0 07 48 89 44 24 28 e9 2d 00 00 00")
             : Hex("48 83 ec 38 48 8b 44 24 60 48 89 44 24 20 e8 2d 00 00 00 48 83 c4 38 c3");
+        var calleeAddress = adjacent ? (ulong)callerBytes.Length : 64;
+        var callNext = tail ? callerBytes.Length : callerBytes.Length - 5;
+        BitConverter.GetBytes(checked((int)calleeAddress - callNext)).CopyTo(callerBytes, callNext - 4);
+        Lift(callee, calleeBytes, calleeAddress); AssertBinding(callee, 4); IlGenerator.GenerateIl(callee, calleeDefinition);
         var caller = fixture.Context("Run", app.SystemTypes.SystemInt64Type, parameters);
-        app.MethodsByAddress[64] = [callee];
+        app.MethodsByAddress[calleeAddress] = [callee];
         try { Lift(caller, callerBytes, 0); }
-        finally { app.MethodsByAddress.Remove(64); }
+        finally { app.MethodsByAddress.Remove(calleeAddress); }
         AssertBinding(caller, 4);
         CallArgumentTrimmer.Run(caller); DeadCodeEliminator.Run(caller);
         IlGenerator.GenerateIl(caller, fixture.Definition("Run", module => module.CorLibTypeFactory.Int64,
             module => Enumerable.Repeat<TypeSignature>(module.CorLibTypeFactory.Int64, 5).ToArray()));
         AssertClean(caller); AssertClean(callee);
-        var combined = callerBytes.Concat(Pad(callerBytes.Length)).Concat(calleeBytes).ToArray();
+        var combined = callerBytes.Concat(Enumerable.Repeat((byte)0xcc, checked((int)calleeAddress) - callerBytes.Length)).Concat(calleeBytes).ToArray();
         var bridge = Bridge(5);
         using var cpu = new X86PointerMemoryTests.NativeProgram(bridge.Concat(Pad(bridge.Length)).Concat(combined).ToArray());
         foreach (var assembly in fixture.Compile())
@@ -186,6 +191,7 @@ public class X86StackArgumentTests
     }
     private static void Lift(MethodAnalysisContext context, byte[] body, ulong address)
     {
+        context.RawBytes = new BinarySlice(body);
         var decoder = Native.Decoder.Create(64, new Native.ByteArrayCodeReader(body)); decoder.IP = address;
         var native = new List<Native.Instruction>();
         while (decoder.IP < address + (ulong)body.Length) native.Add(decoder.Decode());

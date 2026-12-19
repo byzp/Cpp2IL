@@ -35,6 +35,7 @@ public class LoopEntryRecoveryTests
         var valueType = gcd ? app.SystemTypes.SystemInt32Type : app.SystemTypes.SystemInt64Type;
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", valueType,
             System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, [valueType, valueType]);
+        context.RawBytes = new BinarySlice(bytes);
         context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native));
         context.ParameterOperands = [Reg("rcx"), Reg("rdx"), Reg("r8")];
         context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);

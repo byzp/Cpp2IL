@@ -215,6 +215,7 @@ public class SsaEdgeSemanticsTests
     private MethodAnalysisContext Lift(byte[] bytes, int arguments)
     {
         var context = NewContext(arguments);
+        context.RawBytes = new BinarySlice(bytes);
         var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
         var native = new List<Iced.Intel.Instruction>();
         while (decoder.IP < (ulong)bytes.Length) native.Add(decoder.Decode());

@@ -1019,14 +1019,15 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
 
             case Mnemonic.Jmp:
-                if (instruction.Op0Kind != OpKind.Register)
+                if (instruction.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                 {
                     var jumpTarget = instruction.NearBranchTarget;
-
-                    var methodEnd = instruction.IP + (ulong)context.RawBytes.Length;
                     var methodStart = context.UnderlyingPointer;
 
-                    if (jumpTarget < methodStart || jumpTarget > methodEnd)
+                    // The body ends exclusively at entry + length, regardless
+                    // of this jump's position. Subtraction avoids end overflow.
+                    if (context.RawBytes.Length <= 0 || jumpTarget < methodStart
+                        || jumpTarget - methodStart >= (ulong)context.RawBytes.Length)
                     {
                         callNoReturn = true;
                         goto case Mnemonic.Call;
@@ -1037,7 +1038,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                         break;
                     }
                 }
-                if (instruction.Op0Kind == OpKind.Register) // ex: jmp rax
+                if (instruction.Op0Kind is OpKind.Register or OpKind.Memory)
                 {
                     AddIndirectJmp(instruction);
                     break;
