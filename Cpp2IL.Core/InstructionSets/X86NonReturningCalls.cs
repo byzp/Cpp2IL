@@ -33,7 +33,7 @@ internal static class X86NonReturningCalls
 
         IReadOnlyList<Instruction>? ReadBody(ulong address)
         {
-            if (app.Binary is LibCpp2IL.PE.PE { is32Bit: false } pe && !pe.IsExceptionHandlerFree(address)) return null;
+            if (app.Binary is LibCpp2IL.PE.PE { is32Bit: false } pe && !pe.IsExceptionSearchHandlerFree(address)) return null;
             if (!app.Binary.TryMapVirtualAddressToRaw(address, out var offset)) return null;
             var raw = app.Binary.GetRawBinaryContent();
             if (offset < 0 || offset >= raw.Length) return null;
@@ -42,7 +42,9 @@ internal static class X86NonReturningCalls
             var body = new List<Instruction>();
             while (decoder.IP < address + (ulong)bytes.Length)
             {
-                var instruction = decoder.Decode(); body.Add(instruction);
+                var instruction = decoder.Decode();
+                if (app.Binary is LibCpp2IL.PE.PE { is32Bit: false } windows && !windows.IsExceptionSearchHandlerFree(instruction.IP)) return null;
+                body.Add(instruction);
                 if (instruction.IsInvalid || instruction.FlowControl is FlowControl.Return or FlowControl.Interrupt or FlowControl.Exception) break;
             }
             return body;

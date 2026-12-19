@@ -36,7 +36,8 @@ internal sealed class X86NativeNonReturningCalls(Func<ulong, Instruction?> read,
                 var instruction = decoder.Decode();
                 return instruction.IsInvalid || !pe.TryReadReadOnlyExecutableBytes(current, instruction.Length, out _) ? null : instruction;
             }
-            return new X86NativeNonReturningCalls(Read, instruction => ResolveImport(pe, instruction), raisers, handlerFree: pe.IsExceptionHandlerFree);
+            return new X86NativeNonReturningCalls(Read, instruction => ResolveImport(pe, instruction), raisers,
+                handlerFree: pe.IsExceptionSearchHandlerFree);
         }).DoesNotReturn(address);
     }
 

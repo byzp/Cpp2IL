@@ -20,6 +20,10 @@ public class PeUnwindTests
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x200f), Is.EqualTo(expected), "the entire function has the same handler evidence");
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.EqualTo(expected), "cached evidence agrees");
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2010), Is.True, "the exclusive end does not borrow the prior handler");
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.EqualTo(flags is 0 or 2));
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x200f), Is.EqualTo(flags is 0 or 2));
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.EqualTo(flags is 0 or 2), "separate cached handler contracts");
+        Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.EqualTo(expected), "cleanup is still an input-observation risk");
         Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x2000), Is.EqualTo((imageBase + 0x2000, imageBase + 0x2010)));
         Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x200f), Is.EqualTo((imageBase + 0x2000, imageBase + 0x2010)));
         Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x2010), Is.Null);
@@ -33,6 +37,7 @@ public class PeUnwindTests
     {
         var (pe, imageBase) = Image(version: version);
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.EqualTo(expected));
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.EqualTo(expected));
     }
 
     [TestCase("missing-directory")]
@@ -50,6 +55,7 @@ public class PeUnwindTests
     {
         var (pe, imageBase) = Image(mismatch);
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.False);
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.False);
     }
 
     [Test]
@@ -57,6 +63,7 @@ public class PeUnwindTests
     {
         var (pe, imageBase) = Image("absent");
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.True);
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.True);
         Assert.That(pe.GetRuntimeFunctionRange(imageBase + 0x2000), Is.Null);
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x1000), Is.False);
         Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x3000), Is.False);
@@ -64,6 +71,39 @@ public class PeUnwindTests
         Assert.That(pe.GetRuntimeFunctionRange(ulong.MaxValue), Is.Null);
         var (x86, x86Base) = PeImageMemoryTests.Image(true);
         Assert.That(x86.IsExceptionHandlerFree(x86Base + 0x2000), Is.False);
+        Assert.That(x86.IsExceptionSearchHandlerFree(x86Base + 0x2000), Is.False);
+    }
+
+    [TestCase("null-handler")]
+    [TestCase("nonexecutable-handler")]
+    [TestCase("unmapped-handler")]
+    [TestCase("relocated-handler")]
+    public void InvalidTerminationHandlerRecordsDoNotExcludeExceptionSearch(string mismatch)
+    {
+        var (pe, imageBase) = Image(mismatch, flags: 2);
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.False);
+        Assert.That(pe.IsExceptionSearchHandlerFree(imageBase + 0x2000), Is.False);
+        Assert.That(pe.IsExceptionHandlerFree(imageBase + 0x2000), Is.False);
+    }
+
+    [TestCase(0, true)]
+    [TestCase(1, false)]
+    [TestCase(2, true)]
+    [TestCase(3, false)]
+    [TestCase(4, false)]
+    public void NonreturnProofsPermitCleanupWithoutAdmittingLocalExceptionSearch(int flags, bool expected)
+    {
+        var (pe, imageBase) = Image(flags: flags);
+        var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(Convert.FromHexString("E80B000000")));
+        decoder.IP = imageBase + 0x2000;
+        var call = decoder.Decode();
+        Iced.Intel.Instruction? Read(ulong address) => address == call.IP ? call : null;
+        var proof = new Cpp2IL.Core.InstructionSets.X86NativeNonReturningCalls(Read, _ => null,
+            new System.Collections.Generic.HashSet<ulong> { imageBase + 0x2010 }, handlerFree: pe.IsExceptionSearchHandlerFree);
+        Assert.That(proof.DoesNotReturn(call.IP), Is.EqualTo(expected));
+        Assert.That(proof.DoesNotReturn(call.IP), Is.EqualTo(expected));
+        Assert.That(call.Mnemonic, Is.EqualTo(Iced.Intel.Mnemonic.Call), "the original call and termination cleanup remain");
+        Assert.That(pe.IsExceptionHandlerFree(call.IP), Is.EqualTo(flags == 0), "input proofs retain their stronger gate");
     }
 
     private static (PE Pe, ulong Base) Image(string mismatch = "", int flags = 0, int version = 1)
@@ -85,11 +125,12 @@ public class PeUnwindTests
         { writer.Write(mismatch == "overlap" ? 0x2008u : 0x2000u); writer.Write(mismatch == "overlap" ? 0x2018u : 0x2010u); writer.Write(0x2400u); }
         input.Position = 0x800; writer.Write((byte)((flags << 3) | version)); writer.Write((byte)0);
         writer.Write((byte)(mismatch == "truncated-codes" ? 255 : 0)); writer.Write((byte)0);
-        if (mismatch is "header-relocation" or "directory-relocation")
+        writer.Write(mismatch == "null-handler" ? 0u : mismatch == "nonexecutable-handler" ? 0x1000u : mismatch == "unmapped-handler" ? 0x3000u : 0x2000u);
+        if (mismatch is "header-relocation" or "directory-relocation" or "relocated-handler")
         {
             input.Position = directories + 5 * 8; writer.Write(0x2500u); writer.Write(12u);
             input.Position = 0x900; writer.Write(0x2000u); writer.Write(12u);
-            writer.Write((ushort)(mismatch == "header-relocation" ? 0xa400 : 0xa100)); writer.Write((ushort)0);
+            writer.Write((ushort)(mismatch == "header-relocation" ? 0xa400 : mismatch == "relocated-handler" ? 0xa404 : 0xa100)); writer.Write((ushort)0);
         }
         input.Position = 0;
         return (new PE(input), imageBase);

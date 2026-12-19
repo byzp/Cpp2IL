@@ -23,6 +23,7 @@ public sealed class PE : Il2CppBinary
     private readonly Lazy<IReadOnlyDictionary<ulong, (string Module, string Name)>?> imports;
     private readonly Lazy<IReadOnlyList<(ulong Start, ulong End, ulong Unwind)>?> functionRanges;
     private readonly ConcurrentDictionary<ulong, bool> handlerFreeUnwind = new();
+    private readonly ConcurrentDictionary<ulong, bool> exceptionSearchFreeUnwind = new();
 
     //Disable null check because this stuff is initialized post-constructor
 #pragma warning disable 8618
@@ -282,6 +283,17 @@ public sealed class PE : Il2CppBinary
 
     /// <summary>Whether immutable AMD64 unwind evidence excludes a local exception handler. Unknown or chained records reject.</summary>
     public bool IsExceptionHandlerFree(ulong address)
+        => IsExceptionHandlerFree(address, allowTerminationHandler: false);
+
+    /// <summary>
+    /// Excludes local exception-search handlers. A termination-only handler
+    /// runs during unwinding and cannot handle the initial exception search.
+    /// This supports nonreturn proofs; cleanup can still observe inputs.
+    /// </summary>
+    public bool IsExceptionSearchHandlerFree(ulong address)
+        => IsExceptionHandlerFree(address, allowTerminationHandler: true);
+
+    private bool IsExceptionHandlerFree(ulong address, bool allowTerminationHandler)
     {
         if (is32Bit || !TryReadReadOnlyExecutableBytes(address, 1, out _) || functionRanges.Value is not { } ranges) return false;
         var low = 0; var high = ranges.Count - 1;
@@ -291,10 +303,19 @@ public sealed class PE : Il2CppBinary
             var range = ranges[middle];
             if (address < range.Start) high = middle - 1;
             else if (address >= range.End) low = middle + 1;
-            else return handlerFreeUnwind.GetOrAdd(range.Unwind, unwind =>
-                TryReadReadOnlyUnrelocatedBytes(unwind, 4, out var header) && (header[0] & 7) is 1 or 2
-                && (header[0] >> 3) == 0 // EHANDLER, UHANDLER and CHAININFO all require further evidence.
-                && TryReadReadOnlyUnrelocatedBytes(unwind, 4 + ((header[2] + 1) & ~1) * 2, out _));
+            else return (allowTerminationHandler ? exceptionSearchFreeUnwind : handlerFreeUnwind).GetOrAdd(range.Unwind, unwind =>
+            {
+                if (!TryReadReadOnlyUnrelocatedBytes(unwind, 4, out var header) || (header[0] & 7) is not (1 or 2)) return false;
+                var length = 4 + ((header[2] + 1) & ~1) * 2;
+                if (header[0] >> 3 == 0) return TryReadReadOnlyUnrelocatedBytes(unwind, length, out _);
+                // UHANDLER alone participates only in termination. EHANDLER,
+                // combined, chained and unknown records still require evidence.
+                if (!allowTerminationHandler || header[0] >> 3 != 2
+                    || !TryReadReadOnlyUnrelocatedBytes(unwind, length + 4, out var record)) return false;
+                var handler = BitConverter.ToUInt32(record, length);
+                return handler != 0 && peImageBase <= ulong.MaxValue - handler
+                    && TryReadReadOnlyExecutableBytes(peImageBase + handler, 1, out _);
+            });
         }
         // Leaf routines without a static RUNTIME_FUNCTION have no local PE handler.
         return true;
