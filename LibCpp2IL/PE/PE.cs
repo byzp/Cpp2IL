@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
@@ -20,6 +21,8 @@ public sealed class PE : Il2CppBinary
     private readonly OptionalHeader? peOptionalHeader32;
     private readonly Lazy<IReadOnlyList<(ulong Start, ulong End)>?> loaderWrites;
     private readonly Lazy<IReadOnlyDictionary<ulong, (string Module, string Name)>?> imports;
+    private readonly Lazy<IReadOnlyList<(ulong Start, ulong End, ulong Unwind)>?> functionRanges;
+    private readonly ConcurrentDictionary<ulong, bool> handlerFreeUnwind = new();
 
     //Disable null check because this stuff is initialized post-constructor
 #pragma warning disable 8618
@@ -68,6 +71,7 @@ public sealed class PE : Il2CppBinary
         peSectionHeaders = ReadReadableArrayAtRawAddr<SectionHeader>(-1, fileHeader.NumberOfSections);
         loaderWrites = new Lazy<IReadOnlyList<(ulong Start, ulong End)>?>(GetLoaderWriteRanges);
         imports = new Lazy<IReadOnlyDictionary<ulong, (string Module, string Name)>?>(ReadImports);
+        functionRanges = new Lazy<IReadOnlyList<(ulong Start, ulong End, ulong Unwind)>?>(ReadFunctionRanges);
 
         LibLogger.VerboseNewline($"OK ({(DateTime.Now - start).TotalMilliseconds} ms)");
         LibLogger.VerboseNewline($"\t\tImage Base at 0x{peImageBase:X}");
@@ -260,6 +264,47 @@ public sealed class PE : Il2CppBinary
     /// <summary>Identifies a normal import by its loader-populated IAT slot, using the original lookup table.</summary>
     public (string Module, string Name)? GetImportByAddress(ulong address)
         => imports.Value is { } table && table.TryGetValue(address, out var symbol) ? symbol : null;
+
+    /// <summary>Whether immutable AMD64 unwind evidence excludes a local exception handler. Unknown or chained records reject.</summary>
+    public bool IsExceptionHandlerFree(ulong address)
+    {
+        if (is32Bit || !TryReadReadOnlyExecutableBytes(address, 1, out _) || functionRanges.Value is not { } ranges) return false;
+        var low = 0; var high = ranges.Count - 1;
+        while (low <= high)
+        {
+            var middle = low + (high - low) / 2;
+            var range = ranges[middle];
+            if (address < range.Start) high = middle - 1;
+            else if (address >= range.End) low = middle + 1;
+            else return handlerFreeUnwind.GetOrAdd(range.Unwind, unwind =>
+                TryReadReadOnlyUnrelocatedBytes(unwind, 4, out var header) && (header[0] & 7) is 1 or 2
+                && (header[0] >> 3) == 0 // EHANDLER, UHANDLER and CHAININFO all require further evidence.
+                && TryReadReadOnlyUnrelocatedBytes(unwind, 4 + ((header[2] + 1) & ~1) * 2, out _));
+        }
+        // Leaf routines without a static RUNTIME_FUNCTION have no local PE handler.
+        return true;
+    }
+
+    private IReadOnlyList<(ulong Start, ulong End, ulong Unwind)>? ReadFunctionRanges()
+    {
+        var result = new List<(ulong Start, ulong End, ulong Unwind)>();
+        var directories = peOptionalHeader64?.DataDirectory;
+        if (directories == null || directories.Length < 4) return result;
+        var directory = directories[3];
+        if (directory.VirtualAddress == 0 && directory.Size == 0) return result;
+        if (directory.VirtualAddress == 0 || directory.Size == 0 || directory.Size % 12 != 0 || directory.Size > 1 << 24
+            || peImageBase > ulong.MaxValue - directory.VirtualAddress
+            || !TryReadReadOnlyUnrelocatedBytes(peImageBase + directory.VirtualAddress, (int)directory.Size, out var bytes)) return null;
+        for (var offset = 0; offset < bytes.Length; offset += 12)
+        {
+            var start = BitConverter.ToUInt32(bytes, offset); var end = BitConverter.ToUInt32(bytes, offset + 4);
+            var unwind = BitConverter.ToUInt32(bytes, offset + 8);
+            if (start >= end || unwind == 0 || (unwind & 3) != 0 || peImageBase > ulong.MaxValue - end
+                || peImageBase > ulong.MaxValue - unwind || result.Count != 0 && peImageBase + start < result[^1].End) return null;
+            result.Add((peImageBase + start, peImageBase + end, peImageBase + unwind));
+        }
+        return result;
+    }
 
     private IReadOnlyDictionary<ulong, (string Module, string Name)>? ReadImports()
     {

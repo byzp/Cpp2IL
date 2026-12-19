@@ -142,6 +142,27 @@ public class PeImportTests
         Assert.That(instructions[imageBase + 0x1000].Mnemonic, Is.EqualTo(Mnemonic.Call), "synchronization remains a real call");
     }
 
+    [TestCase(false, "KERNEL32.dll", "RaiseException", true)]
+    [TestCase(true, "KERNEL32.dll", "RaiseException", false)]
+    [TestCase(false, "application.dll", "RaiseException", false)]
+    [TestCase(false, "KERNEL32.dll", "RaiseExceptionEx", false)]
+    public void NativeTerminalProofsUseExactOriginalPeImportSymbols(bool x86, string module, string name, bool expected)
+    {
+        var (pe, imageBase) = Image(x86, module, name);
+        var bytes = Convert.FromHexString("ba01000000ff15fdffffffc3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes)); decoder.IP = imageBase + 0x1000;
+        var native = new System.Collections.Generic.Dictionary<ulong, Instruction>();
+        while (decoder.IP < imageBase + 0x1000 + (ulong)bytes.Length) { var instruction = decoder.Decode(); native.Add(instruction.IP, instruction); }
+        var proof = new X86NativeNonReturningCalls(address => native.TryGetValue(address, out var instruction) ? instruction : null,
+            instruction => X86NativeNonReturningCalls.ResolveImport(pe, instruction), new System.Collections.Generic.HashSet<ulong>());
+        Assert.That(proof.DoesNotReturn(imageBase + 0x1000), Is.EqualTo(expected));
+        var call = native[imageBase + 0x1005];
+        call.MemoryDisplacement64++;
+        Assert.That(X86NativeNonReturningCalls.ResolveImport(pe, call), Is.Null);
+        call = native[imageBase + 0x1005]; call.SegmentPrefix = Register.FS;
+        Assert.That(X86NativeNonReturningCalls.ResolveImport(pe, call), Is.Null);
+    }
+
     private static (PE Pe, ulong Base) Image(bool x86, string module = "KERNEL32.dll", string name = "GetCurrentThreadId", string mismatch = "")
     {
         var (original, imageBase) = PeImageMemoryTests.Image(x86);

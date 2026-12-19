@@ -37,6 +37,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             }
             IReadOnlyList<Instruction>? Body(ulong address)
             {
+                if (!pe.IsExceptionHandlerFree(address)) return null;
                 var body = new List<Instruction>();
                 for (var count = 0; count < 64; count++)
                 {
@@ -55,7 +56,8 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 if (hasCached && cached) return true;
                 // Complete exception construction/raise proofs can establish a
                 // non-returning path beyond the generic shallow call walk.
-                if (ThrowHelperRecovery.GetThrownException(context, address) != null)
+                if (ThrowHelperRecovery.GetThrownException(context, address) != null
+                    || X86NativeNonReturningCalls.ForApplication(context, address))
                 {
                     context.NonReturningFunctionsByAddress[address] = true;
                     return true;

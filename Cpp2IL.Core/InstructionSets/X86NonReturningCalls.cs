@@ -17,7 +17,6 @@ internal static class X86NonReturningCalls
         var app = context.AppContext;
         var keys = app.GetOrCreateKeyFunctionAddresses();
         var trusted = new HashSet<ulong>(new[] { keys.il2cpp_vm_exception_raise, keys.il2cpp_raise_exception }.Where(a => a != 0));
-        if (trusted.Count == 0) return result;
         foreach (var index in candidates)
         {
             var target = native[index].NearBranchTarget;
@@ -26,12 +25,15 @@ internal static class X86NonReturningCalls
                 proven = Prove(target, trusted, ReadBody);
                 app.NonReturningFunctionsByAddress.TryAdd(target, proven);
             }
+            if (!proven && X86NativeNonReturningCalls.ForApplication(app, target))
+                app.NonReturningFunctionsByAddress[target] = proven = true;
             if (proven) result.Add(index);
         }
         return result;
 
         IReadOnlyList<Instruction>? ReadBody(ulong address)
         {
+            if (app.Binary is LibCpp2IL.PE.PE { is32Bit: false } pe && !pe.IsExceptionHandlerFree(address)) return null;
             if (!app.Binary.TryMapVirtualAddressToRaw(address, out var offset)) return null;
             var raw = app.Binary.GetRawBinaryContent();
             if (offset < 0 || offset >= raw.Length) return null;
