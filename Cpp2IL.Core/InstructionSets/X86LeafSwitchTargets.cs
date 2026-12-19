@@ -15,7 +15,8 @@ internal static class X86LeafSwitchTargets
     private const int MaximumBytes = 32768;
     private const int MaximumInstructions = 4096;
     private sealed record Shape(Instruction Load, Instruction Add, Instruction Jump);
-    private readonly record struct State(bool Image, bool Index64, uint? Upper, uint? Comparison);
+    private readonly record struct State(bool Image, bool Index64, uint? Upper, uint? Comparison,
+        uint? SourceUpper, uint? SourceComparison);
     internal sealed record Graph(Dictionary<ulong, ulong[]> Targets, HashSet<ulong> Addresses);
 
     internal static Dictionary<ulong, ulong[]> Read(PE pe, ulong entry)
@@ -107,8 +108,9 @@ internal static class X86LeafSwitchTargets
         targets = [];
         var images = body.Where(instruction => Image(instruction, shape.Load.MemoryBase))
             .Select(instruction => instruction.IPRelativeMemoryAddress).Distinct().ToArray();
-        var bounds = body.Where(instruction => Compare(instruction, shape.Load.MemoryIndex) is { } maximum && maximum < 4096)
-            .Select(instruction => Compare(instruction, shape.Load.MemoryIndex)!.Value).ToArray();
+        var source = CopySource(shape, body);
+        var bounds = body.SelectMany(instruction => new[] { Compare(instruction, shape.Load.MemoryIndex), Compare(instruction, source) })
+            .Where(maximum => maximum is < 4096).Select(maximum => maximum!.Value).ToArray();
         if (images.Length != 1 || bounds.Length == 0) return false;
         var count = (int)bounds.Max() + 1;
         if (!read(unchecked(images[0] + shape.Load.MemoryDisplacement64), count * 4, out var bytes) || bytes.Length != count * 4) return false;
@@ -127,6 +129,7 @@ internal static class X86LeafSwitchTargets
                 && Middle(instruction.NearBranchTarget)) || targets.Values.SelectMany(value => value).Any(Middle)) return false;
         var image = body.Values.Where(instruction => Image(instruction, shape.Load.MemoryBase)).First().IPRelativeMemoryAddress;
         var maximum = (uint)targets[shape.Jump.IP].Length - 1;
+        var source = CopySource(shape, body.Values);
         var pending = new Stack<(ulong Address, State State)>(); pending.Push((entry, default));
         var seen = new HashSet<(ulong, State)>(); var info = new InstructionInfoFactory(); var reached = false;
         while (pending.Count != 0)
@@ -143,8 +146,19 @@ internal static class X86LeafSwitchTargets
             if (Image(instruction, shape.Load.MemoryBase)) state = state with { Image = instruction.IPRelativeMemoryAddress == image };
             else if (used.Any(register => register.Register.GetFullRegister() == shape.Load.MemoryBase && Writes(register.Access)))
                 state = state with { Image = false };
-            if ((instruction.RflagsModified & (RflagsBits.CF | RflagsBits.ZF)) != 0) state = state with { Comparison = null };
-            if (instruction.Mnemonic == Mnemonic.Cdqe && shape.Load.MemoryIndex == Register.RAX)
+            if ((instruction.RflagsModified & (RflagsBits.CF | RflagsBits.ZF)) != 0)
+                state = state with { Comparison = null, SourceComparison = null };
+            if (SignedCopy(instruction, shape.Load.MemoryIndex))
+            {
+                // MOVSXD reads only the source dword. The unsigned guard must
+                // constrain that exact source, without any intervening write,
+                // on every incoming path. Its bounded nonnegative value then
+                // becomes the complete 64-bit table index.
+                var upper = instruction.Op1Register.GetFullRegister() == shape.Load.MemoryIndex ? state.Upper
+                    : instruction.Op1Register.GetFullRegister() == source ? state.SourceUpper : null;
+                state = state with { Index64 = upper is <= int.MaxValue, Upper = upper, Comparison = null };
+            }
+            else if (instruction.Mnemonic == Mnemonic.Cdqe && shape.Load.MemoryIndex == Register.RAX)
                 state = state with { Index64 = state.Upper is <= int.MaxValue };
             else if (used.Any(register => register.Register.GetFullRegister() == shape.Load.MemoryIndex && Writes(register.Access)))
             {
@@ -155,7 +169,10 @@ internal static class X86LeafSwitchTargets
                     && instruction.Op0Register.GetSize() < 4;
                 state = state with { Index64 = full32 || partial && state.Index64, Upper = null, Comparison = null };
             }
+            if (source != Register.None && used.Any(register => register.Register.GetFullRegister() == source && Writes(register.Access)))
+                state = state with { SourceUpper = null, SourceComparison = null };
             if (Compare(instruction, shape.Load.MemoryIndex) is { } compared) state = state with { Comparison = compared };
+            if (Compare(instruction, source) is { } sourceCompared) state = state with { SourceComparison = sourceCompared };
             switch (instruction.FlowControl)
             {
                 case FlowControl.Next: pending.Push((instruction.NextIP, state)); break;
@@ -166,6 +183,8 @@ internal static class X86LeafSwitchTargets
                 case FlowControl.ConditionalBranch:
                     var bounded = state.Comparison is { } bound
                         ? state with { Upper = state.Upper is { } prior ? Math.Min(prior, bound) : bound } : state;
+                    if (state.SourceComparison is { } sourceBound)
+                        bounded = bounded with { SourceUpper = state.SourceUpper is { } sourcePrior ? Math.Min(sourcePrior, sourceBound) : sourceBound };
                     pending.Push((instruction.NearBranchTarget, instruction.Mnemonic == Mnemonic.Jbe ? bounded : state));
                     pending.Push((instruction.NextIP, instruction.Mnemonic == Mnemonic.Ja ? bounded : state));
                     break;
@@ -177,6 +196,22 @@ internal static class X86LeafSwitchTargets
             }
         }
         return reached;
+    }
+
+    private static bool SignedCopy(Instruction instruction, Register destination) => instruction.Mnemonic == Mnemonic.Movsxd
+        && instruction.Op0Kind == OpKind.Register && instruction.Op0Register == destination && destination.GetSize() == 8
+        && instruction.Op1Kind == OpKind.Register && instruction.Op1Register.GetSize() == 4;
+
+    private static Register CopySource(Shape shape, IEnumerable<Instruction> body)
+    {
+        // Keep an existing direct index bound. Copies and comparisons in a
+        // later return path cannot enlarge that dispatch's proven table.
+        if (body.Any(instruction => Compare(instruction, shape.Load.MemoryIndex) is < 4096)) return Register.None;
+        var sources = body.Where(instruction => SignedCopy(instruction, shape.Load.MemoryIndex))
+            .Select(instruction => instruction.Op1Register.GetFullRegister()).Where(register => register != shape.Load.MemoryIndex).Distinct().ToArray();
+        // Different copy sources need separate facts. Do not choose one merely
+        // because its comparison happens to make the table readable.
+        return sources.Length == 1 ? sources[0] : Register.None;
     }
 
     private static bool Image(Instruction instruction, Register register) => instruction.Mnemonic == Mnemonic.Lea
