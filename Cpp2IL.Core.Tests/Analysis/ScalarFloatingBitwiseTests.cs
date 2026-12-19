@@ -87,7 +87,6 @@ public class ScalarFloatingBitwiseTests
     [TestCase("0f54c10f57c00fae01c3")]
     [TestCase("0fae090f54c1c3")]
     [TestCase("0f54c10fae19c3")]
-    [TestCase("0f54c17400c3")]
     [TestCase("e8000000000f54c1c3")]
     [TestCase("0f54c1")]
     [TestCase("0f54c1660f28d8f20f1119c3")]
@@ -118,6 +117,7 @@ public class ScalarFloatingBitwiseTests
     [TestCase("f30f10010f54c1c3", 1)]
     [TestCase("0f54c10f56c1c3", 2)]
     [TestCase("0f57d20f54c2c3", 1)]
+    [TestCase("0f54c17400c3", 1)]
     public void ScalarCopiesLoadsAndIndependentReplacementKeepTheProvenUses(string program, int count)
     {
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemSingleType,

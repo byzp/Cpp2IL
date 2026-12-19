@@ -21,52 +21,23 @@ internal static class X86ScalarFloatingBitwise
         for (; end < body.Count; end++)
         {
             var instruction = body[end];
-            if (instruction.IsInvalid || instruction.FlowControl is not (FlowControl.Next or FlowControl.Return)
+            if (instruction.FlowControl is not (FlowControl.Next or FlowControl.Return))
+                return X86ScalarFloatingBitwiseControlFlow.Find(body, context);
+            if (instruction.IsInvalid
                 || instruction.SegmentPrefix is Register.FS or Register.GS || TouchesFloatingState(instruction.Mnemonic)
                 || pe != null && context.UnderlyingPointer != 0 && (!pe.IsExceptionHandlerFree(instruction.IP)
                     || !pe.TryReadReadOnlyExecutableBytes(instruction.IP, instruction.Length, out _))) return result;
             if (instruction.FlowControl == FlowControl.Return) break;
         }
         if (end == body.Count) return result;
-        var scalars = new Dictionary<Register, int>();
-        var parameters = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(context);
-        for (var index = 0; index < context.Parameters.Count; index++)
-        {
-            var width = context.Parameters[index].ParameterType.FullName switch { "System.Single" => 32, "System.Double" => 64, _ => -1 };
-            var position = index + (context.IsStatic ? 0 : 1);
-            if (width > 0 && position < parameters.Count && parameters[position] is ISIL.Register parameter
-                && RegisterByName(parameter.Name) is { } register) scalars[register.GetFullRegister()] = width;
-        }
+        var scalars = InitialScalars(context);
         var candidates = new Dictionary<int, int>(); var scalarUses = new Dictionary<int, int>(); var info = new InstructionInfoFactory();
         for (var index = 0; index < end; index++)
         {
             var instruction = body[index];
             var destination = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetFullRegister() : Register.None;
-            var first = scalars.TryGetValue(destination, out var known) ? known : -1;
-            var second = instruction.Op1Kind == OpKind.Register && scalars.TryGetValue(instruction.Op1Register.GetFullRegister(), out known) ? known : -1;
-            var width = -1;
-            if (IsBitwise(instruction.Mnemonic) && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
-            {
-                if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && instruction.Op1Kind == OpKind.Register
-                    && instruction.Op0Register == instruction.Op1Register) width = 0;
-                else if (first >= 0)
-                {
-                    var precision = first > 0 ? first : second > 0 ? second : instruction.Mnemonic is Mnemonic.Andpd or Mnemonic.Orpd or Mnemonic.Xorpd ? 64 : 32;
-                    if (second >= 0 && (second == 0 || second == precision) || ReadOnlyPackedOperand(instruction, pe))
-                    { width = precision; candidates[index] = precision; }
-                }
-            }
-            else if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
-            {
-                var precision = ScalarPrecision(instruction.Mnemonic);
-                if (instruction.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd
-                    && (instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() * 8 == precision
-                        || second >= 0 && (second == 0 || second == precision))) width = precision;
-                else if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu && second >= 0) width = second;
-                else if (precision > 0 && first >= 0 && (first == 0 || first == precision)
-                    && (second >= 0 && (second == 0 || second == precision)
-                        || instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() * 8 == precision)) width = precision;
-            }
+            var width = DefinedPrecision(instruction, scalars, pe, out var candidate);
+            if (candidate) candidates[index] = width;
             foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
                 if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
                     scalars.Remove(used.Register.GetFullRegister());
@@ -77,6 +48,51 @@ internal static class X86ScalarFloatingBitwise
         foreach (var pair in candidates)
             if (HighLanesUnobserved(body, pair.Key, end, pair.Value, context, candidates, scalarUses, pairs, info)) result.Add(pair.Key, pair.Value);
         return result;
+    }
+
+    internal static Dictionary<Register, int> InitialScalars(MethodAnalysisContext context)
+    {
+        var scalars = new Dictionary<Register, int>();
+        var parameters = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(context);
+        for (var index = 0; index < context.Parameters.Count; index++)
+        {
+            var width = context.Parameters[index].ParameterType.FullName switch { "System.Single" => 32, "System.Double" => 64, _ => -1 };
+            var position = index + (context.IsStatic ? 0 : 1);
+            if (width > 0 && position < parameters.Count && parameters[position] is ISIL.Register parameter
+                && RegisterByName(parameter.Name) is { } register) scalars[register.GetFullRegister()] = width;
+        }
+        return scalars;
+    }
+
+    internal static int DefinedPrecision(Instruction instruction, IReadOnlyDictionary<Register, int> scalars, PE? pe, out bool candidate)
+    {
+        var destination = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetFullRegister() : Register.None;
+        var first = scalars.TryGetValue(destination, out var known) ? known : -1;
+        var second = instruction.Op1Kind == OpKind.Register && scalars.TryGetValue(instruction.Op1Register.GetFullRegister(), out known) ? known : -1;
+        var width = -1; candidate = false;
+        if (IsBitwise(instruction.Mnemonic) && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
+        {
+            if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register == instruction.Op1Register) width = 0;
+            else if (first >= 0)
+            {
+                var precision = first > 0 ? first : second > 0 ? second : instruction.Mnemonic is Mnemonic.Andpd or Mnemonic.Orpd or Mnemonic.Xorpd ? 64 : 32;
+                if (second >= 0 && (second == 0 || second == precision) || ReadOnlyPackedOperand(instruction, pe))
+                { width = precision; candidate = true; }
+            }
+        }
+        else if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
+        {
+            var precision = ScalarPrecision(instruction.Mnemonic);
+            if (instruction.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd
+                && (instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() * 8 == precision
+                    || second >= 0 && (second == 0 || second == precision))) width = precision;
+            else if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu && second >= 0) width = second;
+            else if (precision > 0 && first >= 0 && (first == 0 || first == precision)
+                && (second >= 0 && (second == 0 || second == precision)
+                    || instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() * 8 == precision)) width = precision;
+        }
+        return width;
     }
 
     private static bool HighLanesUnobserved(IReadOnlyList<Instruction> body, int producer, int end, int width,
@@ -133,14 +149,14 @@ internal static class X86ScalarFloatingBitwise
         return (address & 15) == 0 && pe.TryReadReadOnlyUnrelocatedBytes(address, 16, out _);
     }
 
-    private static bool IsBitwise(Mnemonic mnemonic) => mnemonic is Mnemonic.Andps or Mnemonic.Andpd or Mnemonic.Orps or Mnemonic.Orpd or Mnemonic.Xorps or Mnemonic.Xorpd;
-    private static int ScalarPrecision(Mnemonic mnemonic) => mnemonic switch
+    internal static bool IsBitwise(Mnemonic mnemonic) => mnemonic is Mnemonic.Andps or Mnemonic.Andpd or Mnemonic.Orps or Mnemonic.Orpd or Mnemonic.Xorps or Mnemonic.Xorpd;
+    internal static int ScalarPrecision(Mnemonic mnemonic) => mnemonic switch
     {
         Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss => 32,
         Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd => 64,
         _ => -1,
     };
-    private static bool TouchesFloatingState(Mnemonic mnemonic) => mnemonic is
+    internal static bool TouchesFloatingState(Mnemonic mnemonic) => mnemonic is
         Mnemonic.Fxsave or Mnemonic.Fxsave64 or Mnemonic.Xsave or Mnemonic.Xsave64 or Mnemonic.Xsavec or Mnemonic.Xsavec64
         or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64 or Mnemonic.Xsaves or Mnemonic.Xsaves64 or Mnemonic.Fxrstor or Mnemonic.Fxrstor64
         or Mnemonic.Xrstor or Mnemonic.Xrstor64 or Mnemonic.Xrstors or Mnemonic.Xrstors64 or Mnemonic.Stmxcsr or Mnemonic.Ldmxcsr;
