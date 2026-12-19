@@ -62,7 +62,11 @@ public abstract class BaseCallingConventionResolver
         var (integerRegisters, floatRegisters) = RawRegisters(app);
         var argBase = ArgBase(call);
 
-        if (call.Operands.Count != argBase + integerRegisters.Length + floatRegisters.Length)
+        var stack = call.NativeStackArgumentOffsets;
+        if (stack != null && (!UsesShadowedArgumentSlots(app) || stack.Count == 0
+            || stack.Any(offset => offset < 0x20 || offset % 8 != 0)
+            || !stack.SequenceEqual(stack.Distinct().OrderBy(offset => offset)))) return false;
+        if (call.Operands.Count != argBase + integerRegisters.Length + floatRegisters.Length + (stack?.Count ?? 0))
             return false;
 
         // SSA propagation replaces argument registers with copied locals or
@@ -84,7 +88,7 @@ public abstract class BaseCallingConventionResolver
 
     internal bool HasManagedArgumentLayout(Instruction call, MethodAnalysisContext resolved)
     {
-        if (call.NativeArgumentRegisters is not { } identities || call.Operands.Count != ArgBase(call) + identities.Count)
+        if (call.NativeStackArgumentOffsets != null || call.NativeArgumentRegisters is not { } identities || call.Operands.Count != ArgBase(call) + identities.Count)
             return false;
         var count = resolved.Parameters.Count + (resolved.IsStatic ? 0 : 1);
         var expected = ResolveForManaged(resolved);
@@ -99,7 +103,13 @@ public abstract class BaseCallingConventionResolver
         return true;
     }
 
-    // TODO Fix handling of params on the stack here
+    internal bool HasCompleteRawArguments(Instruction call, MethodAnalysisContext resolved)
+    {
+        if (!HasRawArgumentLayout(call, resolved.AppContext)) return false;
+        return ResolveForManaged(resolved).All(argument => argument is Register
+            || argument is StackOffset slot && call.NativeStackArgumentOffsets?.Contains(slot.Offset) == true);
+    }
+
     public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved)
     {
         var app = resolved.AppContext;
@@ -125,9 +135,18 @@ public abstract class BaseCallingConventionResolver
 
         if (UsesShadowedArgumentSlots(app))
         {
-            for (var slot = 0; slot < slots.Count && slot < integerRegisters.Length; slot++)
+            // A captured stack layout is all-or-nothing for the signature.
+            // Missing inputs must remain native rather than truncate the call.
+            if (call.NativeStackArgumentOffsets != null && !HasCompleteRawArguments(call, resolved)) return;
+            for (var slot = 0; slot < slots.Count; slot++)
                 if (slots[slot].Emit)
-                    operands.Add(call.Operands[argBase + (slots[slot].IsFloat ? integerRegisters.Length + slot : slot)]);
+                {
+                    if (slot < integerRegisters.Length)
+                        operands.Add(call.Operands[argBase + (slots[slot].IsFloat ? integerRegisters.Length + slot : slot)]);
+                    else if (call.NativeStackArgumentOffsets?.IndexOf(0x20 + (slot - integerRegisters.Length) * 8) is >= 0 and var stackIndex)
+                        operands.Add(call.Operands[argBase + integerRegisters.Length + floatRegisters.Length + stackIndex]);
+                    else break;
+                }
         }
         else
         {
@@ -152,6 +171,7 @@ public abstract class BaseCallingConventionResolver
         }
         call.SetOperands(operands);
         call.NativeArgumentRegisters = null;
+        call.NativeStackArgumentOffsets = null;
     }
 
     public void AddNativeReturnBuffer(Instruction call, MethodAnalysisContext target)

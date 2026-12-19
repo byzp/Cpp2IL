@@ -45,6 +45,7 @@ public class StackAnalyzer
         }
 
         analyzer.ResolveFrameAliases(graph);
+        NativeStackCallArguments.Capture(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         analyzer.CorrectOffsets(graph);
         NativeStackReturnBuffers.Bind(method);
         NativeScalarStackStorage.Bind(method);

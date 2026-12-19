@@ -61,21 +61,22 @@ internal static class NativeMethodInfoDispatchRecovery
             // for an XMM return or a different physical result register.
             if (!target.IsVoid && (call.Operands[1] is not LocalVariable result
                 || result.Register.Name != convention.ReturnRegister(target).Name)) continue;
-            // Raw indirect calls only capture register arguments. Do not infer
-            // absent stack arguments, including a stack-passed MethodInfo.
             var expected = convention.ResolveForManaged(target);
-            if (expected.Any(argument => argument is not Register)) continue;
             // A local typed as MethodInfo is not sufficient evidence, and an
             // observed write to its entry fields invalidates the binding.
             if (cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand storage, _] }
                 && Origin(storage.Base, instruction, new HashSet<LocalVariable>()) is { } written
                 && ReferenceEquals(written.RepresentedMethod, target))) continue;
             var rebound = new Instruction(call.Index, OpCode.Call, call.Operands.ToList())
-            { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList() };
+            { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(), NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList() };
             if (convention.HasRawArgumentLayout(rebound, method.AppContext))
+            {
+                if (!convention.HasCompleteRawArguments(rebound, target)) continue;
                 convention.RemapRawArguments(rebound, target);
+            }
             else
             {
+                if (expected.Any(argument => argument is not Register)) continue;
                 if (!convention.HasManagedArgumentLayout(rebound, target)
                     || rebound.NativeArgumentRegisters is not { } identities || identities.Count > expected.Length
                     || !identities.SequenceEqual(expected.Take(identities.Count).Cast<Register>().Select(register => register.Name))) continue;
@@ -100,6 +101,7 @@ internal static class NativeMethodInfoDispatchRecovery
             call.OpCode = OpCode.Call;
             call.SetOperands(rebound.Operands.ToList());
             call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
+            call.NativeStackArgumentOffsets = rebound.NativeStackArgumentOffsets;
             if (load != null) load.IsRuntimeDispatchLookup = true;
             changed = true;
         }

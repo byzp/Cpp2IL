@@ -41,6 +41,9 @@ public class Instruction : IOperand
     // Register identities for the guessed native arguments, retained across
     // SSA copies and constant propagation until a real signature is resolved.
     public List<string>? NativeArgumentRegisters;
+    // Call-relative Windows x64 stack slots, appended after the raw register
+    // operands. Only initialized, unescaped native slots may be captured.
+    public List<int>? NativeStackArgumentOffsets;
 
     // The last operand is the native hidden return address, after managed
     // arguments and MethodInfo. Keeping it in Operands lets SSA track its value.

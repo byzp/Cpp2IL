@@ -442,6 +442,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);
 
+        // Copy propagation can expose the exact captured stack MethodInfo.
+        // Bind while definitions still have SSA identity, before void-result
+        // handling and unused metadata/argument cleanup.
+        NativeMethodInfoDispatchRecovery.Run(this);
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
         ObjectAllocationRecovery.ResolveKnownTypes(this);
