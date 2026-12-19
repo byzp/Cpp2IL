@@ -126,6 +126,11 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         if (threadId) return true;
         if (register == Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
             && symbol.Name == "HeapAlloc") return true; // HANDLE, DWORD and SIZE_T occupy RCX, RDX and R8.
+        // SRW synchronization APIs take only the lock address. Their real
+        // synchronization/return effects remain; an ignored input is not a clobber.
+        if (register is Register.RDX or Register.R8 or Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
+            && symbol.Name is "InitializeSRWLock" or "AcquireSRWLockShared" or "AcquireSRWLockExclusive"
+                or "ReleaseSRWLockShared" or "ReleaseSRWLockExclusive" or "TryAcquireSRWLockShared" or "TryAcquireSRWLockExclusive") return true;
         if (register is Register.R8 or Register.R9 && string.Equals(symbol.Module, "KERNEL32.dll", StringComparison.OrdinalIgnoreCase)
             && symbol.Name is "InitializeCriticalSection" or "InitializeCriticalSectionAndSpinCount"
                 or "EnterCriticalSection" or "LeaveCriticalSection" or "DeleteCriticalSection" or "TryEnterCriticalSection") return true;

@@ -4,6 +4,7 @@ using System.Text;
 using Cpp2IL.Core.InstructionSets;
 using Iced.Intel;
 using LibCpp2IL.PE;
+using Decoder = Iced.Intel.Decoder;
 
 namespace Cpp2IL.Core.Tests;
 
@@ -93,6 +94,52 @@ public class PeImportTests
             Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.RCX), Is.False);
             Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.R9), Is.True);
         }
+    }
+
+    [TestCase("InitializeSRWLock")]
+    [TestCase("AcquireSRWLockShared")]
+    [TestCase("AcquireSRWLockExclusive")]
+    [TestCase("ReleaseSRWLockShared")]
+    [TestCase("ReleaseSRWLockExclusive")]
+    [TestCase("TryAcquireSRWLockShared")]
+    [TestCase("TryAcquireSRWLockExclusive")]
+    public void SrwLockContractsKeepTheirLockPointerAndIgnoreOnlyHigherIntegerSlots(string name)
+    {
+        var (pe, imageBase) = Image(false, "KERNEL32.dll", name);
+        foreach (var bytes in new[] { "ff1502000000", "ff2502000000" })
+        {
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(bytes))); decoder.IP = imageBase + 0x1000;
+            var instruction = decoder.Decode();
+            Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.RCX), Is.False);
+            foreach (var register in new[] { Register.RDX, Register.R8, Register.R9 })
+                Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, register), Is.True);
+            Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, Register.XMM0), Is.False);
+        }
+    }
+
+    [TestCase("application.dll", "AcquireSRWLockShared")]
+    [TestCase("KERNEL32.dll", "AcquireSRWLockSharedEx")]
+    [TestCase("KERNEL32.dll", "SleepConditionVariableSRW")]
+    public void OtherSymbolsCannotBorrowTheOneArgumentLockContract(string module, string name)
+    {
+        var (pe, imageBase) = Image(false, module, name);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString("ff1502000000"))); decoder.IP = imageBase + 0x1000;
+        Assert.That(X86RegisterInputs.ImportedCallDoesNotRead(pe, decoder.Decode(), Register.R8), Is.False);
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    public void SrwImportsDoNotEraseARegisterReadAfterReturning(bool overwritten, bool expected)
+    {
+        var (pe, imageBase) = Image(false, "KERNEL32.dll", "AcquireSRWLockShared");
+        var bytes = Convert.FromHexString("ff1502000000" + (overwritten ? "4531c0" : "") + "498bc0c3");
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes)); decoder.IP = imageBase + 0x1000;
+        var instructions = new System.Collections.Generic.Dictionary<ulong, Instruction>();
+        while (decoder.IP < imageBase + 0x1000 + (ulong)bytes.Length) { var instruction = decoder.Decode(); instructions.Add(instruction.IP, instruction); }
+        var proof = new X86RegisterInputs(address => instructions.TryGetValue(address, out var instruction) ? instruction : null,
+            importedCallDoesNotRead: (instruction, register) => X86RegisterInputs.ImportedCallDoesNotRead(pe, instruction, register));
+        Assert.That(proof.DoesNotRead(imageBase + 0x1000, Register.R8), Is.EqualTo(expected));
+        Assert.That(instructions[imageBase + 0x1000].Mnemonic, Is.EqualTo(Mnemonic.Call), "synchronization remains a real call");
     }
 
     private static (PE Pe, ulong Base) Image(bool x86, string module = "KERNEL32.dll", string name = "GetCurrentThreadId", string mismatch = "")
