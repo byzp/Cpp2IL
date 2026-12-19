@@ -423,6 +423,11 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.FloatBitwise:
+                EmitFloatingBitwise(instruction, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.IntegerCompareFlag:
             case OpCode.IntegerTestFlag:
                 EmitIntegerFlag(instruction, context, method, locals, writeLine);
@@ -780,6 +785,11 @@ public static class IlGenerator
 
                 // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
                 // operands are coerced to the (float) result type. A no-op when they already match.
+                if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor
+                    && (DestinationType(instruction.Operands[0])?.FullName is "System.Single" or "System.Double"
+                        || instruction.Operands.Skip(1).Any(operand => operand is FloatLiteral or DoubleLiteral
+                            || DestinationType(operand)?.FullName is "System.Single" or "System.Double")))
+                    throw new DecompilerException("Floating bitwise operation requires proven native scalar lanes");
                 var floatConversion = FloatArithmeticConversion(instruction);
                 var pointerDifference = LocalVariables.IsNativePointerDifference(instruction);
                 var pointerDifference32 = pointerDifference && context.AppContext.Binary.is32Bit;
@@ -1698,6 +1708,31 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Ldarga, parameter);
         else
             instructions.Add(CilOpCodes.Ldloca, locals[local]);
+    }
+
+    private static void EmitFloatingBitwise(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.Operands is not [var destination, var first, var second, Immediate operation, Immediate precision]
+            || precision.Value is not (32 or 64) || operation.Value is < 0 or > 2)
+            throw new DecompilerException("Cannot prove scalar floating bitwise operands");
+        var type = precision.Value == 32 ? "System.Single" : "System.Double";
+        if (DestinationType(destination)?.FullName != type || !Input(first) || !Input(second))
+            throw new DecompilerException("Cannot prove scalar floating bitwise precision");
+        var body = method.CilMethodBody!;
+        LoadScalarFieldBits(first, (int)precision.Value / 8, method, locals, writeLine);
+        LoadScalarFieldBits(second, (int)precision.Value / 8, method, locals, writeLine);
+        body.Instructions.Add(operation.Value switch { 0 => CilOpCodes.And, 1 => CilOpCodes.Or, _ => CilOpCodes.Xor });
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        var storage = new CilLocalVariable(precision.Value == 32 ? factory.Int32 : factory.Int64);
+        body.LocalVariables.Add(storage);
+        body.Instructions.Add(CilOpCodes.Stloc, storage); body.Instructions.Add(CilOpCodes.Ldloca, storage);
+        body.Instructions.Add(precision.Value == 32 ? CilOpCodes.Ldind_R4 : CilOpCodes.Ldind_R8);
+        return;
+
+        bool Input(IOperand operand) => operand is VectorZeroLiteral
+            || precision.Value == 32 && operand is FloatLiteral || precision.Value == 64 && operand is DoubleLiteral
+            || DestinationType(operand)?.FullName == type;
     }
 
     private static void LoadFloatingConstantBits(long bits, bool wide, MethodDefinition method)

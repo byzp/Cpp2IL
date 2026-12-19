@@ -81,6 +81,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
+        var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context);
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))
@@ -100,6 +101,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 var destination = ConvertOperand(native[index], 0);
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.Divide, destination, destination,
                     ConvertScalarFloatOperand(native[index], 1, false, context)), native[index].IP);
+            }
+            else if (floatingBitwise.TryGetValue(index, out var precision))
+            {
+                var destination = ConvertOperand(native[index], 0);
+                var operation = native[index].Mnemonic is Mnemonic.Andps or Mnemonic.Andpd ? 0
+                    : native[index].Mnemonic is Mnemonic.Orps or Mnemonic.Orpd ? 1 : 2;
+                Append(new ISIL.Instruction(-1, ISIL.OpCode.FloatBitwise, destination, destination,
+                    ConvertScalarFloatOperand(native[index], 1, precision == 32, context), Imm(operation), Imm(precision)), native[index].IP);
             }
             else if (frame.StackAssignments.TryGetValue(index, out var adjustment))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.ShiftStack, Imm(adjustment)), native[index].IP);
@@ -470,7 +479,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
                     Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), instruction.Op0Register.GetSize() == 16
                         ? new ISIL.VectorZeroLiteral() : Imm(0));
-                else if (instruction.Mnemonic is Mnemonic.Xorpd or Mnemonic.Pxor)
+                else if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor)
                     goto default;
                 else
                     Add(instruction.IP, ISIL.OpCode.Xor, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
@@ -482,11 +491,15 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 AddIntegerShift();
                 break;
             case Mnemonic.And:
-            case Mnemonic.Andps: //Floating point and
                 Add(instruction.IP, ISIL.OpCode.And, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                 break;
+            case Mnemonic.Andps:
+            case Mnemonic.Andpd:
+            case Mnemonic.Orps:
+            case Mnemonic.Orpd:
+                // Packed consumers require their original lanes and memory access.
+                goto default;
             case Mnemonic.Or:
-            case Mnemonic.Orps: //Floating point or
                 if (instruction.HasLockPrefix)
                 {
                     var width = instruction.MemorySize.GetSize() * 8;
@@ -1458,7 +1471,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         {
             // A mapped float in writable data is a runtime load, even when its
             // on-disk initial bits look like a useful constant.
-            if (!pe.TryReadReadOnlyBytes(addr, size, out bytes)) return null;
+            if (!pe.TryReadReadOnlyUnrelocatedBytes(addr, size, out bytes)) return null;
         }
         else
         {

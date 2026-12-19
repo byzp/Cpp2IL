@@ -270,6 +270,9 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.PackFloat32Pair, Destination: LocalVariable pair })
                 pair.Type = method.AppContext.SystemTypes.SystemDoubleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.FloatBitwise, Operands: [LocalVariable bits, _, _, _, Immediate precision] })
+                bits.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatToInteger, Operands: [LocalVariable converted, var input, Immediate precision, _] })
             {
                 converted.Type = method.AppContext.SystemTypes.SystemInt64Type;
