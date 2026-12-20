@@ -377,7 +377,7 @@ public static class MetadataResolver
     {
         var changed = false;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var instruction in method.ControlFlowGraph!.Instructions.ToArray())
         {
             if (!instruction.IsCall)
                 continue;
@@ -399,6 +399,7 @@ public static class MetadataResolver
             {
                 instruction.SetOperand(0, canonical);
                 canonical.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, canonical);
+                NativeSharedCallRecovery.NormalizeProvenDwordReturn(method, instruction, candidates, canonical, inputs!);
                 changed = true;
                 continue;
             }

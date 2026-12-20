@@ -137,6 +137,129 @@ public class NativeSharedCallRecoveryTests
         }
     }
 
+    [TestCase(false, "signed")]
+    [TestCase(true, "signed")]
+    [TestCase(false, "unsigned")]
+    [TestCase(true, "unsigned")]
+    [TestCase(false, "enum")]
+    [TestCase(true, "enum")]
+    public void SharedDwordReturnDeclarationsKeepEveryReturnBit(bool rawLayout, string returnKind)
+    {
+        RequireNative();
+        var program = Convert.FromHexString("4489c0c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<DwordCall>(cpu.Address);
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var owner = Owner(app); var enumeration = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.DayOfWeek")!;
+        var returned = returnKind switch { "unsigned" => app.SystemTypes.SystemUInt32Type, "enum" => enumeration, _ => app.SystemTypes.SystemInt32Type };
+        var canonical = new NativeMethod(owner, (ulong)cpu.CodeAddress, "Key", app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(owner, canonical.UnderlyingPointer, "OtherKey",
+            returnKind == "signed" ? app.SystemTypes.SystemUInt32Type : returned,
+            [app.SystemTypes.SystemStringType, enumeration]);
+        var (caller, call) = Caller(owner, returned, [app.SystemTypes.SystemObjectType, enumeration]);
+        call.SetOperand(0, new Immediate(unchecked((long)canonical.UnderlyingPointer)));
+        if (rawLayout)
+        {
+            call.AddOperands([new FloatLiteral(1), new FloatLiteral(2), new FloatLiteral(3), new FloatLiteral(4)]);
+            call.NativeArgumentRegisters = ["rcx", "rdx", "r8", "r9", "xmm0", "xmm1", "xmm2", "xmm3"];
+        }
+        app.MethodsByAddress[canonical.UnderlyingPointer] = [alternate, canonical];
+        Assert.That(MetadataResolver.ResolveAmbiguousCalls(caller, Inputs(program, canonical.UnderlyingPointer)), Is.True);
+        Assert.That(call.Operands[0], Is.SameAs(canonical)); CallArgumentTrimmer.Run(caller);
+        foreach (var image in Emit(caller, canonical))
+        {
+            var type = Reflection.Assembly.Load(image).GetType("Tests.Calls")!; var receiver = Activator.CreateInstance(type)!;
+            var method = type.GetMethod("Run")!; var enumType = method.GetParameters()[2].ParameterType;
+            foreach (var bits in new[] { 0, 1, -1, int.MinValue, int.MaxValue, unchecked((int)0xdeadbeef) })
+            {
+                var actual = unchecked((uint)Convert.ToInt64(method.Invoke(null, [receiver, new object(), Enum.ToObject(enumType, bits)])));
+                Assert.That(actual, Is.EqualTo(unchecked((uint)native(55, 16, bits, 0))));
+            }
+        }
+    }
+
+    [TestCase("byte")]
+    [TestCase("wide")]
+    [TestCase("floating")]
+    [TestCase("reference")]
+    [TestCase("metadata")]
+    [TestCase("owner")]
+    [TestCase("pointer")]
+    [TestCase("no canonical")]
+    [TestCase("hidden result")]
+    [TestCase("argument")]
+    public void SharedDwordReturnsStillRequireTheNativeSignatureAndMetadataProof(string mismatch)
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var owner = Owner(app);
+        var enumeration = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.DayOfWeek")!;
+        var returned = mismatch switch
+        {
+            "byte" => app.SystemTypes.SystemByteType,
+            "wide" => app.SystemTypes.SystemInt64Type,
+            "floating" => app.SystemTypes.SystemSingleType,
+            "reference" => app.SystemTypes.SystemObjectType,
+            "pointer" => app.SystemTypes.SystemIntPtrType,
+            _ => enumeration,
+        };
+        var canonical = new NativeMethod(owner, 0x1000, "Key", mismatch == "no canonical" ? app.SystemTypes.SystemUInt32Type : app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(mismatch == "owner" ? Owner(app) : owner, 0x1000, "OtherKey", returned,
+            [app.SystemTypes.SystemStringType, enumeration]);
+        var (caller, call) = Caller(owner, canonical.ReturnType, [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        if (mismatch == "hidden result") call.HasNativeReturnBuffer = true;
+        if (mismatch == "argument") ((LocalVariable)call.Operands[4]).Type = app.SystemTypes.SystemInt64Type;
+        app.MethodsByAddress[0x1000] = [alternate, canonical];
+        Assert.That(NativeSharedCallRecovery.Find(caller, call, [alternate, canonical],
+            Inputs(Convert.FromHexString(mismatch == "metadata" ? "4489c8c3" : "4489c0c3"), 0x1000)), Is.Null);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SharedDwordReturnWideObservationsKeepTheNativeBits(bool unsigned)
+    {
+        RequireNative(); var program = Convert.FromHexString("4489c0c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<WideDwordCall>(cpu.Address);
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var owner = Owner(app);
+        var canonical = new NativeMethod(owner, (ulong)cpu.CodeAddress, "Key", app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(owner, canonical.UnderlyingPointer, "OtherKey", app.SystemTypes.SystemUInt32Type,
+            [app.SystemTypes.SystemStringType, app.SystemTypes.SystemInt32Type]);
+        var (caller, call) = Caller(owner, unsigned ? app.SystemTypes.SystemUInt64Type : app.SystemTypes.SystemInt64Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        call.SetOperand(0, new Immediate(unchecked((long)canonical.UnderlyingPointer)));
+        app.MethodsByAddress[canonical.UnderlyingPointer] = [alternate, canonical];
+        Assert.That(MetadataResolver.ResolveAmbiguousCalls(caller, Inputs(program, canonical.UnderlyingPointer)), Is.True);
+        LocalVariables.ResolveTypesAndFields(caller); CallArgumentTrimmer.Run(caller);
+        foreach (var image in Emit(caller, canonical))
+        {
+            var type = Reflection.Assembly.Load(image).GetType("Tests.Calls")!; var receiver = Activator.CreateInstance(type)!;
+            foreach (var bits in new[] { 0, 1, -1, int.MinValue, int.MaxValue })
+                Assert.That(Convert.ToUInt64(type.GetMethod("Run")!.Invoke(null, [receiver, new object(), bits])),
+                    Is.EqualTo(native(55, 16, bits, 0)));
+        }
+    }
+
+    [TestCase("48b80000000001000000c3")]
+    [TestCase("b001c3")]
+    [TestCase("e800010000c3")]
+    [TestCase("85c97406b800000000c348b80000000001000000c3")]
+    [TestCase("b80000000085c97401c3cc")]
+    public void MixedDwordReturnsRequireAllNormalReturnsToClearTheHighDword(string program)
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var owner = Owner(app);
+        var canonical = new NativeMethod(owner, 0x1000, "Key", app.SystemTypes.SystemInt32Type,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        var alternate = new NativeMethod(owner, 0x1000, "OtherKey", app.SystemTypes.SystemUInt32Type,
+            [app.SystemTypes.SystemStringType, app.SystemTypes.SystemInt32Type]);
+        var (caller, call) = Caller(owner, canonical.ReturnType, [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemInt32Type]);
+        Assert.That(NativeSharedCallRecovery.Find(caller, call, [alternate, canonical], Inputs(Convert.FromHexString(program), 0x1000)), Is.Null);
+        Assert.That(call.Operands[0], Is.TypeOf<Immediate>());
+    }
+
     [TestCase("unprojected")]
     [TestCase("width")]
     [TestCase("offset")]
@@ -287,4 +410,5 @@ public class NativeSharedCallRecoveryTests
     }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long ReferenceCall(long receiver, long value, long metadata);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int DwordCall(long receiver, long value, int bits, long metadata);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate ulong WideDwordCall(long receiver, long value, int bits, long metadata);
 }

@@ -24,6 +24,8 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     private readonly HashSet<(ulong, Register)> closedNonUses = [];
     private readonly InstructionInfoFactory info = new();
     private readonly object gate = new();
+    private readonly Dictionary<ulong, bool> dwordReturns = [];
+    private Func<Instruction, bool> validReturnInstruction = _ => true;
 
     internal static X86RegisterInputs? ForApplication(ApplicationAnalysisContext app)
     {
@@ -75,8 +77,68 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                     || memoryCallbacks.DoesNotRead(instruction, register),
                 semanticCallDoesNotRead: (address, register) => SemanticCallDoesNotRead(context, address, register),
                 functionBranchTargets: X86NativeSwitchTargets.ForBinary(pe).TargetsForFunction,
-                branchFunctionEntry: X86NativeSwitchTargets.ForBinary(pe).EntryForBranch);
+                branchFunctionEntry: X86NativeSwitchTargets.ForBinary(pe).EntryForBranch)
+            { validReturnInstruction = instruction => pe.IsExceptionHandlerFree(instruction.IP) };
         });
+    }
+
+    internal bool ReturnsWithZeroHighDword(ulong address)
+    {
+        lock (gate)
+        {
+            if (dwordReturns.TryGetValue(address, out var cached)) return cached;
+            var pending = new Stack<(ulong Address, bool ZeroHigh)>(); pending.Push((address, false));
+            var seen = new HashSet<(ulong, bool)>(); var remaining = maximumInstructions; var returned = false;
+            while (pending.Count > 0)
+            {
+                var (current, zeroHigh) = pending.Pop();
+                if (!seen.Add((current, zeroHigh))) continue;
+                if (remaining-- <= 0) return dwordReturns[address] = false;
+                if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
+                if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current
+                    || instruction.NextIP <= current || !validReturnInstruction(instruction)) return dwordReturns[address] = false;
+                foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
+                {
+                    if (used.Register.GetFullRegister() != Register.RAX) continue;
+                    // Iced reports an EAX write as a full RAX write because
+                    // the architecture also clears its upper dword.
+                    var dword = instruction.Op0Kind == OpKind.Register
+                        && instruction.Op0Register.GetFullRegister() == Register.RAX && instruction.Op0Register.GetSize() == 4;
+                    if (used.Access is OpAccess.Write or OpAccess.ReadWrite)
+                    {
+                        if (dword || used.Register.GetSize() == 4) zeroHigh = true;
+                        else if (used.Register.GetSize() == 8) zeroHigh = instruction.Mnemonic is Mnemonic.Xor or Mnemonic.Sub
+                            && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                            && instruction.Op0Register == instruction.Op1Register;
+                    }
+                    else if (!dword && used.Register.GetSize() == 8 && used.Access is OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        zeroHigh = false;
+                }
+                switch (instruction.FlowControl)
+                {
+                    case FlowControl.Return:
+                        if (!zeroHigh) return dwordReturns[address] = false;
+                        returned = true; break;
+                    case FlowControl.Call:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) return dwordReturns[address] = false;
+                        if (nonReturning?.Invoke(instruction.NearBranchTarget) != true) pending.Push((instruction.NextIP, false));
+                        break;
+                    case FlowControl.IndirectCall:
+                        pending.Push((instruction.NextIP, false)); break;
+                    case FlowControl.UnconditionalBranch:
+                    case FlowControl.ConditionalBranch:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) return dwordReturns[address] = false;
+                        pending.Push((instruction.NearBranchTarget, zeroHigh));
+                        if (instruction.FlowControl == FlowControl.ConditionalBranch) pending.Push((instruction.NextIP, zeroHigh));
+                        break;
+                    case FlowControl.Next:
+                        pending.Push((instruction.NextIP, zeroHigh)); break;
+                    default:
+                        return dwordReturns[address] = false;
+                }
+            }
+            return dwordReturns[address] = returned;
+        }
     }
 
     // Recovered managed behavior uses its complete signature, including the

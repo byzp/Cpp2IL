@@ -23,11 +23,14 @@ internal static class NativeSharedCallRecovery
         if (inputs == null || caller.AppContext.Binary is not PE { is32Bit: false } || candidates.Count < 2
             || call.Operands[0] is not Immediate { UnsignedValue: not 0 } target || call.HasNativeReturnBuffer || call.IsVirtualCall) return null;
         var first = candidates[0];
+        var dwordReturns = candidates.All(method => Dword(method.ReturnType))
+            && candidates.Any(method => method.ReturnType.FullName == "System.Int32");
+        var mixedDwordReturns = dwordReturns && candidates.Any(method => !ReferenceEquals(method.ReturnType, first.ReturnType));
         if (first.DeclaringType is not { IsValueType: false, GenericParameters.Count: 0 } owner
             || candidates.Any(method => method.GenericParameters.Count != 0 || method is ConcreteGenericMethodAnalysisContext
                 || method.Name is ".ctor" or ".cctor" || method.UnderlyingPointer != target.UnsignedValue
                 || method.IsStatic != first.IsStatic || !ReferenceEquals(method.DeclaringType, owner)
-                || !ReferenceEquals(method.ReturnType, first.ReturnType) || method.Parameters.Count != first.Parameters.Count)
+                || !dwordReturns && !ReferenceEquals(method.ReturnType, first.ReturnType) || method.Parameters.Count != first.Parameters.Count)
             || caller.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(first) != false) return null;
         var argumentBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
         var count = first.Parameters.Count + (first.IsStatic ? 0 : 1);
@@ -36,7 +39,13 @@ internal static class NativeSharedCallRecovery
         if (call.NativeArgumentRegisters != null
             && caller.AppContext.InstructionSet.CallingConventionResolver?.HasRawArgumentLayout(call, caller.AppContext) != true) return null;
         if (!first.IsStatic && !MatchesReceiver(TypeOf(call.Operands[argumentBase], caller.AppContext), owner)) return null;
-        foreach (var canonical in candidates)
+        if (mixedDwordReturns && !inputs.ReturnsWithZeroHighDword(target.UnsignedValue)) return null;
+        // Signed, unsigned and enum dword returns share the same native bits.
+        // Use an existing Int32 declaration; retain the full MethodInfo and
+        // argument proofs before choosing this common managed signature.
+        IEnumerable<MethodAnalysisContext> canonicalCandidates = dwordReturns
+            ? candidates.Where(method => method.ReturnType.FullName == "System.Int32") : candidates;
+        foreach (var canonical in canonicalCandidates)
         {
             var valid = true;
             for (var index = 0; index < canonical.Parameters.Count && valid; index++)
@@ -55,6 +64,23 @@ internal static class NativeSharedCallRecovery
             if (valid && inputs.DoesNotRead(target.UnsignedValue, Registers[count])) return canonical;
         }
         return null;
+    }
+
+    internal static void NormalizeProvenDwordReturn(MethodAnalysisContext caller, Instruction call,
+        List<MethodAnalysisContext> candidates, MethodAnalysisContext target, X86RegisterInputs inputs)
+    {
+        if (!Dword(target.ReturnType) || !candidates.All(method => Dword(method.ReturnType))
+            || candidates.All(method => ReferenceEquals(method.ReturnType, target.ReturnType))
+            || !inputs.ReturnsWithZeroHighDword(target.UnderlyingPointer)
+            || call is not { OpCode: OpCode.Call, Operands: [_, LocalVariable result, ..] }) return;
+        var block = caller.ControlFlowGraph!.Blocks.First(block => block.Instructions.Contains(call));
+        var names = new HashSet<string>(caller.Locals.Select(local => local.Register.Name));
+        var count = 0; string name; do name = "TEMP_NATIVE_DWORD_RETURN_" + ++count; while (!names.Add(name));
+        var raw = new LocalVariable("nativeDwordReturn" + count, new ISIL.Register(null, name, 1), target.ReturnType);
+        caller.Locals.Add(raw); result.Type = caller.AppContext.SystemTypes.SystemInt64Type;
+        call.SetOperand(1, raw);
+        block.Instructions.Insert(block.Instructions.IndexOf(call) + 1, new Instruction(call.Index,
+            OpCode.IntegerExtract, result, raw, new Immediate(32), new Immediate(0), new Immediate(0)));
     }
 
     internal static bool MethodInfoNotRead(MethodAnalysisContext method, X86RegisterInputs? inputs)
