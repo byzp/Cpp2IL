@@ -1519,9 +1519,17 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             var old = new ISIL.Register(null, "TEMP_INCREMENT_OLD");
             var result = new ISIL.Register(null, "TEMP_INCREMENT_RESULT");
             var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
-            Add(instruction.IP, ISIL.OpCode.Move, old, target);
-            if (offset != 0) Add(instruction.IP, ISIL.OpCode.ShiftRight, old, old, Imm(offset));
-            if (width != 64) Add(instruction.IP, ISIL.OpCode.And, old, old, Imm((1L << width) - 1));
+            // Consume only the actual operand bits. A byte/word increment
+            // does not read the unwritten remainder of its native register.
+            // Capture memory once before either the store or flag updates.
+            if (target is ISIL.MemoryOperand or ISIL.StackOffset)
+            {
+                var captured = new ISIL.Register(null, "TEMP_INCREMENT_READ");
+                Add(instruction.IP, ISIL.OpCode.Move, captured, target);
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, old, captured, Imm(width), Imm(0), Imm(0));
+            }
+            else
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, old, target, Imm(width), Imm(offset), Imm(0));
             Add(instruction.IP, increment ? ISIL.OpCode.Add : ISIL.OpCode.Subtract, result, old, Imm(1));
             if (instruction.Op0Kind == OpKind.Register)
                 Add(instruction.IP, ISIL.OpCode.IntegerInsert, target, target, result, Imm(width), Imm(offset));
