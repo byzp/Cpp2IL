@@ -281,7 +281,7 @@ public sealed class PE : Il2CppBinary
         return null;
     }
 
-    /// <summary>Whether immutable AMD64 unwind evidence excludes a local exception handler. Unknown or chained records reject.</summary>
+    /// <summary>Whether immutable AMD64 unwind evidence, including proven register-save chains, excludes a local exception handler.</summary>
     public bool IsExceptionHandlerFree(ulong address)
         => IsExceptionHandlerFree(address, allowTerminationHandler: false);
 
@@ -305,20 +305,86 @@ public sealed class PE : Il2CppBinary
             else if (address >= range.End) low = middle + 1;
             else return (allowTerminationHandler ? exceptionSearchFreeUnwind : handlerFreeUnwind).GetOrAdd(range.Unwind, unwind =>
             {
-                if (!TryReadReadOnlyUnrelocatedBytes(unwind, 4, out var header) || (header[0] & 7) is not (1 or 2)) return false;
-                var length = 4 + ((header[2] + 1) & ~1) * 2;
-                if (header[0] >> 3 == 0) return TryReadReadOnlyUnrelocatedBytes(unwind, length, out _);
-                // UHANDLER alone participates only in termination. EHANDLER,
-                // combined, chained and unknown records still require evidence.
-                if (!allowTerminationHandler || header[0] >> 3 != 2
-                    || !TryReadReadOnlyUnrelocatedBytes(unwind, length + 4, out var record)) return false;
-                var handler = BitConverter.ToUInt32(record, length);
-                return handler != 0 && peImageBase <= ulong.MaxValue - handler
-                    && TryReadReadOnlyExecutableBytes(peImageBase + handler, 1, out _);
+                var visited = new HashSet<ulong>();
+                byte? frame = null;
+                while (visited.Count < 64 && visited.Add(unwind))
+                {
+                    if (!TryReadReadOnlyUnrelocatedBytes(unwind, 4, out var header) || (header[0] & 7) is not (1 or 2)
+                        || frame is { } expected && header[3] != expected) return false;
+                    var length = 4 + ((header[2] + 1) & ~1) * 2;
+                    if (header[0] >> 3 == 0) return TryReadReadOnlyUnrelocatedBytes(unwind, length, out _);
+                    if (header[0] >> 3 == 4)
+                    {
+                        // CHAININFO cannot also name a handler. These secondary
+                        // records only save registers: they inherit the primary
+                        // fixed allocation and must keep its frame information.
+                        if (!TryReadReadOnlyUnrelocatedBytes(unwind, length + 12, out var chain)
+                            || !IsRegisterSaveUnwind(chain)) return false;
+                        frame = header[3];
+                        var start = BitConverter.ToUInt32(chain, length);
+                        var end = BitConverter.ToUInt32(chain, length + 4);
+                        var parent = BitConverter.ToUInt32(chain, length + 8);
+                        if (start >= end || parent == 0 || (parent & 3) != 0 || peImageBase > ulong.MaxValue - end
+                            || peImageBase > ulong.MaxValue - parent) return false;
+                        var parentLow = 0; var parentHigh = ranges.Count - 1; var found = false;
+                        while (parentLow <= parentHigh)
+                        {
+                            var parentMiddle = parentLow + (parentHigh - parentLow) / 2; var candidate = ranges[parentMiddle];
+                            if (candidate.Start < peImageBase + start) parentLow = parentMiddle + 1;
+                            else if (candidate.Start > peImageBase + start) parentHigh = parentMiddle - 1;
+                            else
+                            {
+                                found = candidate.End == peImageBase + end && candidate.Unwind == peImageBase + parent
+                                    && IsReadOnlyExecutableRange(start, end)
+                                    && TryReadReadOnlyExecutableBytes(candidate.Start, 1, out _);
+                                break;
+                            }
+                        }
+                        if (!found) return false;
+                        unwind = peImageBase + parent;
+                        continue;
+                    }
+                    // UHANDLER alone participates only in termination. Keep
+                    // cleanup excluded from the stronger input-observation proof.
+                    if (!allowTerminationHandler || header[0] >> 3 != 2
+                        || !TryReadReadOnlyUnrelocatedBytes(unwind, length + 4, out var record)) return false;
+                    var handler = BitConverter.ToUInt32(record, length);
+                    return handler != 0 && peImageBase <= ulong.MaxValue - handler
+                        && TryReadReadOnlyExecutableBytes(peImageBase + handler, 1, out _);
+                }
+                return false; // cyclic or unbounded metadata supplies no contract
             });
         }
         // Leaf routines without a static RUNTIME_FUNCTION have no local PE handler.
         return true;
+    }
+
+    private bool IsReadOnlyExecutableRange(uint start, uint end) => peSectionHeaders.Any(section =>
+        start >= section.VirtualAddress && (ulong)start - section.VirtualAddress < Math.Min(section.VirtualSize, section.SizeOfRawData)
+        && (ulong)end - start <= Math.Min(section.VirtualSize, section.SizeOfRawData) - ((ulong)start - section.VirtualAddress)
+        && (section.Characteristics & 0xe0000000) == 0x60000000
+        && (ulong)section.PointerToRawData + start - section.VirtualAddress <= (ulong)raw.Length
+        && (ulong)end - start <= (ulong)raw.Length - ((ulong)section.PointerToRawData + start - section.VirtualAddress));
+
+    private static bool IsRegisterSaveUnwind(byte[] record)
+    {
+        if ((record[0] & 7) != 1 || record[3] != 0 && !IsNonvolatileRegister(record[3] & 15)) return false;
+        var previousOffset = (int)record[1];
+        for (var slot = 0; slot < record[2];)
+        {
+            var offset = 4 + slot * 2;
+            var operation = record[offset + 1] & 15; var register = record[offset + 1] >> 4;
+            if (record[offset] > previousOffset) return false;
+            previousOffset = record[offset];
+            var slots = operation is 4 or 8 ? 2 : operation is 5 or 9 ? 3 : 0;
+            if (slots == 0 || slot + slots > record[2]
+                || (operation is 4 or 5 ? !IsNonvolatileRegister(register) : register < 6)
+                || operation is 5 or 9 && BitConverter.ToUInt32(record, offset + 2) % (operation == 5 ? 8u : 16u) != 0) return false;
+            slot += slots;
+        }
+        return true;
+
+        static bool IsNonvolatileRegister(int register) => register is 3 or 5 or 6 or 7 or >= 12 and <= 15;
     }
 
     private IReadOnlyList<(ulong Start, ulong End, ulong Unwind)>? ReadFunctionRanges()
