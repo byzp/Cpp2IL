@@ -600,10 +600,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     break;
                 }
             case Mnemonic.Not:
-                Add(instruction.IP, ISIL.OpCode.Not, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
+                AddIntegerUnary(false);
                 break;
             case Mnemonic.Neg: // dest := -dest
-                Add(instruction.IP, ISIL.OpCode.Negate, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
+                AddIntegerUnary(true);
                 break;
             case Mnemonic.Imul:
             case Mnemonic.Mul:
@@ -1323,6 +1323,41 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.IntegerExtract, bits, value, Imm(width), Imm(shift), Imm(0));
                 return bits;
             }
+        }
+
+        void AddIntegerUnary(bool negate)
+        {
+            var width = (instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            if (width is not (8 or 16 or 32 or 64))
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var destination = ConvertOperand(instruction, 0);
+            var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+            var input = new ISIL.Register(null, "TEMP_UNARY_INPUT");
+            var old = new ISIL.Register(null, "TEMP_UNARY_OLD");
+            var result = new ISIL.Register(null, "TEMP_UNARY_RESULT");
+            // The original memory access happens once. A register read also
+            // precedes its partial write, including an AH-family byte slice.
+            Add(instruction.IP, ISIL.OpCode.Move, input, destination);
+            Add(instruction.IP, ISIL.OpCode.IntegerExtract, old, input, Imm(width), Imm(offset), Imm(0));
+            Add(instruction.IP, negate ? ISIL.OpCode.Negate : ISIL.OpCode.Not, result, old);
+            if (instruction.Op0Kind == OpKind.Register)
+                Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, input, result, Imm(width), Imm(offset));
+            else
+                Add(instruction.IP, ISIL.OpCode.Move, destination, result);
+            if (!negate) return;
+            // NEG has subtraction flags from 0 - old. Only a successful
+            // native write updates them; NOT leaves every flag untouched.
+            foreach (var (name, flag) in new[] { ("ZF", ISIL.IntegerFlag.Zero), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
+                Add(instruction.IP, ISIL.OpCode.IntegerTestFlag, new ISIL.Register(null, name), result, result, Imm(width), Imm((int)flag));
+            foreach (var (name, flag) in new[] { ("CF", ISIL.IntegerFlag.Carry), ("OF", ISIL.IntegerFlag.Overflow) })
+                // At full width, carry only tests whether the captured value
+                // is nonzero. Keep that input available for reference-null
+                // tests when the negated address itself is never observed.
+                Add(instruction.IP, ISIL.OpCode.IntegerCompareFlag, new ISIL.Register(null, name), Imm(0),
+                    flag == ISIL.IntegerFlag.Carry && width == 64 ? input : old, Imm(width), Imm((int)flag));
         }
 
         void AddIntegerExtension()

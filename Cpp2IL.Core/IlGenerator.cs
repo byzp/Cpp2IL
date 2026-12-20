@@ -1177,6 +1177,17 @@ public static class IlGenerator
             ?? ManagedReference(right is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(right));
         if (referenceType != null)
         {
+            if (width == 64 && !test && flag == IntegerFlag.Carry && IsZeroConstant(left))
+            {
+                // The borrow from 0 - address depends only on nullness, so
+                // it remains representable without exposing managed addresses.
+                LoadOperand(right, method, locals, writeLine, referenceType);
+                il.Add(CilOpCodes.Ldnull);
+                il.Add(CilOpCodes.Ceq);
+                il.Add(CilOpCodes.Ldc_I4_0);
+                il.Add(CilOpCodes.Ceq);
+                return;
+            }
             if (width != 64 || flag != IntegerFlag.Zero)
                 throw new DecompilerException("Cannot recover integer address flags from a managed reference");
             if (!test)
