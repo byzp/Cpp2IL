@@ -52,6 +52,15 @@ public class NativeDwordArithmeticTests
             underlying.ToTypeSignature()));
         var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
         module.TopLevelTypes.Add(owner);
+        // A narrow parameter only defines its own bits at entry. Widen it
+        // explicitly before the control programs read the full register.
+        var widen = underlyingName switch
+        {
+            "System.SByte" => "480fbed2", "System.Byte" => "0fb6d2",
+            "System.Int16" => "480fbfd2", "System.UInt16" => "0fb7d2",
+            "System.Int32" => "4863d2", "System.UInt32" => "89d2",
+            _ => "",
+        };
         (string Name, string Bytes)[] programs =
         [
             ("Lea", "8d42ffc3"),
@@ -60,8 +69,8 @@ public class NativeDwordArithmeticTests
             ("Product", "6bc217c3"),
             ("ProductR8", "446bc2174c89c0c3"),
             ("TwoOperandProduct", "4889c80fafc2c3"),
-            ("WideLea", "488d42ffc3"),
-            ("WideProduct", "486bc217c3"),
+            ("WideLea", widen + "488d42ffc3"),
+            ("WideProduct", widen + "486bc217c3"),
             ("LeaKeepsFlags", "4883f901448d42ff0f92c00fb6c0c3"),
         ];
 

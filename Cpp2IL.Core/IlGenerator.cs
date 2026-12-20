@@ -1277,9 +1277,9 @@ public static class IlGenerator
 
         if (low || width != 64)
         {
-            LoadOperand(instruction.Operands[1], method, locals, writeLine);
+            LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
             ConvertInput();
-            LoadOperand(instruction.Operands[2], method, locals, writeLine);
+            LoadIntegerBits(instruction.Operands[2], method, locals, writeLine);
             ConvertInput();
             il.Add(CilOpCodes.Mul);
             if (!low)
@@ -1308,9 +1308,9 @@ public static class IlGenerator
         var a0 = Temporary(); var a1 = Temporary();
         var b0 = Temporary(); var b1 = Temporary();
         var u = Temporary(); var v = Temporary();
-        LoadOperand(instruction.Operands[1], method, locals, writeLine);
+        LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
         il.Add(CilOpCodes.Conv_U8); il.Add(CilOpCodes.Stloc, a);
-        LoadOperand(instruction.Operands[2], method, locals, writeLine);
+        LoadIntegerBits(instruction.Operands[2], method, locals, writeLine);
         il.Add(CilOpCodes.Conv_U8); il.Add(CilOpCodes.Stloc, b);
         Split(a, a0, a1); Split(b, b0, b1);
         il.Add(CilOpCodes.Ldloc, a1); il.Add(CilOpCodes.Ldloc, b0); il.Add(CilOpCodes.Mul);

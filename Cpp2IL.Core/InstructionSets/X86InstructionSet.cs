@@ -323,7 +323,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     private void NormalizeDwordArithmetic(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses)
     {
         if (instruction.Op0Kind != OpKind.Register || instruction.Op0Register.GetSize() != 4
-            || instruction.Mnemonic != Mnemonic.Lea && !(instruction.Mnemonic == Mnemonic.Imul && instruction.OpCount >= 2)
+            || instruction.Mnemonic != Mnemonic.Lea
             || instructions.Count == 0 || instructions[^1].OpCode == ISIL.OpCode.NotImplemented)
             return;
         // These native EAX-family writes replace the low dword and clear the
@@ -614,8 +614,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     AddWideMultiply(size * 8, instruction.Mnemonic == Mnemonic.Imul);
                     break;
                 }
-                else if (instruction.OpCount == 3) Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), ConvertOperand(instruction, 2));
-                else Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                else if (instruction.Mnemonic == Mnemonic.Imul && instruction.OpCount is 2 or 3)
+                    AddTruncatedMultiply();
+                else
+                    goto default;
 
                 break;
             case Mnemonic.Idiv:
@@ -1552,6 +1554,51 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             foreach (var flag in new[] { "CF", "OF", "SF", "ZF", "AF", "PF" })
                 Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, flag),
                     new ISIL.StringLiteral("Undefined integer division flag " + flag));
+        }
+
+        void AddTruncatedMultiply()
+        {
+            var width = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() * 8 : 0;
+            if (width is not (16 or 32 or 64))
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var destination = ConvertOperand(instruction, 0);
+            var previous = new ISIL.Register(null, "TEMP_IMUL_PREVIOUS");
+            var first = Capture(instruction.OpCount == 2 ? 0 : 1, "TEMP_IMUL_FIRST");
+            var second = Capture(instruction.OpCount - 1, "TEMP_IMUL_SECOND");
+            if (width == 16)
+                Add(instruction.IP, ISIL.OpCode.Move, previous, destination);
+            var low = new ISIL.Register(null, "TEMP_IMUL_LOW");
+            var high = new ISIL.Register(null, "TEMP_IMUL_HIGH");
+            var sign = new ISIL.Register(null, "TEMP_IMUL_SIGN");
+            var expected = new ISIL.Register(null, "TEMP_IMUL_EXPECTED_HIGH");
+            // Both products consume the same captured inputs, including one
+            // faulting memory read. The high half proves signed overflow.
+            Add(instruction.IP, ISIL.OpCode.MultiplyLow, low, first, second, Imm(width));
+            Add(instruction.IP, ISIL.OpCode.MultiplyHighSigned, high, first, second, Imm(width));
+            Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, width == 16 ? previous : destination,
+                low, Imm(width), Imm(0));
+            Add(instruction.IP, ISIL.OpCode.ShiftRightUnsigned, sign, low, Imm(width - 1));
+            Add(instruction.IP, ISIL.OpCode.And, sign, sign, Imm(1));
+            Add(instruction.IP, ISIL.OpCode.Subtract, expected, Imm(0), sign);
+            if (width != 64)
+                Add(instruction.IP, ISIL.OpCode.And, expected, expected, Imm((1L << width) - 1));
+            Add(instruction.IP, ISIL.OpCode.CheckNotEqual, new ISIL.Register(null, "CF"), high, expected);
+            Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, "OF"), new ISIL.Register(null, "CF"));
+            foreach (var flag in new[] { "SF", "ZF", "AF", "PF" })
+                Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, flag),
+                    new ISIL.StringLiteral("Undefined truncated multiplication flag " + flag));
+
+            ISIL.IOperand Capture(int index, string name)
+            {
+                var operand = ConvertOperand(instruction, index);
+                if (operand is ISIL.Immediate) return operand;
+                var captured = new ISIL.Register(null, name);
+                Add(instruction.IP, ISIL.OpCode.Move, captured, operand);
+                return captured;
+            }
         }
 
         void AddWideMultiply(int width, bool signed)
