@@ -363,6 +363,32 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cvtdq2pd: // int to double
             case Mnemonic.Cvtpd2ps: // double to float
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
+                if (instruction.Mnemonic == Mnemonic.Mov && (instruction.Op0Kind == OpKind.Register
+                        && (instruction.Op0Register.IsGPR8() || instruction.Op0Register.IsGPR16())
+                    || instruction.Op0Kind == OpKind.Memory && instruction.Op1Kind == OpKind.Register
+                        && instruction.Op1Register is Register.AH or Register.BH or Register.CH or Register.DH))
+                {
+                    var width = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() * 8 : 8;
+                    var moveDestination = ConvertOperand(instruction, 0);
+                    var moveSource = ConvertOperand(instruction, 1);
+                    if (moveSource is ISIL.MemoryOperand or ISIL.StackOffset)
+                    {
+                        var read = new ISIL.Register(null, "TEMP_MOV_READ");
+                        Add(instruction.IP, ISIL.OpCode.Move, read, moveSource);
+                        moveSource = read;
+                    }
+                    var moveBits = new ISIL.Register(null, "TEMP_MOV_BITS");
+                    var moveSourceOffset = instruction.Op1Kind == OpKind.Register
+                        && instruction.Op1Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+                    Add(instruction.IP, ISIL.OpCode.IntegerExtract, moveBits, moveSource, Imm(width), Imm(moveSourceOffset), Imm(0));
+                    if (instruction.Op0Kind == OpKind.Register)
+                    {
+                        var moveDestinationOffset = instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+                        Add(instruction.IP, ISIL.OpCode.IntegerInsert, moveDestination, moveDestination, moveBits, Imm(width), Imm(moveDestinationOffset));
+                    }
+                    else Add(instruction.IP, ISIL.OpCode.Move, moveDestination, moveBits);
+                    break;
+                }
                 if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.IsGPR32()
                     && (instruction.Op1Kind.IsImmediate() || instruction.Op1Kind == OpKind.Memory
                         || instruction.Op1Kind == OpKind.Register && instruction.Op1Register.IsGPR32()))

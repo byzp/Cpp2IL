@@ -22,6 +22,12 @@ public static class ConstantFolder
 
     private static bool TryFold(Instruction instruction)
     {
+        // Full GPR writes ignore the previous value. A dword write also
+        // clears the high dword, including when that old value is unavailable.
+        if (instruction is { OpCode: OpCode.IntegerInsert,
+                Operands: [_, _, Immediate inserted, Immediate { Value: 32 or 64 } width, Immediate { Value: 0 }] })
+            return ToConstant(instruction, width.Value == 32 ? unchecked((uint)inserted.Value) : inserted.Value);
+
         // Integer algebraic identities cannot discard a faulting load, and do
         // not apply to IEEE floating-point arithmetic (e.g. -0.0 + 0.0).
         if (instruction.Operands.Any(DeadCodeEliminator.MayFault))
@@ -37,6 +43,26 @@ public static class ConstantFolder
 
         if (instruction.Operands.Any(IsFloatingPoint))
             return false;
+
+        if (instruction is { OpCode: OpCode.IntegerExtract,
+                Operands: [_, Immediate bits, Immediate { Value: 8 or 16 or 32 or 64 } extractedWidth, Immediate offset, Immediate { Value: 0 or 1 } sign] }
+            && offset.Value >= 0 && offset.Value + extractedWidth.Value <= 64)
+        {
+            var value = bits.UnsignedValue >> (int)offset.Value;
+            var result = extractedWidth.Value == 64 ? unchecked((long)value) : sign.Value != 0
+                ? unchecked((long)(value << (64 - (int)extractedWidth.Value))) >> (64 - (int)extractedWidth.Value)
+                : unchecked((long)(value & ((1UL << (int)extractedWidth.Value) - 1)));
+            return ToConstant(instruction, result);
+        }
+
+        if (instruction is { OpCode: OpCode.IntegerInsert,
+                Operands: [_, Immediate previous, Immediate partial, Immediate { Value: 8 or 16 } partialWidth, Immediate partialOffset] }
+            && partialOffset.Value >= 0 && partialOffset.Value + partialWidth.Value <= 64)
+        {
+            var mask = ((1UL << (int)partialWidth.Value) - 1) << (int)partialOffset.Value;
+            return ToConstant(instruction, unchecked((long)((previous.UnsignedValue & ~mask)
+                | ((partial.UnsignedValue << (int)partialOffset.Value) & mask))));
+        }
 
         // x - 0 cannot borrow or overflow, independently of x's bits. The
         // lifter captures faulting native loads before producing these flags.

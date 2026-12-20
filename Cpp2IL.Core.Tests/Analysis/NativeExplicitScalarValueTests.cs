@@ -178,7 +178,8 @@ public class NativeExplicitScalarValueTests
         StackAnalyzer.Analyze(context); context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
         SsaForm.Build(context); LocalVariables.CreateAll(context); IntegerSliceRecovery.Run(context.ControlFlowGraph);
         FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context); LocalVariables.ResolveTypesAndFields(context);
-        SsaSimplifier.Run(context); SsaForm.Remove(context); Simplifier.Simplify(context); DeadCodeEliminator.Run(context);
+        SsaSimplifier.Run(context); IntegerStorageRecovery.Run(context); DeadCodeEliminator.Run(context);
+        SsaForm.Remove(context); Simplifier.Simplify(context); DeadCodeEliminator.Run(context);
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate uint Compute(IntPtr receiver, uint bits);

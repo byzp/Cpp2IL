@@ -58,6 +58,41 @@ public class WriteBarrierRecoveryTests
         Assert.That(WriteBarrierRecovery.MatchRuntimeHelper(trap), Is.EqualTo(new WriteBarrierRecovery.BarrierInfo(0, 0)));
     }
 
+    [TestCase(32)]
+    [TestCase(64)]
+    public void AFullZeroRegisterWriteEnablesTheProvenGuardWithoutReadingItsOldValue(int width)
+    {
+        var (context, exchange, guard) = Build(0, true);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(context.AppContext);
+        var zero = context.ControlFlowGraph!.Instructions.Single(instruction => instruction is
+            { OpCode: OpCode.Move, Operands: [LocalVariable { Name: "zero" }, Immediate] });
+        zero.OpCode = OpCode.IntegerInsert;
+        zero.SetOperands(zero.Operands[0], new LocalVariable("unavailableOld", new Register(null, "oldRax")), Imm(0), Imm(width), Imm(0));
+        ConstantFolder.Run(context);
+        SsaSimplifier.Run(context);
+        WriteBarrierRecovery.Run(context.ControlFlowGraph, Runtime);
+        Assert.That(context.ControlFlowGraph.Instructions, Does.Not.Contain(exchange));
+        Assert.That(guard.OpCode, Is.EqualTo(OpCode.Jump));
+        VerifyManagedStore(context);
+    }
+
+    [TestCase(8, 0)]
+    [TestCase(16, 0)]
+    [TestCase(32, 8)]
+    public void AnUnprovenPartialZeroWriteCannotBecomeTheRuntimeZeroComparison(int width, int offset)
+    {
+        var (context, exchange, guard) = Build(0, true);
+        var zero = context.ControlFlowGraph!.Instructions.Single(instruction => instruction is
+            { OpCode: OpCode.Move, Operands: [LocalVariable { Name: "zero" }, Immediate] });
+        zero.OpCode = OpCode.IntegerInsert;
+        zero.SetOperands(zero.Operands[0], new LocalVariable("unavailableOld", new Register(null, "oldRax")), Imm(0), Imm(width), Imm(offset));
+        ConstantFolder.Run(context);
+        SsaSimplifier.Run(context);
+        WriteBarrierRecovery.Run(context.ControlFlowGraph, Runtime);
+        Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(exchange));
+        Assert.That(guard.OpCode, Is.EqualTo(OpCode.ConditionalJump));
+    }
+
     [TestCase(0, false)]
     [TestCase(1, false)]
     [TestCase(2, false)]

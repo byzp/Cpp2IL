@@ -542,6 +542,7 @@ public unsafe class X86PointerMemoryTests
             if (foldConstants)
                 for (var iteration = 0; iteration < 8 && ConstantFolder.Run(context); iteration++)
                     SsaSimplifier.Run(context);
+            if (recoverIntegerSlices) { IntegerStorageRecovery.Run(context); DeadCodeEliminator.Run(context); }
             SsaForm.Remove(context); Simplifier.Simplify(context);
             if (name.StartsWith("Signed", StringComparison.Ordinal))
             {
