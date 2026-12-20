@@ -39,6 +39,9 @@ internal static class X86StackBarrierRecovery
 
     private static bool Overlaps(Instruction instruction, int stackOffset, ulong start, ulong end)
     {
+        // Frame validation admits stack LEAs only in complete epilogues. They
+        // form the restored SP; they do not read the private word's contents.
+        if (instruction.Mnemonic == Mnemonic.Lea) return false;
         if (instruction.MemoryBase != Register.RSP) return false;
         var width = instruction.MemorySize.GetSize();
         if (instruction.MemoryIndex != Register.None || width == 0) return true;
@@ -96,6 +99,7 @@ internal static class X86StackBarrierRecovery
         }
 
         var epilogues = new bool[body.Count];
+        var epilogueStarts = new bool[body.Count];
         var exits = new bool[body.Count];
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
         var pending = new Stack<int>(); pending.Push(0);
@@ -137,6 +141,19 @@ internal static class X86StackBarrierRecovery
         {
             if (!reachable[index] || !Restore(body[index], size)) continue;
             var next = index + 1;
+            var aliasRestore = body[index].Mnemonic == Mnemonic.Lea && body[index].Op0Register == Register.R11;
+            if (aliasRestore)
+            {
+                // The scratch address must reach MOV RSP without a call,
+                // branch, overwrite or escape. Only saved-register loads
+                // above the allocated frame may intervene. Normalization
+                // may already have rewritten those loads through RSP.
+                while (next < body.Count && (body[next].Mnemonic == Mnemonic.Nop || SavedLoad(body[next], size))) next++;
+                if (next == body.Count || body[next].Mnemonic != Mnemonic.Mov
+                    || body[next].Op0Kind != OpKind.Register || body[next].Op0Register != Register.RSP
+                    || body[next].Op1Kind != OpKind.Register || body[next].Op1Register != Register.R11) return false;
+                next++;
+            }
             offset = size;
             for (var pop = pushes.Count - 1; pop >= 0; pop--)
             {
@@ -150,8 +167,12 @@ internal static class X86StackBarrierRecovery
             while (next < body.Count && body[next].Mnemonic == Mnemonic.Nop)
                 stackOffsets[next++] = offset;
             if (next == body.Count || !FrameExit(body[next])) return false;
+            // Returning cannot publish R11. A tail callee could still consume
+            // the scratch stack address, so that case needs its own proof.
+            if (aliasRestore && body[next].Mnemonic != Mnemonic.Ret) return false;
             stackOffsets[next] = offset;
             for (var part = index; part <= next; part++) epilogues[part] = true;
+            epilogueStarts[index] = true;
             exits[next] = true;
             sawExit = true;
             index = next;
@@ -173,7 +194,7 @@ internal static class X86StackBarrierRecovery
                 if (exits[index]) continue;
                 if (switchTargets == null || !switchTargets.TryGetValue(index, out var targets)) return false;
                 foreach (var address in targets)
-                    if (epilogues[addresses[address]] && !Restore(body[addresses[address]], size)) return false;
+                    if (epilogues[addresses[address]] && !epilogueStarts[addresses[address]]) return false;
             }
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
             {
@@ -181,7 +202,7 @@ internal static class X86StackBarrierRecovery
                 if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                     || instruction.NearBranchTarget <= body[first].IP
                     || !addresses.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
-                if (epilogues[target] && !Restore(body[target], size)) return false;
+                if (epilogues[target] && !epilogueStarts[target]) return false;
             }
             if (instruction.Mnemonic == Mnemonic.Ret && !exits[index]) return false;
             if (index <= first || epilogues[index]) continue;
@@ -237,9 +258,21 @@ internal static class X86StackBarrierRecovery
                 && register.GetFullRegister() is Register.RCX or Register.RDX or Register.R8 or Register.R9;
     }
 
-    private static bool Restore(Instruction instruction, int size) => instruction.Mnemonic == Mnemonic.Add
-        && instruction.Op0Kind == OpKind.Register && instruction.Op0Register == Register.RSP
-        && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == (ulong)size;
+    private static bool Restore(Instruction instruction, int size) => instruction.Op0Kind == OpKind.Register
+        && (instruction.Mnemonic == Mnemonic.Add && instruction.Op0Register == Register.RSP
+            && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == (ulong)size
+            || instruction.Mnemonic == Mnemonic.Lea && instruction.Op0Register is Register.RSP or Register.R11
+                && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP
+                && instruction.MemoryIndex == Register.None && instruction.MemoryDisplacement64 == (ulong)size
+                && instruction.SegmentPrefix is not (Register.FS or Register.GS));
+
+    private static bool SavedLoad(Instruction instruction, int size) => instruction.Mnemonic == Mnemonic.Mov
+        && instruction.Op0Kind == OpKind.Register && Nonvolatile(instruction.Op0Register)
+        && instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() == 8
+        && instruction.MemoryIndex == Register.None && instruction.SegmentPrefix is not (Register.FS or Register.GS)
+        && (instruction.MemoryBase == Register.RSP && instruction.MemoryDisplacement64 >= (ulong)size
+            && instruction.MemoryDisplacement64 <= (ulong)size + 0x20
+            || instruction.MemoryBase == Register.R11 && instruction.MemoryDisplacement64 <= 0x20);
 
     private static bool FlagsUnobserved(IReadOnlyList<Instruction> body, int fence, Dictionary<ulong, int> byAddress)
         => FlagsUnobservedWithCalls(body, fence, byAddress, null, null, null);

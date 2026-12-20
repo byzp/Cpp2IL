@@ -14,6 +14,9 @@ public unsafe class X86SavedStackBarrierTests
     [TestCase("53 55 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 c4 20 5d 5b c3", 1)]
     [TestCase("48 89 74 24 08 53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 8b 74 24 30 48 83 c4 20 5b c3", 1)]
     [TestCase("53 48 83 ec 20 48 85 d2 75 0a f0 83 0c 24 00 f0 83 0c 24 00 4c 89 c0 48 83 c4 20 5b c3", 2)]
+    [TestCase("53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 fa 00 48 8d 64 24 20 5b c3", 1)]
+    [TestCase("53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 fa 00 4c 8d 5c 24 20 49 8b e3 5b c3", 1)]
+    [TestCase("48 89 74 24 08 53 48 83 ec 20 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 fa 00 4c 8d 5c 24 20 49 8b 73 10 49 8b e3 5b c3", 1)]
     public void SavedRegisterFramesKeepConditionalFencesAndNativeReturnBitsInUnchangedCSharp(string program, int fences)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
@@ -36,6 +39,28 @@ public unsafe class X86SavedStackBarrierTests
                 Assert.That(recovered(null, condition, value), Is.EqualTo(native(null, condition, value)));
         }
     }
+
+    [TestCase("4c 8d 5c 24 18 49 8b e3 5b c3")]
+    [TestCase("4c 8d 5c 24 20 45 33 db 49 8b e3 5b c3")]
+    [TestCase("4c 8d 5c 24 20 49 8b 73 fc 49 8b e3 5b c3")]
+    [TestCase("4c 8d 5c 24 20 4c 89 d8 49 8b e3 5b c3")]
+    [TestCase("4c 8d 5c 24 20 e8 00 10 00 00 49 8b e3 5b c3")]
+    [TestCase("4c 8d 5c 24 20 49 8b e3 5d c3")]
+    [TestCase("4c 8d 5c 24 20 49 8b e3 5b ff e0")]
+    [TestCase("48 8d 64 24 18 5b c3")]
+    [TestCase("4c 8d 5c 24 20 49 8b e3 c3")]
+    public void IncompleteEscapedOrOverwrittenEpilogueAddressesDoNotProvePrivateStorage(string epilogue)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 f0 83 0c 24 00 48 83 fa 00 " + epilogue)), Is.Empty);
+
+    [TestCase("48 8d 64 24 20 5b c3")]
+    [TestCase("4c 8d 5c 24 20 49 8b e3 5b c3")]
+    [TestCase("48 85 d2 4c 8d 5c 24 20 49 8b e3 5b c3")]
+    public void AddressRestorationDoesNotEraseLiveReturnFlags(string epilogue)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 f0 83 0c 24 00 " + epilogue)), Is.Empty);
+
+    [Test]
+    public void ABranchCannotEnterAfterTheEpilogueAddressDefinition()
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 f0 83 0c 24 00 48 83 fa 00 75 05 4c 8d 5c 24 20 49 8b e3 5b c3")), Is.Empty);
 
     [TestCase("44 88 44 24 18", "0f b6 44 24 40", 8)]
     [TestCase("66 44 89 44 24 18", "0f b7 44 24 40", 16)]
