@@ -97,9 +97,11 @@ public class DynamicTypeRecoveryTests
         Assert.That(load.OpCode, Is.EqualTo(OpCode.Move));
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public void ResolvedVtableCallDispatchesToTheRuntimeOverride(bool hasInterveningStore)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void ResolvedVtableCallDispatchesToTheRuntimeOverride(bool hasInterveningStore, bool tail)
     {
         var exception = _app.SystemTypes.SystemExceptionType;
         var receiver = new LocalVariable("exception", new Register(null, "rcx"), exception) { ParameterIndex = 0 };
@@ -111,7 +113,14 @@ public class DynamicTypeRecoveryTests
         var slot = exception.Methods.Single(m => m.Name == "get_Message").Definition!.slot;
         var pointerSize = _app.Binary.PointerSizeBytes;
         var offset = (pointerSize == 8 ? 0x138 : 0xC0) + slot * 2 * pointerSize;
-        var call = new Instruction(5, OpCode.IndirectCall, target, result, receiver, methodInfo);
+        var call = new Instruction(5, tail ? OpCode.IndirectJump : OpCode.IndirectCall, target, result, receiver, methodInfo);
+        if (tail)
+        {
+            call.AddOperands([new LocalVariable("r8", new Register(null, "r8")), new LocalVariable("r9", new Register(null, "r9")),
+                new LocalVariable("xmm0", new Register(null, "xmm0")), new LocalVariable("xmm1", new Register(null, "xmm1")),
+                new LocalVariable("xmm2", new Register(null, "xmm2")), new LocalVariable("xmm3", new Register(null, "xmm3"))]);
+            call.NativeArgumentRegisters = ["rcx", "rdx", "r8", "r9", "xmm0", "xmm1", "xmm2", "xmm3"];
+        }
         var arrayType = new SzArrayTypeAnalysisContext(_app.SystemTypes.SystemInt32Type);
         var touched = new LocalVariable("touched", new Register(null, "other"), arrayType) { ParameterIndex = 1 };
         var context = new InjectedMethodAnalysisContext(_app.SystemTypes.SystemObjectType, "Run", _app.SystemTypes.SystemStringType,
@@ -127,9 +136,24 @@ public class DynamicTypeRecoveryTests
                 call, new Instruction(6, OpCode.Return, result),
             ]),
         };
+        if (tail)
+        {
+            var oldReturn = context.ControlFlowGraph!.Blocks.Single(block => block.Instructions.Any(instruction => instruction.OpCode == OpCode.Return));
+            foreach (var predecessor in oldReturn.Predecessors.ToArray())
+            {
+                predecessor.Successors.Remove(oldReturn); predecessor.Successors.Add(context.ControlFlowGraph.ExitBlock);
+                context.ControlFlowGraph.ExitBlock.Predecessors.Add(predecessor);
+            }
+            oldReturn.Predecessors.Clear(); context.ControlFlowGraph.Blocks.Remove(oldReturn);
+        }
         LocalVariables.ResolveTypesAndFields(context);
         Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
         Assert.That(call.IsVirtualCall, Is.True);
+        if (tail)
+        {
+            Assert.That(call.Destination, Is.Not.SameAs(result));
+            Assert.That(context.ControlFlowGraph!.Instructions.Last().OpCode, Is.EqualTo(OpCode.Return));
+        }
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(context);
         Assert.That(context.ControlFlowGraph!.Instructions[0].OpCode, Is.EqualTo(OpCode.NullCheck));
         Assert.That(context.ControlFlowGraph.Instructions[2].OpCode, Is.EqualTo(OpCode.Nop));

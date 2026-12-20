@@ -695,10 +695,12 @@ public static class MetadataResolver
             }
         }
 
-        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        foreach (var (block, instruction) in method.ControlFlowGraph.Blocks
+                     .SelectMany(block => block.Instructions.ToArray().Select(instruction => (block, instruction))))
         {
-            if (instruction.OpCode != OpCode.IndirectCall)
+            if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                 continue;
+            var tail = instruction.OpCode == OpCode.IndirectJump;
 
             if (SlotLoad(instruction.Operands[0]) is not { } target
                 || target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
@@ -718,6 +720,14 @@ public static class MetadataResolver
             var slot = (int)(offset / invokeDataSize);
             if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
                 continue;
+            var convention = resolved.AppContext.InstructionSet.CallingConventionResolver;
+            if (tail && (resolved.IsStatic || !resolved.IsVirtual || resolved.GenericParameters.Count != 0
+                || convention == null || convention.ReturnsViaHiddenBuffer(resolved)
+                || !convention.HasRawArgumentLayout(instruction, method.AppContext)
+                || !convention.HasCompleteRawArguments(instruction, resolved)
+                    && !convention.ResolveForManaged(resolved).Take(resolved.Parameters.Count + 1).All(argument => argument is Register)
+                || !method.IsVoid && (resolved.IsVoid || resolved.ReturnType.FullName != method.ReturnType.FullName)))
+                continue;
 
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
 
@@ -729,10 +739,20 @@ public static class MetadataResolver
                     if (entry.Addend == target.Addend || entry.Addend == target.Addend + pointerSize)
                         lookup.IsRuntimeDispatchLookup = true;
 
-            instruction.OpCode = OpCode.Call; // same operand layout as IndirectCall, and we've resolved it now
+            // An indirect JMP never defines its stale RAX operand. Give the
+            // actual callee result its own local, including XMM0 float returns.
+            LocalVariable? tailResult = null;
+            if (tail)
+            {
+                tailResult = resolved.IsVoid ? null : new LocalVariable("virtualTailCallResult",
+                    convention!.ReturnRegister(resolved), resolved.ReturnType);
+                if (tailResult != null) method.Locals.Add(tailResult);
+                instruction.SetOperands([instruction.Operands[0], tailResult ?? (IOperand)new Immediate(0), ..instruction.Operands.Skip(2)]);
+            }
+            instruction.OpCode = OpCode.Call;
             instruction.IsVirtualCall = true;
             instruction.SetOperand(0, resolved);
-            resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved);
+            convention?.RemapRawArguments(instruction, resolved);
 
             // the MethodInfo field is also the same method, name it, for cleanliness and so it can
             // serve as a hidden final parameter if needed
@@ -742,6 +762,18 @@ public static class MetadataResolver
                     && ReferenceEquals(methodInfoLoad.Base, klassLocal)
                     && methodInfoLoad.Addend == target.Addend + pointerSize)
                     instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
+            }
+
+            if (tail)
+            {
+                if (resolved.IsVoid)
+                {
+                    instruction.OpCode = OpCode.CallVoid;
+                    instruction.RemoveOperandAt(1);
+                }
+                block.Instructions.Insert(block.Instructions.IndexOf(instruction) + 1,
+                    new Instruction(instruction.Index, OpCode.Return, method.IsVoid ? [] : [tailResult!]));
+                block.CalculateBlockType();
             }
 
             changed = true;
