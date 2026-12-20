@@ -120,8 +120,11 @@ public static class MetadataResolver
             var displacement = instruction.OpCode == OpCode.Add ? (long)offset.Value : -(long)offset.Value;
             if (displacement == 0)
                 continue;
-            if (FindFieldReference(owner, displacement) is not { } field)
+            if (FindFieldReference(owner, displacement, true) is not { } field)
                 continue;
+            if (field.Offset != field.Field.Offset)
+                field = new FieldReference(NativeScalarFieldAccessAnalysisContext.CreateSlice(field.Field,
+                    new MemoryOperand { WidthBits = 8 }, checked(field.Offset - field.Field.Offset)), field.Local, field.Offset);
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(address, new AddressOf(field));
             address.Type = new ByRefTypeAnalysisContext(field.Field.FieldType);
@@ -132,6 +135,31 @@ public static class MetadataResolver
             .Where(i => i.OpCode == OpCode.Move && i.Operands is [LocalVariable, AddressOf { Target: FieldReference }])
             .GroupBy(i => (LocalVariable)i.Operands[0]).Where(g => g.Count() == 1)
             .ToDictionary(g => g.Key, g => (FieldReference)((AddressOf)g.Single().Operands[1]).Target);
+
+        // A copied SSA address still refers to the same storage. Do not infer
+        // an address through a join or a local with multiple definitions.
+        if (addresses.Count != 0)
+        {
+            var copies = method.ControlFlowGraph.Instructions
+                .Where(instruction => instruction.Destination is LocalVariable)
+                .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+                .Where(group => group.Count() == 1)
+                .Select(group => group.Single())
+                .Where(instruction => instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable] })
+                .ToArray();
+            bool copied;
+            do
+            {
+                copied = false;
+                foreach (var copy in copies)
+                    if (!addresses.ContainsKey((LocalVariable)copy.Operands[0])
+                        && addresses.TryGetValue((LocalVariable)copy.Operands[1], out var address))
+                    {
+                        addresses.Add((LocalVariable)copy.Operands[0], address);
+                        copied = true;
+                    }
+            } while (copied);
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -169,14 +197,19 @@ public static class MetadataResolver
                     continue;
                 }
 
-                if (memory.Addend == 0 && addresses.TryGetValue(local, out var addressedField))
+                if (addresses.TryGetValue(local, out var addressedField))
                 {
-                    instruction.SetOperand(i, ResolveFieldAccess(addressedField, memory, i == 0 && instruction.OpCode == OpCode.Move));
+                    var storage = addressedField.Field is NativeScalarFieldAccessAnalysisContext access ? access.Storage : addressedField.Field;
+                    var offset = checked((int)(addressedField.Offset + memory.Addend));
+                    if (offset != storage.Offset && NativeScalarValueLayout.Width(storage.FieldType) != null)
+                        throw new DecompilerException("Cannot recover an interior native address as a complete scalar field");
+                    instruction.SetOperand(i, ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
+                        memory, i == 0 && instruction.OpCode == OpCode.Move));
                     changed = true;
                     continue;
                 }
 
-                if (FindFieldReference(local, memory.Addend) is { } resolved)
+                if (FindFieldReference(local, memory.Addend, memory.WidthBits is 8 or 16 or 32 or 64) is { } resolved)
                 {
                     instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
                     changed = true;
@@ -189,6 +222,13 @@ public static class MetadataResolver
 
     private static FieldReference ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)
     {
+        if (field.Field is NativeScalarFieldAccessAnalysisContext previous)
+            field = new FieldReference(previous.Storage, field.Local, field.Offset);
+        if (memory.WidthBits is 8 or 16 or 32 or 64 && field.Field.FieldType.IsValueType
+            && NativeScalarValueLayout.Width(field.Field.FieldType) == null
+            && (field.Offset != field.Field.Offset || TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) > 8))
+            return new FieldReference(NativeScalarFieldAccessAnalysisContext.CreateSlice(field.Field, memory,
+                checked(field.Offset - field.Field.Offset)), field.Local, field.Offset);
         if (memory.WidthBits == 128)
         {
             if (field.Field.FieldType.IsValueType && TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) == 16)
@@ -223,7 +263,7 @@ public static class MetadataResolver
         return field;
     }
 
-    private static FieldReference? FindFieldReference(LocalVariable local, long offset)
+    private static FieldReference? FindFieldReference(LocalVariable local, long offset, bool allowInterior = false)
     {
         if (local.Type == null)
             return null;
@@ -265,7 +305,18 @@ public static class MetadataResolver
                     && f.Offset >= 0 && f.Offset == offset);
         }
 
-        if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+        if (field == null && allowInterior && genericOwner == null && owner.GenericParameters.Count == 0)
+        {
+            var containing = new List<FieldAnalysisContext>();
+            for (var candidate = owner; candidate != null; candidate = candidate.BaseType)
+                containing.AddRange(candidate.Fields.Where(member => member.IsStatic == (staticOwner != null)
+                    && (member.Attributes & FieldAttributes.Literal) == 0 && member.Offset >= 0 && member.Offset < offset
+                    && member.FieldType.IsValueType && NativeScalarValueLayout.Width(member.FieldType) == null
+                    && TypeSizes.UnboxedSize(member.FieldType, owner.AppContext.Binary.PointerSizeBytes) is > 0 and <= 4096
+                    && offset - member.Offset < TypeSizes.UnboxedSize(member.FieldType, owner.AppContext.Binary.PointerSizeBytes)));
+            if (containing.Count == 1) field = containing[0];
+        }
+        if (field == null)
             return null;
 
         // make sure we have a full GIT for field access. open type is bad.

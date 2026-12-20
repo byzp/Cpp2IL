@@ -1523,7 +1523,7 @@ public static class IlGenerator
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case FieldReference field:
-                if (field.Field is NativeScalarFieldAccessAnalysisContext)
+                if (field.Field is NativeScalarFieldAccessAnalysisContext scalarAccess)
                 {
                     LoadScalarFieldAddress(field, method, locals);
                     instructions.Add(field.Field.FieldType.FullName switch
@@ -1535,7 +1535,12 @@ public static class IlGenerator
                         _ => CilOpCodes.Ldind_I8,
                     });
                     if (expectedType?.FullName is "System.Int64" or "System.UInt64" && field.Field.FieldType.FullName is not ("System.Double" or "System.UInt64"))
-                        instructions.Add(field.Field.FieldType.FullName is "System.SByte" or "System.Int16" or "System.Int32" ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+                    {
+                        if (scalarAccess.ClearUpper32)
+                            instructions.Add(CilOpCodes.Conv_U4);
+                        instructions.Add(!scalarAccess.ClearUpper32 && field.Field.FieldType.FullName is ("System.SByte" or "System.Int16" or "System.Int32")
+                            ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+                    }
                     break;
                 }
                 if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
@@ -1800,9 +1805,15 @@ public static class IlGenerator
 
     private static void LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
-        var storage = ((NativeScalarFieldAccessAnalysisContext)field.Field).Storage;
+        var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
+        var storage = access.Storage;
         if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
         method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
+        if (access.ByteOffset != 0)
+        {
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, access.ByteOffset);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Add);
+        }
     }
 
     private static void LoadScalarFieldBits(IOperand source, int widthBytes, MethodDefinition method,
