@@ -38,6 +38,57 @@ public static class IntegerSliceRecovery
         }
 
         var changed = false;
+        if (method != null)
+        {
+            var partialWrites = new Dictionary<LocalVariable, bool>();
+            foreach (var block in cfg.Blocks)
+            {
+                var flagInputs = new Dictionary<(LocalVariable, long), LocalVariable>();
+                foreach (var flag in block.Instructions.ToArray())
+                {
+                    if (flag is not { OpCode: OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag,
+                            Operands: [_, _, _, Immediate { Value: 8 or 16 or 32 } width, _] })
+                        continue;
+                    for (var index = 1; index <= 2; index++)
+                    {
+                        if (flag.Operands[index] is not LocalVariable input || !HasPartialWrite(input)) continue;
+                        var key = (input, width.Value);
+                        if (!flagInputs.TryGetValue(key, out var projected))
+                        {
+                            projected = NewLocal();
+                            var extract = new Instruction(flag.Index, OpCode.IntegerExtract, projected, input,
+                                new Immediate(width.Value), new Immediate(0), new Immediate(0));
+                            block.Instructions.Insert(block.Instructions.IndexOf(flag), extract);
+                            definitions[projected] = extract;
+                            blocks[extract] = block;
+                            flagInputs[key] = projected;
+                        }
+                        flag.SetOperand(index, projected);
+                        changed = true;
+                    }
+                }
+            }
+
+            bool HasPartialWrite(LocalVariable input)
+            {
+                if (partialWrites.TryGetValue(input, out var found)) return found;
+                var visited = new HashSet<LocalVariable>();
+                var pending = new Stack<LocalVariable>();
+                pending.Push(input);
+                while (pending.Count > 0)
+                {
+                    var local = pending.Pop();
+                    if (!visited.Add(local) || !definitions.TryGetValue(local, out var definition)) continue;
+                    if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 8 or 16 }, _] })
+                        return partialWrites[input] = true;
+                    // Follow SSA copies and all incoming paths, including loops.
+                    // Arithmetic still needs every original input bit it reads.
+                    if (definition?.OpCode is OpCode.Move or OpCode.Phi)
+                        foreach (var source in definition.Operands.Skip(1).OfType<LocalVariable>()) pending.Push(source);
+                }
+                return partialWrites[input] = false;
+            }
+        }
         foreach (var instruction in cfg.Instructions.ToArray())
         {
             if (instruction is not { OpCode: OpCode.IntegerExtract, Operands: [_, var source, Immediate width, Immediate offset, Immediate sign] }

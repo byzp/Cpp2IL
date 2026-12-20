@@ -1185,7 +1185,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 if (instruction.GetOpKind(index) == OpKind.Register && instruction.GetOpRegister(index) is Register.AH or Register.BH or Register.CH or Register.DH)
                 {
                     var highByte = new ISIL.Register(null, name);
-                    Add(instruction.IP, ISIL.OpCode.ShiftRight, highByte, value, Imm(8));
+                    Add(instruction.IP, ISIL.OpCode.IntegerExtract, highByte, value, Imm(8), Imm(8), Imm(0));
                     return highByte;
                 }
                 return value;
