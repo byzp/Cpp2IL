@@ -99,6 +99,135 @@ public class WriteBarrierRecoveryTests
         Assert.That(guard.OpCode, Is.EqualTo(OpCode.ConditionalJump));
     }
 
+    [TestCase(32, false)]
+    [TestCase(32, true)]
+    [TestCase(64, false)]
+    [TestCase(64, true)]
+    public void LogicalPageSlicesPreserveTheManagedStoreValuesAndFaults(int width, bool indexed)
+    {
+        var (context, exchange, _) = Build(1, indexed);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(context.AppContext);
+        InsertLogicalPageSlices(context, width, 0);
+        WriteBarrierRecovery.Run(context.ControlFlowGraph!, Runtime);
+        Assert.That(context.ControlFlowGraph!.Instructions, Does.Not.Contain(exchange));
+        Assert.That(context.ControlFlowGraph.Instructions.SelectMany(i => i.Operands).OfType<MemoryOperand>(), Is.Empty);
+        VerifyManagedStore(context);
+    }
+
+    [TestCase(8, 0)]
+    [TestCase(16, 0)]
+    [TestCase(32, 8)]
+    [TestCase(64, 1)]
+    public void PageSlicesThatLoseAnyOfTheTwentyOnePageBitsCannotEraseTheAtomicUpdate(int width, int offset)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        InsertLogicalPageSlices(context, width, offset);
+        WriteBarrierRecovery.Run(context.ControlFlowGraph!, Runtime);
+        Assert.That(context.ControlFlowGraph!.Instructions, Does.Contain(exchange));
+        Assert.That(guard.OpCode, Is.EqualTo(OpCode.ConditionalJump));
+    }
+
+    [TestCase("flags")]
+    [TestCase("page")]
+    [TestCase("application write")]
+    public void LogicalPageSlicesCannotHideObservedFlagsPageBitsOrApplicationWrites(string effect)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        var flag = InsertLogicalPageSlices(context, 32, 0);
+        if (effect is "flags" or "page")
+        {
+            var result = effect == "flags" ? flag : context.ControlFlowGraph!.Instructions.Single(i =>
+                i is { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: 0x1FFFFF }] }).Destination!;
+            context.ControlFlowGraph!.Instructions.Last(i => i.OpCode == OpCode.Return).SetOperands(result);
+        }
+        else
+        {
+            var block = context.ControlFlowGraph!.FindBlockByInstruction(exchange)!;
+            block.Instructions.Insert(0, new Instruction(19, OpCode.Move,
+                new ArrayAccess(context.ParameterLocals[0], Imm(1)), context.ParameterLocals[1]));
+        }
+        WriteBarrierRecovery.Run(context.ControlFlowGraph!, Runtime);
+        Assert.That(context.ControlFlowGraph!.Instructions, Does.Contain(exchange));
+        Assert.That(guard.OpCode, Is.EqualTo(OpCode.ConditionalJump));
+        Assert.That(context.ControlFlowGraph.Instructions.First().Destination, Is.TypeOf<ArrayAccess>());
+    }
+
+    private static LocalVariable InsertLogicalPageSlices(MethodAnalysisContext context, int pageWidth, int pageOffset)
+    {
+        LocalVariable Local(string name)
+        {
+            var local = new LocalVariable(name, new Register(null, name), context.AppContext.SystemTypes.SystemInt64Type);
+            context.Locals.Add(local);
+            return local;
+        }
+        LocalVariable? zero = null;
+        foreach (var logical in context.ControlFlowGraph!.Instructions.Where(i =>
+            i is { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: 0x1FFFFF or 63 }] }).ToArray())
+        {
+            var isPage = ((Immediate)logical.Operands[2]).Value == 0x1FFFFF;
+            var width = isPage ? pageWidth : 32;
+            var offset = isPage ? pageOffset : 0;
+            var source = logical.Operands[1];
+            var destination = logical.Operands[0];
+            var bits = Local(isPage ? "pageBits" : "bitBits");
+            var result = Local(isPage ? "logicalPage" : "logicalBit");
+            var flag = Local(isPage ? "pageZero" : "bitZero");
+            var block = context.ControlFlowGraph.FindBlockByInstruction(logical)!;
+            var index = block.Instructions.IndexOf(logical);
+            block.Instructions.Insert(index, new Instruction(logical.Index, OpCode.IntegerExtract, bits, source, Imm(width), Imm(offset), Imm(0)));
+            logical.SetOperands(result, bits, logical.Operands[2]);
+            block.Instructions.Insert(index + 2, new Instruction(logical.Index, OpCode.IntegerInsert, destination, source, result, Imm(width), Imm(offset)));
+            block.Instructions.Insert(index + 3, new Instruction(logical.Index, OpCode.IntegerTestFlag, flag, result, result, Imm(width), Imm((int)IntegerFlag.Zero)));
+            if (isPage) zero = flag;
+        }
+        return zero!;
+    }
+
+    [TestCase("earlier write", true)]
+    [TestCase("late write", false)]
+    [TestCase("other field", false)]
+    [TestCase("other owner", false)]
+    [TestCase("no write", false)]
+    public void OnlyAnEarlierWriteToTheSameFieldCanProveTheGcAddressAddsNoFault(string kind, bool recovered)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        var cfg = context.ControlFlowGraph!;
+        var app = context.AppContext;
+        var owner = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "BarrierOwner",
+            app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var field = new InjectedFieldAnalysisContext("Value", app.SystemTypes.SystemObjectType, FieldAttributes.Public, owner, 16);
+        var other = new InjectedFieldAnalysisContext("Other", app.SystemTypes.SystemObjectType, FieldAttributes.Public, owner, 24);
+        owner.Fields.AddRange([field, other]);
+        context.ParameterLocals[0].Type = owner;
+        var reference = new FieldReference(field, context.ParameterLocals[0], 16);
+        var store = cfg.Instructions.First();
+        store.SetOperand(0, kind == "other field" ? new FieldReference(other, context.ParameterLocals[0], 24)
+            : kind == "other owner" ? new FieldReference(field, new LocalVariable("otherOwner", new Register(null, "otherOwner"), owner), 16) : reference);
+        var address = cfg.Instructions.Single(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, AddressOf] });
+        address.SetOperand(1, new AddressOf(reference));
+        cfg.FindBlockByInstruction(address)!.Instructions.Remove(address);
+        var page = cfg.Instructions.Single(i => i.OpCode == OpCode.ShiftRight && i.Operands[2] is Immediate { Value: 12 });
+        var region = cfg.FindBlockByInstruction(page)!;
+        region.Instructions.Insert(0, address);
+        if (kind == "late write")
+        {
+            cfg.FindBlockByInstruction(store)!.Instructions.Remove(store);
+            region.Instructions.Insert(1, store);
+        }
+        if (kind == "no write")
+        {
+            store.OpCode = OpCode.Nop;
+            store.SetOperands();
+        }
+        cfg.Instructions.Last(i => i.OpCode == OpCode.Return).SetOperands(reference);
+        InsertLogicalPageSlices(context, 32, 0);
+        WriteBarrierRecovery.Run(cfg, Runtime);
+        Assert.That(cfg.Instructions.Contains(exchange), Is.EqualTo(!recovered));
+        Assert.That(cfg.Instructions.Contains(address), Is.EqualTo(!recovered));
+        Assert.That(guard.OpCode, Is.EqualTo(recovered ? OpCode.Jump : OpCode.ConditionalJump));
+        if (kind != "no write") Assert.That(cfg.Instructions, Does.Contain(store), "the application write must remain");
+    }
+
     [TestCase("no initializer", true)]
     [TestCase("initialized", true)]
     [TestCase("uninitialized", false)]

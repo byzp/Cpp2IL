@@ -12,6 +12,7 @@ using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
 using Cpp2IL.Core.Tests.Isil;
+using Cpp2IL.Core.Utils.AsmResolver;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -100,6 +101,105 @@ public class NativeScalarFieldBitStoreTests
             }
         }
     }
+
+
+    [TestCase(8, "and")]
+    [TestCase(16, "and")]
+    [TestCase(32, "and")]
+    [TestCase(8, "or")]
+    [TestCase(16, "or")]
+    [TestCase(32, "or")]
+    [TestCase(8, "xor")]
+    [TestCase(16, "xor")]
+    [TestCase(32, "xor")]
+    public unsafe void LogicalWritesToASmallStructFieldKeepItsBitsAndTheNeighbor(int width, string operation)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Requires native x64 execution.");
+        var (context, assembly, calls, state, neighbor, packedField) = SmallStructField();
+        var prefix = width == 16 ? "66" : "";
+        var opcode = operation == "and" ? width == 8 ? "20" : "21" : operation == "or" ? width == 8 ? "08" : "09" : width == 8 ? "30" : "31";
+        var program = Convert.FromHexString(prefix + opcode + "118b01c3");
+        Lift(context, program);
+        var module = assembly.Modules[0];
+        var definition = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Int64, [context.Parameters[0].ParameterType.ToTypeSignature(), module.CorLibTypeFactory.Int64, module.CorLibTypeFactory.Int64]));
+        calls.Methods.Add(definition);
+        IlGenerator.GenerateIl(context, definition);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var rebuilt = Recompile(image);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<StructLogical>(cpu.Address);
+        uint[] values = [0, 1, 255, 256, 65535, 65536, 0x80000000, 0x7fffffff, 0xffffffff, 0x12345678];
+        var mask = width == 32 ? uint.MaxValue : (1U << width) - 1;
+        foreach (var binary in new[] { image, rebuilt })
+        {
+            var run = Reflection.Assembly.Load(binary).GetType("Tests.StructCalls")!.GetMethod("Run")!;
+            var owner = run.GetParameters()[0].ParameterType.GetElementType()!;
+            var stateField = owner.GetField(state.Name)!;
+            var valueField = stateField.FieldType.GetField(packedField.Name)!;
+            foreach (var first in values) foreach (var second in values)
+            {
+                var original = (ulong)0xa5a55a5a << 32 | first;
+                var expected = native((byte*)&original, second, 0);
+                var bits = operation == "and" ? first & second : operation == "or" ? first | second : first ^ second;
+                Assert.That(expected, Is.EqualTo((long)((first & ~mask) | (bits & mask))));
+                Assert.That(original >> 32, Is.EqualTo(0xa5a55a5a));
+                var input = Activator.CreateInstance(owner)!;
+                var word = Activator.CreateInstance(stateField.FieldType)!;
+                valueField.SetValue(word, unchecked((int)first)); stateField.SetValue(input, word);
+                owner.GetField(neighbor.Name)!.SetValue(input, 0xa5a55a5aU);
+                object[] arguments = [input, (long)second, 0L];
+                Assert.That(run.Invoke(null, arguments), Is.EqualTo(expected));
+                Assert.That(unchecked((uint)(int)valueField.GetValue(stateField.GetValue(arguments[0])!)!), Is.EqualTo((uint)original));
+                Assert.That(owner.GetField(neighbor.Name)!.GetValue(arguments[0]), Is.EqualTo(0xa5a55a5aU));
+            }
+        }
+    }
+
+    [TestCase("auto layout")]
+    [TestCase("missing field")]
+    [TestCase("wrong field type")]
+    [TestCase("overrun")]
+    public void AStructFieldCannotBecomeIntegerStorageWithoutItsExactByteLayout(string kind)
+    {
+        var (context, _, _, _, _, packedField) = SmallStructField();
+        var model = packedField.DeclaringType.GetExtraData<TypeDefinition>("AsmResolverType")!;
+        if (kind == "auto layout") model.IsSequentialLayout = false;
+        if (kind == "missing field") model.Fields.Clear();
+        if (kind == "wrong field type") model.Fields[0].Signature!.FieldType = model.DeclaringModule!.CorLibTypeFactory.Int64;
+        Assert.That(() => Lift(context, Convert.FromHexString(kind == "overrun" ? "4821118b01c3" : "21118b01c3")), Throws.TypeOf<DecompilerException>());
+    }
+
+    private static (MethodAnalysisContext, AssemblyDefinition, TypeDefinition, FieldAnalysisContext, FieldAnalysisContext, FieldAnalysisContext) SmallStructField()
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var packed = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.LayerMask")!;
+        var packedField = packed.Fields.Single(f => !f.IsStatic);
+        var outer = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "StructOwner", app.SystemTypes.SystemValueTypeType,
+            Reflection.TypeAttributes.Public | Reflection.TypeAttributes.Sealed | Reflection.TypeAttributes.SequentialLayout);
+        var state = new InjectedFieldAnalysisContext("State", packed, Reflection.FieldAttributes.Public, outer, 0);
+        var neighbor = new InjectedFieldAnalysisContext("Neighbor", app.SystemTypes.SystemUInt32Type, Reflection.FieldAttributes.Public, outer, 4);
+        outer.Fields.AddRange([state, neighbor]);
+        var assembly = new AssemblyDefinition("StructBits" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("StructBits.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        var value = new TypeDefinition("Tests", "PackedBits", IlAttributes.TypeAttributes.Public | IlAttributes.TypeAttributes.Sealed | IlAttributes.TypeAttributes.SequentialLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType")); module.TopLevelTypes.Add(value); packed.PutExtraData("AsmResolverType", value);
+        var member = new FieldDefinition(packedField.Name, IlAttributes.FieldAttributes.Public, packedField.FieldType.ToTypeSignature()); value.Fields.Add(member); packedField.PutExtraData("AsmResolverField", member);
+        var model = new TypeDefinition("Tests", "StructOwner", IlAttributes.TypeAttributes.Public | IlAttributes.TypeAttributes.Sealed | IlAttributes.TypeAttributes.SequentialLayout,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType")); module.TopLevelTypes.Add(model); outer.PutExtraData("AsmResolverType", model);
+        foreach (var field in outer.Fields)
+        {
+            var emitted = new FieldDefinition(field.Name, IlAttributes.FieldAttributes.Public, field.FieldType.ToTypeSignature()); model.Fields.Add(emitted); field.PutExtraData("AsmResolverField", emitted);
+        }
+        var calls = new TypeDefinition("Tests", "StructCalls", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(calls);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemInt64Type,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [new ByRefTypeAnalysisContext(outer), app.SystemTypes.SystemInt64Type, app.SystemTypes.SystemInt64Type]);
+        return (context, assembly, calls, state, neighbor, packedField);
+    }
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private unsafe delegate long StructLogical(byte* storage, long bits, long prior);
 
     private static void Lift(MethodAnalysisContext method, byte[] bytes)
     {

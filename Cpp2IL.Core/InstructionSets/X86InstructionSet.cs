@@ -487,16 +487,16 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.Move, destination, ConvertOperand(instruction, 1, true));
                 break;
             case Mnemonic.Xor:
+                AddIntegerLogical(ISIL.OpCode.Xor);
+                break;
             case Mnemonic.Xorps: //xorps is just floating point xor
             case Mnemonic.Xorpd:
             case Mnemonic.Pxor:
                 if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
                     Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), instruction.Op0Register.GetSize() == 16
                         ? new ISIL.VectorZeroLiteral() : Imm(0));
-                else if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor)
-                    goto default;
                 else
-                    Add(instruction.IP, ISIL.OpCode.Xor, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                    goto default;
                 break;
             case Mnemonic.Shl: // unsigned shift
             case Mnemonic.Sal: // signed shift
@@ -505,7 +505,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 AddIntegerShift();
                 break;
             case Mnemonic.And:
-                Add(instruction.IP, ISIL.OpCode.And, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                AddIntegerLogical(ISIL.OpCode.And);
                 break;
             case Mnemonic.Andps:
             case Mnemonic.Andpd:
@@ -527,7 +527,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     EmitIntegerFlags(updated, updated, width, true);
                     break;
                 }
-                Add(instruction.IP, ISIL.OpCode.Or, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                AddIntegerLogical(ISIL.OpCode.Or);
                 break;
             case Mnemonic.Mfence:
                 Add(instruction.IP, ISIL.OpCode.MemoryBarrier);
@@ -1174,6 +1174,52 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                          ("OF", ISIL.IntegerFlag.Overflow), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
                 Add(instruction.IP, test ? ISIL.OpCode.IntegerTestFlag : ISIL.OpCode.IntegerCompareFlag,
                     new ISIL.Register(null, name), left, right, Imm(width), Imm((int)flag));
+        }
+
+        void AddIntegerLogical(ISIL.OpCode operation)
+        {
+            var width = (instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            if (width is not (8 or 16 or 32 or 64))
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var destination = ConvertOperand(instruction, 0);
+            ISIL.IOperand result;
+            if (operation == ISIL.OpCode.Xor && instruction.Op0Kind == OpKind.Register
+                && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
+                result = Imm(0);
+            else
+            {
+                var first = Read(0, "TEMP_LOGICAL_LEFT");
+                var second = Read(1, "TEMP_LOGICAL_RIGHT");
+                result = new ISIL.Register(null, "TEMP_LOGICAL_RESULT");
+                Add(instruction.IP, operation, result, first, second);
+            }
+            var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+            if (instruction.Op0Kind == OpKind.Register)
+                Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, result, Imm(width), Imm(offset));
+            else
+                Add(instruction.IP, ISIL.OpCode.Move, destination, result);
+            // A faulting memory write leaves EFLAGS unchanged. All successful
+            // logical operations clear CF/OF and set ZF/SF/PF from this result.
+            EmitIntegerFlags(result, result, width, true);
+
+            ISIL.IOperand Read(int operand, string name)
+            {
+                var value = ConvertOperand(instruction, operand);
+                if (value is ISIL.MemoryOperand or ISIL.StackOffset)
+                {
+                    var captured = new ISIL.Register(null, name + "_READ");
+                    Add(instruction.IP, ISIL.OpCode.Move, captured, value);
+                    value = captured;
+                }
+                var bits = new ISIL.Register(null, name);
+                var shift = instruction.GetOpKind(operand) == OpKind.Register
+                    && instruction.GetOpRegister(operand) is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, bits, value, Imm(width), Imm(shift), Imm(0));
+                return bits;
+            }
         }
 
         void AddIntegerExtension()

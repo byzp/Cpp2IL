@@ -210,6 +210,16 @@ public static class MetadataResolver
                 throw new DecompilerException("Native scalar access exceeds its field storage");
             return new FieldReference(NativeScalarFieldAccessAnalysisContext.Create(field.Field, memory), field.Local, field.Offset);
         }
+        if (memory.WidthBits is 8 or 16 or 32 or 64 && field.Field.FieldType.IsValueType
+            && NativeScalarValueLayout.Width(field.Field.FieldType) == null
+            && TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) is 1 or 2 or 4 or 8)
+        {
+            // A small struct's native field access reads/writes its storage
+            // bytes. Require the emitted sequential, reference-free layout;
+            // treating the struct value as an integer would lose that proof.
+            NativeScalarValueLayout.RequireCopy(field.Field.FieldType, memory.WidthBits / 8);
+            return new FieldReference(NativeScalarFieldAccessAnalysisContext.Create(field.Field, memory), field.Local, field.Offset);
+        }
         return field;
     }
 

@@ -61,6 +61,13 @@ public static class WriteBarrierRecovery
             if (instruction.Destination is LocalVariable defined)
                 definitions[defined] = instruction;
 
+        var storedAddresses = ProvenStoredFieldAddresses(cfg);
+        if (storedAddresses.Count != 0)
+        {
+            if (metadataReads != null) storedAddresses.UnionWith(metadataReads);
+            metadataReads = storedAddresses;
+        }
+
         // collect every guarded barrier region first, as barriers can share their card-marking tail blocks
         var candidates = new List<Candidate>();
 
@@ -121,6 +128,41 @@ public static class WriteBarrierRecovery
         Excise(cfg, candidates);
         DeadCodeEliminator.Run(cfg);
         RemoveDeadRuntimeReads(cfg, definitions, barrier);
+    }
+
+    private static HashSet<ISIL.Instruction> ProvenStoredFieldAddresses(ISILControlFlowGraph cfg)
+    {
+        var result = new HashSet<ISIL.Instruction>();
+        var addresses = cfg.Instructions.Where(instruction => instruction is
+            { OpCode: OpCode.Move, Operands: [LocalVariable, AddressOf { Target: FieldReference { Field.IsStatic: false } }] }).ToArray();
+        if (addresses.Length == 0) return result;
+        var stores = cfg.Instructions.Where(instruction => instruction is
+            { OpCode: OpCode.Move, Operands: [FieldReference { Field.IsStatic: false }, _] }).ToArray();
+        if (stores.Length == 0) return result;
+        var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select((instruction, index) => (instruction, block, index)))
+            .ToDictionary(item => item.instruction, item => (item.block, item.index));
+        var dominators = new DominatorInfo(cfg);
+        foreach (var address in addresses)
+        {
+            var field = (FieldReference)((AddressOf)address.Operands[1]).Target;
+            var owner = field.Local.Type is ByRefTypeAnalysisContext byRef ? byRef.ElementType : field.Local.Type;
+            if (owner is null or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext)
+                continue;
+            var validOwner = false;
+            for (var current = owner; current != null; current = current.BaseType)
+                if (ReferenceEquals(current, field.Field.DeclaringType)) { validOwner = true; break; }
+            if (!validOwner) continue;
+            var after = homes[address];
+            if (stores.Any(store => store.Operands[0] is FieldReference written
+                && ReferenceEquals(written.Field, field.Field) && ReferenceEquals(written.Local, field.Local)
+                && written.Offset == field.Offset && (homes[store].block == after.block
+                    ? homes[store].index < after.index : dominators.Dominates(homes[store].block, after.block))))
+                // The original application write already established this exact
+                // field address (or threw). Preserve that write; only its later,
+                // wholly unobserved GC address calculation may be removed.
+                result.Add(address);
+        }
+        return result;
     }
 
     private static void Excise(ISILControlFlowGraph cfg, List<Candidate> candidates)
@@ -481,9 +523,30 @@ public static class WriteBarrierRecovery
         {
             if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) operand = source;
             else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var extracted, Immediate { Value: 64 }, Immediate { Value: 0 }, _] }) operand = extracted;
+            else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var dword, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+                && FitsUnsignedDword(dword, definitions)) operand = dword;
             else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 64 }, Immediate { Value: 0 }] }) operand = inserted;
             else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var word, Immediate { Value: 32 }, Immediate { Value: 0 }] }
                 && FitsUnsignedDword(word, definitions)) operand = word;
+            else break;
+        }
+        return operand;
+    }
+
+    // A mask observes only these low bits. Unlike ChaseValue, this is not a
+    // proof that the entire value is unchanged: a page shift can exceed a
+    // dword, while the runtime's 21-bit page mask still survives a dword read.
+    private static IOperand ChaseLowBits(IOperand operand, int bits, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (seen.Count < 64 && operand is LocalVariable local && seen.Add(local)
+            && definitions.TryGetValue(local, out var definition))
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, var copied] }) operand = copied;
+            else if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var extracted, Immediate width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+                && width.Value is 8 or 16 or 32 or 64 && width.Value >= bits) operand = extracted;
+            else if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate insertedWidth, Immediate { Value: 0 }] }
+                && insertedWidth.Value is 8 or 16 or 32 or 64 && insertedWidth.Value >= bits) operand = inserted;
             else break;
         }
         return operand;
@@ -520,8 +583,8 @@ public static class WriteBarrierRecovery
     private static bool IsMaskedPage(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)
     {
         if (!TryDefinition(operand, OpCode.And, definitions, out var mask)) return false;
-        var left = ChaseValue(mask.Operands[1], definitions);
-        var right = ChaseValue(mask.Operands[2], definitions);
+        var left = ChaseLowBits(mask.Operands[1], 21, definitions);
+        var right = ChaseLowBits(mask.Operands[2], 21, definitions);
         var shifted = left is Immediate { Value: 0x1FFFFF } ? right : right is Immediate { Value: 0x1FFFFF } ? left : null;
         return shifted != null && TryDefinition(shifted, OpCode.ShiftRight, definitions, out var shift)
             && ChaseValue(shift.Operands[2], definitions) is Immediate { Value: 12 };
@@ -581,10 +644,11 @@ public static class WriteBarrierRecovery
                 || ChaseValue(bit.Operands[1], definitions) is not Immediate { Value: 1 }
                 || !TryDefinition(bit.Operands[2], OpCode.And, definitions, out var mask))
                 return false;
-            var left = ChaseValue(mask.Operands[1], definitions);
-            var right = ChaseValue(mask.Operands[2], definitions);
-            return left is Immediate { Value: 63 } && Equals(right, page)
-                || right is Immediate { Value: 63 } && Equals(left, page);
+            var left = ChaseLowBits(mask.Operands[1], 6, definitions);
+            var right = ChaseLowBits(mask.Operands[2], 6, definitions);
+            var pageBits = ChaseLowBits(page, 6, definitions);
+            return left is Immediate { Value: 63 } && Equals(right, pageBits)
+                || right is Immediate { Value: 63 } && Equals(left, pageBits);
         }
         if (comparand != null && !IsLoad(comparand)) return false;
         return TryDefinition(value, OpCode.Or, definitions, out var update)
