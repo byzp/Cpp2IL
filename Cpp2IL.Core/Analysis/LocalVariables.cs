@@ -566,11 +566,15 @@ public static class LocalVariables
         if (instruction.Operands[0] is not LocalVariable { Type: null } destination)
             return false;
 
+        TypeAnalysisContext? resultType = null;
         for (var i = 1; i < instruction.Operands.Count; i++)
             if (IntegerResultType(instruction.Operands[i], method) is { } integerType)
-                return SetTypeIfUnknown(destination, integerType);
+            {
+                if (integerType.FullName == "System.Int64") return SetTypeIfUnknown(destination, integerType);
+                resultType = integerType;
+            }
 
-        return false;
+        return SetTypeIfUnknown(destination, resultType);
     }
 
     private static TypeAnalysisContext? IntegerResultType(IOperand operand, MethodAnalysisContext method)
@@ -581,6 +585,10 @@ public static class LocalVariables
             FieldReference field => field.Field.FieldType,
             _ => null,
         };
+
+        // Native enum arithmetic consumes the declared underlying integer,
+        // including its width. An unknown underlying type proves nothing.
+        if (type?.IsEnumType == true) type = type.EnumUnderlyingType;
 
         return type?.FullName switch
         {

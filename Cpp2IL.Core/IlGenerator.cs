@@ -802,14 +802,17 @@ public static class IlGenerator
                             || DestinationType(operand)?.FullName is "System.Single" or "System.Double")))
                     throw new DecompilerException("Floating bitwise operation requires proven native scalar lanes");
                 var floatConversion = FloatArithmeticConversion(instruction);
+                var enumArithmetic = floatConversion == null && instruction.OpCode is (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
+                    && (IsPromotedEnum(instruction.Operands[1]) || IsPromotedEnum(instruction.Operands[2]));
                 var pointerDifference = LocalVariables.IsNativePointerDifference(instruction);
                 var pointerDifference32 = pointerDifference && context.AppContext.Binary.is32Bit;
-                var integer64 = floatConversion == null && (pointerDifference && !pointerDifference32
+                var integer64 = floatConversion == null && (enumArithmetic || pointerDifference && !pointerDifference32
                     || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
                 var comparisonType = instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
                     ? DestinationType(instruction.Operands[1]) ?? DestinationType(instruction.Operands[2]) : null;
 
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, comparisonType);
+                if (enumArithmetic) PromoteEnumArithmetic(instruction.Operands[1]);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
                 else if (pointerDifference32)
@@ -817,6 +820,7 @@ public static class IlGenerator
                 else if (integer64)
                     instructions.Add(CilOpCodes.Conv_I8);
                 LoadOperand(instruction.Operands[2], method, locals, writeLine, comparisonType);
+                if (enumArithmetic) PromoteEnumArithmetic(instruction.Operands[2]);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
                 else if (pointerDifference32)
@@ -866,6 +870,8 @@ public static class IlGenerator
                     case OpCode.Xor: instructions.Add(CilOpCodes.Xor); break;
                 }
 
+                if (enumArithmetic && DestinationType(instruction.Operands[0])?.FullName is "System.Int32" or "System.UInt32")
+                    instructions.Add(CilOpCodes.Conv_I4);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -896,6 +902,20 @@ public static class IlGenerator
         for (var i = startIndex; i < instructions.Count; i++)
             generated.Add(instructions[i]);
         return generated;
+
+        void PromoteEnumArithmetic(IOperand operand)
+        {
+            if (!IsPromotedEnum(operand) || instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
+                || DestinationType(operand) is not { IsEnumType: true, EnumUnderlyingType: { } underlying }) return;
+            // A wider integer expression survives ILSpy's enum-operator
+            // reconstruction. Restore the result width after the operation.
+            instructions.Add(underlying.FullName is "System.Byte" or "System.UInt16" or "System.UInt32" or "System.UInt64"
+                ? CilOpCodes.Conv_U8 : CilOpCodes.Conv_I8);
+        }
+
+        bool IsPromotedEnum(IOperand operand) => DestinationType(operand) is { IsEnumType: true, EnumUnderlyingType: { } underlying }
+            && underlying.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
     }
     
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
@@ -1004,6 +1024,8 @@ public static class IlGenerator
     {
         LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } => true,
         FieldReference { Field.FieldType.FullName: "System.Int64" or "System.UInt64" } => true,
+        LocalVariable { Type: { IsEnumType: true, EnumUnderlyingType.FullName: "System.Int64" or "System.UInt64" } } => true,
+        FieldReference { Field.FieldType: { IsEnumType: true, EnumUnderlyingType.FullName: "System.Int64" or "System.UInt64" } } => true,
         Immediate { Value: < int.MinValue or > int.MaxValue } => true,
         _ => false
     };
