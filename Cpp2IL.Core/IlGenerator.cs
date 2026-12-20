@@ -1038,10 +1038,13 @@ public static class IlGenerator
         var signed = ((Immediate)instruction.Operands[4]).Value != 0;
         if (width is not (8 or 16 or 32 or 64) || offset < 0 || width + offset > 64)
             throw new DecompilerException("Invalid integer register extraction");
-        if (!IsNativeIntegerValue(instruction.Operands[1]))
-            throw new DecompilerException("Cannot recover integer extraction from an unavailable native register value");
         var il = method.CilMethodBody!.Instructions;
-        LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
+        if (!TryLoadScalarRegisterBits(instruction.Operands[1], width + offset, method, locals, writeLine))
+        {
+            if (!IsNativeIntegerValue(instruction.Operands[1]))
+                throw new DecompilerException("Cannot recover integer extraction from an unavailable native register value");
+            LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
+        }
         il.Add(CilOpCodes.Conv_U8);
         if (offset != 0)
         {
@@ -1072,14 +1075,18 @@ public static class IlGenerator
         var mask = width == 64 ? -1L : (1L << width) - 1;
         if (width < 32)
         {
-            if (!IsNativeIntegerValue(instruction.Operands[1]))
-                throw new DecompilerException("Cannot preserve partial writes to an unavailable native register value");
-            LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
+            if (!TryLoadScalarRegisterBits(instruction.Operands[1], 64, method, locals, writeLine))
+            {
+                if (!IsNativeIntegerValue(instruction.Operands[1]))
+                    throw new DecompilerException("Cannot preserve partial writes to an unavailable native register value");
+                LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
+            }
             il.Add(CilOpCodes.Conv_U8);
             il.Add(CilOpCodes.Ldc_I8, ~(mask << offset));
             il.Add(CilOpCodes.And);
         }
-        LoadIntegerBits(instruction.Operands[2], method, locals, writeLine);
+        if (!TryLoadScalarRegisterBits(instruction.Operands[2], width, method, locals, writeLine))
+            LoadIntegerBits(instruction.Operands[2], method, locals, writeLine);
         il.Add(CilOpCodes.Conv_U8);
         if (width != 64)
         {
@@ -1099,6 +1106,22 @@ public static class IlGenerator
         || operand is LocalVariable { Type: { } type } && (type is PointerTypeAnalysisContext || type.IsEnumType
             || type.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                 or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr");
+
+    private static bool TryLoadScalarRegisterBits(IOperand source, int consumedBits, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (DestinationType(source) is not { IsValueType: true, IsEnumType: false } value
+            || NativeFieldSpanAnalysisContext.Width(value) != null
+            || value.FullName is "System.IntPtr" or "System.UIntPtr"
+            || value.AppContext.Binary is not LibCpp2IL.PE.PE { is32Bit: false }
+            || value.AppContext.InstructionSet is not InstructionSets.X86InstructionSet)
+            return false;
+        // Read only a proven scalar prefix. Narrow ABI arguments do not
+        // supply the remaining high register bits, and padding is not data.
+        var bytes = consumedBits <= 8 ? 1 : consumedBits <= 16 ? 2 : consumedBits <= 32 ? 4 : 8;
+        LoadScalarStackBits(source, bytes, method, locals, writeLine);
+        return true;
+    }
 
     private static void LoadIntegerBits(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
@@ -1387,6 +1410,23 @@ public static class IlGenerator
         if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
         {
             instructions.Add(CilOpCodes.Ldnull);
+            return;
+        }
+
+        if (expectedType is { IsValueType: true, IsEnumType: false }
+            && NativeFieldSpanAnalysisContext.Width(expectedType) == null && IsNativeIntegerValue(operand)
+            && expectedType.FullName is not ("System.IntPtr" or "System.UIntPtr")
+            && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+            && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
+        {
+            var width = NativeScalarValueLayout.RegisterWidth(expectedType)
+                ?? throw new DecompilerException("Cannot recover a native scalar value from integer bits with an unproven layout");
+            LoadScalarFieldBits(operand, width / 8, method, locals, writeLine);
+            var bits = new CilLocalVariable(width == 64 ? module.CorLibTypeFactory.Int64 : module.CorLibTypeFactory.Int32);
+            method.CilMethodBody!.LocalVariables.Add(bits);
+            instructions.Add(CilOpCodes.Stloc, bits);
+            instructions.Add(CilOpCodes.Ldloca, bits);
+            instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
             return;
         }
 

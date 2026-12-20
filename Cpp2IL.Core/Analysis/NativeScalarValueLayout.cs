@@ -2,8 +2,10 @@ using System;
 using System.Linq;
 using AsmResolver.DotNet;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Utils;
 using Cpp2IL.Core.Utils.AsmResolver;
+using LibCpp2IL.PE;
 using Reflection = System.Reflection;
 
 namespace Cpp2IL.Core.Analysis;
@@ -12,6 +14,24 @@ namespace Cpp2IL.Core.Analysis;
 // register. Copy their field bits, not a numeric conversion or a boxed object.
 internal static class NativeScalarValueLayout
 {
+    internal static int? RegisterWidth(TypeAnalysisContext value)
+    {
+        if (value.AppContext.Binary is not PE { is32Bit: false } || value.AppContext.InstructionSet is not X86InstructionSet
+            || !value.IsValueType || value.IsEnumType || NativeFieldSpanAnalysisContext.Width(value) != null
+            || value.FullName is "System.IntPtr" or "System.UIntPtr")
+            return null;
+        try
+        {
+            var bytes = RequireCopy(value, 1);
+            RequireCopy(value, bytes);
+            return bytes * 8;
+        }
+        catch (DecompilerException)
+        {
+            return null;
+        }
+    }
+
     internal static int? Width(TypeAnalysisContext type) => type.IsEnumType && type.EnumUnderlyingType is { } underlying
         ? Width(underlying) : type.FullName switch
         {

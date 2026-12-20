@@ -660,7 +660,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 else if (context.ReturnType.FullName is "System.Single" or "System.Double")
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
                 else if (context.AppContext.Binary.PointerSizeBytes == 8
-                    && IntegerSignature.WidthOf(context.ReturnType) is { } returnWidth)
+                    && (IntegerSignature.WidthOf(context.ReturnType) ?? NativeScalarValueLayout.RegisterWidth(context.ReturnType)) is { } returnWidth)
                 {
                     // The ABI consumes AL/AX/EAX for these signatures. Project
                     // that slice before SSA so unrelated, unwritten high bits
