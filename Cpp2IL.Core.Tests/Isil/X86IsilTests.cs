@@ -95,9 +95,12 @@ public class X86IsilTests
 
         var testCases = new (string Bytes, ulong Ip, Instruction[] Expected)[]
         {
-            ("8d 03", 0, [new(0, OpCode.Move, Register("rax"), Register("rbx"))]), // lea eax, [rbx]
-            ("8d 43 01", 0, [new(0, OpCode.Add, Register("rax"), Register("rbx"), Imm(1L))]), // lea eax, [rbx+0x1]
-            ("8d 4b ff", 0, [new(0, OpCode.Subtract, Register("rcx"), Register("rbx"), Imm(1L))]), // lea ecx, [rbx-0x1]
+            ("8d 03", 0, [new(0, OpCode.Move, Register("rax"), Register("rbx")),
+                new(1, OpCode.IntegerInsert, Register("rax"), Register("rax"), Register("rax"), Imm(32), Imm(0))]), // lea eax, [rbx]
+            ("8d 43 01", 0, [new(0, OpCode.Add, Register("rax"), Register("rbx"), Imm(1L)),
+                new(1, OpCode.IntegerInsert, Register("rax"), Register("rax"), Register("rax"), Imm(32), Imm(0))]), // lea eax, [rbx+0x1]
+            ("8d 4b ff", 0, [new(0, OpCode.Subtract, Register("rcx"), Register("rbx"), Imm(1L)),
+                new(1, OpCode.IntegerInsert, Register("rcx"), Register("rcx"), Register("rcx"), Imm(32), Imm(0))]), // lea ecx, [rbx-0x1]
             ("48 8d 0c 24", 0, [new(0, OpCode.Move, Register("rcx"), new AddressOf(new StackOffset(0)))]), // lea rcx, [rsp]
             ("48 8d 4c 24 30", 0, [new(0, OpCode.Move, Register("rcx"), new AddressOf(new StackOffset(0x30)))]), // lea rcx, [rsp+0x30]
             ("48 8d 4c 24 f0", 0, [new(0, OpCode.Move, Register("rcx"), new AddressOf(new StackOffset(-0x10)))]), // lea rcx, [rsp-0x10]

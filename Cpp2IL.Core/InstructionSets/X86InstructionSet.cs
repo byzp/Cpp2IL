@@ -135,6 +135,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             {
                 var start = instructions.Count;
                 ConvertInstructionStatement(native[index], instructions, addresses, context);
+                NormalizeDwordArithmetic(native[index], instructions, addresses);
                 if (nonReturning.Contains(index))
                     for (var i = start; i < instructions.Count; i++)
                         if (instructions[i].IsCall) instructions[i].IsNonReturning = true;
@@ -313,8 +314,24 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     internal List<ISIL.Instruction> GetIsilFromInstruction(Instruction instruction)
     {
         var instructions = new List<ISIL.Instruction>();
-        ConvertInstructionStatement(instruction, instructions, [], null!);
+        var addresses = new List<ulong>();
+        ConvertInstructionStatement(instruction, instructions, addresses, null!);
+        NormalizeDwordArithmetic(instruction, instructions, addresses);
         return instructions;
+    }
+
+    private void NormalizeDwordArithmetic(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses)
+    {
+        if (instruction.Op0Kind != OpKind.Register || instruction.Op0Register.GetSize() != 4
+            || instruction.Mnemonic != Mnemonic.Lea && !(instruction.Mnemonic == Mnemonic.Imul && instruction.OpCount >= 2)
+            || instructions.Count == 0 || instructions[^1].OpCode == ISIL.OpCode.NotImplemented)
+            return;
+        // These native EAX-family writes replace the low dword and clear the
+        // high half even when a later instruction observes the full register.
+        var destination = ConvertOperand(instruction, 0);
+        addresses.Add(instruction.IP);
+        instructions.Add(new ISIL.Instruction(instructions.Count, ISIL.OpCode.IntegerInsert,
+            destination, destination, destination, Imm(32), Imm(0)));
     }
 
     private void ConvertInstructionStatement(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses, MethodAnalysisContext context)
