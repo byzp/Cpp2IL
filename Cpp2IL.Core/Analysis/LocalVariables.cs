@@ -269,6 +269,13 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.PackFloat32Pair, Destination: LocalVariable pair })
                 pair.Type = method.AppContext.SystemTypes.SystemDoubleType;
+        // A scalar floating load carries its physical precision even when a
+        // later native bit store targets integer storage. Letting that store
+        // infer the load's type would turn MOVSD into a numeric conversion.
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable floating,
+                MemoryOperand { IsFloatingPoint: true, WidthBits: 32 or 64 } memory] })
+                floating.Type = memory.WidthBits == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatBitwise, Operands: [LocalVariable bits, _, _, _, Immediate precision] })
                 bits.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;

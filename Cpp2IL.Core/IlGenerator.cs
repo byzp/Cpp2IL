@@ -1435,6 +1435,8 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
                 break;
             case LocalVariable local:
+                if (local.Register.IsNativeValueStorage)
+                    NativeStackValueArguments.RequireLayout(local.Type ?? throw new DecompilerException("Untyped native value argument storage"), true);
                 LoadLocal(local, method, locals);
                 break;
             case ArrayLength arrayLength:

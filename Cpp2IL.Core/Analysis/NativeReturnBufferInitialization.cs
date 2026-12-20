@@ -19,6 +19,7 @@ internal static class NativeReturnBufferInitialization
     {
         var graph = method.ControlFlowGraph!;
         var sizes = storageTypes.ToDictionary(pair => pair.Key, pair => checked((int)TypeSizes.UnboxedSize(pair.Value, method.AppContext.Binary.PointerSizeBytes)));
+        var valueArguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
         var universe = new HashSet<(string, int)>(sizes.SelectMany(pair => Enumerable.Range(0, pair.Value).Select(offset => (pair.Key, offset))));
         var outputs = graph.Blocks.ToDictionary(block => block, block => block == graph.EntryBlock ? new HashSet<(string, int)>() : new HashSet<(string, int)>(universe));
         var inputs = new Dictionary<Block, HashSet<(string, int)>>();
@@ -47,6 +48,16 @@ internal static class NativeReturnBufferInitialization
             var writes = new List<(string, int)>();
             for (var index = 0; index < instruction.Operands.Count; index++)
             {
+                if (instruction.Operands[index] is Register { IsStorage: true } whole && sizes.TryGetValue(whole.Name, out var wholeSize))
+                {
+                    var wholeWrite = instruction.OpCode == OpCode.Move && Equals(instruction.Destination, whole);
+                    foreach (var offset in Enumerable.Range(0, wholeSize))
+                    {
+                        if (!wholeWrite && validate && !initialized.Contains((whole.Name, offset)))
+                            throw new DecompilerException("Native value argument reads an uninitialized stack byte");
+                        if (wholeWrite) writes.Add((whole.Name, offset));
+                    }
+                }
                 if (instruction.Operands[index] is not MemoryOperand { Base: Register { IsStorage: true } register } memory
                     || !sizes.ContainsKey(register.Name)) continue;
                 var width = memory.WidthBits / 8;
@@ -61,6 +72,21 @@ internal static class NativeReturnBufferInitialization
                 }
             }
             initialized.UnionWith(writes);
+            if (instruction.IsCall && valueArguments != null)
+            {
+                var copied = instruction.Operands.OfType<Register>().Where(register => valueArguments.ContainsKey(register.Name)).ToArray();
+                if (copied.GroupBy(register => register.Name).Any(group => group.Count() > 1))
+                    throw new DecompilerException("Native value arguments share observable copied storage");
+                foreach (var argument in copied)
+                {
+                    if (instruction.NativeReturnBuffer is AddressOf { Target: Register outputBuffer } && outputBuffer.Name == argument.Name)
+                        throw new DecompilerException("Native value argument aliases its call return buffer");
+                    // The native callee owns this copy and may change it. A
+                    // managed by-value call does not publish those changes.
+                    // Require new native writes before any subsequent read.
+                    foreach (var offset in Enumerable.Range(0, sizes[argument.Name])) initialized.Remove((argument.Name, offset));
+                }
+            }
             if (instruction.NativeReturnBuffer is not AddressOf { Target: Register { IsStorage: true } buffer }
                 || !sizes.TryGetValue(buffer.Name, out var size)) return;
             var target = instruction.Operands[0] as MethodAnalysisContext;

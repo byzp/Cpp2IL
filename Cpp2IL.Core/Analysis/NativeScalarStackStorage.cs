@@ -24,6 +24,7 @@ internal static class NativeScalarStackStorage
         var warnings = method.AnalysisWarnings;
         var sizes = method.GetExtraData<Dictionary<string, int>>(SizesKey);
         var buffers = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey);
+        var arguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
         try
         {
             method.AnalysisWarnings = [];
@@ -41,6 +42,7 @@ internal static class NativeScalarStackStorage
             method.AnalysisWarnings = warnings;
             if (sizes == null) method.RemoveExtraData(SizesKey); else method.PutExtraData(SizesKey, sizes);
             if (buffers == null) method.RemoveExtraData(NativeStackReturnBuffers.TypesKey); else method.PutExtraData(NativeStackReturnBuffers.TypesKey, buffers);
+            if (arguments == null) method.RemoveExtraData(NativeStackValueArguments.TypesKey); else method.PutExtraData(NativeStackValueArguments.TypesKey, arguments);
         }
     }
     private sealed record Region(int Start, int Size, Register Storage)

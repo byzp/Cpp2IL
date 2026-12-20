@@ -61,7 +61,9 @@ internal static class NativeStackReturnBuffers
         }
 
         if (regions.Count == 0) return;
-        method.PutExtraData(TypesKey, regions.ToDictionary(region => region.Storage.Name, region => region.Type));
+        var storageTypes = new Dictionary<string, TypeAnalysisContext>(method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(TypesKey) ?? []);
+        foreach (var region in regions) storageTypes[region.Storage.Name] = region.Type;
+        method.PutExtraData(TypesKey, storageTypes);
         foreach (var instruction in graph.Instructions)
         for (var index = 0; index < instruction.Operands.Count; index++)
         {
@@ -108,17 +110,17 @@ internal static class NativeStackReturnBuffers
                 instruction.SetOperand(index, memory);
             }
         }
-        NativeReturnBufferInitialization.Verify(method, regions.ToDictionary(region => region.Storage.Name, region => region.Type));
+        NativeReturnBufferInitialization.Verify(method, storageTypes);
     }
 
-    private static int? Address(IOperand operand, Dictionary<int, int> state) => operand switch
+    internal static int? Address(IOperand operand, Dictionary<int, int> state) => operand switch
     {
         AddressOf { Target: StackOffset stack } => stack.Offset,
         Register register when state.TryGetValue(register.Number, out var offset) => offset,
         _ => null,
     };
 
-    private static Dictionary<Instruction, Dictionary<int, int>> StackAddresses(ISILControlFlowGraph graph, bool windows)
+    internal static Dictionary<Instruction, Dictionary<int, int>> StackAddresses(ISILControlFlowGraph graph, bool windows)
     {
         var savedRegisters = new HashSet<int>(graph.Instructions.SelectMany(instruction => instruction.Operands).OfType<Register>()
             .Where(register => register.Name is "rbx" or "rbp" or "r12" or "r13" or "r14" or "r15"
