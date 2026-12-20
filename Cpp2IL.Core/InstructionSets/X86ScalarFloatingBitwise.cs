@@ -9,7 +9,7 @@ namespace Cpp2IL.Core.InstructionSets;
 // are known scalars and every surviving result use ignores the other lanes.
 internal static class X86ScalarFloatingBitwise
 {
-    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context)
+    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context, ISet<int>? nonReturningCalls = null)
     {
         var result = new Dictionary<int, int>();
         var found = false;
@@ -22,7 +22,7 @@ internal static class X86ScalarFloatingBitwise
         {
             var instruction = body[end];
             if (instruction.FlowControl is not (FlowControl.Next or FlowControl.Return))
-                return X86ScalarFloatingBitwiseControlFlow.Find(body, context);
+                return X86ScalarFloatingBitwiseControlFlow.Find(body, context, nonReturningCalls ?? X86NonReturningCalls.Find(context, body));
             if (instruction.IsInvalid
                 || instruction.SegmentPrefix is Register.FS or Register.GS || TouchesFloatingState(instruction.Mnemonic)
                 || pe != null && context.UnderlyingPointer != 0 && (!pe.IsExceptionHandlerFree(instruction.IP)

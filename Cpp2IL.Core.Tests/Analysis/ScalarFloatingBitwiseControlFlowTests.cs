@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -118,6 +120,96 @@ public class ScalarFloatingBitwiseControlFlowTests
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemSingleType,
             Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [app.SystemTypes.SystemSingleType, app.SystemTypes.SystemSingleType]);
         Assert.That(X86ScalarFloatingBitwise.Find(Decode(program), context), Has.Count.EqualTo(count));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AProvenExceptionalExitPreservesFloatingBitsAndTheOriginalThrowEffects(bool wide)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Requires native x64 execution.");
+        var testApp = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(testApp);
+        var scalar = wide ? testApp.SystemTypes.SystemDoubleType : testApp.SystemTypes.SystemSingleType;
+        var context = new InjectedMethodAnalysisContext(testApp.SystemTypes.SystemObjectType, "Run", scalar,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [scalar, scalar, testApp.SystemTypes.SystemInt32Type]);
+        var bitwise = Convert.FromHexString((wide ? "66" : "") + "0f54c1");
+        var program = Convert.FromHexString("4585c074").Concat(new[] { (byte)(bitwise.Length + 1) }).Concat(bitwise)
+            .Concat(Convert.FromHexString("c3b92a000000e800000000cc")).ToArray();
+        var native = Decode(Convert.ToHexString(program));
+        var call = native.Single(instruction => instruction.Mnemonic == Native.Mnemonic.Call);
+        var target = new InjectedMethodAnalysisContext(testApp.SystemTypes.SystemObjectType, "Raise", testApp.SystemTypes.SystemVoidType,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [testApp.SystemTypes.SystemInt32Type]);
+        testApp.MethodsByAddress[call.NearBranchTarget] = [target];
+        // This supplies the established no-return contract at the lifter
+        // boundary. Native execution below covers the ordinary return path;
+        // the actual managed target must retain its effect and exception.
+        testApp.NonReturningFunctionsByAddress[call.NearBranchTarget] = true;
+        context.RawBytes = new BinarySlice(program);
+        NativeReturnBufferMethodTests.Lift(context, program);
+        Assert.That(context.ControlFlowGraph!.Instructions.Count(instruction => instruction.OpCode == OpCode.FloatBitwise), Is.EqualTo(1));
+        var original = context.ControlFlowGraph.Instructions.Single(instruction => instruction.IsCall);
+        Assert.That(original.IsNonReturning, Is.True); Assert.That(original.Operands[0], Is.SameAs(target));
+
+        var assembly = new AssemblyDefinition("ExceptionalFloatingBits" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("ExceptionalFloatingBits.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        var owner = new TypeDefinition("Tests", "Calls", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        var effect = new FieldDefinition("Effect", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, module.CorLibTypeFactory.Int32); owner.Fields.Add(effect);
+        var raise = new MethodDefinition("Raise", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Int32])); owner.Methods.Add(raise); target.PutExtraData("AsmResolverMethod", raise);
+        raise.CilMethodBody = new CilMethodBody(); var il = raise.CilMethodBody.Instructions;
+        il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Stsfld, effect); il.Add(CilOpCodes.Ldstr, "original effect");
+        var constructor = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "InvalidOperationException")
+            .CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.String]));
+        il.Add(CilOpCodes.Newobj, constructor); il.Add(CilOpCodes.Throw);
+        var signature = wide ? module.CorLibTypeFactory.Double : module.CorLibTypeFactory.Single;
+        var run = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(signature, [signature, signature, module.CorLibTypeFactory.Int32])); owner.Methods.Add(run);
+        IlGenerator.GenerateIl(context, run);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty); Assert.That(context.AnalysisWarnings, Is.Empty);
+        var binary = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var images = new[] { binary, NativeReturnBufferMethodTests.Recompile(binary) }.Select(Reflection.Assembly.Load).ToArray();
+        using var cpu = new X86PointerMemoryTests.NativeProgram((OperatingSystem.IsWindows() ? Array.Empty<byte>() : Convert.FromHexString("4989f8")).Concat(program).ToArray());
+        ulong[] bits = wide ? [0, 0x8000000000000000, 1, 0x3ff0000000000000, 0xbff0000000000000,
+                0x7ff0000000000000, 0xfff0000000000000, 0x7ff8123456789abc, 0x7ff0123456789abc, 0x7fffffffffffffff]
+            : [0, 0x80000000, 1, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc12345, 0x7f812345, 0x7fffffff];
+        foreach (var first in bits) foreach (var second in bits) foreach (var condition in new[] { -1, 1, 2 })
+        {
+            object left = wide ? BitConverter.Int64BitsToDouble(unchecked((long)first)) : (object)BitConverter.Int32BitsToSingle(unchecked((int)first));
+            object right = wide ? BitConverter.Int64BitsToDouble(unchecked((long)second)) : (object)BitConverter.Int32BitsToSingle(unchecked((int)second));
+            var expected = wide ? unchecked((ulong)BitConverter.DoubleToInt64Bits(Marshal.GetDelegateForFunctionPointer<Double>(cpu.Address)((double)left, (double)right, condition)))
+                : unchecked((uint)BitConverter.SingleToInt32Bits(Marshal.GetDelegateForFunctionPointer<Single>(cpu.Address)((float)left, (float)right, condition)));
+            foreach (var image in images)
+            {
+                var result = image.GetType("Tests.Calls")!.GetMethod("Run")!.Invoke(null, [left, right, condition])!;
+                var actual = wide ? unchecked((ulong)BitConverter.DoubleToInt64Bits((double)result)) : unchecked((uint)BitConverter.SingleToInt32Bits((float)result));
+                Assert.That(actual, Is.EqualTo(expected));
+            }
+        }
+        foreach (var image in images)
+        {
+            var type = image.GetType("Tests.Calls")!;
+            object argument = wide ? 1.0 : (object)1.0f;
+            var failure = Assert.Throws<Reflection.TargetInvocationException>(() => type.GetMethod("Run")!.Invoke(null, [argument, argument, 0]));
+            Assert.That(failure!.InnerException, Is.TypeOf<InvalidOperationException>().With.Message.EqualTo("original effect"));
+            Assert.That(type.GetField("Effect")!.GetValue(null), Is.EqualTo(42));
+        }
+    }
+
+    [TestCase("4585c074040f54c1c3e800000000", true, 1)]
+    [TestCase("4585c074040f54c1c3e800000000cc", true, 1)]
+    [TestCase("4585c074040f54c1c3e800000000cc", false, 0)]
+    [TestCase("4585c074040f54c1c3cc", true, 0)]
+    [TestCase("0f54c14585c07401c3e800000000", true, 0)]
+    [TestCase("4585c074040f54c1c3ffd0cc", true, 0)]
+    public void OnlyAProvenDirectTerminalCallCutsAnExceptionalPath(string program, bool proven, int count)
+    {
+        var native = Decode(program);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemSingleType,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [app.SystemTypes.SystemSingleType, app.SystemTypes.SystemSingleType]);
+        var exits = proven ? native.Select((instruction, index) => index).Where(index => native[index].FlowControl is Native.FlowControl.Call or Native.FlowControl.IndirectCall
+            || native[index].Mnemonic == Native.Mnemonic.Int3).ToHashSet() : [];
+        Assert.That(X86ScalarFloatingBitwise.Find(native, context, exits), Has.Count.EqualTo(count));
     }
 
     private static Native.Instruction[] Decode(string program)

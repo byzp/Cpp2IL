@@ -9,13 +9,13 @@ namespace Cpp2IL.Core.InstructionSets;
 
 internal static class X86ScalarFloatingBitwiseControlFlow
 {
-    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context)
+    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context, ISet<int>? nonReturningCalls = null)
     {
         var result = new Dictionary<int, int>();
         if (body.Count == 0 || body.Count > 32768 || context.AppContext.Binary.is32Bit) return result;
         var pe = context.AppContext.Binary as PE;
         if (context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(context.UnderlyingPointer))) return result;
-        if (!TryBuildGraph(body, context, pe, out var successors, out var predecessors, out var reachable)) return result;
+        if (!TryBuildGraph(body, context, pe, nonReturningCalls, out var successors, out var predecessors, out var reachable)) return result;
         var info = new InstructionInfoFactory();
         var inputs = new Dictionary<Register, int>?[body.Count]; var outputs = new Dictionary<Register, int>?[body.Count];
         var entry = X86ScalarFloatingBitwise.InitialScalars(context);
@@ -60,7 +60,7 @@ internal static class X86ScalarFloatingBitwiseControlFlow
         return result;
     }
 
-    private static bool TryBuildGraph(IReadOnlyList<Instruction> body, MethodAnalysisContext context, PE? pe,
+    private static bool TryBuildGraph(IReadOnlyList<Instruction> body, MethodAnalysisContext context, PE? pe, ISet<int>? nonReturningCalls,
         out List<int>[] successors, out List<int>[] predecessors, out HashSet<int> reachable)
     {
         successors = Enumerable.Range(0, body.Count).Select(_ => new List<int>()).ToArray();
@@ -80,6 +80,11 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                 || X86ScalarFloatingBitwise.TouchesFloatingState(instruction.Mnemonic)
                 || context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(instruction.IP)
                     || !pe.TryReadReadOnlyExecutableBytes(instruction.IP, instruction.Length, out _))) return false;
+            // Reuse the lifter's complete native no-return proof. The call
+            // remains a reachable effect; only its impossible fallthrough is
+            // absent. INT3 padding alone never establishes this contract.
+            if (nonReturningCalls?.Contains(index) == true && instruction.FlowControl == FlowControl.Call
+                && instruction.Op0Kind == OpKind.NearBranch64) continue;
             switch (instruction.FlowControl)
             {
                 case FlowControl.Return: returns++; break;

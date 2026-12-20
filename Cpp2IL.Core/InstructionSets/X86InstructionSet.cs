@@ -88,7 +88,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
-        var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context);
+        var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning);
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))
