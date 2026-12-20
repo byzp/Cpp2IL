@@ -37,6 +37,14 @@ public static class DeadCodeEliminator
             for (var index = 0; index < instruction.Operands.Count; index++)
             {
                 var operand = instruction.Operands[index];
+                // A by-value call reads the whole physical storage local.
+                // Its preceding byte stores remain live even when there is
+                // no separate MemoryOperand load before the call.
+                if (operand is LocalVariable { Register.IsStorage: true } whole
+                    && !ReferenceEquals(instruction.Destination, whole))
+                    readStorage.Add(whole.Register.Name);
+                if (operand is AddressOf { Target: LocalVariable { Register.IsStorage: true } addressed })
+                    readStorage.Add(addressed.Register.Name);
                 var memory = (operand is AddressOf address ? address.Target : operand) as MemoryOperand?;
                 if (memory is not { IsLocalStorage: true, Base: LocalVariable storage }) continue;
                 if (index != 0 || instruction.OpCode != OpCode.Move || operand is AddressOf)

@@ -333,6 +333,17 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is MemoryOperand { IsLocalStorage: true } stackStorage)
                 {
+                    if (stackStorage.WidthBits == 128)
+                    {
+                        if (stackStorage.Base is not LocalVariable { Register.IsNativeValueStorage: true }
+                            || DestinationType(instruction.Operands[1]) is not { } copiedValue)
+                            throw new DecompilerException("Cannot prove native vector value argument storage");
+                        NativeAggregateFieldAnalysisContext.Create(copiedValue).RequireManagedLayout();
+                        LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, copiedValue);
+                        LoadOperand(instruction.Operands[1], method, locals, writeLine, copiedValue);
+                        instructions.Add(CilOpCodes.Stobj, copiedValue.ToTypeSignature().ToTypeDefOrRef());
+                        break;
+                    }
                     LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, context.AppContext.SystemTypes.SystemByteType);
                     LoadScalarStackBits(instruction.Operands[1], stackStorage.WidthBits / 8, method, locals, writeLine);
                     instructions.Add(stackStorage.WidthBits switch
@@ -2028,11 +2039,11 @@ public static class IlGenerator
     {
         if (memory.IsLocalStorage)
         {
-            if (memory.Base is not LocalVariable { Register.LocalStorageSizeBytes: > 0, Type: { } localType }
+            if (memory.Base is not LocalVariable { Type: { } localType } local
+                || NativeLocalStorageSize(local) <= 0
                 || memory.Index != null || memory.Scale != 0 || memory.WidthBits is not (8 or 16 or 32 or 64))
                 throw new DecompilerException("Cannot prove native scalar local storage");
-            var local = (LocalVariable)memory.Base;
-            if (memory.Addend < 0 || memory.Addend + memory.WidthBits / 8 > local.Register.LocalStorageSizeBytes)
+            if (memory.Addend < 0 || memory.Addend + memory.WidthBits / 8 > NativeLocalStorageSize(local))
                 throw new DecompilerException("Native scalar local access exceeds its byte storage");
             var system = localType.AppContext.SystemTypes;
             return (memory.WidthBits, memory.IsFloatingPoint, memory.SignExtend) switch
@@ -2071,15 +2082,23 @@ public static class IlGenerator
         };
     }
 
+    private static int NativeLocalStorageSize(LocalVariable local)
+    {
+        if (!local.Register.IsNativeValueStorage) return local.Register.LocalStorageSizeBytes;
+        var type = local.Type ?? throw new DecompilerException("Untyped native value argument storage");
+        NativeStackValueArguments.RequireLayout(type, true);
+        return checked((int)Utils.TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes));
+    }
+
     private static void LoadNativeMemoryAddress(MemoryOperand memory, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, TypeAnalysisContext storageType)
     {
         var instructions = method.CilMethodBody!.Instructions;
         if (memory.IsLocalStorage)
         {
-            if (memory.Base is not LocalVariable local || local.Register.LocalStorageSizeBytes <= 0
+            if (memory.Base is not LocalVariable local || NativeLocalStorageSize(local) <= 0
                 || memory.Index != null || memory.Scale != 0 || memory.Addend < 0
-                || memory.Addend + memory.WidthBits / 8 > local.Register.LocalStorageSizeBytes)
+                || memory.Addend + memory.WidthBits / 8 > NativeLocalStorageSize(local))
                 throw new DecompilerException("Cannot address a native scalar local byte range");
             LoadLocalAddress(local, method, locals);
             // This reference-free stack storage cannot move during a GC.

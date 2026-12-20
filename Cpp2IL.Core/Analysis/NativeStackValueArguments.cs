@@ -104,10 +104,20 @@ internal static class NativeStackValueArguments
                 }
                 else
                 {
-                    if (slot.WidthBits is not (8 or 16 or 32 or 64) || (long)slot.Offset + slot.WidthBits / 8 > region.End || slot.RequiredAlignment != 0)
+                    if (slot.WidthBits is not (8 or 16 or 32 or 64 or 128) || (long)slot.Offset + slot.WidthBits / 8 > region.End)
                         throw new DecompilerException("Cannot prove a complete native value argument storage access");
+                    if (slot.RequiredAlignment != 0 && !(slot.WidthBits == 128 && slot.RequiredAlignment == 16
+                        && ((long)slot.Offset + 8) % 16 == 0))
+                        throw new DecompilerException("Cannot prove native value copy stack alignment");
+                    if (slot.WidthBits == 128)
+                    {
+                        if (index != 0 || instruction.OpCode != OpCode.Move)
+                            throw new DecompilerException("Cannot prove a native vector read from value argument storage");
+                        RequireCompleteVectorSource(method, instruction);
+                    }
                     instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: slot.Offset - region.Start)
-                        { WidthBits = slot.WidthBits, IsFloatingPoint = slot.IsFloatingPoint, SignExtend = slot.SignExtend, ClearUpper32 = slot.ClearUpper32 });
+                        { IsLocalStorage = true, WidthBits = slot.WidthBits, IsFloatingPoint = slot.IsFloatingPoint,
+                            SignExtend = slot.SignExtend, ClearUpper32 = slot.ClearUpper32 });
                 }
                 continue;
             }
@@ -134,40 +144,79 @@ internal static class NativeStackValueArguments
         _ => null,
     };
 
+    private static void RequireCompleteVectorSource(MethodAnalysisContext method, ISIL.Instruction store)
+    {
+        // Scalar XMM writes do not define the other vector lanes. Type recovery
+        // alone cannot prove a MOVAPS store captured every original input bit.
+        if (store.Operands[1] is Register source)
+        {
+            var block = method.ControlFlowGraph!.Blocks.Single(candidate => candidate.Instructions.Contains(store));
+            for (var index = block.Instructions.IndexOf(store) - 1; index >= 0; index--)
+            {
+                var previous = block.Instructions[index];
+                if (previous.IsCall || previous.OpCode is OpCode.Invalid or OpCode.NotImplemented) break;
+                if (previous.Destination is not Register written || written != source) continue;
+                if (previous is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 128 }] }) return;
+                break;
+            }
+        }
+        throw new DecompilerException("Cannot prove a complete native vector value copy source");
+    }
+
     internal static void RequireLayout(TypeAnalysisContext type, bool emitted)
     {
         var size = TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes);
-        if (!type.IsValueType || type.IsEnumType || type.GenericParameters.Count != 0 || type is GenericInstanceTypeAnalysisContext
-            || (type.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.SequentialLayout || size is <= 8 or > 4096)
+        if (size is <= 8 or > 4096)
             throw new DecompilerException("Cannot prove a sequential native value argument layout");
-        var fields = type.Fields.Where(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0).ToArray();
-        var packing = type.Definition?.PackingSize ?? 0;
-        var offset = 0; var alignment = 1;
-        foreach (var field in fields)
+        RequireLayout(type, emitted, new HashSet<TypeAnalysisContext>());
+    }
+
+    private static (int Size, int Alignment) RequireLayout(TypeAnalysisContext type, bool emitted, HashSet<TypeAnalysisContext> active)
+    {
+        var size = TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes);
+        if (!type.IsValueType || type.IsEnumType || type.GenericParameters.Count != 0 || type is GenericInstanceTypeAnalysisContext
+            || (type.Attributes & TypeAttributes.LayoutMask) != TypeAttributes.SequentialLayout || size is <= 0 or > 4096
+            || type.BaseType?.FullName != "System.ValueType")
+            throw new DecompilerException("Cannot prove a sequential native value argument layout");
+        if (!active.Add(type)) throw new DecompilerException("Native value argument has a recursive field layout");
+        try
         {
-            if (NativeScalarValueLayout.Width(field.FieldType) is not { } width)
-                throw new DecompilerException("Native value argument contains references or unknown field storage");
-            var fieldAlignment = packing == 0 ? width : Math.Min(width, (int)packing);
-            alignment = Math.Max(alignment, fieldAlignment);
-            offset = (offset + fieldAlignment - 1) & -fieldAlignment;
-            if (field.Offset != offset) throw new DecompilerException("Native value argument field offsets differ from its layout");
-            offset += width;
+            var fields = type.Fields.Where(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0).ToArray();
+            var packing = type.Definition is { PackingSizeIsDefault: false } definition ? definition.PackingSize : 0;
+            var offset = 0; var alignment = 1;
+            foreach (var field in fields)
+            {
+                int width, naturalAlignment;
+                if (NativeScalarValueLayout.Width(field.FieldType) is { } scalarWidth)
+                    width = naturalAlignment = scalarWidth;
+                else if (field.FieldType.IsValueType && field.FieldType is not ReferencedTypeAnalysisContext)
+                    (width, naturalAlignment) = RequireLayout(field.FieldType, emitted, active);
+                else
+                    throw new DecompilerException("Native value argument contains references or unknown field storage");
+                var fieldAlignment = packing == 0 ? naturalAlignment : Math.Min(naturalAlignment, (int)packing);
+                alignment = Math.Max(alignment, fieldAlignment);
+                offset = (offset + fieldAlignment - 1) & -fieldAlignment;
+                if (field.Offset != offset) throw new DecompilerException("Native value argument field offsets differ from its layout");
+                offset += width;
+            }
+            if (fields.Length == 0 || ((offset + alignment - 1) & -alignment) != size)
+                throw new DecompilerException("Native value argument size differs from its field layout");
+            if (!emitted) return ((int)size, alignment);
+            var managed = type.GetExtraData<TypeDefinition>("AsmResolverType");
+            if (managed == null || !managed.IsSequentialLayout || managed.BaseType?.FullName != "System.ValueType"
+                || (managed.ClassLayout?.PackingSize ?? 0) != packing || managed.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
+                throw new DecompilerException("Cannot prove emitted native value argument storage");
+            var declared = managed.Fields.Where(field => !field.IsStatic).ToArray();
+            if (declared.Length != fields.Length) throw new DecompilerException("Native value argument fields differ from emitted fields");
+            for (var index = 0; index < fields.Length; index++)
+            {
+                var field = fields[index].GetExtraData<FieldDefinition>("AsmResolverField");
+                if (field == null || !ReferenceEquals(declared[index], field) || field.DeclaringType != managed
+                    || field.Signature?.FieldType.FullName != fields[index].FieldType.ToTypeSignature().FullName)
+                    throw new DecompilerException("Native value argument field types or order differ from emitted fields");
+            }
+            return ((int)size, alignment);
         }
-        if (fields.Length == 0 || ((offset + alignment - 1) & -alignment) != size)
-            throw new DecompilerException("Native value argument size differs from its field layout");
-        if (!emitted) return;
-        var managed = type.GetExtraData<TypeDefinition>("AsmResolverType");
-        if (managed == null || !managed.IsSequentialLayout || managed.BaseType?.FullName != "System.ValueType"
-            || (managed.ClassLayout?.PackingSize ?? 0) != packing || managed.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
-            throw new DecompilerException("Cannot prove emitted native value argument storage");
-        var declared = managed.Fields.Where(field => !field.IsStatic).ToArray();
-        if (declared.Length != fields.Length) throw new DecompilerException("Native value argument fields differ from emitted fields");
-        for (var index = 0; index < fields.Length; index++)
-        {
-            var field = fields[index].GetExtraData<FieldDefinition>("AsmResolverField");
-            if (field == null || !ReferenceEquals(declared[index], field) || field.DeclaringType != managed
-                || field.Signature?.FieldType.FullName != fields[index].FieldType.ToTypeSignature().FullName)
-                throw new DecompilerException("Native value argument field types or order differ from emitted fields");
-        }
+        finally { active.Remove(type); }
     }
 }
