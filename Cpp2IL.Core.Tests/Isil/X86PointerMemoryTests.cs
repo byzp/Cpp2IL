@@ -509,7 +509,8 @@ public unsafe class X86PointerMemoryTests
     }
 
     internal static Type[] Compile(ApplicationAnalysisContext app, IEnumerable<(string Name, string Program)> fixtures, TypeAnalysisContext valueType,
-        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null, bool foldConstants = false, bool recoverIntegerSlices = false)
+        TypeAnalysisContext? pointerType = null, TypeAnalysisContext? comparandType = null, bool foldConstants = false, bool recoverIntegerSlices = false,
+        bool analyzeStack = false)
     {
         var assembly = new AssemblyDefinition("Pointers" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
@@ -523,11 +524,12 @@ public unsafe class X86PointerMemoryTests
             var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, name, valueType,
                 System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static,
                 [pointer, comparand, valueType]);
+            if (analyzeStack) context.RawBytes = new BinarySlice(Hex(program));
             var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(Hex(program)));
             var native = new List<Iced.Intel.Instruction>();
             while (decoder.IP < (ulong)Hex(program).Length) native.Add(decoder.Decode());
             context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native));
-            if (name.Contains("StackFence", StringComparison.Ordinal)) StackAnalyzer.Analyze(context);
+            if (analyzeStack || name.Contains("StackFence", StringComparison.Ordinal)) StackAnalyzer.Analyze(context);
             if (recoverIntegerSlices) context.ControlFlowGraph.RemoveUnreachableBlocks();
             context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph);
             context.ParameterOperands = [new Register(null, "rcx"), new Register(null, "rdx"), new Register(null, valueType.FullName is "System.Single" or "System.Double" ? "xmm2" : "r8")];

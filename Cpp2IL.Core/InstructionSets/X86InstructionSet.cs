@@ -364,7 +364,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cvtpd2ps: // double to float
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
                 if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.IsGPR32()
-                    && (instruction.Op1Kind.IsImmediate() || instruction.Op1Kind == OpKind.Register && instruction.Op1Register.IsGPR32()))
+                    && (instruction.Op1Kind.IsImmediate() || instruction.Op1Kind == OpKind.Memory
+                        || instruction.Op1Kind == OpKind.Register && instruction.Op1Register.IsGPR32()))
                 {
                     var wordDestination = ConvertOperand(instruction, 0);
                     Add(instruction.IP, ISIL.OpCode.IntegerInsert, wordDestination, wordDestination, ConvertOperand(instruction, 1), Imm(32), Imm(0));
@@ -639,23 +640,20 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Sub:
             case Mnemonic.Add:
-                var isSubtract = instruction.Mnemonic == Mnemonic.Sub;
-
-                // Special case - stack shift
                 if (instruction.Op0Register == Register.RSP && instruction.Op1Kind.IsImmediate())
                 {
-                    var amount = (int)instruction.GetImmediate(1);
-                    Add(instruction.IP, ISIL.OpCode.ShiftStack, Imm(isSubtract ? -amount : amount));
+                    var amount = unchecked((long)instruction.GetImmediate(1));
+                    var stackShift = Add(instruction.IP, ISIL.OpCode.ShiftStack, Imm(instruction.Mnemonic == Mnemonic.Sub ? -amount : amount));
+                    // Relative stack positions do not identify the absolute
+                    // native stack address. Never reuse earlier arithmetic flags.
+                    foreach (var name in new[] { "ZF", "CF", "OF", "SF", "PF" })
+                        Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, name),
+                            new ISIL.StringLiteral("native stack arithmetic flag " + name)).NativeValueProducer = stackShift;
                     break;
                 }
-
-                var left = ConvertOperand(instruction, 0);
-                var right = ConvertOperand(instruction, 1);
-                if (isSubtract)
-                    Add(instruction.IP, ISIL.OpCode.Subtract, left, left, right);
-                else
-                    Add(instruction.IP, ISIL.OpCode.Add, left, left, right);
-
+                if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == Register.RSP)
+                    goto default;
+                AddIntegerArithmetic(instruction.Mnemonic == Mnemonic.Sub);
                 break;
             case Mnemonic.Sbb:
                 // MSVC materializes a carry condition as a 0/-1 mask with sbb r,r.
@@ -1214,6 +1212,66 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Add(instruction.IP, ISIL.OpCode.Move, captured, value);
                     value = captured;
                 }
+                var bits = new ISIL.Register(null, name);
+                var shift = instruction.GetOpKind(operand) == OpKind.Register
+                    && instruction.GetOpRegister(operand) is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, bits, value, Imm(width), Imm(shift), Imm(0));
+                return bits;
+            }
+        }
+
+        void AddIntegerArithmetic(bool subtract)
+        {
+            var width = (instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize()) * 8;
+            if (width is not (8 or 16 or 32 or 64))
+            {
+                Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                return;
+            }
+            var destination = ConvertOperand(instruction, 0);
+            var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
+            if (subtract && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register == instruction.Op1Register)
+            {
+                if (width >= 32) Add(instruction.IP, ISIL.OpCode.Move, destination, Imm(0));
+                else Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, Imm(0), Imm(width), Imm(offset));
+                EmitIntegerFlags(Imm(0), Imm(0), width, true);
+                return;
+            }
+            var first = Read(0, "TEMP_ARITHMETIC_LEFT");
+            var second = Read(1, "TEMP_ARITHMETIC_RIGHT");
+            // Keep full-width address additions recognizable to the metadata
+            // resolver. Narrow results are integral slices, with exact wrapping.
+            ISIL.IOperand result = width == 64 && instruction.Op0Kind == OpKind.Register ? destination
+                : new ISIL.Register(null, "TEMP_ARITHMETIC_RESULT");
+            Add(instruction.IP, subtract ? ISIL.OpCode.Subtract : ISIL.OpCode.Add, result, first, second);
+            if (width < 64)
+            {
+                var wrapped = new ISIL.Register(null, "TEMP_ARITHMETIC_WRAPPED");
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, wrapped, result, Imm(width), Imm(0), Imm(0));
+                result = wrapped;
+                if (instruction.Op0Kind == OpKind.Register)
+                    Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, result, Imm(width), Imm(offset));
+            }
+            if (instruction.Op0Kind == OpKind.Memory) Add(instruction.IP, ISIL.OpCode.Move, destination, result);
+            // Captured inputs precede the write. Only a successful memory store
+            // updates EFLAGS; ZF/SF/PF describe the wrapped native result.
+            foreach (var (name, flag) in new[] { ("ZF", ISIL.IntegerFlag.Zero), ("SF", ISIL.IntegerFlag.Sign), ("PF", ISIL.IntegerFlag.Parity) })
+                Add(instruction.IP, ISIL.OpCode.IntegerTestFlag, new ISIL.Register(null, name), result, result, Imm(width), Imm((int)flag));
+            foreach (var (name, flag) in new[] { ("CF", ISIL.IntegerFlag.Carry), ("OF", ISIL.IntegerFlag.Overflow) })
+                Add(instruction.IP, ISIL.OpCode.IntegerCompareFlag, new ISIL.Register(null, name), subtract ? first : result,
+                    subtract ? second : first, Imm(width), Imm((int)flag));
+
+            ISIL.IOperand Read(int operand, string name)
+            {
+                var value = ConvertOperand(instruction, operand);
+                if (value is not ISIL.Immediate)
+                {
+                    var captured = new ISIL.Register(null, name + "_VALUE");
+                    Add(instruction.IP, ISIL.OpCode.Move, captured, value);
+                    value = captured;
+                }
+                if (width == 64) return value;
                 var bits = new ISIL.Register(null, name);
                 var shift = instruction.GetOpKind(operand) == OpKind.Register
                     && instruction.GetOpRegister(operand) is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;

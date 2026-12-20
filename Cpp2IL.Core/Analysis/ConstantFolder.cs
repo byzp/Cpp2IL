@@ -24,8 +24,18 @@ public static class ConstantFolder
     {
         // Integer algebraic identities cannot discard a faulting load, and do
         // not apply to IEEE floating-point arithmetic (e.g. -0.0 + 0.0).
-        if (instruction.Operands.Any(DeadCodeEliminator.MayFault)
-            || instruction.Operands.Any(IsFloatingPoint))
+        if (instruction.Operands.Any(DeadCodeEliminator.MayFault))
+            return false;
+
+        // A captured native value compared with itself has defined flags,
+        // including when its address bits cannot be represented in CLR IL.
+        if (instruction is { OpCode: OpCode.IntegerCompareFlag,
+                Operands: [_, LocalVariable or Immediate, _, Immediate { Value: 8 or 16 or 32 or 64 }, Immediate selfFlag] }
+            && instruction.Operands[1].Equals(instruction.Operands[2])
+            && selfFlag.Value is >= (long)IntegerFlag.Zero and <= (long)IntegerFlag.Parity)
+            return ToConstant(instruction, selfFlag.Value is (long)IntegerFlag.Zero or (long)IntegerFlag.Parity ? 1 : 0);
+
+        if (instruction.Operands.Any(IsFloatingPoint))
             return false;
 
         // x - 0 cannot borrow or overflow, independently of x's bits. The

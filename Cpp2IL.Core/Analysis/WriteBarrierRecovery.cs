@@ -307,9 +307,10 @@ public static class WriteBarrierRecovery
         AllPathsReach(operand, definitions, (op, _) => op is Immediate { Value: 0 });
 
     private static bool IsFlagValue(IOperand operand, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
-        AllPathsReach(operand, definitions, (op, _) => op is MemoryOperand { IsConstant: true, WidthBits: 0 or 32 } memory && (ulong)memory.Addend == flagAddress);
+        AllPathsReach(operand, definitions, (op, _) => op is MemoryOperand { IsConstant: true, WidthBits: 0 or 32 } memory && (ulong)memory.Addend == flagAddress,
+            lowBits: 32);
 
-    private static bool AllPathsReach(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, System.Func<IOperand, ISIL.Instruction?, bool> accept, Dictionary<LocalVariable, bool>? memo = null, bool allowNot = false)
+    private static bool AllPathsReach(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, System.Func<IOperand, ISIL.Instruction?, bool> accept, Dictionary<LocalVariable, bool>? memo = null, bool allowNot = false, int lowBits = 0)
     {
         if (operand is not LocalVariable local)
             return accept(operand, null);
@@ -324,9 +325,13 @@ public static class WriteBarrierRecovery
         memo[local] = false;
         var result = definition switch
         {
-            { OpCode: OpCode.Move, Operands: [_, { } source] } => AllPathsReach(source, definitions, accept, memo, allowNot),
-            { OpCode: OpCode.Not, Operands: [_, { } source] } when allowNot => AllPathsReach(source, definitions, accept, memo, allowNot),
-            { OpCode: OpCode.Phi } => definition.Operands.Count > 1 && definition.Operands.Skip(1).All(input => AllPathsReach(input, definitions, accept, memo, allowNot)),
+            { OpCode: OpCode.Move, Operands: [_, { } source] } => AllPathsReach(source, definitions, accept, memo, allowNot, lowBits),
+            { OpCode: OpCode.IntegerInsert, Operands: [_, _, var source, Immediate { Value: 32 or 64 } width, Immediate { Value: 0 }] }
+                when lowBits > 0 && width.Value >= lowBits => AllPathsReach(source, definitions, accept, memo, allowNot, lowBits),
+            { OpCode: OpCode.IntegerExtract, Operands: [_, var source, Immediate { Value: 32 or 64 } width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+                when lowBits > 0 && width.Value >= lowBits => AllPathsReach(source, definitions, accept, memo, allowNot, lowBits),
+            { OpCode: OpCode.Not, Operands: [_, { } source] } when allowNot => AllPathsReach(source, definitions, accept, memo, allowNot, lowBits),
+            { OpCode: OpCode.Phi } => definition.Operands.Count > 1 && definition.Operands.Skip(1).All(input => AllPathsReach(input, definitions, accept, memo, allowNot, lowBits)),
             _ => accept(local, definition),
         };
         memo[local] = result;
@@ -660,13 +665,22 @@ public static class WriteBarrierRecovery
     {
         var used = new HashSet<LocalVariable>(cfg.Blocks.SelectMany(b => b.Instructions).SelectMany(DeadCodeEliminator.UsedLocals));
         foreach (var instruction in cfg.Blocks.SelectMany(b => b.Instructions))
-            if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, MemoryOperand memory] }
-                && !used.Contains(destination)
-                && (IsFlagValue(memory, barrier.FlagAddress, definitions) || TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out _)))
+        {
+            if (instruction.Destination is not LocalVariable destination || used.Contains(destination)) continue;
+            var memory = instruction switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, MemoryOperand read] } => (MemoryOperand?)read,
+                { OpCode: OpCode.IntegerInsert, Operands: [_, _, MemoryOperand { WidthBits: 32 } read, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+                    when IsFlagValue(read, barrier.FlagAddress, definitions) => read,
+                _ => null,
+            };
+            if (memory is { } proven && (IsFlagValue(proven, barrier.FlagAddress, definitions)
+                || TryBitmapAddress(proven, definitions, barrier.BitmapAddress, out _)))
             {
                 instruction.OpCode = OpCode.Nop;
                 instruction.SetOperands();
             }
+        }
         DeadCodeEliminator.Run(cfg);
     }
 

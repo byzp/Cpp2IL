@@ -87,6 +87,37 @@ public class WriteBarrierRecoveryTests
         VerifyManagedStore(context);
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FullDwordFlagLoadsRetainTheProvenRuntimeGuard(bool indexed)
+    {
+        var (context, _, _) = Build(1, indexed);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(context.AppContext);
+        var load = context.ControlFlowGraph!.Instructions.Single(instruction => instruction is
+            { OpCode: OpCode.Move, Operands: [_, MemoryOperand { IsConstant: true, WidthBits: 32 }] });
+        load.OpCode = OpCode.IntegerInsert;
+        load.SetOperands(load.Operands[0], Imm(unchecked((long)0x12345678ffffffff)), load.Operands[1], Imm(32), Imm(0));
+        WriteBarrierRecovery.Run(context.ControlFlowGraph, Runtime);
+        Assert.That(context.ControlFlowGraph.Instructions.Any(instruction => instruction.OpCode == OpCode.CompareExchange), Is.False);
+        Assert.That(context.ControlFlowGraph.Instructions.SelectMany(instruction => instruction.Operands).OfType<MemoryOperand>(), Is.Empty);
+        VerifyManagedStore(context);
+    }
+
+    [TestCase(8, 0)]
+    [TestCase(16, 0)]
+    [TestCase(32, 8)]
+    public void PartialOrShiftedFlagWritesCannotEraseTheNativeRuntimeUpdate(int width, int offset)
+    {
+        var (context, exchange, guard) = Build(1, true);
+        var load = context.ControlFlowGraph!.Instructions.Single(instruction => instruction is
+            { OpCode: OpCode.Move, Operands: [_, MemoryOperand { IsConstant: true, WidthBits: 32 }] });
+        load.OpCode = OpCode.IntegerInsert;
+        load.SetOperands(load.Operands[0], Imm(0x10000), load.Operands[1], Imm(width), Imm(offset));
+        WriteBarrierRecovery.Run(context.ControlFlowGraph, Runtime);
+        Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(exchange));
+        Assert.That(guard.OpCode, Is.EqualTo(OpCode.ConditionalJump));
+    }
+
     [TestCase(16, 0)]
     [TestCase(8, 0)]
     [TestCase(32, 8)]
