@@ -347,7 +347,7 @@ public static class IlGenerator
                     if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
                     {
                         LoadScalarFieldAddress(field, method, locals);
-                        LoadScalarFieldBits(instruction.Operands[1], scalar.WidthBytes, method, locals, writeLine);
+                        LoadScalarStackBits(instruction.Operands[1], scalar.WidthBytes, method, locals, writeLine);
                         instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Stind_I1, 2 => CilOpCodes.Stind_I2, 4 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 });
                         break;
                     }

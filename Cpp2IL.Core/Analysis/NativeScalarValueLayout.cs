@@ -26,22 +26,28 @@ internal static class NativeScalarValueLayout
     {
         var generic = value as GenericInstanceTypeAnalysisContext;
         var definition = generic?.GenericType ?? value;
+        var layoutKind = definition.Attributes & Reflection.TypeAttributes.LayoutMask;
+        var explicitLayout = layoutKind == Reflection.TypeAttributes.ExplicitLayout;
         if (!value.IsValueType || value.IsEnumType || definition.Definition?.HasCctor == true
             || generic == null && definition.GenericParameters.Count != 0
-            || (definition.Attributes & Reflection.TypeAttributes.LayoutMask) != Reflection.TypeAttributes.SequentialLayout)
-            throw new DecompilerException("Cannot prove a sequential native scalar value layout");
+            || layoutKind is not (Reflection.TypeAttributes.SequentialLayout or Reflection.TypeAttributes.ExplicitLayout)
+            || explicitLayout && generic != null)
+            throw new DecompilerException("Cannot prove a native scalar value layout");
         var managed = definition.GetExtraData<TypeDefinition>("AsmResolverType");
-        if (managed == null || !managed.IsSequentialLayout || managed.BaseType?.FullName != "System.ValueType")
+        if (managed == null || (explicitLayout ? !managed.IsExplicitLayout : !managed.IsSequentialLayout)
+            || managed.BaseType?.FullName != "System.ValueType")
             throw new DecompilerException("Cannot prove the emitted scalar value layout");
         var fields = definition.Fields.Where(field => !field.IsStatic && (field.Attributes & Reflection.FieldAttributes.Literal) == 0).ToArray();
         var emitted = managed.Fields.Where(field => !field.IsStatic).ToArray();
         if (fields.Length == 0 || fields.Length != emitted.Length)
             throw new DecompilerException("Native scalar fields differ from emitted fields");
-        var nativePacking = definition.Definition?.PackingSize ?? 0;
+        // The packing bits are unused when metadata selects the default. Match
+        // the same effective packing that the assembly builder emits.
+        var nativePacking = definition.Definition is { PackingSizeIsDefault: false } native ? native.PackingSize : 0;
         var managedPacking = managed.ClassLayout?.PackingSize ?? 0;
         if (nativePacking != managedPacking)
             throw new DecompilerException("Native scalar packing differs from emitted packing");
-        var bytes = new bool[8]; var offset = 0; var alignment = 1;
+        var bytes = new bool[8]; var offset = 0; var extent = 0; var alignment = 1;
         for (var index = 0; index < fields.Length; index++)
         {
             var original = fields[index];
@@ -54,15 +60,20 @@ internal static class NativeScalarValueLayout
                 throw new DecompilerException("Native scalar field types or order differ from emitted fields");
             var fieldAlignment = nativePacking == 0 ? width : Math.Min(width, (int)nativePacking);
             alignment = Math.Max(alignment, fieldAlignment);
-            offset = (offset + fieldAlignment - 1) & -fieldAlignment;
+            offset = explicitLayout ? original.Offset : (offset + fieldAlignment - 1) & -fieldAlignment;
+            if (explicitLayout && (offset < 0 || field.FieldOffset != offset))
+                throw new DecompilerException("Native scalar field offsets differ from emitted explicit layout");
             if (generic == null && original.Offset != offset)
                 throw new DecompilerException("Native scalar field offsets differ from sequential layout");
-            if (offset + width > bytes.Length)
+            if ((long)offset + width > bytes.Length)
                 throw new DecompilerException("Native value is not a scalar register argument");
             for (var current = offset; current < offset + width; current++) bytes[current] = true;
             offset += width;
+            extent = Math.Max(extent, offset);
         }
-        var size = (offset + alignment - 1) & -alignment;
+        // Overlapping reference-free explicit fields describe the same bytes.
+        // The extent, rather than the sum of the field widths, is their size.
+        var size = (extent + alignment - 1) & -alignment;
         if (size is not (1 or 2 or 4 or 8) || copiedBytes <= 0 || copiedBytes > size
             || bytes.Take(copiedBytes).Any(initialized => !initialized)
             || managed.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
