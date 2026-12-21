@@ -34,7 +34,9 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
         set => GenericType.OverrideNamespace = value;
     }
 
-    public sealed override TypeAnalysisContext? DefaultBaseType { get; }
+    private readonly Lazy<TypeAnalysisContext?> _baseType;
+
+    public sealed override TypeAnalysisContext? DefaultBaseType => _baseType.Value;
 
     public sealed override Il2CppTypeEnum Type => Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST;
 
@@ -47,6 +49,7 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
 
     private GenericInstanceTypeAnalysisContext(Il2CppType rawType, ApplicationAnalysisContext context) : base(context.ResolveContextForAssembly(rawType.GetGenericClass().TypeDefinition.DeclaringAssembly!))
     {
+        _baseType = new Lazy<TypeAnalysisContext?>(ResolveBaseType);
         var underConstruction = _underConstruction ??= new();
         underConstruction[(context, rawType)] = this;
         try
@@ -67,12 +70,17 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
 
     public GenericInstanceTypeAnalysisContext(TypeAnalysisContext genericType, IEnumerable<TypeAnalysisContext> genericArguments) : base(genericType.CustomAttributeAssembly)
     {
+        _baseType = new Lazy<TypeAnalysisContext?>(ResolveBaseType);
         GenericType = genericType;
         GenericArguments.AddRange(genericArguments);
-        DefaultBaseType = genericType.BaseType;
 
         SetDeclaringType();
     }
+
+    // Defer inheritance until this instance has finished construction. A base
+    // may mention the derived instance in one of its generic arguments.
+    private TypeAnalysisContext? ResolveBaseType() => GenericType.BaseType is { } baseType
+        ? GenericInstantiation.Instantiate(baseType, GenericArguments, []) : null;
 
     /// <summary>
     /// Get or create a <see cref="GenericInstanceTypeAnalysisContext"/> from an <see cref="Il2CppType"/>.
