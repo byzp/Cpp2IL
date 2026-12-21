@@ -333,6 +333,8 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is MemoryOperand { IsLocalStorage: true } stackStorage)
                 {
+                    if (stackStorage.Base is LocalVariable { Type: { } nativeValue } && NativeReferenceValueCopies.ContainsReferences(nativeValue))
+                        throw new DecompilerException("Native reference value storage requires a complete managed value copy");
                     if (stackStorage.WidthBits == 128)
                     {
                         if (stackStorage.Base is not LocalVariable { Register.IsNativeValueStorage: true }
@@ -1488,7 +1490,8 @@ public static class IlGenerator
                 if (expectedType is { IsValueType: true } && expectedType.FullName is not ("System.Int64" or "System.UInt64")
                     && NativeFieldSpanAnalysisContext.Width(expectedType) == null)
                 {
-                    NativeAggregateFieldAnalysisContext.Create(expectedType).RequireManagedLayout();
+                    if (NativeReferenceValueCopies.ContainsReferences(expectedType)) NativeReferenceValueCopies.RequireCompleteLayout(expectedType);
+                    else NativeAggregateFieldAnalysisContext.Create(expectedType).RequireManagedLayout();
                     var value = new CilLocalVariable(expectedType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(value);
                     instructions.Add(CilOpCodes.Ldloca, value); instructions.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
                     instructions.Add(CilOpCodes.Ldloc, value);
@@ -1520,7 +1523,7 @@ public static class IlGenerator
                 break;
             case LocalVariable local:
                 if (local.Register.IsNativeValueStorage)
-                    NativeStackValueArguments.RequireLayout(local.Type ?? throw new DecompilerException("Untyped native value argument storage"), true);
+                    NativeStackValueArguments.RequireLayout(local.Type ?? throw new DecompilerException("Untyped native value argument storage"), true, true);
                 LoadLocal(local, method, locals);
                 break;
             case ArrayLength arrayLength:
@@ -1860,6 +1863,8 @@ public static class IlGenerator
         var storage = access.Storage;
         if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
         method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
+        foreach (var component in access.FieldPath)
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, component.ToFieldDescriptor());
         if (access.ByteOffset != 0)
         {
             method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, access.ByteOffset);
@@ -2185,6 +2190,8 @@ public static class IlGenerator
                 || memory.Addend + memory.WidthBits / 8 > NativeLocalStorageSize(local))
                 throw new DecompilerException("Cannot address a native scalar local byte range");
             LoadLocalAddress(local, method, locals);
+            if (NativeReferenceValueCopies.ContainsReferences(local.Type!))
+                throw new DecompilerException("Cannot address native reference value storage as untracked bytes");
             // This reference-free stack storage cannot move during a GC.
             // Byte-pointer arithmetic needs no modern Unsafe.AddByteOffset.
             instructions.Add(CilOpCodes.Conv_U);

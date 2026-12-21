@@ -390,6 +390,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Create locals
         SsaForm.Build(this);
         LocalVariables.CreateAll(this);
+        NativeReferenceValueCopies.Run(this);
         IntegerSliceRecovery.Run(ControlFlowGraph);
 
         // Fold the explicit per-comparison flag arithmetic back into single relational comparisons,

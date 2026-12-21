@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Cpp2IL.Core.Analysis;
@@ -14,14 +15,17 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
     internal int WidthBytes { get; }
     internal int ByteOffset { get; }
     internal bool ClearUpper32 { get; }
+    internal IReadOnlyList<FieldAnalysisContext> FieldPath { get; }
 
-    private NativeScalarFieldAccessAnalysisContext(FieldAnalysisContext storage, TypeAnalysisContext accessType, int widthBytes, int byteOffset, bool clearUpper32)
-        : base(storage.Name + "__native" + widthBytes * 8 + (byteOffset == 0 ? "" : "_at" + byteOffset), accessType, storage.Attributes, storage.DeclaringType, storage.Offset + byteOffset)
+    private NativeScalarFieldAccessAnalysisContext(FieldAnalysisContext storage, TypeAnalysisContext accessType, int widthBytes, int byteOffset, bool clearUpper32,
+        IReadOnlyList<FieldAnalysisContext>? fieldPath = null, int? nativeOffset = null)
+        : base(storage.Name + "__native" + widthBytes * 8 + ((nativeOffset ?? byteOffset) == 0 ? "" : "_at" + (nativeOffset ?? byteOffset)), accessType, storage.Attributes, storage.DeclaringType, storage.Offset + (nativeOffset ?? byteOffset))
     {
         Storage = storage;
         WidthBytes = widthBytes;
         ByteOffset = byteOffset;
         ClearUpper32 = clearUpper32;
+        FieldPath = fieldPath ?? [];
     }
 
     internal static NativeScalarFieldAccessAnalysisContext Create(FieldAnalysisContext storage, MemoryOperand memory, int byteOffset = 0)
@@ -50,6 +54,28 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
         if (memory.WidthBits is not (8 or 16 or 32 or 64) || byteOffset < 0 || size is <= 0 or > 4096
             || (long)byteOffset + width > size)
             throw new DecompilerException("Native scalar field slice exceeds its storage");
+        if (NativeReferenceValueCopies.ContainsReferences(storage.FieldType))
+        {
+            // Managed fields containing references can be reordered by the
+            // CLR. Follow actual fields, retaining managed interior references,
+            // instead of adding native offsets to the containing value.
+            var path = new List<FieldAnalysisContext>();
+            var value = storage.FieldType; var offset = byteOffset;
+            while (NativeScalarValueLayout.Width(value) == null)
+            {
+                NativeStackValueArguments.RequireLayout(value, true, true);
+                var fields = value.Fields.Where(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0
+                    && field.Offset <= offset && Width(field.FieldType) is { } bytes && bytes > 0
+                    && (long)offset + width <= (long)field.Offset + bytes).ToArray();
+                if (fields.Length != 1 || NativeReferenceValueCopies.IsReference(fields[0].FieldType))
+                    throw new DecompilerException("Cannot recover a native scalar slice across managed reference fields");
+                var field = fields[0]; path.Add(field); offset -= field.Offset; value = field.FieldType;
+            }
+            if (offset != 0 || width > NativeScalarValueLayout.Width(value))
+                throw new DecompilerException("Cannot recover an interior native scalar slice within managed reference storage");
+            var access = Create(storage, memory);
+            return new NativeScalarFieldAccessAnalysisContext(storage, access.FieldType, width, 0, memory.ClearUpper32, path, byteOffset);
+        }
         if (size > 8)
             NativeStackValueArguments.RequireLayout(storage.FieldType, true);
         else
@@ -59,6 +85,10 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
         if (Enumerable.Range(byteOffset, width).Any(offset => !defined[offset]))
             throw new DecompilerException("Native scalar field slice observes undefined padding");
         return Create(storage, memory, byteOffset);
+
+        long? Width(TypeAnalysisContext type) => NativeScalarValueLayout.Width(type)
+            ?? (NativeReferenceValueCopies.IsReference(type) ? type.AppContext.Binary.PointerSizeBytes
+                : TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes));
 
         void Mark(TypeAnalysisContext value, int start)
         {

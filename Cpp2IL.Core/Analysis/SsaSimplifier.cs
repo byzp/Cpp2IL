@@ -25,6 +25,9 @@ public static class SsaSimplifier
             foreach (var instruction in block.Instructions)
                 if (instruction.OpCode == OpCode.Move
                     && instruction.Operands[0] is LocalVariable dest
+                    // Addressable storage deliberately stays mutable instead
+                    // of receiving SSA versions. Calls can write through it.
+                    && !dest.Register.IsStorage
                     && !parameterLocals.Contains(dest)
                     && IsForwardable(instruction.Operands[1]))
                     forwarded[dest] = instruction.Operands[1];
@@ -150,7 +153,7 @@ public static class SsaSimplifier
     private static bool IsForwardable(IOperand value) =>
         value switch
         {
-            LocalVariable => true,
+            LocalVariable { Register.IsStorage: false } => true,
             Immediate or FloatLiteral or DoubleLiteral or VectorZeroLiteral or StringLiteral or TypeAnalysisContext => true,
             _ => false
         };

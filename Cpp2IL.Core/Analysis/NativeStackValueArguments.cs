@@ -28,16 +28,33 @@ internal static class NativeStackValueArguments
         var graph = method.ControlFlowGraph!;
         var calls = graph.Instructions.Where(instruction => instruction.IsCall && instruction.NativeArgumentRegisters == null)
             .Select(instruction => (Call: instruction, Target: Target(instruction, method)))
-            .Where(pair => pair.Target != null && pair.Target.Parameters.Any(parameter => parameter.ParameterType.IsValueType
+            .Where(pair => pair.Target != null && (pair.Target.Parameters.Any(parameter => parameter.ParameterType.IsValueType
                 && NativeScalarValueLayout.Width(parameter.ParameterType) == null
-                && TypeSizes.UnboxedSize(parameter.ParameterType, method.AppContext.Binary.PointerSizeBytes) > 8)).ToArray();
+                && TypeSizes.UnboxedSize(parameter.ParameterType, method.AppContext.Binary.PointerSizeBytes) > 8)
+                || !pair.Target.IsStatic && pair.Target.Name == ".ctor" && pair.Target.DeclaringType is { IsValueType: true } receiver
+                    && TypeSizes.UnboxedSize(receiver, method.AppContext.Binary.PointerSizeBytes) > 8
+                    && NativeReferenceValueCopies.ContainsReferences(receiver))).ToArray();
         if (calls.Length == 0) return;
         var states = NativeStackReturnBuffers.StackAddresses(graph, true);
         var regions = new List<Region>();
         var arguments = new Dictionary<(ISIL.Instruction Call, int Index), Region>();
+        var receivers = new HashSet<(ISIL.Instruction Call, int Index)>();
         foreach (var (call, target) in calls)
         {
             var first = (call.OpCode == OpCode.Call ? 2 : 1) + (target!.IsStatic ? 0 : 1);
+            if (!target.IsStatic && target.Name == ".ctor" && target.DeclaringType is { IsValueType: true } receiver
+                && TypeSizes.UnboxedSize(receiver, method.AppContext.Binary.PointerSizeBytes) > 8
+                && NativeReferenceValueCopies.ContainsReferences(receiver) && first > 0 && first - 1 < call.Operands.Count
+                && NativeStackReturnBuffers.Address(call.Operands[first - 1], states[call]) is { } receiverStart)
+            {
+                var receiverSize = TypeSizes.UnboxedSize(receiver, method.AppContext.Binary.PointerSizeBytes);
+                if (receiverSize is <= 8 or > 4096 || receiverStart >= 0 || (long)receiverStart + receiverSize > 0)
+                    throw new DecompilerException("Cannot prove private native value constructor storage");
+                RequireLayout(receiver, false, true);
+                var region = RegionAt(receiverStart, checked((int)receiverSize), receiver);
+                arguments[(call, first - 1)] = region;
+                receivers.Add((call, first - 1));
+            }
             for (var parameter = 0; parameter < target.Parameters.Count && first + parameter < call.Operands.Count; parameter++)
             {
                 var type = target.Parameters[parameter].ParameterType;
@@ -47,16 +64,8 @@ internal static class NativeStackValueArguments
                     continue;
                 if (start >= 0 || (long)start + size > 0)
                     throw new DecompilerException("Cannot prove a private native value argument copy");
-                RequireLayout(type, false);
-                var region = regions.FirstOrDefault(candidate => start < candidate.End && candidate.Start < (long)start + size);
-                if (region != null && (region.Start != start || region.Size != size || region.Type.FullName != type.FullName))
-                    throw new DecompilerException("Native value argument copies have overlapping incompatible layouts");
-                if (region == null)
-                {
-                    region = new Region(start, checked((int)size), type,
-                        new Register(null, "native_stack_value_" + (-(long)start).ToString("X")) { IsStorage = true, IsNativeValueStorage = true });
-                    regions.Add(region);
-                }
+                RequireLayout(type, false, true);
+                var region = RegionAt(start, checked((int)size), type);
                 arguments[(call, first + parameter)] = region;
             }
         }
@@ -68,7 +77,7 @@ internal static class NativeStackValueArguments
             var operand = instruction.Operands[index];
             if (arguments.TryGetValue((instruction, index), out var argument))
             {
-                instruction.SetOperand(index, argument.Storage);
+                instruction.SetOperand(index, receivers.Contains((instruction, index)) ? new AddressOf(argument.Storage) : argument.Storage);
                 continue;
             }
             var addressed = operand as AddressOf;
@@ -109,7 +118,7 @@ internal static class NativeStackValueArguments
                     if (slot.RequiredAlignment != 0 && !(slot.WidthBits == 128 && slot.RequiredAlignment == 16
                         && ((long)slot.Offset + 8) % 16 == 0))
                         throw new DecompilerException("Cannot prove native value copy stack alignment");
-                    if (slot.WidthBits == 128)
+                    if (slot.WidthBits == 128 && !NativeReferenceValueCopies.ContainsReferences(region.Type))
                     {
                         if (index != 0 || instruction.OpCode != OpCode.Move)
                             throw new DecompilerException("Cannot prove a native vector read from value argument storage");
@@ -135,6 +144,18 @@ internal static class NativeStackValueArguments
         foreach (var pair in types) storageTypes[pair.Key] = pair.Value;
         method.PutExtraData(NativeStackReturnBuffers.TypesKey, storageTypes);
         NativeReturnBufferInitialization.Verify(method, storageTypes);
+
+        Region RegionAt(int start, int size, TypeAnalysisContext type)
+        {
+            var region = regions.FirstOrDefault(candidate => start < candidate.End && candidate.Start < (long)start + size);
+            if (region != null && (region.Start != start || region.Size != size || region.Type.FullName != type.FullName))
+                throw new DecompilerException("Native value argument copies have overlapping incompatible layouts");
+            if (region != null) return region;
+            region = new Region(start, size, type, new Register(null, "native_stack_value_" + (-(long)start).ToString("X"))
+                { IsStorage = true, IsNativeValueStorage = true });
+            regions.Add(region);
+            return region;
+        }
     }
 
     private static MethodAnalysisContext? Target(ISIL.Instruction call, MethodAnalysisContext method) => call.Operands[0] switch
@@ -164,14 +185,17 @@ internal static class NativeStackValueArguments
     }
 
     internal static void RequireLayout(TypeAnalysisContext type, bool emitted)
+        => RequireLayout(type, emitted, false);
+
+    internal static void RequireLayout(TypeAnalysisContext type, bool emitted, bool allowReferences)
     {
         var size = TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes);
         if (size is <= 8 or > 4096)
             throw new DecompilerException("Cannot prove a sequential native value argument layout");
-        RequireLayout(type, emitted, new HashSet<TypeAnalysisContext>());
+        RequireLayout(type, emitted, allowReferences, new HashSet<TypeAnalysisContext>());
     }
 
-    private static (int Size, int Alignment) RequireLayout(TypeAnalysisContext type, bool emitted, HashSet<TypeAnalysisContext> active)
+    private static (int Size, int Alignment) RequireLayout(TypeAnalysisContext type, bool emitted, bool allowReferences, HashSet<TypeAnalysisContext> active)
     {
         var size = TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes);
         if (!type.IsValueType || type.IsEnumType || type.GenericParameters.Count != 0 || type is GenericInstanceTypeAnalysisContext
@@ -189,8 +213,10 @@ internal static class NativeStackValueArguments
                 int width, naturalAlignment;
                 if (NativeScalarValueLayout.Width(field.FieldType) is { } scalarWidth)
                     width = naturalAlignment = scalarWidth;
+                else if (allowReferences && NativeReferenceValueCopies.IsReference(field.FieldType))
+                    width = naturalAlignment = type.AppContext.Binary.PointerSizeBytes;
                 else if (field.FieldType.IsValueType && field.FieldType is not ReferencedTypeAnalysisContext)
-                    (width, naturalAlignment) = RequireLayout(field.FieldType, emitted, active);
+                    (width, naturalAlignment) = RequireLayout(field.FieldType, emitted, allowReferences, active);
                 else
                     throw new DecompilerException("Native value argument contains references or unknown field storage");
                 var fieldAlignment = packing == 0 ? naturalAlignment : Math.Min(naturalAlignment, (int)packing);
