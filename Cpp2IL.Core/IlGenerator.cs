@@ -595,7 +595,14 @@ public static class IlGenerator
                 if (instruction.Operands is [_, TypeAnalysisContext boxedType, var boxedValue])
                 {
                     // il2cpp_value_box takes the value by address, but IL boxes it by value
-                    LoadOperand(boxedValue is AddressOf { Target: LocalVariable byRef } ? byRef : boxedValue, method, locals, writeLine, boxedType);
+                    if (boxedValue is AddressOf { Target: MemoryOperand { IsLocalStorage: true } bytes })
+                    {
+                        if (NativeScalarValueLayout.Width(boxedType) is not { } boxedWidth || bytes.WidthBits != boxedWidth * 8)
+                            throw new DecompilerException("Cannot prove the scalar boxing read width");
+                        LoadNativeMemoryAddress(bytes, method, locals, writeLine, boxedType);
+                        instructions.Add(CilOpCodes.Ldobj, boxedType.ToTypeSignature().ToTypeDefOrRef());
+                    }
+                    else LoadOperand(boxedValue is AddressOf { Target: LocalVariable byRef } ? byRef : boxedValue, method, locals, writeLine, boxedType);
                     instructions.Add(CilOpCodes.Box, boxedType.ToTypeSignature().ToTypeDefOrRef());
                 }
                 else

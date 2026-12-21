@@ -50,7 +50,7 @@ internal static class NativeScalarStackStorage
         internal long End => (long)Start + Size;
     }
 
-    internal static void Bind(MethodAnalysisContext method)
+    internal static void Bind(MethodAnalysisContext method, IReadOnlyDictionary<Instruction, int>? stackDepths = null)
     {
         method.RemoveExtraData(SizesKey);
         var graph = method.ControlFlowGraph!;
@@ -62,6 +62,8 @@ internal static class NativeScalarStackStorage
             if (operand is StackOffset { WidthBits: > 0 } stack) accesses.Add(stack);
             if (operand is MemoryOperand memory && StackAccess(memory, addresses[instruction]) is { } alias) accesses.Add(alias);
         }
+        var boxes = NativeBoxedStackStorage.Find(method, stackDepths);
+        accesses.AddRange(boxes.Values);
         var regions = new List<Region>();
         var pending = accesses.OrderBy(access => access.Offset).ThenBy(access => access.WidthBits).ToArray();
         for (var index = 0; index < pending.Length;)
@@ -74,7 +76,8 @@ internal static class NativeScalarStackStorage
                 end = System.Math.Max(end, (long)pending[index].Offset + pending[index].WidthBits / 8);
                 group.Add(pending[index++]);
             }
-            if (group.Select(access => (access.Offset, access.WidthBits, access.IsFloatingPoint)).Distinct().Count() < 2) continue;
+            if (group.Select(access => (access.Offset, access.WidthBits, access.IsFloatingPoint)).Distinct().Count() < 2
+                && !boxes.Values.Any(slot => slot.Offset >= start && (long)slot.Offset + slot.WidthBits / 8 <= end)) continue;
             if (group.Any(access => access.WidthBits is not (8 or 16 or 32 or 64)))
             {
                 method.AddWarning("Overlapping native stack storage has an unrecovered non-scalar access");
@@ -92,6 +95,13 @@ internal static class NativeScalarStackStorage
         for (var index = 0; index < instruction.Operands.Count; index++)
         {
             var operand = instruction.Operands[index];
+            if (index == 3 && boxes.TryGetValue(instruction, out var boxed))
+            {
+                var region = regions.FirstOrDefault(candidate => boxed.Offset >= candidate.Start
+                    && (long)boxed.Offset + boxed.WidthBits / 8 <= candidate.End);
+                if (region != null) instruction.SetOperand(index, new AddressOf(Access(region, boxed)));
+                continue;
+            }
             var addressed = operand as AddressOf;
             var slot = (addressed?.Target ?? operand) as StackOffset?;
             if (slot is { } stack)
@@ -259,6 +269,16 @@ internal static class NativeScalarStackStorage
                 if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable) continue;
                 if (alias.Value.Offset < 0 || alias.Value.Offset > size)
                     throw new DecompilerException("Cannot prove a scalar stack address range");
+                if (instruction is { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext boxedType, var value] }
+                    && ReferenceEquals(operand, value) && NativeScalarValueLayout.Width(boxedType) is { } boxedWidth)
+                {
+                    if (alias.Value.Offset + boxedWidth > size)
+                        throw new DecompilerException("Boxing exceeds its native scalar stack storage");
+                    foreach (var offset in Enumerable.Range(alias.Value.Offset, boxedWidth))
+                        if (!initialized.Contains((alias.Value.Name, offset)))
+                            throw new DecompilerException("Boxing reads an uninitialized native stack byte");
+                    continue;
+                }
                 foreach (var offset in Enumerable.Range(alias.Value.Offset, size - alias.Value.Offset))
                     if (!initialized.Contains((alias.Value.Name, offset)))
                         throw new DecompilerException("Native scalar stack address escapes with uninitialized bytes");

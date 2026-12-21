@@ -49,7 +49,7 @@ public class StackAnalyzer
         analyzer.CorrectOffsets(graph);
         NativeStackValueArguments.Bind(method);
         NativeStackReturnBuffers.Bind(method);
-        NativeScalarStackStorage.Bind(method);
+        NativeScalarStackStorage.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         ReplaceStackWithRegisters(method);
 
         graph.RemoveNops();
