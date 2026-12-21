@@ -152,8 +152,6 @@ public unsafe class X86SavedStackBarrierTests
     public void CompleteReturnAndTailcallEpiloguesProveThePrivateFrame(string program, int fences)
         => Assert.That(X86StackBarrierRecovery.Find(Decode(program)).Count, Is.EqualTo(fences));
 
-    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 8b 44 24 02 48 83 c4 20 5b c3")]
-    [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 8d 0c 24 48 83 c4 20 5b c3")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 0f 94 c0 48 83 c4 20 5b c3")]
     [TestCase("53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5d c3")]
     [TestCase("53 55 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b 5d c3")]
@@ -170,8 +168,14 @@ public unsafe class X86SavedStackBarrierTests
     [TestCase("53 48 89 74 24 08 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b c3")]
     [TestCase("53 48 83 ec 20 f2 f0 83 0c 24 00 48 83 c4 20 5b c3")]
     [TestCase("53 48 83 ec 20 f3 f0 83 0c 24 00 48 83 c4 20 5b c3")]
-    public void ObservedEscapedOrPartiallyRestoredFramesRemainNative(string program)
+    public void LiveFlagsAndPartiallyRestoredFramesRemainNative(string program)
         => Assert.That(X86StackBarrierRecovery.Find(Decode(program)), Is.Empty);
+
+    [TestCase("8b 44 24 02")]
+    [TestCase("48 8d 0c 24")]
+    public void ObservingTheOriginalStackWordDoesNotChangeZeroOrIntoAValueWrite(string use)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 f0 83 0c 24 00 " + use + " 48 83 c4 20 5b c3")),
+            Has.Count.EqualTo(1));
 
     [TestCase(false)]
     [TestCase(true)]

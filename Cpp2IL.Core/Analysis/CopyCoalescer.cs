@@ -52,9 +52,9 @@ public static class CopyCoalescer
             var a = groups.Find(destination);
             var b = groups.Find(source);
 
-            // Incoming arguments are loaded from the signature, while mutable
-            // SSA versions use local storage. Coalescing them either loses the
-            // argument binding or makes later reads ignore local assignments.
+            // Incoming values must retain their identity. In addition to
+            // signature arguments, an uninitialized native live-in cannot be
+            // merged into a written version and acquire CLR zero initialization.
             if (IsIncomingValue(a) || IsIncomingValue(b))
                 continue;
 
@@ -74,7 +74,8 @@ public static class CopyCoalescer
     }
 
     private static bool IsIncomingValue(LocalVariable local)
-        => local.ParameterIndex != null || local.IsThis || local.IsMethodInfo;
+        => local.ParameterIndex != null || local.IsThis || local.IsMethodInfo
+            || !local.Register.IsStorage && local.Register.Version == -1;
 
     private static List<(LocalVariable Destination, LocalVariable Source, Instruction Instruction)> FindSameSlotCopies(ISILControlFlowGraph cfg)
     {

@@ -101,11 +101,15 @@ public unsafe class X86RegisterStackBarrierTests
             null, windowsAbi: windows).Count, Is.EqualTo(fences));
 
     [TestCase("0f 94 c0")]
+    [TestCase("9f")]
+    public void ProvenZeroDoesNotAuthorizeErasingObservedFlags(string use)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 33 db f0 09 1c 24 " + use + " 48 83 c4 20 5b c3")), Is.Empty);
+
     [TestCase("8b 04 24")]
     [TestCase("48 8d 0c 24")]
-    [TestCase("9f")]
-    public void ProvenZeroDoesNotAuthorizeErasingFlagsStackValuesOrEscapedAddresses(string use)
-        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 33 db f0 09 1c 24 " + use + " 48 83 c4 20 5b c3")), Is.Empty);
+    public void ProvenZeroLeavesObservedStackBytesAndAddressesUnchanged(string use)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 33 db f0 09 1c 24 " + use + " 48 83 c4 20 5b c3")),
+            Has.Count.EqualTo(1));
 
     private static byte[] Hex(string text) => Convert.FromHexString(text.Replace(" ", ""));
     private static List<Instruction> Decode(string text, ulong address = 0)

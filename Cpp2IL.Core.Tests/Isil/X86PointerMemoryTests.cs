@@ -405,9 +405,6 @@ public unsafe class X86PointerMemoryTests
     }
 
     [TestCase("48 83 ec 28 f0 83 0c 24 00 0f 94 c0 48 83 c4 28 c3")]
-    [TestCase("48 83 ec 28 f0 83 0c 24 00 8a 44 24 03 48 83 c4 28 c3")]
-    [TestCase("48 83 ec 28 f0 83 0c 24 00 c6 44 24 03 01 48 83 c4 28 c3")]
-    [TestCase("48 83 ec 28 48 8d 0c 24 f0 83 0c 24 00 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 48 8b c4 f0 83 0c 24 00 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 f0 83 0c 24 01 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 f0 48 83 4c 24 24 00 48 83 c4 28 c3")]
@@ -415,17 +412,31 @@ public unsafe class X86PointerMemoryTests
     [TestCase("48 83 ec 28 f0 83 0c 24 00 e8 00 00 00 00 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 f0 83 0c 24 00 9f 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 65 f0 83 0c 24 00 48 83 c4 28 c3")]
-    [TestCase("48 83 ec 28 f0 83 0c 24 00 8b 44 24 fe 48 83 c4 28 c3")]
     [TestCase("90 48 83 ec 28 f0 83 0c 24 00 48 85 c0 75 ef 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 f0 83 0c 24 00 48 85 c0 ff e0 48 83 c4 28 c3")]
     [TestCase("48 83 ec 28 f0 83 0c 24 00 48 85 c0 e9 00 10 00 00 48 83 c4 28 c3")]
-    public void ObservedOrUnprovenStackOperationsCannotBecomePureFences(string program)
+    public void UnprovenStackOperationsAndObservedFlagsCannotBecomePureFences(string program)
     {
         var bytes = Hex(program);
         var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
         var body = new List<Iced.Intel.Instruction>();
         while (decoder.IP < (ulong)bytes.Length) body.Add(decoder.Decode());
         Assert.That(X86StackBarrierRecovery.Find(body), Is.Empty);
+    }
+
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 8a 44 24 03 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 c6 44 24 03 01 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 48 8d 0c 24 f0 83 0c 24 00 48 83 c4 28 c3")]
+    [TestCase("48 83 ec 28 f0 83 0c 24 00 8b 44 24 fe 48 83 c4 28 c3")]
+    public void StackZeroOrDoesNotEraseOtherReadsWritesOrAddresses(string program)
+    {
+        var bytes = Hex(program);
+        var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
+        var body = new List<Iced.Intel.Instruction>();
+        while (decoder.IP < (ulong)bytes.Length) body.Add(decoder.Decode());
+        var before = body.ToArray();
+        Assert.That(X86StackBarrierRecovery.Find(body), Has.Count.EqualTo(1));
+        Assert.That(body, Is.EqualTo(before), "only the validated zero OR is selected for lowering; other accesses are retained");
     }
 
     [TestCase(false)]

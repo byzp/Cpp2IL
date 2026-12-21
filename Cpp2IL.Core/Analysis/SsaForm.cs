@@ -51,6 +51,11 @@ public class SsaForm
             {
                 var instruction = block.Instructions[i];
 
+                // LEA only computes an address. It does not assign the pointed
+                // stack value, even when that value is read later in the block.
+                if (instruction is { OpCode: OpCode.Move, Operands: [Register, AddressOf] })
+                    continue;
+
                 foreach (var operand in instruction.Operands)
                 {
                     if (operand is AddressOf { Target: Register { IsStorage: false } addressed } && IsReadAfter(block, i, addressed))

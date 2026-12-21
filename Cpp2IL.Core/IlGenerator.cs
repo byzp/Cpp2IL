@@ -2348,6 +2348,12 @@ public static class IlGenerator
             return;
         }
 
+        // SSA version -1 is an incoming value. A native stack slot that is
+        // not a formal parameter has no corresponding initialized CLR local.
+        // In particular a zero-OR fence does not write or initialize its bytes.
+        if (local.Register.Version == -1 && local.Register.Name.StartsWith("stack_"))
+            throw new DecompilerException("Cannot recover an uninitialized native stack value");
+
         var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
 
         if (parameter != null)

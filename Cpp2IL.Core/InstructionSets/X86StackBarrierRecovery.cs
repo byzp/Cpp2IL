@@ -5,8 +5,9 @@ using Iced.Intel;
 
 namespace Cpp2IL.Core.InstructionSets;
 
-// LOCK OR of zero on a private stack word leaves its bits unchanged. Only
-// its fence remains when no instruction observes that word or its flags.
+// LOCK OR of zero on an allocated stack word leaves its bits unchanged,
+// including when other instructions read it or take its address. Its fence
+// remains when the complete native control flow proves its flags unobserved.
 internal static class X86StackBarrierRecovery
 {
     internal static HashSet<int> Find(IReadOnlyList<Instruction> body)
@@ -17,7 +18,7 @@ internal static class X86StackBarrierRecovery
     {
         var result = new HashSet<int>();
         if (!body.Any(instruction => IsFence(instruction) || IsRegisterOr(instruction)) || !FrameWithControlFlow(body, nonReturningCalls, switchTargets,
-            out var size, out var stackOffsets, out var reachable)) return result;
+            out var size, out _, out var reachable)) return result;
         var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(x => x.IP, x => x.index);
         var zeros = body.Any(IsRegisterOr)
             ? X86ZeroRegisters.Find(body, reachable, nonReturningCalls, switchTargets, windowsAbi) : null;
@@ -28,29 +29,13 @@ internal static class X86StackBarrierRecovery
             var instruction = body[index];
             if (!reachable[index] || !fences[index] || instruction.MemoryDisplacement64 > (ulong)size
                 || (ulong)instruction.MemorySize.GetSize() > (ulong)size - instruction.MemoryDisplacement64) continue;
-            var start = instruction.MemoryDisplacement64;
-            var end = start + (ulong)instruction.MemorySize.GetSize();
-            var observed = Enumerable.Range(0, body.Count).Any(other => reachable[other] && other != index
-                && !fences[other] && Overlaps(body[other], stackOffsets[other], start, end));
-            if (!observed && FlagsUnobservedWithCalls(body, index, byAddress, flagInputs, nonReturningCalls, switchTargets)) result.Add(index);
+            // This RMW publishes no new value. Reads, partial writes and
+            // escaped addresses still observe the original bytes; retain all
+            // those instructions and replace only the redundant zero write
+            // with a full fence. A nonzero or unproven register OR stays atomic.
+            if (FlagsUnobservedWithCalls(body, index, byAddress, flagInputs, nonReturningCalls, switchTargets)) result.Add(index);
         }
         return result;
-    }
-
-    private static bool Overlaps(Instruction instruction, int stackOffset, ulong start, ulong end)
-    {
-        // Frame validation admits stack LEAs only in complete epilogues. They
-        // form the restored SP; they do not read the private word's contents.
-        if (instruction.Mnemonic == Mnemonic.Lea) return false;
-        if (instruction.MemoryBase != Register.RSP) return false;
-        var width = instruction.MemorySize.GetSize();
-        if (instruction.MemoryIndex != Register.None || width == 0) return true;
-        var offset = unchecked((long)instruction.MemoryDisplacement64);
-        if (offset > long.MaxValue - stackOffset) return true;
-        offset += stackOffset;
-        // Avoid unsigned wrapping for accesses that start below RSP and extend
-        // into the candidate slot. Negative offsets cannot overflow here.
-        return offset < (long)end && (offset >= (long)start || offset + width > (long)start);
     }
 
     private static bool StackOr(Instruction instruction) => instruction.Mnemonic == Mnemonic.Or && instruction.HasLockPrefix
@@ -212,7 +197,9 @@ internal static class X86StackBarrierRecovery
                     && instruction.NearBranchTarget < body[^1].NextIP) return false;
                 continue;
             }
-            if (instruction.Mnemonic == Mnemonic.Lea && instruction.MemoryBase == Register.RSP) return false;
+            // Taking a stack address does not change the zero OR's value or
+            // invalidate its allocated word. The register checks below still
+            // reject writes to RSP outside the complete proven epilogues.
             foreach (var register in factory.GetInfo(instruction).GetUsedRegisters())
                 if (register.Register.GetFullRegister() == Register.RSP
                     && (register.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite
