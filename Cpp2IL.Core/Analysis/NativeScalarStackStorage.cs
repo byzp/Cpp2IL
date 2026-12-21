@@ -193,6 +193,7 @@ internal static class NativeScalarStackStorage
     internal static void VerifyInitialized(MethodAnalysisContext method)
     {
         if (method.GetExtraData<Dictionary<string, int>>(SizesKey) is not { } sizes) return;
+        var typed = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey);
         var graph = method.ControlFlowGraph!;
         var aliases = LocalAddresses(graph);
         var universe = new HashSet<(string, int)>(sizes.SelectMany(pair => Enumerable.Range(0, pair.Value).Select(offset => (pair.Key, offset))));
@@ -223,8 +224,17 @@ internal static class NativeScalarStackStorage
             for (var index = 0; index < instruction.Operands.Count; index++)
             {
                 if (instruction.Operands[index] is not MemoryOperand { IsLocalStorage: true, Base: LocalVariable local } memory) continue;
+                // Typed argument/return regions were bound and initialized by
+                // NativeReturnBufferInitialization. They can coexist with raw
+                // scalar regions but do not belong to this byte-range table.
+                if (!sizes.TryGetValue(local.Register.Name, out var size))
+                {
+                    if (local.Register.IsStorage && local.Register.LocalStorageSizeBytes == 0 && local.Type is { } type
+                        && typed != null && typed.TryGetValue(local.Register.Name, out var storageType) && type.FullName == storageType.FullName) continue;
+                    throw new DecompilerException("Unregistered native scalar stack storage");
+                }
                 var width = memory.WidthBits / 8;
-                if (width <= 0 || memory.Addend < 0 || memory.Addend + width > sizes[local.Register.Name])
+                if (width <= 0 || memory.Addend < 0 || memory.Addend + width > size)
                     throw new DecompilerException("Cannot prove a scalar stack byte range");
                 var write = index == 0 && instruction.OpCode == OpCode.Move;
                 foreach (var offset in Enumerable.Range((int)memory.Addend, width))
@@ -240,9 +250,16 @@ internal static class NativeScalarStackStorage
             {
                 var alias = Address(operand, aliases[instruction]);
                 if (alias == null) continue;
+                if (!sizes.TryGetValue(alias.Value.Name, out var size))
+                {
+                    if (typed?.ContainsKey(alias.Value.Name) == true) continue;
+                    throw new DecompilerException("Unregistered native scalar stack address");
+                }
                 // Producing/copying an address is not a read of its bytes.
                 if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable) continue;
-                foreach (var offset in Enumerable.Range(alias.Value.Offset, sizes[alias.Value.Name] - alias.Value.Offset))
+                if (alias.Value.Offset < 0 || alias.Value.Offset > size)
+                    throw new DecompilerException("Cannot prove a scalar stack address range");
+                foreach (var offset in Enumerable.Range(alias.Value.Offset, size - alias.Value.Offset))
                     if (!initialized.Contains((alias.Value.Name, offset)))
                         throw new DecompilerException("Native scalar stack address escapes with uninitialized bytes");
                 // A byte region is not the complete native stack frame. An
