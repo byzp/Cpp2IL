@@ -38,6 +38,11 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        if (NativePropertyFieldReads.TryFill(context, definition))
+        {
+            GenerationDiagnostics.Remove(definition);
+            return;
+        }
         NativeScalarStackStorage.VerifyInitialized(context);
         if (NativeReturnBufferMethods.UsesBuffer(context)) NativeReturnBufferMethods.Generate(context, definition);
         else GenerateIlDirect(context, definition);
@@ -359,6 +364,7 @@ public static class IlGenerator
                 {
                     if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
                     {
+                        if (TryStorePrivateScalarField(field, instruction.Operands[1], method, locals, writeLine)) break;
                         LoadScalarFieldAddress(field, method, locals);
                         LoadScalarStackBits(instruction.Operands[1], scalar.WidthBytes, method, locals, writeLine);
                         instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Stind_I1, 2 => CilOpCodes.Stind_I2, 4 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 });
@@ -1579,7 +1585,7 @@ public static class IlGenerator
             case FieldReference field:
                 if (field.Field is NativeScalarFieldAccessAnalysisContext scalarAccess)
                 {
-                    LoadScalarFieldAddress(field, method, locals);
+                    LoadScalarFieldAddress(field, method, locals, true);
                     instructions.Add(field.Field.FieldType.FullName switch
                     {
                         "System.SByte" => CilOpCodes.Ldind_I1, "System.Byte" => CilOpCodes.Ldind_U1,
@@ -1857,18 +1863,112 @@ public static class IlGenerator
             LoadLocal(local, method, locals);
     }
 
-    private static void LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    private static void LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals,
+        bool allowGetterCopy = false)
     {
         var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
         var storage = access.Storage;
-        if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
-        method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
-        foreach (var component in access.FieldPath)
-            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, component.ToFieldDescriptor());
+        if (NativePropertyFieldReads.IsPrivateOutsideOwner(storage, method))
+        {
+            var address = NativePropertyFieldReads.StorageHelper(storage, true);
+            var helper = address ?? (allowGetterCopy ? NativePropertyFieldReads.StorageHelper(storage, false) : null);
+            var getter = allowGetterCopy && helper == null ? NativePropertyFieldReads.FindGetter(storage, method) : null;
+            if (helper == null && getter == null) throw new DecompilerException("Cannot recover an inaccessible private scalar field address");
+            if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? helper!);
+            if (address == null)
+            {
+                var copy = new CilLocalVariable(storage.FieldType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(copy);
+                method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, copy); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, copy);
+            }
+        }
+        else
+        {
+            if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+            method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
+        }
+        for (var index = 0; index < access.FieldPath.Count; index++)
+        {
+            var component = access.FieldPath[index];
+            if (NativePropertyFieldReads.IsPrivateOutsideOwner(component, method))
+            {
+                if (!allowGetterCopy || index != access.FieldPath.Count - 1 || access.ByteOffset != 0)
+                    throw new DecompilerException("Cannot recover an inaccessible private scalar field address");
+                TypeSignature copyType;
+                if (NativePropertyFieldReads.FindGetter(component, method) is { } getter)
+                {
+                    method.CilMethodBody.Instructions.Add(CilOpCodes.Call, getter.ToMethodDescriptor());
+                    copyType = component.FieldType.ToTypeSignature();
+                }
+                else if (NativePropertyFieldReads.ScalarHelper(component, access.FieldType, access.WidthBytes, false) is { } helper)
+                {
+                    method.CilMethodBody.Instructions.Add(CilOpCodes.Call, helper);
+                    copyType = access.FieldType.ToTypeSignature();
+                }
+                else throw new DecompilerException("Cannot recover an inaccessible private scalar field address");
+                var copy = new CilLocalVariable(copyType);
+                method.CilMethodBody.LocalVariables.Add(copy);
+                method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, copy);
+                method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, copy);
+            }
+            else method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, component.ToFieldDescriptor());
+        }
         if (access.ByteOffset != 0)
         {
             method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, access.ByteOffset);
             method.CilMethodBody.Instructions.Add(CilOpCodes.Add);
+        }
+    }
+
+    private static bool TryStorePrivateScalarField(FieldReference field, IOperand source, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
+        if (access.ByteOffset != 0) return false;
+        if (access.FieldPath.Count == 0)
+        {
+            var storage = access.Storage;
+            if (!NativePropertyFieldReads.IsPrivateOutsideOwner(storage, method)
+                || NativeScalarValueLayout.Width(storage.FieldType) is { } scalar && scalar != access.WidthBytes
+                || NativeScalarValueLayout.Width(storage.FieldType) == null && NativeScalarValueLayout.RegisterWidth(storage.FieldType) != access.WidthBytes * 8
+                || NativePropertyFieldReads.FindSetter(storage, method) is not { } setter) return false;
+            LoadFieldOwner(field.Local, method, locals);
+            LoadOperand(source, method, locals, writeLine, storage.FieldType);
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, setter.ToMethodDescriptor());
+            return true;
+        }
+        var leaf = access.FieldPath[^1];
+        if (!NativePropertyFieldReads.IsPrivateOutsideOwner(leaf, method)
+            || NativePropertyFieldReads.ScalarHelper(leaf, access.FieldType, access.WidthBytes, true) is not { } helper) return false;
+        LoadPrivateScalarOwnerAddress(field, method, locals);
+        LoadScalarStackBits(source, access.WidthBytes, method, locals, writeLine);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, helper);
+        return true;
+    }
+
+    private static void LoadPrivateScalarOwnerAddress(FieldReference field, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
+        var storage = access.Storage;
+        if (NativePropertyFieldReads.IsPrivateOutsideOwner(storage, method))
+        {
+            if (NativePropertyFieldReads.StorageHelper(storage, true) is not { } address)
+                throw new DecompilerException("Cannot recover an inaccessible private scalar field address");
+            if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, address);
+        }
+        else
+        {
+            if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+            method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
+        }
+        var il = method.CilMethodBody!.Instructions;
+        foreach (var component in access.FieldPath.Take(access.FieldPath.Count - 1))
+        {
+            if (NativePropertyFieldReads.IsPrivateOutsideOwner(component, method))
+                throw new DecompilerException("Cannot recover an inaccessible private scalar field address");
+            il.Add(CilOpCodes.Ldflda, component.ToFieldDescriptor());
         }
     }
 
@@ -2273,7 +2373,19 @@ public static class IlGenerator
                     var value = new CilLocalVariable(scalar.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(value);
                     if (scalar.FieldType.FullName is not ("System.Single" or "System.Double"))
                         instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Conv_U1, 2 => CilOpCodes.Conv_U2, 4 => CilOpCodes.Conv_I4, _ => CilOpCodes.Conv_I8 });
-                    instructions.Add(CilOpCodes.Stloc, value); LoadScalarFieldAddress(field, method, locals); instructions.Add(CilOpCodes.Ldloc, value);
+                    instructions.Add(CilOpCodes.Stloc, value);
+                    if (scalar.ByteOffset == 0 && scalar.FieldPath.Count != 0
+                        && NativePropertyFieldReads.IsPrivateOutsideOwner(scalar.FieldPath[^1], method)
+                        && NativePropertyFieldReads.ScalarHelper(scalar.FieldPath[^1], scalar.FieldType, scalar.WidthBytes, true) is { } helper)
+                    {
+                        LoadPrivateScalarOwnerAddress(field, method, locals);
+                        instructions.Add(CilOpCodes.Ldloca, value);
+                        instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Ldind_U1, 2 => CilOpCodes.Ldind_U2,
+                            4 => CilOpCodes.Ldind_U4, _ => CilOpCodes.Ldind_I8 });
+                        instructions.Add(CilOpCodes.Call, helper);
+                        break;
+                    }
+                    LoadScalarFieldAddress(field, method, locals); instructions.Add(CilOpCodes.Ldloc, value);
                     instructions.Add(scalar.FieldType.FullName switch
                     {
                         "System.Single" => CilOpCodes.Stind_R4, "System.Double" => CilOpCodes.Stind_R8,

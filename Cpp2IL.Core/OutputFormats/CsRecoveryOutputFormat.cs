@@ -102,16 +102,7 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             Logger.InfoNewline($"Exporting C# project {name}...", "CsRecovery");
             var projectRoot = Path.Combine(sourcesRoot, name);
             Directory.CreateDirectory(projectRoot);
-            var settings = new DecompilerSettings
-            {
-                UseSdkStyleProjectFormat = true,
-                UseNestedDirectoriesForNamespaces = true,
-                ThrowOnAssemblyResolveErrors = false,
-                UsingDeclarations = false,
-                AlwaysUseGlobal = true,
-                UsePrimaryConstructorSyntax = false,
-                UsePrimaryConstructorSyntaxForNonRecordTypes = false,
-            };
+            var settings = CreateDecompilerSettings();
             var referencePath = Path.Combine(referencesRoot, Path.GetFileName(assemblyPath));
             var resolver = new UniversalAssemblyResolver(referencePath, false, ".NETFramework,Version=v4.7.2");
             resolver.AddSearchDirectory(referencesRoot);
@@ -142,6 +133,20 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
         if (remainingErrors != 0)
             throw new InvalidOperationException($"Recovered C# still has {remainingErrors} compiler errors. See {sourcesRoot}/source-recovery.tsv.");
     }
+
+    internal static DecompilerSettings CreateDecompilerSettings() => new()
+    {
+        UseSdkStyleProjectFormat = true,
+        UseNestedDirectoriesForNamespaces = true,
+        ThrowOnAssemblyResolveErrors = false,
+        UsingDeclarations = false,
+        AlwaysUseGlobal = true,
+        UsePrimaryConstructorSyntax = false,
+        UsePrimaryConstructorSyntaxForNonRecordTypes = false,
+        // A C# 14 field-backed getter emits a mutable backing field even when
+        // the original getter-only property has an init-only field.
+        FieldKeyword = false,
+    };
 
     private sealed class ScopedProjectDecompiler(DecompilerSettings settings, IAssemblyResolver resolver)
         : WholeProjectDecompiler(settings, resolver, null, null, null)
