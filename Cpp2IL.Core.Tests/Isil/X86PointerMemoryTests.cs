@@ -624,9 +624,10 @@ public unsafe class X86PointerMemoryTests
         public IntPtr Address { get; }
         public IntPtr CodeAddress { get; }
         private readonly int allocationSize;
-        public NativeProgram(byte[] program, bool floating = false, int writableDataSize = 0)
+        public NativeProgram(byte[] program, bool floating = false, int writableDataSize = 0, bool fourIntegerArguments = false)
         {
             var prefix = OperatingSystem.IsWindows() ? Array.Empty<byte>()
+                : fourIntegerArguments ? Hex("49 89 c9 49 89 d0 48 89 f9 48 89 f2")
                 : floating ? Hex("0f 28 d0 48 89 f9 48 89 f2") : Hex("49 89 d0 48 89 f9 48 89 f2");
             var code = prefix.Concat(program).ToArray();
             allocationSize = checked(4096 + ((writableDataSize + 4095) / 4096) * 4096);

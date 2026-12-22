@@ -31,10 +31,14 @@ public class NativeScalarStaticInitializationTests
     [TestCase(false, true)]
     [TestCase(true, false)]
     [TestCase(true, true)]
-    public void AValueCopyPreservesBitsWithoutChangingExplicitClassInitialization(bool initialize, bool throws)
+    [TestCase(false, false, true)]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, true)]
+    [TestCase(true, true, true)]
+    public void AValueCopyPreservesBitsWithoutChangingExplicitClassInitialization(bool initialize, bool throws, bool register = false)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows())) Assert.Ignore("Requires an x64 native host.");
-        var bytes = Convert.FromHexString("4883EC3848894C242089542424488B4424204883C438C3");
+        var bytes = Convert.FromHexString(register ? "89C889D248C1E2204809D0C3" : "4883EC3848894C242089542424488B4424204883C438C3");
         var value = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Vector2Int")!;
         Assert.That(value.Definition!.HasCctor, Is.True);
         var assembly = new AssemblyDefinition("ScalarInit" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));

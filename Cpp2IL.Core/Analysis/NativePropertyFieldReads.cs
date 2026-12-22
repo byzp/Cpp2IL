@@ -9,6 +9,7 @@ using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils;
 using Cpp2IL.Core.Utils.AsmResolver;
 using Iced.Intel;
 using LibCpp2IL.PE;
@@ -173,16 +174,22 @@ internal static class NativePropertyFieldReads
             || getter.UnderlyingPointer == 0 || !pe.IsExceptionHandlerFree(getter.UnderlyingPointer)) return false;
         getter.EnsureRawBytes();
         var bytes = getter.RawBytes.ToArray();
-        if (bytes.Length is < 2 or > 16 || !pe.TryReadReadOnlyExecutableBytes(getter.UnderlyingPointer, bytes.Length, out var immutable)
+        if (bytes.Length is < 2 or > 4096 || !pe.TryReadReadOnlyExecutableBytes(getter.UnderlyingPointer, bytes.Length, out var immutable)
             || !bytes.SequenceEqual(immutable) || !pe.TryReadReadOnlyUnrelocatedBytes(getter.UnderlyingPointer, bytes.Length, out _)) return false;
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
         var body = new List<Instruction>();
-        while (decoder.IP < (ulong)bytes.Length) body.Add(decoder.Decode());
+        while (decoder.IP < (ulong)bytes.Length)
+        {
+            var instruction = decoder.Decode(); body.Add(instruction);
+            if (instruction.FlowControl == FlowControl.Return) break;
+        }
         return MatchBody(field, body, setter);
     }
 
     internal static bool MatchBody(FieldAnalysisContext field, IReadOnlyList<Instruction> body, bool setter = false)
     {
+        if (!setter && field.FieldType.IsValueType && TypeSizes.UnboxedSize(field.FieldType, field.AppContext.Binary.PointerSizeBytes) > 8)
+            return MatchValueGetter(field, body);
         var width = NativeScalarValueLayout.Width(field.FieldType)
             ?? NativeScalarValueLayout.RegisterWidth(field.FieldType) / 8
             ?? (NativeReferenceValueCopies.IsReference(field.FieldType) ? field.AppContext.Binary.PointerSizeBytes : 0);
@@ -199,5 +206,47 @@ internal static class NativePropertyFieldReads
         if (setter) return load.Mnemonic == Mnemonic.Mov && (width, load.Op1Register) is (1, Register.DL) or (2, Register.DX) or (4, Register.EDX) or (8, Register.RDX);
         return load.Mnemonic == Mnemonic.Mov && (width, load.Op0Register) is (1, Register.AL) or (2, Register.AX) or (4, Register.EAX) or (8, Register.RAX)
             || width is 1 or 2 && load.Mnemonic is Mnemonic.Movsx or Mnemonic.Movzx && load.Op0Register == Register.EAX;
+    }
+
+    private static bool MatchValueGetter(FieldAnalysisContext field, IReadOnlyList<Instruction> body)
+    {
+        int size;
+        try { size = NativeReferenceValueCopies.RequireCompleteLayout(field.FieldType); }
+        catch (DecompilerException) { return false; }
+        if (field.DeclaringType.IsValueType || field.IsStatic || field.Offset < 0 || size <= 8 || body.Count == 0
+            || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0
+            || field.DeclaringType.Definition is not { } owner || (long)field.Offset + size > owner.RawSizes.instance_size) return false;
+        var words = new Dictionary<Register, (long Offset, int Width)>(); var covered = new bool[size]; var returned = false;
+        foreach (var instruction in body.Take(body.Count - 1))
+        {
+            if (instruction.IsInvalid || instruction.FlowControl != FlowControl.Next || instruction.HasLockPrefix
+                || instruction.HasXacquirePrefix || instruction.HasXreleasePrefix || instruction.SegmentPrefix != Register.None
+                || instruction.OpCount != 2) return false;
+            if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register == Register.RAX && instruction.Op1Register == Register.RCX)
+            { if (words.ContainsKey(Register.RAX)) return false; returned = true; continue; }
+            if (instruction.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movdqu or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movq)) return false;
+            var width = instruction.MemorySize.GetSize();
+            if (width is not (4 or 8 or 16) || instruction.MemoryIndex != Register.None) return false;
+            if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == Register.RDX)
+            {
+                var offset = (long)instruction.MemoryDisplacement64 - field.Offset;
+                var register = instruction.Op0Register.GetFullRegister();
+                if (offset < 0 || offset + width > size || words.ContainsKey(register)
+                    || instruction.Op0Register is Register.RCX or Register.RDX) return false;
+                if (register == Register.RAX) returned = false;
+                words[register] = (offset, width);
+            }
+            else if (instruction.Op0Kind == OpKind.Memory && instruction.Op1Kind == OpKind.Register && instruction.MemoryBase == Register.RCX
+                && words.TryGetValue(instruction.Op1Register.GetFullRegister(), out var source))
+            {
+                if (instruction.MemoryDisplacement64 != (ulong)source.Offset || width != source.Width) return false;
+                for (var offset = (int)source.Offset; offset < source.Offset + width; offset++)
+                { if (covered[offset]) return false; covered[offset] = true; }
+                words.Remove(instruction.Op1Register.GetFullRegister());
+            }
+            else return false;
+        }
+        return returned && words.Count == 0 && covered.All(value => value);
     }
 }

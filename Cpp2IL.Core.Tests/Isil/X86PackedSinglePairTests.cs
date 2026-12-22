@@ -34,20 +34,32 @@ public class X86PackedSinglePairTests
     [TestCase(true, true)]
     [TestCase(false, false, true)]
     [TestCase(true, false, true)]
-    public void PackedSinglesKeepBothOriginalBitPatternsThroughIlAndRecompiledSource(bool reverse, bool alias, bool firstZero = false)
+    [TestCase(false, false, false, true)]
+    [TestCase(true, false, false, true)]
+    [TestCase(false, true, false, true)]
+    [TestCase(true, true, false, true)]
+    [TestCase(false, false, false, false, true)]
+    [TestCase(false, true, false, false, true)]
+    [TestCase(false, false, false, true, true)]
+    [TestCase(false, true, false, true, true)]
+    public void PackedSinglesKeepBothOriginalBitPatternsThroughIlAndRecompiledSource(bool reverse, bool alias, bool firstZero = false, bool qwordCopy = false, bool conditional = false)
     {
-        var program = Convert.FromHexString((firstZero ? "0f57c0" : "f30f1002") + "f3410f1008" + (reverse ? "0f14c8f20f1109" : "0f14c1f20f1101") + "c3");
+        var unpack = conditional ? "4585c974050f14c1eb060f14c80f28c1" : reverse ? "0f14c8" : "0f14c1";
+        var output = qwordCopy ? (reverse ? "66480f7ec8" : "66480f7ec0") + "488901" : reverse ? "f20f1109" : "f20f1101";
+        var program = Convert.FromHexString((firstZero ? "0f57c0" : "f30f1002") + "f3410f1008" + unpack + output + "c3");
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
             MethodAttributes.Public | MethodAttributes.Static,
-            [new ByRefTypeAnalysisContext(app.SystemTypes.SystemDoubleType), new ByRefTypeAnalysisContext(app.SystemTypes.SystemSingleType), new ByRefTypeAnalysisContext(app.SystemTypes.SystemSingleType)]);
+            [new ByRefTypeAnalysisContext(app.SystemTypes.SystemDoubleType), new ByRefTypeAnalysisContext(app.SystemTypes.SystemSingleType), new ByRefTypeAnalysisContext(app.SystemTypes.SystemSingleType), ..conditional ? new[] { app.SystemTypes.SystemInt64Type } : Array.Empty<TypeAnalysisContext>()]);
         Lift(context, program);
+        Assert.That(context.ControlFlowGraph!.Instructions.Where(instruction => instruction.OpCode == OpCode.NotImplemented), Is.Empty);
         var methods = NativeArrayHelperTests.Compile(context, allowUnsafe: true);
         Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
         Assert.That(context.AnalysisWarnings, Is.Empty);
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             Assert.Ignore("Requires Linux x64 native execution.");
-        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
-        var native = Marshal.GetDelegateForFunctionPointer<Pack>(cpu.Address);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program, fourIntegerArguments: conditional);
+        var native = conditional ? null : Marshal.GetDelegateForFunctionPointer<Pack>(cpu.Address);
+        var conditionalNative = conditional ? Marshal.GetDelegateForFunctionPointer<PackConditional>(cpu.Address) : null;
         var storage = Marshal.AllocHGlobal(16);
         try
         {
@@ -59,21 +71,24 @@ public class X86PackedSinglePairTests
                 var offset = alias ? 0 : 8;
                 Marshal.WriteInt32(storage, offset, unchecked((int)first));
                 Marshal.WriteInt32(storage, offset + 4, unchecked((int)second));
-                native(storage, storage + offset, storage + offset + 4);
+                if (conditional) conditionalNative!(storage, storage + offset, storage + offset + 4, first);
+                else native!(storage, storage + offset, storage + offset + 4);
                 var low = firstZero ? 0 : first;
-                var expected = reverse ? second | (ulong)low << 32 : low | (ulong)second << 32;
+                var reversed = conditional ? first == 0 : reverse;
+                var expected = reversed ? second | (ulong)low << 32 : low | (ulong)second << 32;
                 Assert.That(unchecked((ulong)Marshal.ReadInt64(storage)), Is.EqualTo(expected));
                 foreach (var method in methods)
                 {
                     if (alias)
                     {
                         var pair = new Pair { First = BitConverter.Int32BitsToSingle(unchecked((int)first)), Second = BitConverter.Int32BitsToSingle(unchecked((int)second)) };
-                        ((PackRefs)method.CreateDelegate(typeof(PackRefs)))(ref pair.Word, ref pair.First, ref pair.Second);
+                        if (conditional) ((PackConditionalRefs)method.CreateDelegate(typeof(PackConditionalRefs)))(ref pair.Word, ref pair.First, ref pair.Second, first);
+                        else ((PackRefs)method.CreateDelegate(typeof(PackRefs)))(ref pair.Word, ref pair.First, ref pair.Second);
                         Assert.That(unchecked((ulong)BitConverter.DoubleToInt64Bits(pair.Word)), Is.EqualTo(expected));
                     }
                     else
                     {
-                        object[] arguments = [0d, BitConverter.Int32BitsToSingle(unchecked((int)first)), BitConverter.Int32BitsToSingle(unchecked((int)second))];
+                        object[] arguments = [0d, BitConverter.Int32BitsToSingle(unchecked((int)first)), BitConverter.Int32BitsToSingle(unchecked((int)second)), ..conditional ? new object[] { (long)first } : Array.Empty<object>()];
                         method.Invoke(null, arguments);
                         Assert.That(unchecked((ulong)BitConverter.DoubleToInt64Bits((double)arguments[0])), Is.EqualTo(expected));
                         Assert.That(unchecked((uint)BitConverter.SingleToInt32Bits((float)arguments[1])), Is.EqualTo(first));
@@ -85,13 +100,15 @@ public class X86PackedSinglePairTests
         finally { Marshal.FreeHGlobal(storage); }
     }
 
+    [TestCase("eb050f14c166480f7ec0488901c3")]
+    [TestCase("75030f14c166480f7ec0488901c3")]
     [TestCase("0f14c10f1101c3")]
     [TestCase("0f14c1f20f11010f1101c3")]
     [TestCase("0f14c1f30f1101c3")]
     [TestCase("0f14c1f20f58c1c3")]
     [TestCase("0f14c1f30f58c1c3")]
     [TestCase("0f14c10f28c8c3")]
-    [TestCase("0f14c17400f20f1101c3")]
+    [TestCase("0f14c17406f20f1101eb030f1101c3")]
     [TestCase("0f14c1e800000000c3")]
     [TestCase("0f14c1ffd0c3")]
     [TestCase("0f14c10fae01c3")]
@@ -209,6 +226,7 @@ public class X86PackedSinglePairTests
 
     private void Lift(MethodAnalysisContext context, byte[] program)
     {
+        context.RawBytes = new BinarySlice(program);
         var native = Decode(program);
         var instructionSet = new X86InstructionSet();
         context.ControlFlowGraph = new ISILControlFlowGraph(instructionSet.ConvertMethodInstructions(context, native));
@@ -237,6 +255,8 @@ public class X86PackedSinglePairTests
     }
 
     private delegate void PackRefs(ref double destination, ref float first, ref float second);
+    private delegate void PackConditionalRefs(ref double destination, ref float first, ref float second, long condition);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void PackConditional(IntPtr destination, IntPtr first, IntPtr second, long condition);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void Pack(IntPtr destination, IntPtr first, IntPtr second);

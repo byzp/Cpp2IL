@@ -63,7 +63,7 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
             var value = storage.FieldType; var offset = byteOffset;
             while (NativeScalarValueLayout.Width(value) == null)
             {
-                NativeStackValueArguments.RequireLayout(value, true, true);
+                NativeStackValueArguments.RequireStorageLayout(value, true, true);
                 var fields = value.Fields.Where(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0
                     && field.Offset <= offset && Width(field.FieldType) is { } bytes && bytes > 0
                     && (long)offset + width <= (long)field.Offset + bytes).ToArray();

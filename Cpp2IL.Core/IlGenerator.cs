@@ -1195,6 +1195,15 @@ public static class IlGenerator
     private static bool TryLoadScalarRegisterBits(IOperand source, int consumedBits, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
+        // An XMM-to-integer move extracts physical floating bits. Keep its
+        // precision and reject any read beyond the defined scalar lane.
+        if (DestinationType(source) is { FullName: "System.Single" or "System.Double" } floating)
+        {
+            var floatingBytes = floating.FullName == "System.Single" ? 4 : 8;
+            if (consumedBits > floatingBytes * 8) return false;
+            LoadScalarFieldBits(source, floatingBytes, method, locals, writeLine);
+            return true;
+        }
         if (DestinationType(source) is not { IsValueType: true, IsEnumType: false } value
             || NativeFieldSpanAnalysisContext.Width(value) != null
             || value.FullName is "System.IntPtr" or "System.UIntPtr"
@@ -1682,6 +1691,18 @@ public static class IlGenerator
                 if (field.Field is NativeScalarFieldAccessAnalysisContext scalarAccess)
                 {
                     LoadScalarFieldAddress(field, method, locals, true);
+                    var leaf = scalarAccess.FieldPath.LastOrDefault() ?? scalarAccess.Storage;
+                    if (scalarAccess.ByteOffset == 0 && scalarAccess.WidthBytes is 4 or 8
+                        && NativeScalarValueLayout.Width(leaf.FieldType) == scalarAccess.WidthBytes
+                        && leaf.FieldType.FullName != field.Field.FieldType.FullName)
+                    {
+                        // Copy the declared scalar before a bit view. A copied
+                        // struct property is a value, not a C# ref expression.
+                        var scalarCopy = new CilLocalVariable(leaf.FieldType.ToTypeSignature());
+                        method.CilMethodBody.LocalVariables.Add(scalarCopy);
+                        instructions.Add(CilOpCodes.Ldobj, leaf.FieldType.ToTypeSignature().ToTypeDefOrRef());
+                        instructions.Add(CilOpCodes.Stloc, scalarCopy); instructions.Add(CilOpCodes.Ldloca, scalarCopy);
+                    }
                     instructions.Add(field.Field.FieldType.FullName switch
                     {
                         "System.SByte" => CilOpCodes.Ldind_I1, "System.Byte" => CilOpCodes.Ldind_U1,

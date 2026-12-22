@@ -285,6 +285,8 @@ public class NativeArrayHelperTests
             MethodSignature.CreateStatic(context.ReturnType.ToTypeSignature(), context.Parameters.Select(p => p.ParameterType.ToTypeSignature())));
         type.Methods.Add(method);
         IlGenerator.GenerateIl(context, method);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
         using var il = new MemoryStream();
         assembly.WriteManifest(il);
         var bytes = il.ToArray();

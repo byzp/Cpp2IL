@@ -56,7 +56,7 @@ internal static class NativeScalarValueLayout
         var definition = generic?.GenericType ?? value;
         var layoutKind = definition.Attributes & Reflection.TypeAttributes.LayoutMask;
         var explicitLayout = layoutKind == Reflection.TypeAttributes.ExplicitLayout;
-        if (!value.IsValueType || value.IsEnumType || definition.Definition?.HasCctor == true && !fromMemory
+        if (!value.IsValueType || value.IsEnumType
             || generic == null && definition.GenericParameters.Count != 0
             || layoutKind is not (Reflection.TypeAttributes.SequentialLayout or Reflection.TypeAttributes.ExplicitLayout)
             || explicitLayout && generic != null)

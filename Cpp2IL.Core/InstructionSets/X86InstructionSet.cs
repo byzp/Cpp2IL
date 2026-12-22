@@ -87,6 +87,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 : _ => false;
         var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
+        var scalarShuffleInputs = X86ScalarShuffleInputs.Find(native, context, packedSinglePairs);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
         var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning);
         for (var index = 0; index < native.Count; index++)
@@ -104,6 +105,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.Int32ToFloatSingle,
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register)),
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op1Register))), native[index].IP);
+            else if (scalarShuffleInputs.TryGetValue(index, out var shuffled))
+            {
+                foreach (var instruction in shuffled) Append(instruction, native[index].IP);
+            }
             else if (packedSinglePairs.Contains(index))
             {
                 var destination = new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register));
@@ -380,6 +385,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Cvtdq2pd: // int to double
             case Mnemonic.Cvtpd2ps: // double to float
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
+                if (instruction.Mnemonic == Mnemonic.Movq && instruction.Op0Kind == OpKind.Register
+                    && instruction.Op0Register.IsGPR64() && instruction.Op1Kind == OpKind.Register && instruction.Op1Register.GetSize() == 16)
+                {
+                    Add(instruction.IP, ISIL.OpCode.IntegerExtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), Imm(64), Imm(0), Imm(0));
+                    break;
+                }
                 if (instruction.Mnemonic == Mnemonic.Mov && (instruction.Op0Kind == OpKind.Register
                         && (instruction.Op0Register.IsGPR8() || instruction.Op0Register.IsGPR16())
                     || instruction.Op0Kind == OpKind.Memory && instruction.Op1Kind == OpKind.Register
