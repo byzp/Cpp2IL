@@ -36,8 +36,9 @@ public static class MetadataResolver
     private static void ResolveMetadataUsages(MethodAnalysisContext method)
     {
         var libContext = method.AppContext.LibCpp2IlContext;
+        var instructions = method.ControlFlowGraph!.Instructions;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var instruction in instructions)
         {
             if (instruction.OpCode != OpCode.Move)
                 continue;
@@ -288,7 +289,7 @@ public static class MetadataResolver
             if (genericOwner.GenericArguments.Any(a => a.IsValueType))
                 return null;
 
-            field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner.GenericType, offset);
+            field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner, offset);
         }
         else if (staticOwner == null && owner.GenericParameters.Count > 0)
         {
@@ -300,9 +301,16 @@ public static class MetadataResolver
             // derived layout, so the whole chain is searched
             field = null;
             for (var candidateOwner = genericOwner?.GenericType ?? owner; candidateOwner != null && field == null; candidateOwner = candidateOwner.BaseType)
+            {
+                if (staticOwner == null && candidateOwner is GenericInstanceTypeAnalysisContext)
+                {
+                    field = GenericInstanceFieldLayout.FindFieldAtOffset(candidateOwner, offset);
+                    break;
+                }
                 field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
                     && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
                     && f.Offset >= 0 && f.Offset == offset);
+            }
         }
 
         if (field == null && allowInterior && genericOwner == null && owner.GenericParameters.Count == 0)
@@ -320,7 +328,7 @@ public static class MetadataResolver
             return null;
 
         // make sure we have a full GIT for field access. open type is bad.
-        if (genericOwner != null)
+        if (genericOwner != null && staticOwner != null)
             field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);
 
         return new FieldReference(field, local, (int)offset);
