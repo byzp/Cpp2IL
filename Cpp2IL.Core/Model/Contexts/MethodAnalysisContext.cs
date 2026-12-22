@@ -485,6 +485,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Near-last, as it depends on the final block layout
         EqualityBranchInverter.Run(this);
 
+        // Types and dead native return slots are now known. Preserve the exact
+        // exception constructor of proven null-check wrappers before trimming.
+        NativeNullCheckRecovery.Run(this);
+
         // Every call that was going to resolve now has. Any argument registers it ended up
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);

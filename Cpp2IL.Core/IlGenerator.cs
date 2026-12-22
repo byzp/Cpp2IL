@@ -523,7 +523,14 @@ public static class IlGenerator
                 LoadOperand(instruction.Operands[0], method, locals, writeLine);
                 var checkedObject = new CilInstruction(CilOpCodes.Nop);
                 instructions.Add(CilOpCodes.Brtrue, checkedObject.CreateLabel());
-                instructions.Add(CilOpCodes.Ldnull);
+                if (instruction.Operands is [_, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true,
+                        Parameters.Count: 0, DeclaringType: { } checkedExceptionType } checkedCtor]
+                    && IsExceptionType(checkedExceptionType))
+                    instructions.Add(CilOpCodes.Newobj, checkedCtor.ToMethodDescriptor());
+                else if (instruction.Operands.Count == 1)
+                    instructions.Add(CilOpCodes.Ldnull);
+                else
+                    throw new DecompilerException("Cannot recover a null check without its exact exception constructor");
                 instructions.Add(CilOpCodes.Throw);
                 instructions.Add(checkedObject);
                 break;
