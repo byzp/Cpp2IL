@@ -14,7 +14,13 @@ namespace Cpp2IL.Core.Analysis;
 // register. Copy their field bits, not a numeric conversion or a boxed object.
 internal static class NativeScalarValueLayout
 {
-    internal static int? RegisterWidth(TypeAnalysisContext value)
+    internal static int? RegisterWidth(TypeAnalysisContext value) => CopyWidth(value, false);
+
+    // A byte range has independent initialization proof. Padding bytes can be
+    // copied from this complete storage without guessing their native value.
+    internal static int? MemoryWidth(TypeAnalysisContext value) => CopyWidth(value, true);
+
+    private static int? CopyWidth(TypeAnalysisContext value, bool allowPadding)
     {
         if (value.AppContext.Binary is not PE { is32Bit: false } || value.AppContext.InstructionSet is not X86InstructionSet
             || !value.IsValueType || value.IsEnumType || NativeFieldSpanAnalysisContext.Width(value) != null
@@ -22,8 +28,8 @@ internal static class NativeScalarValueLayout
             return null;
         try
         {
-            var bytes = RequireCopy(value, 1);
-            RequireCopy(value, bytes);
+            var bytes = RequireLayout(value, 1, allowPadding);
+            RequireLayout(value, bytes, allowPadding);
             return bytes * 8;
         }
         catch (DecompilerException)
@@ -42,7 +48,9 @@ internal static class NativeScalarValueLayout
             _ => null,
         };
 
-    internal static int RequireCopy(TypeAnalysisContext value, int copiedBytes)
+    internal static int RequireCopy(TypeAnalysisContext value, int copiedBytes) => RequireLayout(value, copiedBytes, false);
+
+    private static int RequireLayout(TypeAnalysisContext value, int copiedBytes, bool allowPadding)
     {
         var generic = value as GenericInstanceTypeAnalysisContext;
         var definition = generic?.GenericType ?? value;
@@ -95,7 +103,7 @@ internal static class NativeScalarValueLayout
         // The extent, rather than the sum of the field widths, is their size.
         var size = (extent + alignment - 1) & -alignment;
         if (size is not (1 or 2 or 4 or 8) || copiedBytes <= 0 || copiedBytes > size
-            || bytes.Take(copiedBytes).Any(initialized => !initialized)
+            || !allowPadding && bytes.Take(copiedBytes).Any(initialized => !initialized)
             || managed.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
             throw new DecompilerException("Cannot prove all copied native scalar value bytes");
         var nativeSize = TypeSizes.UnboxedSize(value, value.AppContext.Binary.PointerSizeBytes);

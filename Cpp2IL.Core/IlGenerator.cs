@@ -1438,7 +1438,7 @@ public static class IlGenerator
             && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
             && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
         {
-            var width = NativeScalarValueLayout.RegisterWidth(expectedType)
+            var width = NativeScalarValueLayout.MemoryWidth(expectedType)
                 ?? throw new DecompilerException("Cannot recover a scalar stack value with an unproven layout");
             if (scalarBytes.WidthBits != width)
                 throw new DecompilerException("Scalar stack value read differs from its native width");
