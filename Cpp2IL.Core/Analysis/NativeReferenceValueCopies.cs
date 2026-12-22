@@ -27,7 +27,7 @@ internal static class NativeReferenceValueCopies
 
     internal static int RequireCompleteLayout(TypeAnalysisContext type)
     {
-        NativeStackValueArguments.RequireLayout(type, true, true);
+        NativeStackValueArguments.RequireStorageLayout(type, true, true);
         var size = checked((int)TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes));
         var initialized = new bool[size];
         Visit(type, 0);

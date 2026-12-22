@@ -72,6 +72,12 @@ internal static class NativeReturnBufferInitialization
                 }
             }
             initialized.UnionWith(writes);
+            if (instruction is { OpCode: OpCode.CallVoid, Operands: [MethodAnalysisContext constructor,
+                    AddressOf { Target: Register { IsStorage: true } constructed }, ..] }
+                && !instruction.IsVirtualCall && sizes.TryGetValue(constructed.Name, out var constructedSize)
+                && constructedSize == 8 && storageTypes[constructed.Name].FullName == constructor.DeclaringType?.FullName
+                && NativeSmallReferenceStackValues.InitializesCompleteValue(constructor))
+                foreach (var offset in Enumerable.Range(0, constructedSize)) initialized.Add((constructed.Name, offset));
             if (instruction.IsCall && valueArguments != null)
             {
                 var copied = instruction.Operands.OfType<Register>().Where(register => valueArguments.ContainsKey(register.Name)).ToArray();

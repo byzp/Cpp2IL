@@ -192,8 +192,11 @@ internal static class NativeStackValueArguments
         var size = TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes);
         if (size is <= 8 or > 4096)
             throw new DecompilerException("Cannot prove a sequential native value argument layout");
-        RequireLayout(type, emitted, allowReferences, new HashSet<TypeAnalysisContext>());
+        RequireStorageLayout(type, emitted, allowReferences);
     }
+
+    internal static void RequireStorageLayout(TypeAnalysisContext type, bool emitted, bool allowReferences)
+        => RequireLayout(type, emitted, allowReferences, new HashSet<TypeAnalysisContext>());
 
     private static (int Size, int Alignment) RequireLayout(TypeAnalysisContext type, bool emitted, bool allowReferences, HashSet<TypeAnalysisContext> active)
     {
