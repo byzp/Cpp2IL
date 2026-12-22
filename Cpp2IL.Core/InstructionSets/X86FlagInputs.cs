@@ -14,6 +14,7 @@ internal sealed class X86FlagInputs(Func<ulong, Instruction?> read, int maximumI
     private static readonly ConditionalWeakTable<Il2CppBinary, X86FlagInputs> Cache = new();
     private readonly Dictionary<ulong, Instruction?> instructions = [];
     private readonly Dictionary<(ulong, RflagsBits), bool> results = [];
+    private readonly Dictionary<(ulong, RflagsBits), bool> overwritten = [];
     private readonly object gate = new();
 
     internal static X86FlagInputs? ForBinary(Il2CppBinary binary)
@@ -34,6 +35,31 @@ internal sealed class X86FlagInputs(Func<ulong, Instruction?> read, int maximumI
         {
             var remaining = maximumInstructions;
             return Prove(address, flags, new HashSet<(ulong, RflagsBits)>(), 0, ref remaining) == Result.Proven;
+        }
+    }
+
+    // A straight entry prefix that defines every incoming bit ends that old
+    // flag value's lifetime. Later return flags still belong to the callee;
+    // this proof does not invent their values or discard the call itself.
+    internal bool OverwritesBeforeControlFlow(ulong address, RflagsBits flags)
+    {
+        lock (gate)
+        {
+            var key = (address, flags);
+            if (overwritten.TryGetValue(key, out var cached)) return cached;
+            for (var count = 0; count < Math.Min(64, maximumInstructions); count++)
+            {
+                if (flags == 0) return overwritten[key] = true;
+                if (!instructions.TryGetValue(address, out var decoded)) instructions[address] = decoded = read(address);
+                if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != address
+                    || instruction.NextIP <= address || instruction.SegmentPrefix is Register.FS or Register.GS
+                    || (instruction.RflagsRead & flags) != 0) break;
+                flags &= ~(instruction.RflagsWritten | instruction.RflagsCleared | instruction.RflagsSet);
+                if (flags == 0) return overwritten[key] = true;
+                if (instruction.FlowControl != FlowControl.Next) break;
+                address = instruction.NextIP;
+            }
+            return overwritten[key] = false;
         }
     }
 

@@ -151,6 +151,40 @@ public class X86StackCallBarrierTests
         Assert.That(first(0), Is.EqualTo(0)); Assert.That(second(0), Is.EqualTo(1));
     }
 
+    [TestCase("48 83 ec 28 48 83 c4 28 c3", true)]
+    [TestCase("c3", false)]
+    public void ADefinedEntryPrefixEndsTheOldFlagsBeforeALaterOpaqueReader(string calleeProgram, bool accepted)
+    {
+        RequireNative();
+        var caller = Hex("48 83 ec 28 48 83 f9 01 f0 83 0c 24 00 e8 2e 00 00 00 e8 49 00 00 00 48 83 c4 28 c3");
+        var callee = Hex(calleeProgram);
+        var opaque = Hex("0f 92 c0 0f b6 c0 c3");
+        var proof = Inputs(Decode(callee, 64).Concat(Decode(opaque, 96)));
+        Assert.That(proof.OverwritesBeforeControlFlow(64, Flags), Is.EqualTo(accepted));
+        Assert.That(proof.OverwritesBeforeControlFlow(64, Flags), Is.EqualTo(accepted));
+        Assert.That(X86StackBarrierRecovery.FindWithCalls(Decode(caller, 0), proof).Count, Is.EqualTo(accepted ? 1 : 0));
+        var changed = (byte[])caller.Clone(); Hex("0f ae f0 90 90").CopyTo(changed, 8);
+        byte[] Image(byte[] body) => body.Concat(Enumerable.Repeat((byte)0x90, 64 - body.Length)).Concat(callee)
+            .Concat(Enumerable.Repeat((byte)0x90, 96 - 64 - callee.Length)).Concat(opaque).ToArray();
+        using var original = new X86PointerMemoryTests.NativeProgram(Image(caller));
+        using var replacement = new X86PointerMemoryTests.NativeProgram(Image(changed));
+        var first = Marshal.GetDelegateForFunctionPointer<SimpleOperation>(original.Address);
+        var second = Marshal.GetDelegateForFunctionPointer<SimpleOperation>(replacement.Address);
+        foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+            if (accepted) Assert.That(second(value), Is.EqualTo(first(value)));
+        if (!accepted) { Assert.That(first(0), Is.EqualTo(0)); Assert.That(second(0), Is.EqualTo(1)); }
+    }
+
+    [TestCase("48 83 c1 01 c3", true)]
+    [TestCase("48 85 c9 c3", false)]
+    [TestCase("48 85 c9 9f c3", false)]
+    [TestCase("48 19 c0 48 83 c1 01 c3", false)]
+    [TestCase("74 04 48 83 c0 01 c3", false)]
+    [TestCase("e8 fb 0f 00 00 c3", false)]
+    [TestCase("c3", false)]
+    public void UndefinedReadOrConditionalEntryFlagsCannotEndAnEarlierFlagLifetime(string program, bool expected)
+        => Assert.That(Inputs(Decode(Hex(program), 0x2000)).OverwritesBeforeControlFlow(0x2000, Flags), Is.EqualTo(expected));
+
     [Test]
     public void UnreachableTrapsDoNotInvalidateTheFixedFrame()
     {

@@ -17,8 +17,12 @@ namespace Cpp2IL.Core.Tests.Isil;
 
 public class X86NonReturningCallTests
 {
-    [Test]
-    public void AProvenTerminalRaiseDoesNotNeedDiscardedTrapPadding()
+    [TestCase("none")]
+    [TestCase("nop")]
+    [TestCase("return")]
+    [TestCase("ordinary instruction")]
+    [TestCase("trap")]
+    public void AProvenTerminalRaiseDoesNotNeedDiscardedTrapPadding(string padding)
     {
         var app = TestGameLoader.LoadSimple2019Game();
         var keys = app.GetOrCreateKeyFunctionAddresses();
@@ -29,8 +33,23 @@ public class X86NonReturningCallTests
             var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
                 System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, []);
             var call = Iced.Intel.Instruction.CreateBranch(Iced.Intel.Code.Call_rel32_64, 0x3000);
-            Assert.That(X86NonReturningCalls.Find(context, [call]), Is.EquivalentTo(new[] { 0 }));
-            var converted = new X86InstructionSet().ConvertMethodInstructions(context, [call]);
+            call.IP = 0x1000; call.Length = 5;
+            var native = new List<Iced.Intel.Instruction> { call };
+            if (padding != "none")
+            {
+                var suffix = Iced.Intel.Instruction.Create(padding switch
+                {
+                    "return" => Iced.Intel.Code.Retnq,
+                    "trap" => Iced.Intel.Code.Int3,
+                    _ => Iced.Intel.Code.Nopd,
+                });
+                if (padding == "ordinary instruction") suffix = Iced.Intel.Instruction.Create(Iced.Intel.Code.Mov_r64_rm64,
+                    Iced.Intel.Register.RAX, Iced.Intel.Register.RCX);
+                suffix.IP = call.NextIP; suffix.Length = padding == "ordinary instruction" ? 3 : 1;
+                native.Add(suffix);
+            }
+            Assert.That(X86NonReturningCalls.Find(context, native), Is.EquivalentTo(new[] { 0 }));
+            var converted = new X86InstructionSet().ConvertMethodInstructions(context, native);
             Assert.That(converted.Single(instruction => instruction.IsCall).IsNonReturning, Is.True);
             call = Iced.Intel.Instruction.CreateBranch(Iced.Intel.Code.Call_rel32_64, 0x3500);
             Assert.That(X86NonReturningCalls.Find(context, [call]), Is.Empty, "a terminal call still needs actual non-return evidence");

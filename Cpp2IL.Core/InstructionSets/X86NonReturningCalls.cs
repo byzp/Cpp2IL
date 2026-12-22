@@ -11,8 +11,11 @@ internal static class X86NonReturningCalls
     internal static HashSet<int> Find(MethodAnalysisContext context, IReadOnlyList<Instruction> native)
     {
         var result = new HashSet<int>();
+        // A proven throw cannot return through NOP padding or another call
+        // either. The target's complete contract, rather than its next byte,
+        // decides whether the caller's fall-through exists.
         var candidates = Enumerable.Range(0, native.Count).Where(i => native[i].Mnemonic == Mnemonic.Call
-            && native[i].Op0Kind == OpKind.NearBranch64 && (i + 1 == native.Count || native[i + 1].Mnemonic == Mnemonic.Int3)).ToList();
+            && native[i].Op0Kind == OpKind.NearBranch64).ToList();
         if (candidates.Count == 0) return result;
         var app = context.AppContext;
         var keys = app.GetOrCreateKeyFunctionAddresses();
@@ -43,7 +46,9 @@ internal static class X86NonReturningCalls
             while (decoder.IP < address + (ulong)bytes.Length)
             {
                 var instruction = decoder.Decode();
-                if (app.Binary is LibCpp2IL.PE.PE { is32Bit: false } windows && !windows.IsExceptionSearchHandlerFree(instruction.IP)) return null;
+                if (app.Binary is LibCpp2IL.PE.PE { is32Bit: false } windows
+                    && (!windows.IsExceptionSearchHandlerFree(instruction.IP)
+                        || !windows.TryReadReadOnlyExecutableBytes(instruction.IP, instruction.Length, out _))) return null;
                 body.Add(instruction);
                 if (instruction.IsInvalid || instruction.FlowControl is FlowControl.Return or FlowControl.Interrupt or FlowControl.Exception) break;
             }

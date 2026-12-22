@@ -94,6 +94,36 @@ public unsafe class NativeScalarStackStorageTests
         => Assert.That(() => Compile("48 83 ec 28 89 54 24 08 48 8b 44 24 08 48 83 c4 28 c3", app.SystemTypes.SystemInt64Type),
             Throws.TypeOf<DecompilerException>().With.Message.Contains("uninitialized byte"));
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void AtomicOrPreservesInitializedStackBytesAndItsObservedZeroFlag(bool wide, bool flags)
+    {
+        RequireNative();
+        var program = "48 83 ec 28 48 89 54 24 08 "
+            + (wide ? "f0 4c 09 44 24 08 " : "f0 44 09 44 24 08 ")
+            + (flags ? "0f 94 c0 0f b6 c0 8b 4c 24 0c " : "8b 4c 24 0c 48 8b 44 24 08 ")
+            + "48 83 c4 28 c3";
+        var runs = Compile(program, app.SystemTypes.SystemInt64Type);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex(program));
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerCall>(cpu.Address);
+        long[] values = [0, 1, -1, int.MinValue, uint.MaxValue, long.MinValue, long.MaxValue, 0x123456789abcdefL];
+        foreach (var initial in values) foreach (var mask in values)
+        {
+            var updated = wide ? initial | mask : unchecked((long)((ulong)initial & 0xffffffff00000000UL | (uint)(initial | mask)));
+            var expected = flags ? (wide ? updated == 0 : (uint)updated == 0) ? 1L : 0L : updated;
+            Assert.That(native(null, initial, mask), Is.EqualTo(expected));
+            foreach (var run in runs)
+                Assert.That(((IntegerCall)run.CreateDelegate(typeof(IntegerCall)))(null, initial, mask), Is.EqualTo(expected));
+        }
+    }
+
+    [Test]
+    public void AtomicReadModifyWriteCannotInventUninitializedHighStackBytes()
+        => Assert.That(() => Compile("48 83 ec 28 89 54 24 08 f0 4c 09 44 24 08 48 8b 44 24 08 48 83 c4 28 c3", app.SystemTypes.SystemInt64Type),
+            Throws.TypeOf<DecompilerException>().With.Message.Contains("uninitialized byte"));
+
     [TestCase(false)]
     [TestCase(true)]
     public void CapturedIntegerStackBitsSurviveLaterOverlappingWrites(bool wide)

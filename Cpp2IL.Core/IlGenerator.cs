@@ -2318,7 +2318,7 @@ public static class IlGenerator
         void Address()
         {
             if (storage is MemoryOperand memory && memory.WidthBits == width.Value
-                && (memory.Base is LocalVariable { Type: PointerTypeAnalysisContext { ElementType.IsValueType: true } }
+                && (memory.IsLocalStorage || memory.Base is LocalVariable { Type: PointerTypeAnalysisContext { ElementType.IsValueType: true } }
                     || memory.Base is LocalVariable { Type: ByRefTypeAnalysisContext reference } && reference.ElementType.FullName == type.FullName)
                 && NativeMemoryStorageType(memory)?.FullName is "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
                 LoadNativeMemoryAddress(memory, method, locals, writeLine, type);

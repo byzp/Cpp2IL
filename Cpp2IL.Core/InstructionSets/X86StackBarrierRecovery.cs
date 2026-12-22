@@ -284,6 +284,7 @@ internal static class X86StackBarrierRecovery
             {
                 if (instruction.Op0Kind != OpKind.NearBranch64
                     || flagInputs?.DoesNotRead(instruction.NearBranchTarget, flags) != true) return false;
+                if (flagInputs.OverwritesBeforeControlFlow(instruction.NearBranchTarget, flags)) continue;
                 if (nonReturningCalls?.Contains(index) != true) pending.Push((index + 1, flags));
                 continue;
             }
