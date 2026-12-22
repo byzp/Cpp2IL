@@ -830,14 +830,20 @@ public static class IlGenerator
                 var hasFloatConversion = conv1 != null || conv2 != null;
                 var enumArithmetic = !hasFloatConversion && instruction.OpCode is (OpCode.Add or OpCode.Subtract or OpCode.Multiply)
                     && (IsPromotedEnum(instruction.Operands[1]) || IsPromotedEnum(instruction.Operands[2]));
+                var scalarArithmetic = isNumericOp && (IsNativeScalarAggregate(instruction.Operands[1])
+                    || IsNativeScalarAggregate(instruction.Operands[2]));
+                if (scalarArithmetic && hasFloatConversion)
+                    throw new DecompilerException("Cannot recover scalar register bits in floating arithmetic");
                 var pointerDifference = LocalVariables.IsNativePointerDifference(instruction);
                 var pointerDifference32 = pointerDifference && context.AppContext.Binary.is32Bit;
-                var integer64 = !hasFloatConversion && (enumArithmetic || pointerDifference && !pointerDifference32
+                var integer64 = !hasFloatConversion && (scalarArithmetic || enumArithmetic || pointerDifference && !pointerDifference32
                     || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
                 var comparisonType = !hasFloatConversion && instruction.OpCode is (OpCode.CheckEqual or OpCode.CheckNotEqual)
                     ? DestinationType(instruction.Operands[1]) ?? DestinationType(instruction.Operands[2]) : null;
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine, comparisonType);
+                if (scalarArithmetic && IsNativeScalarAggregate(instruction.Operands[1]))
+                    LoadScalarStackBits(instruction.Operands[1], 8, method, locals, writeLine);
+                else LoadOperand(instruction.Operands[1], method, locals, writeLine, comparisonType);
                 if (enumArithmetic) PromoteEnumArithmetic(instruction.Operands[1]);
                 if (conv1 is { } leftConversion)
                 {
@@ -849,7 +855,9 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Conv_I4);
                 else if (integer64)
                     instructions.Add(CilOpCodes.Conv_I8);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine, comparisonType);
+                if (scalarArithmetic && IsNativeScalarAggregate(instruction.Operands[2]))
+                    LoadScalarStackBits(instruction.Operands[2], 8, method, locals, writeLine);
+                else LoadOperand(instruction.Operands[2], method, locals, writeLine, comparisonType);
                 if (enumArithmetic) PromoteEnumArithmetic(instruction.Operands[2]);
                 if (conv2 is { } rightConversion)
                 {
@@ -911,7 +919,9 @@ public static class IlGenerator
 
             case OpCode.Not:
             case OpCode.Negate:
-                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                if (IsNativeScalarAggregate(instruction.Operands[1]))
+                    LoadScalarStackBits(instruction.Operands[1], 8, method, locals, writeLine);
+                else LoadOperand(instruction.Operands[1], method, locals, writeLine);
 
                 if (instruction.OpCode == OpCode.Negate)
                     instructions.Add(CilOpCodes.Neg);
@@ -1198,6 +1208,15 @@ public static class IlGenerator
         || operand is LocalVariable { Type: { } type } && (type is PointerTypeAnalysisContext || type.IsEnumType
             || type.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
                 or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr");
+
+    private static bool IsNativeScalarAggregate(IOperand operand) => DestinationType(operand) is
+        { IsValueType: true, IsEnumType: false } value && NativeScalarValueLayout.Width(value) == null
+        && value.FullName is not ("System.IntPtr" or "System.UIntPtr")
+        && value.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+        && value.AppContext.InstructionSet is InstructionSets.X86InstructionSet
+        // Larger values use an address in the Windows argument register.
+        // A packed XMM aggregate also has a separate scalar-lane recovery path.
+        && (Cpp2IL.Core.Utils.TypeSizes.UnboxedSize(value, 8) is 1 or 2 or 4 or 8 || NativeScalarValueLayout.RegisterWidth(value) != null);
 
     private static bool TryLoadScalarRegisterBits(IOperand source, int consumedBits, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)

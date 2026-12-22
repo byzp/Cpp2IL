@@ -590,6 +590,12 @@ public static class LocalVariables
         // including its width. An unknown underlying type proves nothing.
         if (type?.IsEnumType == true) type = type.EnumUnderlyingType;
 
+        // A complete eight-byte value in a Windows register is an integer
+        // operand to native arithmetic. Keep the argument's managed type;
+        // only the operation result has the physical integer representation.
+        if (type != null && NativeScalarValueLayout.RegisterWidth(type) == 64)
+            return method.AppContext.SystemTypes.SystemInt64Type;
+
         return type?.FullName switch
         {
             "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"

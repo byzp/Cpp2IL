@@ -32,6 +32,81 @@ public unsafe class NativeScalarRegisterValueTests
     [Test]
     public void AScalarPrefixDoesNotConsumeOtherParameterBits() => Compare("pair", "prefix");
 
+    [TestCase("nested", "copy")] [TestCase("nested", "read")]
+    [TestCase("nested-generic", "copy")] [TestCase("nested-generic", "not")]
+    [TestCase("nested-alignment", "copy")]
+    public void NestedScalarFieldsPreserveTheirPhysicalBits(string kind, string operation) => Compare(kind, operation);
+
+    [TestCase("long", "488d0411c3")]
+    [TestCase("long", "4829d14889c8c3")]
+    [TestCase("nested", "488d0411c3")]
+    [TestCase("nested", "4829d14889c8c3")]
+    [TestCase("nested-generic", "488d0411c3")]
+    public void ScalarArithmeticMatchesNativeInstructionsAndRecompiledSource(string kind, string program)
+    {
+        RequireNative();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixture = BuildModel(app, kind);
+        Compile(app, fixture.Assembly, fixture.Module, fixture.Value, fixture.Value, program, binaryValues: true);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(fixture.Assembly);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Convert.FromHexString(program));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+        foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+        {
+            var method = R.Assembly.Load(binary).GetType("Tests.Calls")!.GetMethod("Run")!;
+            var type = method.GetParameters()[0].ParameterType;
+            var create = (Func<ulong, object>)typeof(NativeScalarRegisterValueTests).GetMethod(nameof(CreateBits), BindingFlags.Static | BindingFlags.NonPublic)!
+                .MakeGenericMethod(type).CreateDelegate(typeof(Func<ulong, object>));
+            var read = (Func<object, ulong>)typeof(NativeScalarRegisterValueTests).GetMethod(nameof(ReadBits), BindingFlags.Static | BindingFlags.NonPublic)!
+                .MakeGenericMethod(type).CreateDelegate(typeof(Func<object, ulong>));
+            foreach (var left in Values(8))
+            foreach (var right in new ulong[] { 0, 1, ulong.MaxValue, 0x8000000000000000, 0x7fffffffffffffff, 0x7fc123453f800000 })
+            {
+                var first = create(left); var second = create(right);
+                Assert.That(read(method.Invoke(null, [first, second])!), Is.EqualTo(native((byte*)left, right, 0)), $"{kind} {left:X16} {right:X16}");
+                Assert.That(read(first), Is.EqualTo(left));
+                Assert.That(read(second), Is.EqualTo(right));
+            }
+        }
+    }
+
+    [Test]
+    public void LargerValueParametersReadTheirAddressedFieldsBeforeArithmetic()
+    {
+        RequireNative();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixture = BuildModel(app, "large");
+        const string program = "488b024c01c0c3";
+        Compile(app, fixture.Assembly, fixture.Module, fixture.Value, app.SystemTypes.SystemInt64Type, program);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(fixture.Assembly);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Convert.FromHexString(program));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+        var storage = Marshal.AllocHGlobal(16);
+        try
+        {
+            foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+            {
+                var method = R.Assembly.Load(binary).GetType("Tests.Calls")!.GetMethod("Run")!;
+                var type = method.GetParameters()[1].ParameterType;
+                Assert.That(Marshal.SizeOf(type), Is.EqualTo(16));
+                foreach (var bits in Values(8))
+                foreach (var added in new ulong[] { 0, 1, ulong.MaxValue, 0x8000000000000000 })
+                {
+                    var argument = Activator.CreateInstance(type)!;
+                    type.GetField("Bits")!.SetValue(argument, unchecked((long)bits));
+                    type.GetField("Other")!.SetValue(argument, unchecked((long)0x123456789abcdef0));
+                    Marshal.WriteInt64(storage, unchecked((long)bits)); Marshal.WriteInt64(storage, 8, unchecked((long)0x123456789abcdef0));
+                    var actual = unchecked((ulong)(long)method.Invoke(null, [R.Pointer.Box(null, typeof(byte*)), argument, added])!);
+                    Assert.That(actual, Is.EqualTo(native(null, (ulong)storage, added)));
+                    Assert.That(type.GetField("Other")!.GetValue(argument), Is.EqualTo(unchecked((long)0x123456789abcdef0)));
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(storage); }
+    }
+
     [TestCase("System.IntPtr")]
     [TestCase("System.UIntPtr")]
     public void NativePointerSignaturesKeepTheirIntegerRepresentation(string name)
@@ -114,8 +189,55 @@ public unsafe class NativeScalarRegisterValueTests
         Assert.That(() => Compile(app, fixture.Assembly, fixture.Module, fixture.Value, result, program), Throws.TypeOf<DecompilerException>());
     }
 
+    [TestCase("nested-padding")]
+    [TestCase("nested-reference")]
+    [TestCase("nested-offset")]
+    [TestCase("nested-packing")]
+    [TestCase("nested-layout")]
+    [TestCase("nested-size")]
+    [TestCase("nested-type")]
+    [TestCase("nested-cycle")]
+    public void UnprovenNestedLayoutsCannotSupplyRegisterBits(string kind)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixture = BuildModel(app, kind);
+        var field = fixture.Value.Fields.Single();
+        var inner = field.FieldType;
+        var model = inner.GetExtraData<TypeDefinition>("AsmResolverType")!;
+        if (kind == "nested-offset") inner.Fields[0].Offset = 1;
+        if (kind == "nested-packing") model.ClassLayout = new ClassLayout(1, 0);
+        if (kind == "nested-layout") model.Attributes = (model.Attributes & ~A.TypeAttributes.LayoutMask) | A.TypeAttributes.AutoLayout;
+        if (kind == "nested-size") model.ClassLayout = new ClassLayout(0, 4);
+        if (kind == "nested-type") model.Fields[0].Signature!.FieldType = fixture.Module.CorLibTypeFactory.Int64;
+        if (kind == "nested-cycle") inner.Fields[0].FieldType = fixture.Value;
+        Assert.That(() => Compile(app, fixture.Assembly, fixture.Module, fixture.Value, app.SystemTypes.SystemInt64Type, "4889d04883c800c3"),
+            Throws.TypeOf<DecompilerException>());
+    }
+
     internal static (AssemblyDefinition Assembly, ModuleDefinition Module, TypeAnalysisContext Value, TypeDefinition Model) BuildModel(ApplicationAnalysisContext app, string kind)
     {
+        if (kind.StartsWith("nested", StringComparison.Ordinal))
+        {
+            var inner = BuildModel(app, kind switch
+            {
+                "nested-generic" => "pair", "nested-padding" => "padding", "nested-reference" => "reference",
+                "nested-alignment" => "bytes", _ => "singlepair",
+            });
+            var outer = new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly, "Tests", "Outer",
+                app.AssembliesByName["mscorlib"].GetTypeByFullName("System.ValueType"), R.TypeAttributes.Public | R.TypeAttributes.Sealed | R.TypeAttributes.SequentialLayout);
+            if (kind == "nested-alignment") outer.Fields.Add(new InjectedFieldAnalysisContext("First", app.SystemTypes.SystemByteType, R.FieldAttributes.Public, outer, 0));
+            outer.Fields.Add(new InjectedFieldAnalysisContext("Inner", inner.Value, R.FieldAttributes.Public, outer, kind == "nested-alignment" ? 1 : 0));
+            if (kind == "nested-alignment") outer.Fields.Add(new InjectedFieldAnalysisContext("Last", app.SystemTypes.SystemByteType, R.FieldAttributes.Public, outer, 3));
+            var outerModel = new TypeDefinition("Tests", "Outer", A.TypeAttributes.Public | A.TypeAttributes.Sealed | A.TypeAttributes.SequentialLayout, inner.Model.BaseType);
+            inner.Module.TopLevelTypes.Add(outerModel); outer.PutExtraData("AsmResolverType", outerModel);
+            foreach (var field in outer.Fields)
+            {
+                var emitted = new FieldDefinition(field.Name, A.FieldAttributes.Public, field.FieldType.ToTypeSignature());
+                outerModel.Fields.Add(emitted); field.PutExtraData("AsmResolverField", emitted);
+            }
+            return (inner.Assembly, inner.Module, outer, outerModel);
+        }
         var assembly = new AssemblyDefinition("ScalarRegisters" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("ScalarRegisters.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
         assembly.Modules.Add(module);
@@ -132,9 +254,12 @@ public unsafe class NativeScalarRegisterValueTests
             var injected = new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly, "Tests", "Value", app.AssembliesByName["mscorlib"].GetTypeByFullName("System.ValueType"),
                 R.TypeAttributes.Public | R.TypeAttributes.Sealed | R.TypeAttributes.SequentialLayout);
             var fieldType = kind switch { "bool" => app.SystemTypes.SystemBooleanType, "word" => app.AssembliesByName["mscorlib"].GetTypeByFullName("System.UInt16")!,
-                "reference" => app.SystemTypes.SystemObjectType, _ => app.SystemTypes.SystemByteType };
+                "reference" => app.SystemTypes.SystemObjectType, "long" or "large" => app.SystemTypes.SystemInt64Type,
+                "singlepair" => app.SystemTypes.SystemSingleType, _ => app.SystemTypes.SystemByteType };
             injected.Fields.Add(new InjectedFieldAnalysisContext("Bits", fieldType, R.FieldAttributes.Public, injected, 0));
             if (kind == "padding") injected.Fields.Add(new InjectedFieldAnalysisContext("Other", app.SystemTypes.SystemInt32Type, R.FieldAttributes.Public, injected, 4));
+            if (kind is "singlepair" or "bytes") injected.Fields.Add(new InjectedFieldAnalysisContext("Other", fieldType, R.FieldAttributes.Public, injected, kind == "bytes" ? 1 : 4));
+            if (kind == "large") injected.Fields.Add(new InjectedFieldAnalysisContext("Other", fieldType, R.FieldAttributes.Public, injected, 8));
             value = definition = injected;
         }
         var explicitLayout = (definition.Attributes & R.TypeAttributes.LayoutMask) == R.TypeAttributes.ExplicitLayout;
@@ -152,11 +277,11 @@ public unsafe class NativeScalarRegisterValueTests
         return (assembly, module, value, model);
     }
 
-    private static MethodDefinition Compile(ApplicationAnalysisContext app, AssemblyDefinition assembly, ModuleDefinition module, TypeAnalysisContext value, TypeAnalysisContext result, string program)
+    private static MethodDefinition Compile(ApplicationAnalysisContext app, AssemblyDefinition assembly, ModuleDefinition module, TypeAnalysisContext value, TypeAnalysisContext result, string program, bool binaryValues = false)
     {
         var pointer = new PointerTypeAnalysisContext(app.SystemTypes.SystemByteType);
-        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", result, R.MethodAttributes.Public | R.MethodAttributes.Static,
-            [pointer, value, app.SystemTypes.SystemUInt64Type]);
+        TypeAnalysisContext[] parameters = binaryValues ? [value, value] : [pointer, value, app.SystemTypes.SystemUInt64Type];
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", result, R.MethodAttributes.Public | R.MethodAttributes.Static, parameters);
         var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(Convert.FromHexString(program)));
         var native = new List<Iced.Intel.Instruction>(); while (decoder.IP < (ulong)program.Length / 2) native.Add(decoder.Decode());
         var set = new X86InstructionSet(); context.ControlFlowGraph = new ISILControlFlowGraph(set.ConvertMethodInstructions(context, native));
@@ -168,7 +293,7 @@ public unsafe class NativeScalarRegisterValueTests
         SsaForm.Remove(context); Simplifier.Simplify(context); DeadCodeEliminator.Run(context);
         var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
         var method = new MethodDefinition("Run", A.MethodAttributes.Public | A.MethodAttributes.Static,
-            MethodSignature.CreateStatic(result.ToTypeSignature(), [pointer.ToTypeSignature(), value.ToTypeSignature(), module.CorLibTypeFactory.UInt64]));
+            MethodSignature.CreateStatic(result.ToTypeSignature(), parameters.Select(type => type.ToTypeSignature())));
         owner.Methods.Add(method); IlGenerator.GenerateIl(context, method);
         Assert.That(context.AnalysisWarnings, Is.Empty); Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
         return method;
