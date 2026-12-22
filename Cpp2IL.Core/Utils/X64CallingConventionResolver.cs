@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL.PE;
 
@@ -183,7 +184,18 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                     // The caller reserves four home slots. CALL then pushes
                     // eight bytes, which a tail JMP does not push again.
                     var stackBase = ctx.AppContext.Binary.is32Bit ? 0 : atEntry ? 0x28 : 0x20;
-                    args.Add(new StackOffset(stackBase + (i - 4) * ptrSize));
+                    var stack = new StackOffset(stackBase + (i - 4) * ptrSize);
+                    if (!ctx.AppContext.Binary.is32Bit && par != null)
+                    {
+                        var width = NativeScalarValueLayout.Width(par.ParameterType) is { } bytes
+                            ? bytes * 8 : NativeScalarValueLayout.RegisterWidth(par.ParameterType);
+                        if (width is { } bits)
+                        {
+                            stack.WidthBits = bits;
+                            stack.IsFloatingPoint = IsXMM(par);
+                        }
+                    }
+                    args.Add(stack);
                 }
 
                 i++;

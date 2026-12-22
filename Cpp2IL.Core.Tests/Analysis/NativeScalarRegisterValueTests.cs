@@ -114,7 +114,7 @@ public unsafe class NativeScalarRegisterValueTests
         Assert.That(() => Compile(app, fixture.Assembly, fixture.Module, fixture.Value, result, program), Throws.TypeOf<DecompilerException>());
     }
 
-    private static (AssemblyDefinition Assembly, ModuleDefinition Module, TypeAnalysisContext Value, TypeDefinition Model) BuildModel(ApplicationAnalysisContext app, string kind)
+    internal static (AssemblyDefinition Assembly, ModuleDefinition Module, TypeAnalysisContext Value, TypeDefinition Model) BuildModel(ApplicationAnalysisContext app, string kind)
     {
         var assembly = new AssemblyDefinition("ScalarRegisters" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("ScalarRegisters.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));

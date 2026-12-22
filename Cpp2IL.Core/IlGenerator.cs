@@ -1428,6 +1428,25 @@ public static class IlGenerator
             return;
         }
 
+        // A scalar stack argument can carry a complete reference-free value
+        // structure. Load that value from its proved bytes, rather than leave
+        // an integer on the evaluation stack for a structure parameter.
+        if (operand is MemoryOperand { IsLocalStorage: true } scalarBytes
+            && expectedType is { IsValueType: true, IsEnumType: false }
+            && NativeFieldSpanAnalysisContext.Width(expectedType) == null
+            && expectedType.FullName is not ("System.IntPtr" or "System.UIntPtr")
+            && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+            && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
+        {
+            var width = NativeScalarValueLayout.RegisterWidth(expectedType)
+                ?? throw new DecompilerException("Cannot recover a scalar stack value with an unproven layout");
+            if (scalarBytes.WidthBits != width)
+                throw new DecompilerException("Scalar stack value read differs from its native width");
+            LoadNativeMemoryAddress(scalarBytes, method, locals, writeLine, expectedType);
+            instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+            return;
+        }
+
         if (expectedType is { IsValueType: true, IsEnumType: false }
             && NativeFieldSpanAnalysisContext.Width(expectedType) == null && IsNativeIntegerValue(operand)
             && expectedType.FullName is not ("System.IntPtr" or "System.UIntPtr")
