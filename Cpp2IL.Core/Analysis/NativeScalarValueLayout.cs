@@ -16,11 +16,11 @@ internal static class NativeScalarValueLayout
 {
     internal static int? RegisterWidth(TypeAnalysisContext value) => CopyWidth(value, false);
 
-    // A byte range has independent initialization proof. Padding bytes can be
-    // copied from this complete storage without guessing their native value.
+    // A byte range has independent initialization proof. Preserve padding
+    // from that storage; loading the value does not access its static state.
     internal static int? MemoryWidth(TypeAnalysisContext value) => CopyWidth(value, true);
 
-    private static int? CopyWidth(TypeAnalysisContext value, bool allowPadding)
+    private static int? CopyWidth(TypeAnalysisContext value, bool fromMemory)
     {
         if (value.AppContext.Binary is not PE { is32Bit: false } || value.AppContext.InstructionSet is not X86InstructionSet
             || !value.IsValueType || value.IsEnumType || NativeFieldSpanAnalysisContext.Width(value) != null
@@ -28,8 +28,8 @@ internal static class NativeScalarValueLayout
             return null;
         try
         {
-            var bytes = RequireLayout(value, 1, allowPadding);
-            RequireLayout(value, bytes, allowPadding);
+            var bytes = RequireLayout(value, 1, fromMemory);
+            RequireLayout(value, bytes, fromMemory);
             return bytes * 8;
         }
         catch (DecompilerException)
@@ -50,13 +50,13 @@ internal static class NativeScalarValueLayout
 
     internal static int RequireCopy(TypeAnalysisContext value, int copiedBytes) => RequireLayout(value, copiedBytes, false);
 
-    private static int RequireLayout(TypeAnalysisContext value, int copiedBytes, bool allowPadding)
+    private static int RequireLayout(TypeAnalysisContext value, int copiedBytes, bool fromMemory)
     {
         var generic = value as GenericInstanceTypeAnalysisContext;
         var definition = generic?.GenericType ?? value;
         var layoutKind = definition.Attributes & Reflection.TypeAttributes.LayoutMask;
         var explicitLayout = layoutKind == Reflection.TypeAttributes.ExplicitLayout;
-        if (!value.IsValueType || value.IsEnumType || definition.Definition?.HasCctor == true
+        if (!value.IsValueType || value.IsEnumType || definition.Definition?.HasCctor == true && !fromMemory
             || generic == null && definition.GenericParameters.Count != 0
             || layoutKind is not (Reflection.TypeAttributes.SequentialLayout or Reflection.TypeAttributes.ExplicitLayout)
             || explicitLayout && generic != null)
@@ -103,7 +103,7 @@ internal static class NativeScalarValueLayout
         // The extent, rather than the sum of the field widths, is their size.
         var size = (extent + alignment - 1) & -alignment;
         if (size is not (1 or 2 or 4 or 8) || copiedBytes <= 0 || copiedBytes > size
-            || !allowPadding && bytes.Take(copiedBytes).Any(initialized => !initialized)
+            || !fromMemory && bytes.Take(copiedBytes).Any(initialized => !initialized)
             || managed.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
             throw new DecompilerException("Cannot prove all copied native scalar value bytes");
         var nativeSize = TypeSizes.UnboxedSize(value, value.AppContext.Binary.PointerSizeBytes);
