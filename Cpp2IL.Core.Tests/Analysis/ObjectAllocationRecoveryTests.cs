@@ -483,6 +483,157 @@ public class ObjectAllocationRecoveryTests
         Assert.That(call.Operands, Is.EqualTo(operands), "the cache/publication/failure behavior is still the original unresolved call");
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void DelegateAllocationWithNullGuardFusesIntoManagedNewobjAndExecutesIdentically(bool instanceTarget, bool includeNullGuard)
+    {
+        var corlib = app.AssembliesByName["mscorlib"];
+        var multicast = corlib.GetTypeByFullName("System.MulticastDelegate")!;
+        var delegateType = new InjectedTypeAnalysisContext(corlib, "Tests", "IntOp", multicast, TypeAttributes.Public | TypeAttributes.Sealed);
+        var holderType = new InjectedTypeAnalysisContext(corlib, "Tests", "Holder", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+
+        var assembly = new AssemblyDefinition("DelegateAlloc" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("DelegateAlloc.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var multicastRef = new TypeReference(module, module.CorLibTypeFactory.CorLibScope, "System", "MulticastDelegate");
+        var delDef = new TypeDefinition("Tests", "IntOp", IlAttributes.TypeAttributes.Public | IlAttributes.TypeAttributes.Sealed, multicastRef);
+        module.TopLevelTypes.Add(delDef);
+        delegateType.PutExtraData("AsmResolverType", delDef);
+
+        var delCtor = new InjectedMethodAnalysisContext(delegateType, ".ctor", app.SystemTypes.SystemVoidType, MethodAttributes.Public,
+            [app.SystemTypes.SystemObjectType, app.SystemTypes.SystemIntPtrType]);
+        delegateType.Methods.Add(delCtor);
+        var delCtorDef = new MethodDefinition(".ctor",
+            IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.HideBySig | IlAttributes.MethodAttributes.SpecialName | IlAttributes.MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Object, module.CorLibTypeFactory.IntPtr]))
+        {
+            ImplAttributes = IlAttributes.MethodImplAttributes.Runtime | IlAttributes.MethodImplAttributes.Managed,
+        };
+        delDef.Methods.Add(delCtorDef);
+        delCtor.PutExtraData("AsmResolverMethod", delCtorDef);
+
+        var invokeDef = new MethodDefinition("Invoke",
+            IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.HideBySig | IlAttributes.MethodAttributes.NewSlot | IlAttributes.MethodAttributes.Virtual,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Int32, [module.CorLibTypeFactory.Int32]))
+        {
+            ImplAttributes = IlAttributes.MethodImplAttributes.Runtime | IlAttributes.MethodImplAttributes.Managed,
+        };
+        delDef.Methods.Add(invokeDef);
+
+        var holderDef = new TypeDefinition("Tests", "Holder", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(holderDef);
+        holderType.PutExtraData("AsmResolverType", holderDef);
+        var biasField = new FieldDefinition("Bias", IlAttributes.FieldAttributes.Public, module.CorLibTypeFactory.Int32);
+        holderDef.Fields.Add(biasField);
+        var holderCtorDef = new MethodDefinition(".ctor", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.SpecialName | IlAttributes.MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Int32]));
+        holderDef.Methods.Add(holderCtorDef);
+        holderCtorDef.CilMethodBody = new CilMethodBody();
+        holderCtorDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        holderCtorDef.CilMethodBody.Instructions.Add(CilOpCodes.Call, module.CorLibTypeFactory.Object.Type.CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void)));
+        holderCtorDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        holderCtorDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_1);
+        holderCtorDef.CilMethodBody.Instructions.Add(CilOpCodes.Stfld, biasField);
+        holderCtorDef.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+
+        var targetMethod = new InjectedMethodAnalysisContext(holderType, "Compute", app.SystemTypes.SystemInt32Type,
+            instanceTarget ? MethodAttributes.Public : MethodAttributes.Public | MethodAttributes.Static, [app.SystemTypes.SystemInt32Type]);
+        holderType.Methods.Add(targetMethod);
+        var targetDef = new MethodDefinition("Compute",
+            instanceTarget ? IlAttributes.MethodAttributes.Public : IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            instanceTarget
+                ? MethodSignature.CreateInstance(module.CorLibTypeFactory.Int32, [module.CorLibTypeFactory.Int32])
+                : MethodSignature.CreateStatic(module.CorLibTypeFactory.Int32, [module.CorLibTypeFactory.Int32]));
+        holderDef.Methods.Add(targetDef);
+        targetMethod.PutExtraData("AsmResolverMethod", targetDef);
+        targetDef.CilMethodBody = new CilMethodBody();
+        if (instanceTarget)
+        {
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldfld, biasField);
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_1);
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Add);
+        }
+        else
+        {
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, 100);
+            targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Add);
+        }
+        targetDef.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+
+        var paramLocal = new LocalVariable("holder", new Register(null, "holder"), holderType) { ParameterIndex = 0 };
+        var delLocal = new LocalVariable("del", new Register(null, "del"), delegateType);
+        var zfLocal = new LocalVariable("zf", new Register(null, "zf"), app.SystemTypes.SystemBooleanType);
+        var methodInfo = new RuntimeMethodInfoAnalysisContext(targetMethod, corlib);
+        var alloc = new Instruction(0, OpCode.Newobj, delLocal, delegateType);
+        var ctorCall = new Instruction(3, OpCode.CallVoid, delCtor, delLocal, instanceTarget ? (IOperand)paramLocal : new Immediate(0), methodInfo);
+        var ret = new Instruction(4, OpCode.Return, delLocal);
+        var instructions = new List<Instruction> { alloc };
+        if (includeNullGuard)
+        {
+            var throwIns = new Instruction(5, OpCode.Throw, app.AssembliesByName["mscorlib"].GetTypeByFullName("System.NullReferenceException")!);
+            instructions.Add(new Instruction(1, OpCode.IntegerTestFlag, zfLocal, delLocal, delLocal, new Immediate(64), new Immediate(0)));
+            instructions.Add(new Instruction(2, OpCode.ConditionalJump, throwIns, zfLocal));
+            instructions.Add(ctorCall);
+            instructions.Add(ret);
+            instructions.Add(throwIns);
+        }
+        else
+        {
+            instructions.Add(ctorCall);
+            instructions.Add(ret);
+        }
+
+        var factory = new InjectedMethodAnalysisContext(holderType, "Make", delegateType, MethodAttributes.Public | MethodAttributes.Static, [holderType])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph(instructions),
+            Locals = includeNullGuard ? [paramLocal, delLocal, zfLocal] : [paramLocal, delLocal],
+        };
+        var factoryDef = new MethodDefinition("Make", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(delDef.ToTypeSignature(), [holderDef.ToTypeSignature()]));
+        holderDef.Methods.Add(factoryDef);
+        IlGenerator.GenerateIl(factory, factoryDef);
+        Assert.That(factory.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+
+        var bytes = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var loaded = Assembly.Load(bytes);
+        var hType = loaded.GetType("Tests.Holder")!;
+        var instance = Activator.CreateInstance(hType, 25)!;
+        var del = (Delegate)hType.GetMethod("Make")!.Invoke(null, [instance])!;
+        Assert.That(del.DynamicInvoke(17), Is.EqualTo(instanceTarget ? 42 : 117));
+    }
+
+    [Test]
+    public void UnfusedDelegateAllocationStillRejects()
+    {
+        var corlib = app.AssembliesByName["mscorlib"];
+        var multicast = corlib.GetTypeByFullName("System.MulticastDelegate")!;
+        var delegateType = new InjectedTypeAnalysisContext(corlib, "Tests", "UnfusedDel", multicast, TypeAttributes.Public | TypeAttributes.Sealed);
+        var delLocal = new LocalVariable("del", new Register(null, "del"), delegateType);
+        var fixture = new Fixture(app, false, false);
+        var assembly = new AssemblyDefinition("UnfusedDel" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("UnfusedDel.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var delDef = new TypeDefinition("Tests", "UnfusedDel", IlAttributes.TypeAttributes.Public | IlAttributes.TypeAttributes.Sealed,
+            new TypeReference(module, module.CorLibTypeFactory.CorLibScope, "System", "MulticastDelegate"));
+        module.TopLevelTypes.Add(delDef);
+        delegateType.PutExtraData("AsmResolverType", delDef);
+        var owner = new TypeDefinition("Tests", "Owner", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);
+        var methodDef = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(delDef.ToTypeSignature()));
+        owner.Methods.Add(methodDef);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", delegateType, MethodAttributes.Public | MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Newobj, delLocal, delegateType), new Instruction(1, OpCode.Return, delLocal)]),
+            Locals = [delLocal],
+        };
+        Assert.That(() => IlGenerator.GenerateIl(context, methodDef), Throws.TypeOf<DecompilerException>().With.Message.Contains("delegate allocation"));
+    }
+
     private sealed class Fixture
     {
         private readonly ApplicationAnalysisContext app;

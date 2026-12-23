@@ -608,14 +608,50 @@ public static class IlGenerator
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
                     // the constructor declares (i.e. drop methodInfo)
                     var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructor.Parameters.Count).ToList();
-                    for (var i = 0; i < constructorArgs.Count; i++)
-                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType);
+                    if (allocatedType.IsDelegate)
+                    {
+                        if (constructorArgs is not [var targetArg, RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } boundMethod }]
+                            || constructor.Parameters.Count != 2
+                            || constructor.Parameters[0].ParameterType.FullName != "System.Object"
+                            || constructor.Parameters[1].ParameterType.FullName != "System.IntPtr")
+                            throw new DecompilerException("Cannot prove a delegate target method for delegate allocation");
+                        if (!boundMethod.IsStatic && boundMethod.IsVirtual)
+                            throw new DecompilerException("Cannot prove virtual vs non-virtual delegate binding from native MethodInfo");
+                        if (boundMethod.IsStatic && targetArg is not Immediate { Value: 0 })
+                            throw new DecompilerException("Cannot prove a null target for static delegate allocation");
+                        if (!boundMethod.IsStatic)
+                        {
+                            if (targetArg is Immediate { Value: 0 }
+                                || targetArg is not (LocalVariable or FieldReference or ArrayAccess))
+                                throw new DecompilerException("Cannot prove a managed reference target for instance delegate allocation");
+                            var targetType = DestinationType(targetArg);
+                            if (targetType == null || targetType.IsValueType
+                                || boundMethod.DeclaringType == null || boundMethod.DeclaringType.IsValueType
+                                || !NativeMethodInfoDispatchRecovery.Compatible(targetArg, boundMethod.DeclaringType))
+                                throw new DecompilerException("Cannot prove a compatible managed reference target for instance delegate allocation");
+                            LoadOperand(targetArg, method, locals, writeLine, constructor.Parameters[0].ParameterType);
+                        }
+                        else
+                        {
+                            instructions.Add(CilOpCodes.Ldnull);
+                        }
+                        instructions.Add(CilOpCodes.Ldftn, boundMethod.ToMethodDescriptor());
+                    }
+                    else
+                    {
+                        for (var i = 0; i < constructorArgs.Count; i++)
+                            LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType);
+                    }
 
                     instructions.Add(CilOpCodes.Newobj, constructor.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
 
                     constructorCall.OpCode = OpCode.Nop;
                     constructorCall.SetOperands();
+                }
+                else if (allocatedType.IsDelegate)
+                {
+                    throw new DecompilerException("Cannot prove a fused constructor call for delegate allocation");
                 }
                 else
                 {

@@ -43,7 +43,7 @@ internal static class ObjectAllocationRecovery
     }
 
     private static bool CanAllocate(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type) && !ContainsGenericVariable(type)
-        && !type.IsValueType && !type.IsAbstract && !type.IsInterface && !type.IsDelegate
+        && !type.IsValueType && !type.IsAbstract && !type.IsInterface
         && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext) && type.FullName != "System.String";
 
     internal static void RequireInitializedHierarchy(MethodAnalysisContext context, Instruction allocation, TypeAnalysisContext type)
@@ -109,6 +109,7 @@ internal static class ObjectAllocationRecovery
         var definitions = new HashSet<LocalVariable>();
         while (visited.Add(block))
         {
+            var jumpedGuard = false;
             for (; index < block.Instructions.Count; index++)
             {
                 var candidate = block.Instructions[index];
@@ -128,23 +129,91 @@ internal static class ObjectAllocationRecovery
                                 && (definitions.Contains(addressed) || ReferenceEquals(addressed, allocation.Operands[0]))) return null;
                     if (candidate.OpCode == OpCode.Call && candidate.Operands[1] is LocalVariable result
                         && cfg.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(result))) return null;
+                    // A managed newobj is guaranteed non-null (throws OutOfMemoryException
+                    // on allocation failure, matching il2cpp_codegen_object_new). Any
+                    // immediately intervening null-check branch on the freshly allocated
+                    // reference is dead on the non-null path once fused.
                     return candidate;
                 }
                 if (candidate.OpCode == OpCode.Nop) continue;
                 if (candidate.OpCode == OpCode.Jump && index == block.Instructions.Count - 1 && block.Successors.Count == 1) continue;
+                // Recognize an injected null-test guard immediately on the freshly allocated object:
+                //   IntegerTestFlag zf, obj, obj, 64, 0  (or CheckEqual zf, obj, 0)
+                //   ConditionalJump throwBlock, zf       (where throwBlock only throws NullReferenceException)
+                // Because newobj never returns null, the non-null fallthrough is the sole live path.
+                if (candidate is { OpCode: OpCode.IntegerTestFlag, Operands: [LocalVariable flag, var left, var right, Immediate { Value: 64 }, Immediate { Value: 0 }] }
+                    && ReferenceEquals(left, allocation.Operands[0]) && ReferenceEquals(right, allocation.Operands[0])
+                    && index + 1 < block.Instructions.Count
+                    && TryMatchAllocatedNullJump(cfg, block, block.Instructions[index + 1], flag, out var nonNullSuccessor))
+                {
+                    if (nonNullSuccessor.Predecessors is not [{ } onlyPred] || onlyPred != block) return null;
+                    block = nonNullSuccessor;
+                    index = 0;
+                    jumpedGuard = true;
+                    break;
+                }
+                if (candidate is { OpCode: OpCode.CheckEqual, Operands: [LocalVariable eqFlag, var eqLeft, Immediate { Value: 0 }] }
+                    && ReferenceEquals(eqLeft, allocation.Operands[0])
+                    && index + 1 < block.Instructions.Count
+                    && TryMatchAllocatedNullJump(cfg, block, block.Instructions[index + 1], eqFlag, out var eqNonNull))
+                {
+                    if (eqNonNull.Predecessors is not [{ } onlyPred2] || onlyPred2 != block) return null;
+                    block = eqNonNull;
+                    index = 0;
+                    jumpedGuard = true;
+                    break;
+                }
                 if (candidate is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, var value] }
                     || !PureValue(value) || ReferenceEquals(destination, allocation.Operands[0])
                     || DeadCodeEliminator.UsedLocals(candidate).Contains((LocalVariable)allocation.Operands[0])) return null;
                 definitions.Add(destination);
             }
+            if (jumpedGuard) continue;
             if (block.Successors is not [{ } successor] || successor.Predecessors is not [{ } predecessor] || predecessor != block) return null;
             block = successor; index = 0;
         }
         return null;
     }
 
+    private static bool TryMatchAllocatedNullJump(ISILControlFlowGraph cfg, Block guard, Instruction jump, LocalVariable flag, out Block nonNullSuccessor)
+    {
+        nonNullSuccessor = null!;
+        if (jump.OpCode != OpCode.ConditionalJump || !ReferenceEquals(jump.Operands[1], flag)
+            || guard.Successors.Count != 2) return false;
+        var target = jump.Operands[0] switch
+        {
+            Block b => b,
+            Instruction ins => cfg.FindBlockByInstruction(ins),
+            _ => null,
+        };
+        if (target == null || !guard.Successors.Contains(target)) return false;
+        if (!OnlyThrowsNullReference(target)) return false;
+        // Also ensure flag is not read elsewhere.
+        if (cfg.Instructions.Any(i => !ReferenceEquals(i, jump) && DeadCodeEliminator.UsedLocals(i).Contains(flag))) return false;
+        nonNullSuccessor = guard.Successors.Single(s => s != target);
+        return true;
+    }
+
+    private static bool OnlyThrowsNullReference(Block block)
+    {
+        var sawThrow = false;
+        foreach (var ins in block.Instructions)
+        {
+            if (ins.OpCode is OpCode.Nop or OpCode.Interrupt) continue;
+            if (ins.OpCode == OpCode.Return && sawThrow) continue;
+            if (ins.OpCode == OpCode.Throw && !sawThrow && (ins.Operands is [TypeAnalysisContext { FullName: "System.NullReferenceException" }]
+                || ins.Operands is [MethodAnalysisContext { Name: ".ctor", Parameters.Count: 0, DeclaringType.FullName: "System.NullReferenceException" }]))
+            {
+                sawThrow = true;
+                continue;
+            }
+            return false;
+        }
+        return sawThrow;
+    }
+
     private static bool PureValue(IOperand operand) => operand is LocalVariable or Immediate or FloatLiteral or DoubleLiteral
-        or AddressOf { Target: LocalVariable };
+        or StringLiteral or RuntimeMethodInfoAnalysisContext or AddressOf { Target: LocalVariable };
 
     private static bool ContainsGenericVariable(TypeAnalysisContext type) => type switch
     {
