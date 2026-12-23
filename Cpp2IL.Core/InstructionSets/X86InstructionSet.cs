@@ -90,10 +90,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var scalarShuffleInputs = X86ScalarShuffleInputs.Find(native, context, packedSinglePairs);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
         var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning);
+        var scalarVectorLanes = X86ScalarVectorLanes.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
+            (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var vectorAfterCalls);
         for (var index = 0; index < native.Count; index++)
         {
             if (stackBarriers.Contains(index))
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.MemoryBarrier), native[index].IP);
+            else if (scalarVectorLanes.TryGetValue(index, out var vectorRows))
+                foreach (var row in vectorRows) Append(row, native[index].IP);
             else if (constantAddresses.TryGetValue(index, out var addressBits))
             {
                 var destination = ConvertOperand(native[index], 0);
@@ -144,6 +148,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 if (nonReturning.Contains(index))
                     for (var i = start; i < instructions.Count; i++)
                         if (instructions[i].IsCall) instructions[i].IsNonReturning = true;
+            }
+            if (scalarVectorLanes.Count != 0 && vectorAfterCalls.TryGetValue(index, out var invalidatedLanes))
+            {
+                var producer = instructions.LastOrDefault(instruction => instruction.IsCall);
+                foreach (var lane in invalidatedLanes) { lane.NativeValueProducer = producer; Append(lane, native[index].IP); }
             }
         }
 

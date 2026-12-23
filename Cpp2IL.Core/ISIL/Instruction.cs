@@ -126,6 +126,8 @@ public class Instruction : IOperand
             case OpCode.FloatToInteger:
             case OpCode.Int32ToFloatSingle:
             case OpCode.PackFloat32Pair:
+            case OpCode.FloatExtract:
+            case OpCode.VectorCompose:
             case OpCode.FloatBitwise:
             case OpCode.Phi:
             case OpCode.Add:
@@ -203,6 +205,7 @@ public class Instruction : IOperand
         {
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
             OpCode.Move or OpCode.FloatToInteger or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
+                or OpCode.FloatExtract
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.NewException or OpCode.GetType or OpCode.GetElementType
                 => [_operands[1]],
@@ -231,7 +234,7 @@ public class Instruction : IOperand
                 ? _operands.Skip(2).Prepend(_operands[0]).ToList()
                 : _operands.Take(1).ToList(),
 
-            OpCode.CallVoid or OpCode.Phi => _operands.Skip(1).ToList(),
+            OpCode.CallVoid or OpCode.Phi or OpCode.VectorCompose => _operands.Skip(1).ToList(),
             OpCode.CheckEqual or OpCode.CheckGreater or OpCode.CheckLess
                 or OpCode.CheckNotEqual or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual
                 => [_operands[1], _operands[2]],

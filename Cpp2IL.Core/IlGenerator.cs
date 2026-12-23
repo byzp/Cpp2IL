@@ -334,6 +334,8 @@ public static class IlGenerator
 
             case OpCode.Move:
             case OpCode.UnknownValue:
+                if (instruction.OpCode == OpCode.UnknownValue && instruction.Destination is LocalVariable unavailableLane && unavailableLane.Register.Name.Contains("_SCALAR_LANE_"))
+                    throw new DecompilerException("Cannot recover a SIMD lane clobbered by its producing native call");
                 if (instruction.OpCode == OpCode.UnknownValue)
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is MemoryOperand { IsLocalStorage: true } stackStorage)
@@ -416,6 +418,16 @@ public static class IlGenerator
 
             case OpCode.IntegerExtract:
                 EmitIntegerExtract(instruction, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.FloatExtract:
+                EmitFloatExtract(instruction, context, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.VectorCompose:
+                EmitVectorCompose(instruction, method, locals, writeLine);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -1132,6 +1144,63 @@ public static class IlGenerator
         _ => false
     };
 
+    private static void RequireAvailableScalar(IOperand source, MethodDefinition method)
+    {
+        if(source is LocalVariable { Register.Version: -1, ParameterIndex: null, IsThis: false })
+            throw new DecompilerException("Cannot recover an unavailable native SIMD lane");
+    }
+
+    private static void EmitFloatExtract(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable,CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if(instruction.Operands is not [_,var source,Immediate { Value: >=0 and <=12 } offset] || offset.Value%4!=0)
+            throw new DecompilerException("Invalid native floating lane extraction");
+        RequireAvailableScalar(source,method);
+        var type=DestinationType(source) ?? (source is FloatLiteral?context.AppContext.SystemTypes.SystemSingleType
+            :source is DoubleLiteral?context.AppContext.SystemTypes.SystemDoubleType:source is Immediate?context.AppContext.SystemTypes.SystemInt64Type:null);
+        if(type==null)throw new DecompilerException("Cannot prove native floating lane storage");
+        var width=NativeScalarValueLayout.Width(type);
+        if(width==null)
+        {
+            if(Cpp2IL.Core.Utils.TypeSizes.UnboxedSize(type,8)==16)
+            {
+                NativeAggregateFieldAnalysisContext.Create(type).RequireManagedLayout();width=16;
+            }
+            else width=NativeScalarValueLayout.RequireCopy(type,(int)offset.Value+4);
+        }
+        if(offset.Value+4>width)throw new DecompilerException("Native floating lane exceeds defined storage");
+        var temporary=new CilLocalVariable(type.ToTypeSignature());method.CilMethodBody!.LocalVariables.Add(temporary);
+        LoadOperand(source,method,locals,writeLine,type);
+        var il=method.CilMethodBody.Instructions;il.Add(CilOpCodes.Stloc,temporary);il.Add(CilOpCodes.Ldloca,temporary);
+        if(offset.Value!=0){il.Add(CilOpCodes.Ldc_I4,(int)offset.Value);il.Add(CilOpCodes.Add);}
+        il.Add(CilOpCodes.Ldind_R4);
+    }
+
+    private static void EmitVectorCompose(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable,CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if(instruction.Operands is not [_,var witness,var first,var second,var third,var fourth]
+            ||DestinationType(witness) is not { IsValueType:true, IsEnumType:false } value)
+            throw new DecompilerException("Cannot prove native vector composition layout");
+        NativeAggregateFieldAnalysisContext.Create(value).RequireManagedLayout();
+        var lanes=new[]{first,second,third,fourth};
+        foreach(var lane in lanes)
+        {
+            RequireAvailableScalar(lane,method);
+            if(lane is not FloatLiteral && DestinationType(lane)?.FullName!="System.Single")
+                throw new DecompilerException("Cannot prove a complete native floating vector lane");
+        }
+        var temporary=new CilLocalVariable(value.ToTypeSignature());method.CilMethodBody!.LocalVariables.Add(temporary);
+        var il=method.CilMethodBody.Instructions;
+        for(var index=0;index<4;index++)
+        {
+            il.Add(CilOpCodes.Ldloca,temporary);
+            if(index!=0){il.Add(CilOpCodes.Ldc_I4,index*4);il.Add(CilOpCodes.Add);}
+            LoadOperand(lanes[index],method,locals,writeLine);il.Add(CilOpCodes.Stind_R4);
+        }
+        il.Add(CilOpCodes.Ldloc,temporary);
+    }
+
     private static void EmitIntegerExtract(Instruction instruction, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
@@ -1524,6 +1593,24 @@ public static class IlGenerator
 
         if (expectedType is { IsEnumType: true, EnumUnderlyingType: { } underlying })
             expectedType = underlying;
+
+        // A scalar floating formal consumes the low bits of an XMM register.
+        // The preserved register may carry a complete aggregate, whose first
+        // dword/qword must be read as bits rather than converted numerically.
+        if (expectedType?.FullName is "System.Single" or "System.Double"
+            && operand is LocalVariable { Type: { IsValueType: true, IsEnumType: false } vector } vectorLocal
+            && vectorLocal.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+            && Cpp2IL.Core.Utils.TypeSizes.UnboxedSize(vector, 8) == 16)
+        {
+            NativeAggregateFieldAnalysisContext.Create(vector).RequireManagedLayout();
+            var copy = new CilLocalVariable(vector.ToTypeSignature());
+            method.CilMethodBody.LocalVariables.Add(copy);
+            LoadLocal(vectorLocal, method, locals);
+            instructions.Add(CilOpCodes.Stloc, copy);
+            instructions.Add(CilOpCodes.Ldloca, copy);
+            instructions.Add(expectedType.FullName == "System.Single" ? CilOpCodes.Ldind_R4 : CilOpCodes.Ldind_R8);
+            return;
+        }
 
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
@@ -2477,6 +2564,7 @@ public static class IlGenerator
 
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
+        if (local.Register.Name.Contains("_SCALAR_LANE_")) RequireAvailableScalar(local, method);
         var instructions = method.CilMethodBody!.Instructions;
 
         if (local.IsThis)

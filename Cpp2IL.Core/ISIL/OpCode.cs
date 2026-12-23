@@ -40,6 +40,8 @@ public enum OpCode
 
     /// <summary>The low 32 bits of op 2 and op 3 packed, in that order, into a double bit view in op 1.</summary>
     PackFloat32Pair,
+    FloatExtract,
+    VectorCompose,
 
     /// <summary>Bitwise floating result: destination, inputs, operation (0 AND, 1 OR, 2 XOR), precision (32 or 64).</summary>
     FloatBitwise,

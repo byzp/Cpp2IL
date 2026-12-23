@@ -269,6 +269,9 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.PackFloat32Pair, Destination: LocalVariable pair })
                 pair.Type = method.AppContext.SystemTypes.SystemDoubleType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.FloatExtract, Destination: LocalVariable scalarLane })
+                scalarLane.Type = method.AppContext.SystemTypes.SystemSingleType;
         // A scalar floating load carries its physical precision even when a
         // later native bit store targets integer storage. Letting that store
         // infer the load's type would turn MOVSD into a numeric conversion.
@@ -478,6 +481,13 @@ public static class LocalVariables
         {
             switch (instruction.OpCode)
             {
+                case OpCode.VectorCompose:
+                    if (instruction.Operands is [LocalVariable vector, LocalVariable { Type: { } layout }, _, _, _, _])
+                        // The complete native register has the layout of its
+                        // capture. A scalar call formal only consumes low bits
+                        // and must not replace the register's physical type.
+                        changed |= SetExactReturnType(vector, layout);
+                    break;
                 case OpCode.Move:
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
                     break;
