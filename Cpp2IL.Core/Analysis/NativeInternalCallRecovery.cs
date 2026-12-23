@@ -129,11 +129,10 @@ internal static class NativeInternalCallRecovery
             return false;
 
         // 3. Step through any pure Nop/Jump-only bridge blocks from storeBlock's entry to the actual cache store block.
-        var bridgeBlocks = new List<Block>();
+        var bridgeBlocks = new HashSet<Block>();
         while (storeBlock.Predecessors.Count == 1 && storeBlock.Successors.Count == 1
-            && IsPureJumpBridge(storeBlock))
+            && IsPureJumpBridge(storeBlock) && bridgeBlocks.Add(storeBlock))
         {
-            bridgeBlocks.Add(storeBlock);
             storeBlock = storeBlock.Successors[0];
         }
 
@@ -535,9 +534,10 @@ internal static class NativeInternalCallRecovery
 
             var lastBeforeStore = slw.Successors.Count == 1 ? slw.Successors[0] : slw;
             var cur = armStore;
+            var seenBridge = new HashSet<Block>();
             while (!storeSet.Contains(cur))
             {
-                if (cur.Predecessors.Count != 1 || cur.Successors.Count != 1 || !IsPureJumpBridge(cur))
+                if (!seenBridge.Add(cur) || cur.Predecessors.Count != 1 || cur.Successors.Count != 1 || !IsPureJumpBridge(cur))
                     return false;
                 lastBeforeStore = cur;
                 cur = cur.Successors[0];

@@ -43,7 +43,8 @@ internal static class NativeGenericMethodCallRecovery
                     || original.DeclaringType == null || !MetadataValueProof.IsClosedClassToken(original.DeclaringType)) continue;
                 var isValueTypeInstance = !original.IsStatic && original.DeclaringType.IsValueType;
                 var target = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
-                    original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray());
+                    original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
+                    allowValueTypeReceiver: isValueTypeInstance);
                 if (target is not ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
                     || (!isValueTypeInstance && regEntry.AdjustorThunkPtr != 0)
                     || target.UnderlyingPointer != address.UnsignedValue || convention.ReturnsViaHiddenBuffer(target)) continue;

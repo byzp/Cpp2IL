@@ -296,39 +296,69 @@ internal static class NativeScalarStackStorage
 
     private static Dictionary<Instruction, Dictionary<int, int>> Addresses(ISILControlFlowGraph graph)
     {
+        var empty = new Dictionary<int, int>();
+        // Fast skip: if no instruction takes AddressOf(StackOffset), no register can alias a stack slot.
+        if (!graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: StackOffset }] }))
+        {
+            var trivial = new Dictionary<Instruction, Dictionary<int, int>>();
+            foreach (var ins in graph.Instructions) trivial[ins] = empty;
+            return trivial;
+        }
         var outputs = graph.Blocks.ToDictionary(block => block, _ => new Dictionary<int, int>());
-        var states = new Dictionary<Instruction, Dictionary<int, int>>();
         var queue = new Queue<Block>(graph.Blocks); var queued = new HashSet<Block>(graph.Blocks);
         var visits = 0;
         while (queue.Count > 0)
         {
             if (++visits > 500000) throw new DecompilerException("Scalar stack address analysis did not settle");
             var block = queue.Dequeue(); queued.Remove(block);
-            var state = block == graph.EntryBlock || block.Predecessors.Count == 0 ? new Dictionary<int, int>()
-                : new Dictionary<int, int>(outputs[block.Predecessors[0]]);
-            foreach (var predecessor in block.Predecessors.Skip(1))
-                foreach (var pair in state.ToArray())
-                    if (!outputs[predecessor].TryGetValue(pair.Key, out var value) || value != pair.Value) state.Remove(pair.Key);
+            var state = EntryState(graph, block, outputs);
             foreach (var instruction in block.Instructions)
-            {
-                states[instruction] = new Dictionary<int, int>(state);
-                int? address = null;
-                if (instruction is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: StackOffset stack }] }) address = stack.Offset;
-                else if (instruction is { OpCode: OpCode.Move, Operands: [_, Register copied] } && state.TryGetValue(copied.Number, out var value)) address = value;
-                if (instruction.Destination is Register destination)
-                {
-                    state.Remove(destination.Number);
-                    if (address is { } offset) state[destination.Number] = offset;
-                }
-                if (instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
-                    foreach (var register in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
-                        state.Remove(new Register(null, register).Number);
-            }
+                StepAddress(instruction, state);
             if (state.Count == outputs[block].Count && state.All(pair => outputs[block].TryGetValue(pair.Key, out var value) && value == pair.Value)) continue;
             outputs[block] = state;
             foreach (var successor in block.Successors) if (queued.Add(successor)) queue.Enqueue(successor);
         }
+        var states = new Dictionary<Instruction, Dictionary<int, int>>();
+        foreach (var block in graph.Blocks)
+        {
+            var state = EntryState(graph, block, outputs);
+            foreach (var instruction in block.Instructions)
+            {
+                states[instruction] = state.Count == 0 ? empty : new Dictionary<int, int>(state);
+                StepAddress(instruction, state);
+            }
+        }
         return states;
+
+        static Dictionary<int, int> EntryState(ISILControlFlowGraph g, Block b, Dictionary<Block, Dictionary<int, int>> outs)
+        {
+            if (b == g.EntryBlock || b.Predecessors.Count == 0) return new Dictionary<int, int>();
+            var first = outs[b.Predecessors[0]];
+            if (first.Count == 0) return new Dictionary<int, int>();
+            var s = new Dictionary<int, int>(first);
+            for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
+            {
+                var po = outs[b.Predecessors[p]];
+                foreach (var pair in s.ToArray())
+                    if (!po.TryGetValue(pair.Key, out var value) || value != pair.Value) s.Remove(pair.Key);
+            }
+            return s;
+        }
+
+        static void StepAddress(Instruction instruction, Dictionary<int, int> state)
+        {
+            int? address = null;
+            if (instruction is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: StackOffset stack }] }) address = stack.Offset;
+            else if (instruction is { OpCode: OpCode.Move, Operands: [_, Register copied] } && state.TryGetValue(copied.Number, out var value)) address = value;
+            if (instruction.Destination is Register destination)
+            {
+                state.Remove(destination.Number);
+                if (address is { } offset) state[destination.Number] = offset;
+            }
+            if (instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                foreach (var register in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
+                    state.Remove(new Register(null, register).Number);
+        }
     }
 
     internal static void VerifyInitialized(MethodAnalysisContext method)

@@ -23,33 +23,60 @@ internal static class NativeStackByRefLocals
     {
         if (method.AppContext.Binary is not PE { is32Bit: false }) return;
         var graph = method.ControlFlowGraph!;
+        if (!graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf { Target: StackOffset })))
+            return;
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
 
-        var calls = new List<(Instruction Call, MethodAnalysisContext Target)>();
+        var calls = new List<(Instruction Call, MethodAnalysisContext Target, bool IsRawGeneric)>();
+        Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>>? methodInfoStates = null;
+
         foreach (var ins in graph.Instructions)
         {
-            if (!ins.IsCall || ins.NativeArgumentRegisters != null || ins.Operands.Count == 0)
+            if (!ins.IsCall || ins.Operands.Count == 0)
                 continue;
-            var target = ins.Operands[0] as MethodAnalysisContext;
-            if (target == null && ins.Operands[0] is Immediate addr
-                && method.AppContext.MethodsByAddress.TryGetValue(addr.UnsignedValue, out var candidates)
-                && candidates.Count == 1)
-                target = candidates[0];
-            if (target == null) continue;
+            if (ins.NativeArgumentRegisters == null)
+            {
+                var target = ins.Operands[0] as MethodAnalysisContext;
+                if (target == null && ins.Operands[0] is Immediate addr
+                    && method.AppContext.MethodsByAddress.TryGetValue(addr.UnsignedValue, out var candidates)
+                    && candidates.Count == 1)
+                    target = candidates[0];
+                if (target == null) continue;
 
-            var hasStructByRef = (!target.IsStatic && target.DeclaringType is { IsValueType: true, IsEnumType: false } dt
-                && NativeScalarValueLayout.Width(dt) == null)
-                || target.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } et }
-                    && NativeScalarValueLayout.Width(et) == null);
-            if (hasStructByRef)
-                calls.Add((ins, target));
+                var hasStructByRef = (!target.IsStatic && target.DeclaringType is { IsValueType: true, IsEnumType: false } dt
+                    && NativeScalarValueLayout.Width(dt) == null)
+                    || target.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } et }
+                        && NativeScalarValueLayout.Width(et) == null);
+                if (hasStructByRef)
+                    calls.Add((ins, target, false));
+                continue;
+            }
+
+            // Shared generic value-type instance calls (e.g. List<T>.Enumerator.MoveNext, Buffer<T>..ctor/ToArray)
+            // have raw register layouts; recover their concrete target via the hidden MethodInfo* register.
+            if (ins.Operands[0] is Immediate genAddr && genAddr.UnsignedValue != 0
+                && method.AppContext.MethodsByAddress.TryGetValue(genAddr.UnsignedValue, out var genCands)
+                && genCands.Any(c => c is ConcreteGenericMethodAnalysisContext { IsStatic: false, DeclaringType.IsValueType: true }))
+            {
+                if (methodInfoStates == null)
+                {
+                    // Fast check: only run MethodInfoStates if the method actually loads a RIP-relative 64-bit global.
+                    if (!graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [Register, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false }] }))
+                        continue;
+                    methodInfoStates = MethodInfoStates(method);
+                }
+                if (methodInfoStates.TryGetValue(ins, out var st)
+                    && ResolveSharedGenericByMethodInfo(method, ins, genAddr.UnsignedValue, st) is { } concreteTarget)
+                    calls.Add((ins, concreteTarget, true));
+            }
         }
         if (calls.Count == 0) return;
 
         var states = NativeStackReturnBuffers.StackAddresses(graph, true);
         var regions = new List<Region>();
+        var rawTargetMap = calls.Where(c => c.IsRawGeneric).ToDictionary(c => c.Call, c => c.Target);
 
-        foreach (var (call, target) in calls)
+        foreach (var (call, target, isRawGeneric) in calls)
         {
             var argStart = call.OpCode == OpCode.Call ? 2 : 1;
 
@@ -59,6 +86,8 @@ internal static class NativeStackByRefLocals
             {
                 TryAddCandidate(call.Operands[argStart], receiverType, states[call]);
             }
+
+            if (isRawGeneric) continue;
 
             var paramStart = argStart + (target.IsStatic ? 0 : 1);
             for (var p = 0; p < target.Parameters.Count && paramStart + p < call.Operands.Count; p++)
@@ -73,15 +102,8 @@ internal static class NativeStackByRefLocals
 
         if (regions.Count == 0) return;
 
-        // Validate every candidate region against all stack accesses in the graph:
-        // keep only regions with no boundary-crossing accesses, no interior AddressOf, proven alignment,
-        // compatible call uses, and valid widths.
-        var validRegions = new List<Region>();
-        foreach (var region in regions)
-        {
-            if (ValidateRegion(method, graph, states, region))
-                validRegions.Add(region);
-        }
+        // Validate all candidate regions in a single pass over graph.Instructions (O(N * log R) / O(N) instead of O(R * N)).
+        var validRegions = FilterValidRegions(method, graph, states, rawTargetMap, regions);
         if (validRegions.Count == 0) return;
 
         var storageTypes = new Dictionary<string, TypeAnalysisContext>(
@@ -158,42 +180,151 @@ internal static class NativeStackByRefLocals
         }
     }
 
-    private static bool ValidateRegion(
+    private static MethodAnalysisContext? ResolveSharedGenericByMethodInfo(MethodAnalysisContext method, Instruction call,
+        ulong address, Dictionary<int, ConcreteGenericMethodAnalysisContext> infoState)
+    {
+        if (call.NativeArgumentRegisters is not { Count: > 0 } regNames) return null;
+        var argStart = call.OpCode == OpCode.Call ? 2 : 1;
+        // Inspect integer argument registers (rdx, r8, r9) for a proven ConcreteGenericMethodAnalysisContext MethodInfo*
+        // whose shared unboxed body matches `address`.
+        for (var i = 1; i < regNames.Count && argStart + i < call.Operands.Count; i++)
+        {
+            if (regNames[i] is not ("rdx" or "r8" or "r9")) continue;
+            if (call.Operands[argStart + i] is not Register reg || !infoState.TryGetValue(reg.Number, out var original))
+                continue;
+            if (original.IsStatic || original.DeclaringType is not { IsValueType: true, IsEnumType: false }
+                || original.IsPartialInstantiation || original.IsAbstract)
+                continue;
+            // Verify parameter count matches the hidden MethodInfo slot position (`this` + params == i).
+            if (1 + original.Parameters.Count != i) continue;
+            var resolved = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
+                original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
+                allowValueTypeReceiver: true);
+            if (resolved != null && resolved.UnderlyingPointer == address)
+                return original;
+        }
+        return null;
+    }
+
+    private static Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>> MethodInfoStates(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var outputs = cfg.Blocks.ToDictionary(b => b, _ => new Dictionary<int, ConcreteGenericMethodAnalysisContext>());
+        var queue = new Queue<Block>(cfg.Blocks);
+        var queued = new HashSet<Block>(cfg.Blocks);
+        var visits = 0;
+        while (queue.Count != 0)
+        {
+            if (++visits > 50000) break;
+            var block = queue.Dequeue(); queued.Remove(block);
+            var state = EntryState(cfg, block, outputs);
+            foreach (var ins in block.Instructions)
+                Step(method, ins, state);
+            if (state.Count == outputs[block].Count && state.All(p => outputs[block].TryGetValue(p.Key, out var v) && ReferenceEquals(v, p.Value)))
+                continue;
+            outputs[block] = state;
+            foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+        var states = new Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>>();
+        foreach (var block in cfg.Blocks)
+        {
+            var state = EntryState(cfg, block, outputs);
+            foreach (var ins in block.Instructions)
+            {
+                if (ins.IsCall)
+                    states[ins] = new Dictionary<int, ConcreteGenericMethodAnalysisContext>(state);
+                Step(method, ins, state);
+            }
+        }
+        return states;
+
+        static Dictionary<int, ConcreteGenericMethodAnalysisContext> EntryState(ISILControlFlowGraph g, Block b,
+            Dictionary<Block, Dictionary<int, ConcreteGenericMethodAnalysisContext>> outs)
+        {
+            if (b == g.EntryBlock || b.Predecessors.Count == 0)
+                return new Dictionary<int, ConcreteGenericMethodAnalysisContext>();
+            var first = outs[b.Predecessors[0]];
+            if (first.Count == 0) return new Dictionary<int, ConcreteGenericMethodAnalysisContext>();
+            var s = new Dictionary<int, ConcreteGenericMethodAnalysisContext>(first);
+            for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
+            {
+                var po = outs[b.Predecessors[p]];
+                foreach (var pair in s.ToArray())
+                    if (!po.TryGetValue(pair.Key, out var val) || !ReferenceEquals(val, pair.Value))
+                        s.Remove(pair.Key);
+            }
+            return s;
+        }
+
+        static void Step(MethodAnalysisContext m, Instruction ins, Dictionary<int, ConcreteGenericMethodAnalysisContext> state)
+        {
+            ConcreteGenericMethodAnalysisContext? resolved = null;
+            if (ins is { OpCode: OpCode.Move, Operands: [Register, var src] })
+            {
+                if (src is Register srcReg && state.TryGetValue(srcReg.Number, out var copied))
+                    resolved = copied;
+                else if (src is MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem)
+                {
+                    var usage = m.AppContext.LibCpp2IlContext.GetMethodGlobalByAddress(unchecked((ulong)mem.Addend));
+                    if (usage is { IsValid: true } && m.AppContext.ResolveContextForMethod(usage) is ConcreteGenericMethodAnalysisContext cgm)
+                        resolved = cgm;
+                }
+            }
+            if (ins.Destination is Register dst)
+            {
+                state.Remove(dst.Number);
+                if (resolved != null) state[dst.Number] = resolved;
+            }
+            if (ins.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                foreach (var name in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
+                    state.Remove(new Register(null, name).Number);
+        }
+    }
+
+    private static List<Region> FilterValidRegions(
         MethodAnalysisContext method,
         ISILControlFlowGraph graph,
         Dictionary<Instruction, Dictionary<int, int>> states,
-        Region region)
+        Dictionary<Instruction, MethodAnalysisContext> rawTargetMap,
+        List<Region> regions)
     {
+        var invalid = new HashSet<Region>();
         foreach (var instruction in graph.Instructions)
         {
-            // Reject if any call passes &region.Start to an incompatible parameter/receiver type
-            // (e.g. MSVC reusing a stack slot for Il2CppFakeBox<Enum> in a disjoint error path).
+            if (invalid.Count == regions.Count) break;
             if (instruction.IsCall && instruction.Operands.Count > 0)
             {
                 var callee = instruction.Operands[0] as MethodAnalysisContext;
+                if (callee == null && rawTargetMap.TryGetValue(instruction, out var rawCallee))
+                    callee = rawCallee;
                 if (callee == null && instruction.Operands[0] is Immediate addr
                     && method.AppContext.MethodsByAddress.TryGetValue(addr.UnsignedValue, out var cands) && cands.Count == 1)
                     callee = cands[0];
-                if (callee != null && instruction.NativeArgumentRegisters == null)
+                if (callee != null && (instruction.NativeArgumentRegisters == null || rawTargetMap.ContainsKey(instruction)))
                 {
                     var argStart = instruction.OpCode == OpCode.Call ? 2 : 1;
-                    for (var opIdx = argStart; opIdx < instruction.Operands.Count; opIdx++)
+                    var maxIdx = rawTargetMap.ContainsKey(instruction) ? argStart + 1 : instruction.Operands.Count;
+                    for (var opIdx = argStart; opIdx < maxIdx && opIdx < instruction.Operands.Count; opIdx++)
                     {
                         var passedAddr = NativeStackReturnBuffers.Address(instruction.Operands[opIdx], states[instruction]);
-                        if (passedAddr == null || passedAddr.Value < region.Start || passedAddr.Value >= region.End) continue;
-                        if (passedAddr.Value != region.Start) return false;
-
-                        TypeAnalysisContext? expected = null;
-                        if (!callee.IsStatic && opIdx == argStart)
-                            expected = callee.DeclaringType;
-                        else
+                        if (passedAddr == null) continue;
+                        var pOff = passedAddr.Value;
+                        foreach (var region in regions)
                         {
-                            var pIdx = opIdx - argStart - (callee.IsStatic ? 0 : 1);
-                            if (pIdx >= 0 && pIdx < callee.Parameters.Count)
-                                expected = callee.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext br ? br.ElementType : callee.Parameters[pIdx].ParameterType;
+                            if (invalid.Contains(region) || pOff < region.Start || pOff >= region.End) continue;
+                            if (pOff != region.Start) { invalid.Add(region); continue; }
+                            TypeAnalysisContext? expected = null;
+                            if (!callee.IsStatic && opIdx == argStart)
+                                expected = callee.DeclaringType;
+                            else
+                            {
+                                var pIdx = opIdx - argStart - (callee.IsStatic ? 0 : 1);
+                                if (pIdx >= 0 && pIdx < callee.Parameters.Count)
+                                    expected = callee.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext br ? br.ElementType : callee.Parameters[pIdx].ParameterType;
+                            }
+                            if (expected == null || expected.FullName != region.Type.FullName)
+                                invalid.Add(region);
                         }
-                        if (expected == null || expected.FullName != region.Type.FullName)
-                            return false;
                     }
                 }
             }
@@ -206,44 +337,50 @@ internal static class NativeStackByRefLocals
                 {
                     if (addressed != null)
                     {
-                        if (stack.Offset > region.Start && stack.Offset < region.End)
-                            return false;
+                        foreach (var region in regions)
+                            if (!invalid.Contains(region) && stack.Offset > region.Start && stack.Offset < region.End)
+                                invalid.Add(region);
                         continue;
                     }
                     var widthBytes = stack.WidthBits / 8;
-                    if (stack.Offset >= region.End || (long)stack.Offset + System.Math.Max(1, widthBytes) <= region.Start)
-                        continue;
-                    if (stack.Offset < region.Start || widthBytes <= 0
-                        || stack.WidthBits is not (8 or 16 or 32 or 64 or 128)
-                        || (long)stack.Offset + widthBytes > region.End)
-                        return false;
-                    if (stack.RequiredAlignment != 0
-                        && !(stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0))
-                        return false;
+                    var endOff = (long)stack.Offset + System.Math.Max(1, widthBytes);
+                    foreach (var region in regions)
+                    {
+                        if (invalid.Contains(region) || stack.Offset >= region.End || endOff <= region.Start) continue;
+                        if (stack.Offset < region.Start || widthBytes <= 0
+                            || stack.WidthBits is not (8 or 16 or 32 or 64 or 128)
+                            || (long)stack.Offset + widthBytes > region.End
+                            || stack.RequiredAlignment != 0
+                                && !(stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0))
+                            invalid.Add(region);
+                    }
                 }
                 else if (operand is MemoryOperand { Base: Register baseReg } mem
                     && states[instruction].TryGetValue(baseReg.Number, out var baseOff))
                 {
                     if (mem.Index != null || mem.Scale != 0)
                     {
-                        if (baseOff >= region.Start && baseOff < region.End)
-                            return false;
+                        foreach (var region in regions)
+                            if (!invalid.Contains(region) && baseOff >= region.Start && baseOff < region.End)
+                                invalid.Add(region);
                         continue;
                     }
                     var abs = (long)baseOff + mem.Addend;
                     var widthBytes = mem.WidthBits / 8;
-                    if (abs >= region.End || abs + System.Math.Max(1, widthBytes) <= region.Start)
-                        continue;
-                    if (abs < region.Start || widthBytes <= 0
-                        || mem.WidthBits is not (8 or 16 or 32 or 64 or 128)
-                        || abs + widthBytes > region.End)
-                        return false;
-                    if (mem.RequiredAlignment != 0
-                        && !(mem.WidthBits == 128 && mem.RequiredAlignment == 16 && (abs + 8) % 16 == 0))
-                        return false;
+                    var endOff = abs + System.Math.Max(1, widthBytes);
+                    foreach (var region in regions)
+                    {
+                        if (invalid.Contains(region) || abs >= region.End || endOff <= region.Start) continue;
+                        if (abs < region.Start || widthBytes <= 0
+                            || mem.WidthBits is not (8 or 16 or 32 or 64 or 128)
+                            || abs + widthBytes > region.End
+                            || mem.RequiredAlignment != 0
+                                && !(mem.WidthBits == 128 && mem.RequiredAlignment == 16 && (abs + 8) % 16 == 0))
+                            invalid.Add(region);
+                    }
                 }
             }
         }
-        return true;
+        return regions.Where(r => !invalid.Contains(r)).ToList();
     }
 }

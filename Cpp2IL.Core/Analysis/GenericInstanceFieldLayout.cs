@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 
@@ -9,6 +10,13 @@ namespace Cpp2IL.Core.Analysis;
 //Resolves field offsets on generic types, which are all 0 in the metadata.
 public static class GenericInstanceFieldLayout
 {
+    private sealed class CachedLayout((long Size, long Alignment)? value)
+    {
+        internal readonly (long Size, long Alignment)? Value = value;
+    }
+
+    private static readonly ConditionalWeakTable<TypeAnalysisContext, CachedLayout> LayoutCache64 = new();
+    private static readonly ConditionalWeakTable<TypeAnalysisContext, CachedLayout> LayoutCache32 = new();
     public static FieldAnalysisContext? FindFieldAtOffset(TypeAnalysisContext owner, long targetOffset)
     {
         var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
@@ -94,7 +102,14 @@ public static class GenericInstanceFieldLayout
     }
 
     public static (long Size, long Alignment)? ComputeUnboxedLayout(TypeAnalysisContext type, int pointerSize)
-        => ComputeUnboxedLayout(type, pointerSize, []);
+    {
+        var cache = pointerSize == 8 ? LayoutCache64 : LayoutCache32;
+        if (cache.TryGetValue(type, out var cached))
+            return cached.Value;
+        var computed = ComputeUnboxedLayout(type, pointerSize, []);
+        cache.GetValue(type, _ => new CachedLayout(computed));
+        return computed;
+    }
 
     private static (long Size, long Alignment)? ComputeUnboxedLayout(TypeAnalysisContext type, int pointerSize, HashSet<TypeAnalysisContext> visited)
     {

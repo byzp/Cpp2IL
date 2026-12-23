@@ -39,19 +39,23 @@ internal static class NativeStackCallArguments
         }
 
         var convention = method.AppContext.InstructionSet.CallingConventionResolver!;
-        var homes = graph.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
-            .ToDictionary(pair => pair.instruction, pair => pair.block);
-        var writes = instructions.Where(instruction => instruction is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 64 }, _] }
-            && stackStates.ContainsKey(instruction)).ToArray();
+        var homes = new Dictionary<Instruction, (Block Block, int Index)>();
+        foreach (var block in graph.Blocks)
+            for (var idx = 0; idx < block.Instructions.Count; idx++)
+                homes[block.Instructions[idx]] = (block, idx);
+
         foreach (var call in instructions)
         {
             if (!IsCapturableCall(call) || call.IsNonReturning || call.HasNativeReturnBuffer || call.NativeStackArgumentOffsets != null
                 || !stackStates.TryGetValue(call, out var atCall) || !convention.HasRawArgumentLayout(call, method.AppContext)) continue;
-            var offsets = writes.Select(write => (long)((StackOffset)write.Operands[0]).Offset + stackStates[write] - atCall)
-                .Where(offset => offset >= 0x20 && offset <= int.MaxValue && offset % 8 == 0 && atCall + offset >= atCall && atCall + offset + 8 <= 0)
-                .Distinct().OrderBy(offset => offset).ToArray();
+
+            // Collect candidate outgoing stack offsets ONLY from call-free backward-reachable writes
+            // (avoiding O(calls * allWrites) blowup on giant methods like Protobuf reflection .cctors).
+            var candidateOffsets = CollectLocalWriteOffsets(call, atCall);
+            if (candidateOffsets.Count == 0) continue;
+
             var captured = new List<int>(); var values = new List<IOperand>();
-            foreach (var offset in offsets)
+            foreach (var offset in candidateOffsets.OrderBy(o => o))
             {
                 var absolute = atCall + offset;
                 if (addressedOffsets.Any(addr => addr <= absolute + 7)) continue;
@@ -66,14 +70,51 @@ internal static class NativeStackCallArguments
             call.AddOperands(values);
         }
 
+        HashSet<long> CollectLocalWriteOffsets(Instruction call, int atCall)
+        {
+            var foundOffsets = new HashSet<long>();
+            var (startBlock, startIdx) = homes[call];
+            var pending = new Stack<(Block Block, int End)>();
+            pending.Push((startBlock, startIdx));
+            var visited = new HashSet<(Block, int)>();
+            while (pending.Count != 0 && visited.Count < 128)
+            {
+                var (block, end) = pending.Pop();
+                if (!visited.Add((block, end))) continue;
+                var hitBarrier = false;
+                for (var index = end - 1; index >= 0; index--)
+                {
+                    var ins = block.Instructions[index];
+                    if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
+                    { hitBarrier = true; break; }
+                    if (addressedOffsets.Count > 0 && (ins.Destination is MemoryOperand
+                        || ins.OpCode is OpCode.CompareExchange or OpCode.AtomicOr))
+                    { hitBarrier = true; break; }
+                    if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 64 } ws, _] }
+                        && stackStates.TryGetValue(ins, out var st))
+                    {
+                        var off = (long)ws.Offset + st - atCall;
+                        if (off >= 0x20 && off <= int.MaxValue && off % 8 == 0 && atCall + off >= atCall && atCall + off + 8 <= 0)
+                            foundOffsets.Add(off);
+                    }
+                }
+                if (hitBarrier) continue;
+                foreach (var pred in block.Predecessors)
+                    pending.Push((pred, pred.Instructions.Count));
+            }
+            return foundOffsets;
+        }
+
         StackOffset? Proven(Instruction call, long absolute)
         {
             StackOffset? result = null;
+            var (startBlock, startIdx) = homes[call];
             var pending = new Stack<(Block Block, int End)>();
-            pending.Push((homes[call], homes[call].Instructions.IndexOf(call)));
+            pending.Push((startBlock, startIdx));
             var visited = new HashSet<(Block, int)>();
             while (pending.Count != 0)
             {
+                if (visited.Count > 256) return null;
                 var (block, end) = pending.Pop();
                 if (!visited.Add((block, end))) continue;
                 var found = false;

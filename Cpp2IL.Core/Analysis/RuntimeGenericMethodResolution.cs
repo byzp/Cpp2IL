@@ -16,7 +16,7 @@ internal static class RuntimeGenericMethodResolution
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Index> Indices = new();
 
     internal static MethodAnalysisContext? Resolve(MethodAnalysisContext definition,
-        TypeAnalysisContext[] typeArguments, TypeAnalysisContext[] methodArguments)
+        TypeAnalysisContext[] typeArguments, TypeAnalysisContext[] methodArguments, bool allowValueTypeReceiver = false)
     {
         var app = definition.AppContext;
         if (!app.HasFinishedInitializing || definition.Definition == null || definition.DeclaringType == null
@@ -24,7 +24,7 @@ internal static class RuntimeGenericMethodResolution
             || definition.GenericParameters.Count != methodArguments.Length
             || typeArguments.Concat(methodArguments).Any(type => !ReferenceEquals(type.AppContext, app) || !Closed(type))) return null;
         var index = Indices.GetValue(app, context => new Index(context));
-        return index.Resolve(definition, typeArguments, methodArguments);
+        return index.Resolve(definition, typeArguments, methodArguments, allowValueTypeReceiver);
     }
 
     private sealed class Index
@@ -49,7 +49,7 @@ internal static class RuntimeGenericMethodResolution
             }
         }
 
-        internal MethodAnalysisContext? Resolve(MethodAnalysisContext definition, TypeAnalysisContext[] types, TypeAnalysisContext[] arguments)
+        internal MethodAnalysisContext? Resolve(MethodAnalysisContext definition, TypeAnalysisContext[] types, TypeAnalysisContext[] arguments, bool allowValueTypeReceiver = false)
         {
             var key = definition.Definition!;
             if (incomplete.Contains(key) || !methods.TryGetValue(key, out var bucket)) return null;
@@ -57,13 +57,15 @@ internal static class RuntimeGenericMethodResolution
             if (exact.Count != 0) return Unique(exact);
             var app = definition.AppContext;
             if (app.MetadataVersion is < 29 or > 31.1f || app.Binary is not PE { is32Bit: false }
-                || app.InstructionSet is not X86InstructionSet || definition.DeclaringType!.IsValueType
+                || app.InstructionSet is not X86InstructionSet
+                || (!allowValueTypeReceiver && definition.DeclaringType!.IsValueType)
                 || types.Length + arguments.Length == 0) return null;
             var sharedTypes = types.Select(type => SharedType(type, app)).ToArray();
             var sharedArguments = arguments.Select(type => SharedType(type, app)).ToArray();
             if (SameArguments(types, sharedTypes) && SameArguments(arguments, sharedArguments)) return null;
             var referenceCode = Matches(bucket, sharedTypes, sharedArguments);
-            if (Unique(referenceCode) is not { UnderlyingPointer: not 0, NativeEntryRegistration: { AdjustorThunkPtr: 0 } entry }) return null;
+            if (Unique(referenceCode) is not { UnderlyingPointer: not 0, NativeEntryRegistration: { } entry }) return null;
+            if (!definition.DeclaringType!.IsValueType && entry.AdjustorThunkPtr != 0) return null;
             lock (shared)
             {
                 if (!shared.TryGetValue(key, out var results)) shared[key] = results = [];
