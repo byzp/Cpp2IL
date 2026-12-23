@@ -16,28 +16,171 @@ internal static class X86ClassInitHelpers
     private sealed class State
     {
         internal readonly Initializer? Initializer;
+        internal readonly ulong ClassInitAddress;
         internal readonly ConcurrentDictionary<ulong, bool> Helpers = new();
-        internal State(Initializer? initializer) => Initializer = initializer;
+        internal readonly ConcurrentDictionary<ulong, bool> MetadataInits = new();
+        internal readonly ConcurrentDictionary<ulong, bool> MetadataInits2Arg = new();
+        internal State(Initializer? initializer, ulong classInitAddress)
+        {
+            Initializer = initializer;
+            ClassInitAddress = classInitAddress;
+        }
     }
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, State> Cache = new();
     private static readonly Register[] SavedRegisters = [Register.RBP, Register.RBX, Register.RSI, Register.RDI, Register.R12, Register.R14, Register.R15];
 
+    private static State GetState(ApplicationAnalysisContext app) => Cache.GetValue(app, context =>
+    {
+        var keys = context.GetOrCreateKeyFunctionAddresses();
+        var init = FindInitializer(keys.il2cpp_runtime_class_init_actual, entry => ReadBody(context, entry, true));
+        var classInit = FindClassInitAddress(context, keys);
+        return new State(init, classInit);
+    });
+
     internal static Initializer? GetInitializer(ApplicationAnalysisContext app)
     {
         if (app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return null;
-        return Cache.GetValue(app, context =>
-        {
-            var target = context.GetOrCreateKeyFunctionAddresses().il2cpp_runtime_class_init_actual;
-            return new State(FindInitializer(target, entry => ReadBody(context, entry, true)));
-        }).Initializer;
+        return GetState(app).Initializer;
     }
 
     internal static bool IsClassInitializer(ApplicationAnalysisContext app, ulong address)
     {
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
-        var initializer = GetInitializer(app);
-        return initializer != null && Cache.GetValue(app, _ => new State(null)).Helpers.GetOrAdd(address,
-            target => Prove(target, initializer, entry => ReadBody(app, entry)));
+        var state = GetState(app);
+        return state.Initializer != null && state.Helpers.GetOrAdd(address,
+            target => Prove(target, state.Initializer, entry => ReadBody(app, entry)));
+    }
+
+    // Proves 1-arg ClassInlines::InitFromCodegenSlow(Il2CppClass* klass):
+    // calls Class::Init(klass), raises initialization exception if [klass+disp] != 0, returns klass unchanged.
+    internal static bool IsMetadataInitializer(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
+        var state = GetState(app);
+        if (state.ClassInitAddress == 0) return false;
+        return state.MetadataInits.GetOrAdd(address, target => ProveMetadataInitializer(app, target, state.ClassInitAddress));
+    }
+
+    // Proves 2-arg ClassInlines::InitFromCodegenSlow(Il2CppClass* klass, bool throwOnError).
+    internal static bool IsMetadataInitializer2Arg(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
+        var state = GetState(app);
+        if (state.ClassInitAddress == 0) return false;
+        return state.MetadataInits2Arg.GetOrAdd(address, target => ProveMetadataInitializer2Arg(app, target, state.ClassInitAddress));
+    }
+
+    // Anchor il2cpp::vm::Class::Init(Il2CppClass*) structurally from exported array-new API.
+    private static ulong FindClassInitAddress(ApplicationAnalysisContext app, Il2CppApiFunctions.BaseKeyFunctionAddresses keys)
+    {
+        foreach (var candidate in new[] { keys.il2cpp_vm_array_new_specific, keys.il2cpp_array_new_specific, keys.SzArrayNew })
+        {
+            var entry = candidate;
+            if (entry == 0) continue;
+            var body = ReadBody(app, entry, true);
+            if (body is { Count: 1 } && Direct(body[0], Mnemonic.Jmp))
+            {
+                entry = body[0].NearBranchTarget;
+                body = ReadBody(app, entry, true);
+            }
+            if (body == null) continue;
+            // Verify rcx is untouched up to the first direct call in the prologue (saves + sub rsp + mov reg, rcx + call Class::Init).
+            for (var i = 0; i < Math.Min(body.Count, 12); i++)
+            {
+                var ins = body[i];
+                if (Direct(ins, Mnemonic.Call))
+                    return ins.NearBranchTarget;
+                if (ins.FlowControl != FlowControl.Next) break;
+                if (ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == Register.RCX) break;
+            }
+        }
+        return 0;
+    }
+
+    private static bool ProveMetadataInitializer(ApplicationAnalysisContext app, ulong address, ulong classInitAddress)
+    {
+        // Expected shape:
+        //   push savedReg; sub rsp, N; mov savedReg, rcx; call Class::Init;
+        //   mov ecx, [savedReg+disp]; test ecx, ecx; jne raise;
+        //   mov rax, savedReg; add rsp, N; pop savedReg; ret
+        //   raise: call GCHandle::GetTarget; mov rcx, rax; xor edx, edx; call raiseException; [int3]
+        var prefix = ReadBody(app, address, true);
+        if (prefix is not { Count: 7 }) return false;
+        if (prefix[0].Code != Code.Push_r64) return false;
+        var saved = prefix[0].Op0Register;
+        if (saved is not (Register.RBX or Register.RSI or Register.RDI or Register.RBP or Register.R12 or Register.R13 or Register.R14 or Register.R15))
+            return false;
+        if (!Stack(prefix[1], Mnemonic.Sub, out var frame) || frame <= 0) return false;
+        if (!Move(prefix[2], saved, Register.RCX)) return false;
+        if (!Direct(prefix[3], Mnemonic.Call) || prefix[3].NearBranchTarget != classInitAddress) return false;
+        if (prefix[4].Code != Code.Mov_r32_rm32 || prefix[4].Op0Register != Register.ECX || prefix[4].Op1Kind != OpKind.Memory
+            || !Memory(prefix[4], saved, (long)prefix[4].MemoryDisplacement64) || (long)prefix[4].MemoryDisplacement64 <= 0)
+            return false;
+        if (prefix[5].Mnemonic != Mnemonic.Test || prefix[5].Op0Register != Register.ECX || prefix[5].Op1Register != Register.ECX)
+            return false;
+        if (!Direct(prefix[6], Mnemonic.Jne)) return false;
+
+        var okAddr = prefix[6].NextIP;
+        var raiseAddr = prefix[6].NearBranchTarget;
+
+        var okBody = ReadBody(app, okAddr, false);
+        if (okBody is not { Count: 4 }) return false;
+        if (!Move(okBody[0], Register.RAX, saved)
+            || !Stack(okBody[1], Mnemonic.Add, out var restore) || restore != frame
+            || okBody[2].Code != Code.Pop_r64 || okBody[2].Op0Register != saved
+            || okBody[3].Code != Code.Retnq)
+            return false;
+
+        var raiseBody = ReadBody(app, raiseAddr, false);
+        if (raiseBody == null || raiseBody.Count < 4) return false;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        if (!Direct(raiseBody[0], Mnemonic.Call)) return false;
+        if (!Move(raiseBody[1], Register.RCX, Register.RAX)) return false;
+        if (!Zero(raiseBody[2], Register.EDX)) return false;
+        if (!Direct(raiseBody[3], Mnemonic.Call)) return false;
+        var raiseTarget = raiseBody[3].NearBranchTarget;
+        return raiseTarget != 0 && (raiseTarget == keys.il2cpp_raise_exception
+            || raiseTarget == keys.il2cpp_vm_exception_raise
+            || raiseTarget == keys.il2cpp_codegen_raise_exception
+            || X86ExceptionHelpers.GetStackResetRaiser(app, raiseTarget) != null);
+    }
+
+    private static bool ProveMetadataInitializer2Arg(ApplicationAnalysisContext app, ulong address, ulong classInitAddress)
+    {
+        // Expected shape:
+        //   push savedReg; sub rsp, N; mov savedReg, rcx; test dl, dl; je noThrow;
+        //   add rsp, N; pop savedReg; jmp InitFromCodegenSlow_1arg
+        //   noThrow: call Class::Init; xor eax, eax; cmp [savedReg+disp], eax; cmovne savedReg, rax;
+        //            mov rax, savedReg; add rsp, N; pop savedReg; ret
+        var prefix = ReadBody(app, address, true);
+        if (prefix is not { Count: 5 }) return false;
+        if (prefix[0].Code != Code.Push_r64) return false;
+        var saved = prefix[0].Op0Register;
+        if (!Stack(prefix[1], Mnemonic.Sub, out var frame) || frame <= 0) return false;
+        if (!Move(prefix[2], saved, Register.RCX)) return false;
+        if (prefix[3].Mnemonic != Mnemonic.Test || prefix[3].Op0Register != Register.DL || prefix[3].Op1Register != Register.DL)
+            return false;
+        if (!Direct(prefix[4], Mnemonic.Je)) return false;
+
+        var throwTail = ReadBody(app, prefix[4].NextIP, false);
+        if (throwTail is not { Count: 3 }
+            || !Stack(throwTail[0], Mnemonic.Add, out var restore1) || restore1 != frame
+            || throwTail[1].Code != Code.Pop_r64 || throwTail[1].Op0Register != saved
+            || !Direct(throwTail[2], Mnemonic.Jmp)
+            || !IsMetadataInitializer(app, throwTail[2].NearBranchTarget))
+            return false;
+
+        var noThrow = ReadBody(app, prefix[4].NearBranchTarget, false);
+        if (noThrow is not { Count: 8 }) return false;
+        return Direct(noThrow[0], Mnemonic.Call) && noThrow[0].NearBranchTarget == classInitAddress
+            && Zero(noThrow[1], Register.EAX)
+            && noThrow[2].Mnemonic == Mnemonic.Cmp && noThrow[2].Op0Kind == OpKind.Memory && noThrow[2].Op1Register == Register.EAX
+            && Memory(noThrow[2], saved, (long)noThrow[2].MemoryDisplacement64) && (long)noThrow[2].MemoryDisplacement64 > 0
+            && noThrow[3].Mnemonic == Mnemonic.Cmovne && noThrow[3].Op0Register == saved && noThrow[3].Op1Register == Register.RAX
+            && Move(noThrow[4], Register.RAX, saved)
+            && Stack(noThrow[5], Mnemonic.Add, out var restore2) && restore2 == frame
+            && noThrow[6].Code == Code.Pop_r64 && noThrow[6].Op0Register == saved
+            && noThrow[7].Code == Code.Retnq;
     }
 
     private static IReadOnlyList<Instruction>? ReadBody(ApplicationAnalysisContext app, ulong address, bool stopAtConditional = false)

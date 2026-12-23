@@ -20,6 +20,8 @@ internal static class NativeInterfaceCallRecovery
             || method.AppContext.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention) return false;
         var cfg = method.ControlFlowGraph!;
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var homes = cfg.Blocks.SelectMany(b => b.Instructions.Select(i => (i, b))).ToDictionary(p => p.i, p => p.b);
+        var dominators = new Graphs.DominatorInfo(cfg);
         var invoker = isInvoker == null ? X86InterfaceInvoker.ForApplication(method.AppContext) : null;
         var changed = false;
 
@@ -68,12 +70,13 @@ internal static class NativeInterfaceCallRecovery
 
             // Extract and validate every forwarded parameter operand against the resolved target parameter type.
             var mappedArgs = new List<IOperand>(descriptor.Arguments.Count);
+            var addressedToType = new List<(LocalVariable Target, TypeAnalysisContext ElementType, LocalVariable? Alias)>();
             var argsValid = true;
             for (var i = 0; i < descriptor.Arguments.Count; i++)
             {
                 var fwd = descriptor.Arguments[i];
                 var paramType = target.Parameters[i].ParameterType;
-                if (!TryBindForwardedArgument(method, call, fwd, paramType, definitions, out var operand))
+                if (!TryBindForwardedArgument(method, call, fwd, paramType, definitions, homes, dominators, addressedToType, out var operand))
                 {
                     argsValid = false;
                     break;
@@ -81,6 +84,12 @@ internal static class NativeInterfaceCallRecovery
                 mappedArgs.Add(operand);
             }
             if (!argsValid) continue;
+
+            foreach (var (addressed, elemType, alias) in addressedToType)
+            {
+                addressed.Type = elemType;
+                if (alias != null) alias.Type = new ByRefTypeAnalysisContext(elemType);
+            }
 
             var newOperands = new List<IOperand>(3 + mappedArgs.Count) { target, result, receiver };
             newOperands.AddRange(mappedArgs);
@@ -113,7 +122,11 @@ internal static class NativeInterfaceCallRecovery
 
     private static bool TryBindForwardedArgument(MethodAnalysisContext method, Instruction call,
         X86InterfaceInvoker.ForwardedArg fwd, TypeAnalysisContext paramType,
-        Dictionary<LocalVariable, Instruction> definitions, out IOperand operand)
+        Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<Instruction, Graphs.Block> homes,
+        Graphs.DominatorInfo dominators,
+        List<(LocalVariable Target, TypeAnalysisContext ElementType, LocalVariable? Alias)> addressedToType,
+        out IOperand operand)
     {
         operand = null!;
         if (paramType is PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
@@ -183,9 +196,32 @@ internal static class NativeInterfaceCallRecovery
         if (!paramType.IsValueType || paramType is ByRefTypeAnalysisContext)
         {
             if (fwd.WidthBits != 64) return false;
-            if (!NativeMethodInfoDispatchRecovery.Compatible(rawOperand, paramType)) return false;
-            operand = rawOperand;
-            return true;
+            if (NativeMethodInfoDispatchRecovery.Compatible(rawOperand, paramType))
+            {
+                operand = rawOperand;
+                return true;
+            }
+            // Support zero-initialized or already-typed stack locals passed by address (directly or via Move alias)
+            // to a managed ref/out reference-type parameter (e.g. IDictionary<K,V>.TryGetValue).
+            if (paramType is ByRefTypeAnalysisContext expectedByRef && !expectedByRef.ElementType.IsValueType
+                && UnwrapAddressOf(rawOperand, call, definitions, homes, dominators) is { } unwrapped)
+            {
+                var (addressed, alias) = unwrapped;
+                if (addressed.Type != null && NativeMethodInfoDispatchRecovery.SameType(addressed.Type, expectedByRef.ElementType))
+                {
+                    if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                    operand = rawOperand;
+                    return true;
+                }
+                if ((addressed.Type == null || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type))
+                    && OnlyZeroInitialized(method.ControlFlowGraph!, addressed))
+                {
+                    addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                    operand = rawOperand;
+                    return true;
+                }
+            }
+            return false;
         }
 
         if (isFloat)
@@ -227,6 +263,40 @@ internal static class NativeInterfaceCallRecovery
             return true;
         }
         return false;
+    }
+
+    private static (LocalVariable Target, LocalVariable? Alias)? UnwrapAddressOf(
+        IOperand operand,
+        Instruction consumer,
+        Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<Instruction, Graphs.Block> homes,
+        Graphs.DominatorInfo dominators)
+    {
+        if (operand is AddressOf { Target: LocalVariable direct }) return (direct, null);
+        var alias = operand as LocalVariable;
+        var seen = new HashSet<LocalVariable>();
+        var current = operand;
+        while (current is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def)
+            && def is { OpCode: OpCode.Move, Operands: [_, var src] }
+            && (homes[def] == homes[consumer]
+                ? homes[def].Instructions.IndexOf(def) < homes[consumer].Instructions.IndexOf(consumer)
+                : dominators.Dominates(homes[def], homes[consumer])))
+        {
+            if (src is AddressOf { Target: LocalVariable target }) return (target, alias);
+            current = src;
+            consumer = def;
+        }
+        return null;
+    }
+
+    private static bool OnlyZeroInitialized(Graphs.ISILControlFlowGraph cfg, LocalVariable local)
+    {
+        foreach (var ins in cfg.Instructions)
+        {
+            if (!ReferenceEquals(ins.Destination, local)) continue;
+            if (ins is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) return false;
+        }
+        return true;
     }
 
     private static bool IsNarrowIntInput(IOperand operand, int bits, Dictionary<LocalVariable, Instruction> definitions)

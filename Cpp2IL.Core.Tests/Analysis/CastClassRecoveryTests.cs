@@ -222,4 +222,66 @@ public class CastClassRecoveryTests
         Assert.That(cfg.Instructions.Any(i => i.OpCode == OpCode.IsInst), Is.True);
         Assert.That(cfg.Instructions.Any(i => i.Operands.OfType<MemoryOperand>().Any(m => m.Addend is 0x12C or 0xC8)), Is.False);
     }
+
+    [Test]
+    public void UnboxRecoveryHandles32BitIntegerInsertPayloadLoad()
+    {
+        var intType = app.SystemTypes.SystemInt32Type;
+        var obj = new LocalVariable("obj", new Register(null, "rcx"), app.SystemTypes.SystemObjectType) { ParameterIndex = 0 };
+        var objKlass = new LocalVariable("objKlass", new Register(null, "r1"));
+        var objElem = new LocalVariable("objElem", new Register(null, "r2"));
+        var tgtKlass = new LocalVariable("tgtKlass", new Register(null, "r3"));
+        var tgtElem = new LocalVariable("tgtElem", new Register(null, "r4"));
+        var eq = new LocalVariable("eq", new Register(null, "r5"), app.SystemTypes.SystemBooleanType);
+        var prev = new LocalVariable("prev", new Register(null, "r6"), app.SystemTypes.SystemInt64Type);
+        var unboxed = new LocalVariable("unboxed", new Register(null, "rax"), app.SystemTypes.SystemInt64Type);
+
+        var entryBlk = new Block { ID = 0 };
+        var checkBlk = new Block { ID = 1 };
+        var okBlk = new Block { ID = 2 };
+        var throwBlk = new Block { ID = 3 };
+        var exitBlk = new Block { ID = 4 };
+
+        checkBlk.Instructions.AddRange([
+            new Instruction(0, OpCode.Move, tgtKlass, intType),
+            new Instruction(1, OpCode.Move, objKlass, new MemoryOperand(obj, addend: 0) { WidthBits = 64 }),
+            new Instruction(2, OpCode.Move, objElem, new MemoryOperand(objKlass, addend: 0x40) { WidthBits = 64 }),
+            new Instruction(3, OpCode.Move, tgtElem, new MemoryOperand(tgtKlass, addend: 0x40) { WidthBits = 64 }),
+            new Instruction(4, OpCode.CheckEqual, eq, objElem, tgtElem),
+            new Instruction(5, OpCode.ConditionalJump, okBlk, eq),
+        ]);
+        okBlk.Instructions.AddRange([
+            new Instruction(6, OpCode.IntegerInsert, unboxed, prev, new MemoryOperand(obj, addend: 0x10) { WidthBits = 32 }, new Immediate(32), new Immediate(0)),
+            new Instruction(7, OpCode.Return, unboxed),
+        ]);
+        const ulong fakeRaiser = 0x180431230;
+        var raiseRes = new LocalVariable("raiseRes", new Register(null, "r7"));
+        throwBlk.Instructions.AddRange([
+            new Instruction(8, OpCode.Call, new Immediate(unchecked((long)fakeRaiser)), raiseRes, obj, tgtKlass),
+        ]);
+
+        entryBlk.Successors = [checkBlk]; checkBlk.Predecessors = [entryBlk];
+        checkBlk.Successors = [okBlk, throwBlk]; okBlk.Predecessors = [checkBlk]; throwBlk.Predecessors = [checkBlk];
+        okBlk.Successors = [exitBlk]; throwBlk.Successors = [exitBlk]; exitBlk.Predecessors = [okBlk, throwBlk];
+
+        var cfg = new ISILControlFlowGraph([]);
+        cfg.Blocks.Clear();
+        cfg.Blocks.AddRange([entryBlk, checkBlk, okBlk, throwBlk, exitBlk]);
+        cfg.EntryBlock = entryBlk;
+        cfg.ExitBlock = exitBlk;
+
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "UnboxInt",
+            intType, MethodAttributes.Static, [app.SystemTypes.SystemObjectType])
+        {
+            ParameterLocals = [obj],
+            Locals = [obj, objKlass, objElem, tgtKlass, tgtElem, eq, prev, unboxed, raiseRes],
+            ControlFlowGraph = cfg,
+        };
+
+        Assert.That(UnboxRecovery.Run(method, va => va == fakeRaiser), Is.True);
+        Assert.That(cfg.Instructions.Any(i => i.OpCode == OpCode.UnboxAny
+            && ReferenceEquals(i.Operands[0], unboxed)
+            && ReferenceEquals(i.Operands[1], intType)), Is.True);
+        Assert.That(unboxed.Type, Is.EqualTo(intType));
+    }
 }

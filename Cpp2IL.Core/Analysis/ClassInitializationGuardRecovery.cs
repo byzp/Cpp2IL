@@ -16,8 +16,180 @@ internal static class ClassInitializationGuardRecovery
 {
     internal static void Run(MethodAnalysisContext method)
     {
+        RecoverMetadataInitGuards(method);
         if (!method.ControlFlowGraph!.Blocks.Any(b => b.Instructions.Any(i => i.OpCode == OpCode.RunClassConstructor))) return;
         if (X86ClassInitHelpers.GetInitializer(method.AppContext) is { } initializer) Run(method, initializer.CompletedOffset);
+    }
+
+    // Recovers IL2CPP `ClassInlines::InitFromCodegenSlow` metadata-initialization guards:
+    //   guard: flag = [klass + 0x132]; if ((flag & 1) != 0) goto merge; else goto init;
+    //   init:  res = Call <InitFromCodegenSlow>, klass, ...; goto merge;
+    //   merge: phi(klass, res) -> klass (InitFromCodegenSlow initializes Il2CppClass metadata
+    //          tables — not .cctor — and returns its input klass unchanged).
+    internal static bool RecoverMetadataInitGuards(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph;
+        if (cfg == null) return false;
+        if (method.RawBytes.Length != 0 && X86Utils.Iterate(method).Any(i => i.Mnemonic != Native.Mnemonic.Lea
+            && i.SegmentPrefix is Native.Register.FS or Native.Register.GS)) return false;
+
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var changed = false;
+        var flagReads = new HashSet<Instruction>();
+
+        foreach (var guard in cfg.Blocks.ToList())
+        {
+            if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump)
+                continue;
+            if (MetadataFlagPredicate(jump.Operands[1], definitions, new HashSet<LocalVariable>()) is not { } pred)
+                continue;
+
+            var target = jump.Operands[0] switch { Block b => b, Instruction ins => cfg.FindBlockByInstruction(ins), _ => null };
+            if (target == null || !guard.Successors.Contains(target)) continue;
+            var other = guard.Successors.Single(s => s != target);
+            var init = pred.JumpIfZero ? target : other;
+            var merge = pred.JumpIfZero ? other : target;
+            if (merge == cfg.ExitBlock || merge == cfg.EntryBlock) continue;
+
+            var region = new HashSet<Block>();
+            var cursor = init;
+            Instruction? initCall = null;
+            var valid = true;
+            while (cursor != merge)
+            {
+                if (cursor == guard || cursor == cfg.ExitBlock || cursor.Successors.Count != 1 || !region.Add(cursor)
+                    || cursor.Predecessors.Any(p => p != guard && !region.Contains(p)))
+                { valid = false; break; }
+
+                foreach (var ins in cursor.Instructions)
+                {
+                    if (ins.OpCode is OpCode.Nop or OpCode.Jump) continue;
+                    if (initCall == null && ins.OpCode == OpCode.Call && ins.Operands.Count >= 3
+                        && ins.Operands[0] is Immediate { UnsignedValue: var callVa }
+                        && X86ClassInitHelpers.IsMetadataInitializer(method.AppContext, callVa)
+                        && MetadataValueProof.ExactType(ins.Operands[2], definitions) is { } callType
+                        && ReferenceEquals(callType, pred.Type))
+                    {
+                        initCall = ins;
+                        continue;
+                    }
+                    if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
+                        continue;
+                    valid = false;
+                    break;
+                }
+                if (!valid) break;
+                cursor = cursor.Successors[0];
+            }
+
+            if (!valid || initCall == null || initCall.Destination is not LocalVariable callResult) continue;
+
+            var bypassIdx = merge.Predecessors.IndexOf(guard);
+            if (bypassIdx < 0) continue;
+
+            // Every phi in merge must either agree on both paths OR join (klass, callResult) where callResult returns klass unchanged.
+            var phisOk = true;
+            foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi))
+            {
+                if (phi.Operands.Count <= bypassIdx + 1) { phisOk = false; break; }
+                var bypassVal = phi.Operands[bypassIdx + 1];
+                for (var edge = 0; edge < merge.Predecessors.Count; edge++)
+                {
+                    if (!region.Contains(merge.Predecessors[edge])) continue;
+                    if (phi.Operands.Count <= edge + 1) { phisOk = false; break; }
+                    var initVal = phi.Operands[edge + 1];
+                    if (MetadataValueProof.SameValue(initVal, bypassVal, definitions)) continue;
+                    if (ChasesTo(initVal, callResult, definitions)
+                        && MetadataValueProof.ExactType(bypassVal, definitions) is { } bypassType
+                        && ReferenceEquals(bypassType, pred.Type))
+                        continue;
+                    phisOk = false;
+                    break;
+                }
+                if (!phisOk) break;
+            }
+            if (!phisOk) continue;
+
+            // No other instruction outside region (except merge phis) may use a value defined inside region.
+            var regionDefs = new HashSet<LocalVariable>(region.SelectMany(b => b.Instructions).Select(i => i.Destination).OfType<LocalVariable>());
+            if (cfg.Blocks.Where(b => !region.Contains(b)).SelectMany(b => b.Instructions)
+                .Where(i => !(i.OpCode == OpCode.Phi && merge.Instructions.Contains(i)))
+                .Any(i => DeadCodeEliminator.UsedLocals(i).Any(regionDefs.Contains)))
+                continue;
+
+            MetadataInitGuardRemover.Excise(cfg, guard, init, merge, region);
+            // Collapse any single-input phis in merge into Moves right away so ExactType/SsaSimplifier see klass immediately.
+            foreach (var phi in merge.Instructions)
+            {
+                if (phi.OpCode == OpCode.Phi && phi.Operands.Count == 2)
+                    phi.OpCode = OpCode.Move;
+            }
+            flagReads.UnionWith(pred.Reads);
+            changed = true;
+        }
+
+        if (!changed) return false;
+        DeadCodeEliminator.Run(method);
+        var used = new HashSet<LocalVariable>(cfg.Instructions.SelectMany(DeadCodeEliminator.UsedLocals));
+        foreach (var read in flagReads)
+            if (read.Destination is LocalVariable dst && !used.Contains(dst))
+            { read.OpCode = OpCode.Nop; read.SetOperands(); }
+        DeadCodeEliminator.Run(method);
+        method.DominatorInfo = new DominatorInfo(cfg);
+        return true;
+
+        static bool ChasesTo(IOperand op, LocalVariable target, Dictionary<LocalVariable, Instruction> defs)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (op is LocalVariable local && seen.Add(local))
+            {
+                if (ReferenceEquals(local, target)) return true;
+                if (!defs.TryGetValue(local, out var d) || d is not { OpCode: OpCode.Move, Operands: [_, var src] }) break;
+                op = src;
+            }
+            return false;
+        }
+
+        static (TypeAnalysisContext Type, bool JumpIfZero, HashSet<Instruction> Reads)? MetadataFlagPredicate(
+            IOperand operand, Dictionary<LocalVariable, Instruction> defs, HashSet<LocalVariable> seen)
+        {
+            if (operand is not LocalVariable local || !seen.Add(local) || !defs.TryGetValue(local, out var def))
+                return null;
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] })
+                return MetadataFlagPredicate(src, defs, seen);
+            if (def is { OpCode: OpCode.Not, Operands: [_, var inv] }
+                && MetadataFlagPredicate(inv, defs, seen) is { } inner)
+                return (inner.Type, !inner.JumpIfZero, inner.Reads);
+            if (def is { OpCode: OpCode.CheckEqual, Operands: [_, var eqL, Immediate { Value: 0 }] }
+                && MetadataFlagPredicate(eqL, defs, seen) is { } eqInner)
+                return (eqInner.Type, !eqInner.JumpIfZero, eqInner.Reads);
+            if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, var lhs, var rhs, Immediate { Value: 8 }, Immediate { Value: (int)IntegerFlag.Zero }] })
+            {
+                var flagOp = rhs is Immediate { Value: 1 } ? lhs : lhs is Immediate { Value: 1 } ? rhs : null;
+                if (flagOp != null && MatchMetadataFlagRead(flagOp, defs) is { } flag)
+                    return (flag.Type, true, flag.Reads);
+            }
+            return null;
+        }
+
+        static (TypeAnalysisContext Type, HashSet<Instruction> Reads)? MatchMetadataFlagRead(
+            IOperand operand, Dictionary<LocalVariable, Instruction> defs)
+        {
+            var reads = new HashSet<Instruction>();
+            var seen = new HashSet<LocalVariable>();
+            while (operand is LocalVariable local && seen.Add(local) && defs.TryGetValue(local, out var def)
+                && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+            {
+                if (src is MemoryOperand) reads.Add(def);
+                operand = src;
+            }
+            // Il2CppClass::initialized_and_no_error bit 0 lives at a positive byte offset (0x132 in metadata v31 / 2021.3).
+            if (operand is not MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, WidthBits: 8, IsFloatingPoint: false } mem
+                || mem.Addend is <= 0 or > 0x200
+                || MetadataValueProof.ExactType(owner, defs) is not { } type)
+                return null;
+            return (type, reads);
+        }
     }
 
     internal static void Run(MethodAnalysisContext method, long completedOffset)

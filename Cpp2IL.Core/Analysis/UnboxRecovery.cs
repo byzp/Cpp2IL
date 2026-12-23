@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
@@ -24,18 +25,19 @@ internal static class UnboxRecovery
     private const long ElementClassOffset64 = 0x40;
     private const long BoxedPayloadOffset64 = 0x10;
 
-    internal static bool Run(MethodAnalysisContext method)
+    internal static bool Run(MethodAnalysisContext method, Func<ulong, bool>? isInvalidCastRaiser = null)
     {
         if (method.AppContext.Binary.is32Bit || method.AppContext.MetadataVersion is < 27 or > 31.1f)
             return false;
 
         var cfg = method.ControlFlowGraph!;
+        var checkRaiser = isInvalidCastRaiser ?? (va => X86ExceptionHelpers.IsInvalidCastRaiser(method.AppContext, va));
         if (!cfg.Instructions.Any(i => i.IsCall && i.Operands.Count >= 3 && i.Operands[0] is Immediate target
-                && X86ExceptionHelpers.IsInvalidCastRaiser(method.AppContext, target.UnsignedValue)))
+                && checkRaiser(target.UnsignedValue)))
             return false;
 
         var changed = false;
-        while (TryRecoverOne(method, cfg))
+        while (TryRecoverOne(method, cfg, checkRaiser))
             changed = true;
 
         if (changed)
@@ -47,7 +49,7 @@ internal static class UnboxRecovery
         return changed;
     }
 
-    private static bool TryRecoverOne(MethodAnalysisContext method, ISILControlFlowGraph cfg)
+    private static bool TryRecoverOne(MethodAnalysisContext method, ISILControlFlowGraph cfg, Func<ulong, bool> isInvalidCastRaiser)
     {
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
 
@@ -79,25 +81,48 @@ internal static class UnboxRecovery
             if (okBlock == checkBlock || okBlock == cfg.ExitBlock || okBlock.Predecessors is not [var okPred] || okPred != checkBlock)
                 continue;
 
-            if (!IsMatchingThrowBlock(method, throwBlock, obj, valueType, definitions))
+            if (!IsMatchingThrowBlock(throwBlock, obj, valueType, definitions, isInvalidCastRaiser))
                 continue;
 
             // Find the single payload load `[obj + 0x10]` in `okBlock` before any call or store.
-            // Handles both direct `Move dst, [obj+0x10]` AND `Move dst, [addr]` where `addr = Add obj, 0x10` (from `lea rcx, [rax+10h]`).
+            // Handles:
+            //   1. `Move dst, [obj+0x10]` (or `[addr]` where `addr = Add obj, 0x10`)
+            //   2. 32-bit `IntegerInsert dst, _, [obj+0x10], 32, 0` (from `mov r32, [rax+10h]`, which overwrites all 64 bits)
+            //   3. 8/16-bit `IntegerExtract dst, [obj+0x10], 8/16, 0, sign` (optionally followed by `IntegerInsert`)
             Instruction? payloadLoad = null;
             Instruction? payloadAddrAdd = null;
             foreach (var ins in okBlock.Instructions)
             {
-                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable baseLocal,
-                        Index: null, Scale: 0, IsLocalStorage: false } mem] }
-                    && mem.WidthBits == expectedWidthBits)
+                MemoryOperand? loadMem = null;
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable,
+                        Index: null, Scale: 0, IsLocalStorage: false } moveMem] }
+                    && moveMem.WidthBits == expectedWidthBits)
                 {
-                    if (mem.Addend == BoxedPayloadOffset64 && MetadataValueProof.SameValue(baseLocal, obj, definitions))
+                    loadMem = moveMem;
+                }
+                else if (expectedWidthBits == 32
+                    && ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, MemoryOperand { Base: LocalVariable,
+                        Index: null, Scale: 0, IsLocalStorage: false } insMem, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+                    && insMem.WidthBits == 32)
+                {
+                    loadMem = insMem;
+                }
+                else if (expectedWidthBits is 8 or 16
+                    && ins is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable,
+                        Index: null, Scale: 0, IsLocalStorage: false } extMem, Immediate extW, Immediate { Value: 0 }, Immediate] }
+                    && extW.Value == expectedWidthBits && extMem.WidthBits == expectedWidthBits)
+                {
+                    loadMem = extMem;
+                }
+
+                if (loadMem is { Base: LocalVariable baseLocal } foundMem)
+                {
+                    if (foundMem.Addend == BoxedPayloadOffset64 && MetadataValueProof.SameValue(baseLocal, obj, definitions))
                     {
                         payloadLoad = ins;
                         break;
                     }
-                    if (mem.Addend == 0 && definitions.TryGetValue(baseLocal, out var addDef)
+                    if (foundMem.Addend == 0 && definitions.TryGetValue(baseLocal, out var addDef)
                         && addDef is { OpCode: OpCode.Add, Operands: [_, var addBase, Immediate { Value: BoxedPayloadOffset64 }] }
                         && MetadataValueProof.SameValue(addBase, obj, definitions))
                     {
@@ -232,8 +257,8 @@ internal static class UnboxRecovery
         return (targetType, elemLoad);
     }
 
-    private static bool IsMatchingThrowBlock(MethodAnalysisContext method, Block block, LocalVariable obj,
-        TypeAnalysisContext targetType, Dictionary<LocalVariable, Instruction> definitions)
+    private static bool IsMatchingThrowBlock(Block block, LocalVariable obj,
+        TypeAnalysisContext targetType, Dictionary<LocalVariable, Instruction> definitions, Func<ulong, bool> isInvalidCastRaiser)
     {
         Instruction? raiseCall = null;
         foreach (var ins in block.Instructions)
@@ -242,7 +267,7 @@ internal static class UnboxRecovery
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] })
                 continue;
             if (raiseCall == null && ins.IsCall && ins.Operands.Count >= 3 && ins.Operands[0] is Immediate target
-                && X86ExceptionHelpers.IsInvalidCastRaiser(method.AppContext, target.UnsignedValue))
+                && isInvalidCastRaiser(target.UnsignedValue))
             {
                 var firstArg = ins.OpCode == OpCode.Call ? 2 : 1;
                 if (ins.Operands.Count <= firstArg + 1) return false;

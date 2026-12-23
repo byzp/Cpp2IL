@@ -172,6 +172,10 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || X86ExceptionHelpers.IsInvalidCastRaiser(app, address)
                 || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address)) return true;
         }
+        if (register is Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
+            && X86ClassInitHelpers.IsMetadataInitializer(app, address)) return true;
+        if (register is Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
+            && X86ClassInitHelpers.IsMetadataInitializer2Arg(app, address)) return true;
         if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) != null
             || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address))) return true;
         if (!app.MethodsByAddress.TryGetValue(address, out var methods) || methods is not [{ } method]
@@ -228,6 +232,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     {
         if (register is not (Register.RCX or Register.RDX or Register.R8 or Register.R9
             or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)) return false;
+        if (semanticCallDoesNotRead?.Invoke(address, register) == true) return true;
         lock (gate)
         {
             if (closedNonUses.Contains((address, register))) return true;

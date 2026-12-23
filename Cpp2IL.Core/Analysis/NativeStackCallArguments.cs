@@ -19,7 +19,25 @@ internal static class NativeStackCallArguments
         var instructions = graph.Instructions.ToArray();
         if (!instructions.Any(IsCapturableCall)
             || instructions.Any(instruction => instruction.OpCode is OpCode.NotImplemented or OpCode.Invalid
-                || instruction.Operands.Any(Escapes))) return;
+                || instruction.Operands.Any(EscapesRsp))) return;
+
+        // Collect all addressed stack-frame offsets (from AddressOf(StackOffset)).
+        // An outgoing stack argument slot [absolute, absolute + 8) can be captured safely
+        // as long as no taken stack address points at or below absolute + 7 (disjoint from
+        // local variables) and no indirect memory store intervenes between the slot write and call.
+        var addressedOffsets = new HashSet<long>();
+        foreach (var ins in instructions)
+        {
+            foreach (var op in ins.Operands)
+            {
+                if (op is AddressOf { Target: StackOffset addrSlot })
+                {
+                    if (!stackStates.TryGetValue(ins, out var st)) return;
+                    addressedOffsets.Add((long)addrSlot.Offset + st);
+                }
+            }
+        }
+
         var convention = method.AppContext.InstructionSet.CallingConventionResolver!;
         var homes = graph.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
             .ToDictionary(pair => pair.instruction, pair => pair.block);
@@ -34,11 +52,15 @@ internal static class NativeStackCallArguments
                 .Distinct().OrderBy(offset => offset).ToArray();
             var captured = new List<int>(); var values = new List<IOperand>();
             foreach (var offset in offsets)
-                if (Proven(call, atCall + offset) is { } slot)
+            {
+                var absolute = atCall + offset;
+                if (addressedOffsets.Any(addr => addr <= absolute + 7)) continue;
+                if (Proven(call, absolute) is { } slot)
                 {
                     slot.Offset = (int)offset;
                     captured.Add((int)offset); values.Add(slot);
                 }
+            }
             if (captured.Count == 0) continue;
             call.NativeStackArgumentOffsets = captured;
             call.AddOperands(values);
@@ -61,6 +83,10 @@ internal static class NativeStackCallArguments
                     // A previous native callee can overwrite its incoming stack
                     // arguments. A later call needs a fresh proven definition.
                     if (instruction.IsCall || instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump) return null;
+                    // When stack addresses exist in the method, an intervening indirect memory
+                    // store could write through a stack alias, so stop conservatively.
+                    if (addressedOffsets.Count > 0 && (instruction.Destination is MemoryOperand
+                        || instruction.OpCode is OpCode.CompareExchange or OpCode.AtomicOr)) return null;
                     if (instruction.Destination is not StackOffset written) continue;
                     if (!stackStates.TryGetValue(instruction, out var state) || written.WidthBits <= 0) return null;
                     var start = (long)written.Offset + state;
@@ -81,12 +107,12 @@ internal static class NativeStackCallArguments
     private static bool IsCapturableCall(Instruction instruction) => instruction.OpCode == OpCode.IndirectCall
         || instruction.OpCode is OpCode.Call or OpCode.CallVoid && instruction.Operands is [Immediate { UnsignedValue: not 0 }, ..];
 
-    private static bool Escapes(IOperand operand) => operand switch
+    private static bool EscapesRsp(IOperand operand) => operand switch
     {
         Register { Name: "rsp" } => true,
-        AddressOf { Target: StackOffset } => true,
-        AddressOf address => Escapes(address.Target),
-        MemoryOperand memory => memory.Base != null && Escapes(memory.Base) || memory.Index != null && Escapes(memory.Index),
+        AddressOf { Target: StackOffset } => false,
+        AddressOf address => EscapesRsp(address.Target),
+        MemoryOperand memory => memory.Base != null && EscapesRsp(memory.Base) || memory.Index != null && EscapesRsp(memory.Index),
         _ => false,
     };
 }

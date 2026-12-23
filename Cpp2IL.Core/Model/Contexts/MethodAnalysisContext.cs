@@ -461,6 +461,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WriteBarrierRecovery.Run(this);
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);
+        InterfaceDispatchRecovery.Run(this);
 
         // Copy propagation can expose the exact captured stack MethodInfo.
         // Bind while definitions still have SSA identity, before void-result

@@ -27,6 +27,8 @@ internal static class MetadataValueProof
         while (pending.Count != 0)
         {
             var value = pending.Pop();
+            if (value is RuntimeClassTypeAnalysisContext runtimeClass)
+                value = runtimeClass.RepresentedType;
             if (value is TypeAnalysisContext type && IsClosedClassToken(type))
             {
                 if (result != null && !ReferenceEquals(result, type)) return null;

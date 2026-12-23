@@ -686,6 +686,14 @@ public static class LocalVariables
             && source is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: LocalVariable storageOwner } })
             return SetTypeIfUnknown(pointerToStorage, new PointerTypeAnalysisContext(storageOwner.Type!.AppContext.SystemTypes.SystemByteType));
 
+        if (destination is LocalVariable byRefDest
+            && source is AddressOf { Target: LocalVariable { Type: { } addressedType } }
+            && addressedType is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+                or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext
+                or MethodRgctxTableTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
+            return SetTypeIfUnknown(byRefDest, new ByRefTypeAnalysisContext(addressedType));
+
         if (destination is LocalVariable localStorageLoad
             && source is MemoryOperand { IsLocalStorage: true, Base: LocalVariable storage } scalarMemory)
             return SetTypeIfUnknown(localStorageLoad, scalarMemory.IsFloatingPoint

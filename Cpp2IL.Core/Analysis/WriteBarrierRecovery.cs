@@ -48,11 +48,11 @@ public static class WriteBarrierRecovery
         {
             CallArgumentTrimmer.Run(method);
             DeadCodeEliminator.Run(method);
-        }, metadataReads);
+        }, metadataReads, X86RegisterInputs.ForApplication(method.AppContext));
     }
 
     internal static void Run(ISILControlFlowGraph cfg, BarrierInfo barrier, Action? prepareLiveValues = null,
-        ISet<ISIL.Instruction>? metadataReads = null)
+        ISet<ISIL.Instruction>? metadataReads = null, X86RegisterInputs? nativeInputs = null)
     {
         var flagAddress = barrier.FlagAddress;
 
@@ -99,7 +99,7 @@ public static class WriteBarrierRecovery
             var union = new HashSet<Block>(candidates.SelectMany(c => c.Region));
             var guards = new HashSet<Block>(candidates.Select(c => c.Guard));
             var merges = new HashSet<Block>(candidates.Select(c => c.Merge));
-            var escaping = FindEscapingValues(cfg, union, guards);
+            var escaping = FindEscapingValues(cfg, union, guards, nativeInputs);
 
             for (var i = candidates.Count - 1; i >= 0; i--)
             {
@@ -705,7 +705,8 @@ public static class WriteBarrierRecovery
         return false;
     }
 
-    private static HashSet<LocalVariable> FindEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> union, HashSet<Block> guards)
+    private static HashSet<LocalVariable> FindEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> union, HashSet<Block> guards,
+        X86RegisterInputs? nativeInputs = null)
     {
         var dependencies = new Dictionary<LocalVariable, List<LocalVariable>>();
         var escaped = new HashSet<LocalVariable>();
@@ -718,7 +719,7 @@ public static class WriteBarrierRecovery
                 if (guards.Contains(block) && ReferenceEquals(instruction, block.Instructions[^1])) continue;
                 var inputs = instruction.OpCode == OpCode.Phi
                     ? instruction.Operands.Skip(1).Where((_, n) => n < block.Predecessors.Count && !union.Contains(block.Predecessors[n])).OfType<LocalVariable>().ToList()
-                    : DeadCodeEliminator.UsedLocals(instruction).ToList();
+                    : UsedLocalsExcludingUnreadNativeArgs(instruction, nativeInputs);
                 if (instruction.Destination is LocalVariable destination && !instruction.Operands.Any(DeadCodeEliminator.MayFault)
                     && instruction.OpCode is OpCode.Move or OpCode.Phi or OpCode.Add or OpCode.Subtract or OpCode.Multiply
                         or OpCode.IntegerInsert or OpCode.IntegerExtract or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
@@ -736,5 +737,48 @@ public static class WriteBarrierRecovery
             foreach (var input in inputs) queue.Enqueue(input);
         }
         return escaped;
+    }
+
+    private static List<LocalVariable> UsedLocalsExcludingUnreadNativeArgs(ISIL.Instruction instruction, X86RegisterInputs? nativeInputs)
+    {
+        if (nativeInputs != null && instruction.IsCall && instruction.Operands.Count > 0
+            && instruction.Operands[0] is Immediate { UnsignedValue: var target } && target != 0
+            && instruction.NativeArgumentRegisters is { Count: > 0 } regNames)
+        {
+            var argBase = instruction.OpCode == OpCode.Call ? 2 : 1;
+            var stackCount = instruction.NativeStackArgumentOffsets?.Count ?? 0;
+            if (argBase + regNames.Count + stackCount == instruction.Operands.Count)
+            {
+                var used = new List<LocalVariable>();
+                for (var i = argBase; i < instruction.Operands.Count; i++)
+                {
+                    var regIdx = i - argBase;
+                    if (regIdx < regNames.Count && TryMapNativeRegister(regNames[regIdx], out var nativeReg)
+                        && nativeInputs.DoesNotRead(target, nativeReg))
+                        continue;
+                    foreach (var local in KeyFunctionRecovery.ReadLocals(instruction.Operands[i]))
+                        used.Add(local);
+                }
+                return used;
+            }
+        }
+        return DeadCodeEliminator.UsedLocals(instruction).ToList();
+    }
+
+    private static bool TryMapNativeRegister(string name, out Iced.Intel.Register register)
+    {
+        register = name switch
+        {
+            "rcx" => Iced.Intel.Register.RCX,
+            "rdx" => Iced.Intel.Register.RDX,
+            "r8" => Iced.Intel.Register.R8,
+            "r9" => Iced.Intel.Register.R9,
+            "xmm0" => Iced.Intel.Register.XMM0,
+            "xmm1" => Iced.Intel.Register.XMM1,
+            "xmm2" => Iced.Intel.Register.XMM2,
+            "xmm3" => Iced.Intel.Register.XMM3,
+            _ => Iced.Intel.Register.None,
+        };
+        return register != Iced.Intel.Register.None;
     }
 }

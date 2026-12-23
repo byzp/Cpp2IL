@@ -90,23 +90,34 @@ public static class InterfaceDispatchRecovery
         var vtableEntry = ReferenceEquals(slowCall, firstDefinition) ? secondDefinition : firstDefinition;
 
         // slow path is GetInterfaceInvokeDataFromVTableSlowPath(obj, interface, slot), never resolved
-        if (slowCall is not { Operands: [Immediate, _, _, LocalVariable interfaceArg, LocalVariable slotArg, ..] })
+        if (slowCall is not { Operands: [Immediate, _, _, var interfaceArg, var slotArg, ..] })
             return null;
 
-        if (ChaseCopies(definitions, interfaceArg) is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext declaringInterface] })
-            return null;
-
-        if (declaringInterface is RuntimeMethodInfoAnalysisContext
+        TypeAnalysisContext? declaringInterface = interfaceArg switch
+        {
+            RuntimeClassTypeAnalysisContext rc => rc.RepresentedType,
+            TypeAnalysisContext t => t,
+            LocalVariable ifaceLocal when ChaseCopies(definitions, ifaceLocal) is { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext t] }
+                => t is RuntimeClassTypeAnalysisContext rc2 ? rc2.RepresentedType : t,
+            _ => null,
+        };
+        if (declaringInterface == null || declaringInterface is RuntimeMethodInfoAnalysisContext
             || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || declaringInterface.IsInterface))
             return null;
 
-        if (ChaseCopies(definitions, slotArg) is not { OpCode: OpCode.Move, Operands: [_, Immediate slotImmediate] }
-            || slotImmediate.Value is < 0 or > ushort.MaxValue)
+        Immediate? slotImmediate = slotArg switch
+        {
+            Immediate directSlot => directSlot,
+            LocalVariable slotLocal when ChaseIntegerValue(definitions, slotLocal) is { OpCode: OpCode.Move, Operands: [_, Immediate imm] } => imm,
+            LocalVariable slotLocal2 when ChaseIntegerValue(definitions, slotLocal2) is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate imm2, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] } => imm2,
+            _ => null,
+        };
+        if (slotImmediate is not { Value: >= 0 and <= ushort.MaxValue } slotImm)
             return null;
 
-        var slot = (int)slotImmediate.Value;
+        var slot = (int)slotImm.Value;
 
-        // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
+        // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (in either association)
         if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } klassLocal)
             return null;
 
@@ -124,35 +135,90 @@ public static class InterfaceDispatchRecovery
         if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable addLeft, LocalVariable addRight] })
             return null;
 
-        var (klassCandidate, sum) = Definition(definitions, addRight) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0 }] }
-            ? (addRight, addLeft)
-            : (addLeft, addRight);
+        LocalVariable? klassCandidate = null;
+        LocalVariable? shiftedCandidate = null;
 
-        if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] })
+        // Form 1: klass + (shifted + 0x138)
+        if (IsKlassLoad(definitions, addLeft)
+            && ChaseCopies(definitions, addRight) is { OpCode: OpCode.Add, Operands: [_, LocalVariable sh1, Immediate { Value: VTableOffset }] })
+        {
+            klassCandidate = addLeft;
+            shiftedCandidate = sh1;
+        }
+        else if (IsKlassLoad(definitions, addRight)
+            && ChaseCopies(definitions, addLeft) is { OpCode: OpCode.Add, Operands: [_, LocalVariable sh2, Immediate { Value: VTableOffset }] })
+        {
+            klassCandidate = addRight;
+            shiftedCandidate = sh2;
+        }
+        // Form 2: (klass + 0x138) + shifted  (e.g. `lea rdx, [r10+138h]; add rdx, rcx`)
+        else if (ChaseCopies(definitions, addLeft) is { OpCode: OpCode.Add, Operands: [_, LocalVariable k1, Immediate { Value: VTableOffset }] }
+            && IsKlassLoad(definitions, k1))
+        {
+            klassCandidate = k1;
+            shiftedCandidate = addRight;
+        }
+        else if (ChaseCopies(definitions, addRight) is { OpCode: OpCode.Add, Operands: [_, LocalVariable k2, Immediate { Value: VTableOffset }] }
+            && IsKlassLoad(definitions, k2))
+        {
+            klassCandidate = k2;
+            shiftedCandidate = addLeft;
+        }
+
+        if (klassCandidate == null || shiftedCandidate == null)
             return null;
 
-        if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate { Value: VTableOffset }] })
+        if (ChaseIntegerValue(definitions, shiftedCandidate) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: InvokeDataShift }] })
             return null;
 
-        if (ChaseCopies(definitions, shifted) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: InvokeDataShift }] })
-            return null;
-
-        var entryOffset = ChaseCopies(definitions, index);
+        var entryOffset = ChaseIntegerValue(definitions, index);
 
         if (entryOffset is { OpCode: OpCode.Add, Operands: [_, LocalVariable beforeSlot, Immediate slotAddend] })
         {
             if (slotAddend.Value != slot)
                 return null;
 
-            entryOffset = ChaseCopies(definitions, beforeSlot);
+            entryOffset = ChaseIntegerValue(definitions, beforeSlot);
         }
         else if (slot != 0)
             return null;
 
-        if (entryOffset is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: not null }] })
-            return null;
+        if (entryOffset is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: not null }] }
+            || entryOffset is { OpCode: OpCode.IntegerInsert, Operands: [_, _, MemoryOperand { Base: not null }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+            return klassCandidate;
 
-        return klassCandidate;
+        return null;
+    }
+
+    private static bool IsKlassLoad(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
+        => Definition(definitions, local) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] };
+
+    private static Instruction? ChaseIntegerValue(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
+    {
+        var visited = new HashSet<LocalVariable>();
+        while (visited.Add(local))
+        {
+            if (Definition(definitions, local) is not { } definition)
+                return null;
+
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
+            {
+                local = source;
+                continue;
+            }
+            if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, LocalVariable insSrc, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+            {
+                local = insSrc;
+                continue;
+            }
+            if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, LocalVariable extSrc, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+            {
+                local = extSrc;
+                continue;
+            }
+            return definition;
+        }
+        return null;
     }
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)

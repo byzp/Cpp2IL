@@ -21,7 +21,7 @@ public static class GenericInstanceFieldLayout
         layoutKnown = false;
         var instance = owner as GenericInstanceTypeAnalysisContext;
         var definition = instance?.GenericType ?? owner;
-        if (!visited.Add(definition) || instance?.GenericArguments.Any(a => a.IsValueType) == true)
+        if (!visited.Add(definition))
             return null;
 
         var baseType = definition.BaseType;
