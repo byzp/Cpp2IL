@@ -349,6 +349,83 @@ public class NativeSharedCallRecoveryTests
         Assert.That(X86RegisterInputs.SemanticCallDoesNotRead(app, method.UnderlyingPointer, Native.Register.R9), Is.True);
     }
 
+    [Test]
+    public void SharedBooleanAndSingleIdenticalParametersAndQwordReturnsRecover()
+    {
+        var app = TestGameLoader.LoadSimple2019Game(); var owner = Owner(app);
+        const ulong address = 0x1000;
+        var boolType = app.SystemTypes.SystemBooleanType;
+        var singleType = app.SystemTypes.SystemSingleType;
+        var int64Type = app.SystemTypes.SystemInt64Type;
+        var uint64Type = app.SystemTypes.SystemUInt64Type;
+
+        // 1. Identical Boolean parameter with movzx (IntegerExtract 8 -> IntegerInsert 32)
+        var bFirst = new NativeMethod(owner, address, "WrapBool", app.SystemTypes.SystemVoidType, [app.SystemTypes.SystemObjectType, boolType]);
+        var bSecond = new NativeMethod(owner, address, "WrapBoolStr", app.SystemTypes.SystemVoidType, [app.SystemTypes.SystemStringType, boolType]);
+        var receiver = new LocalVariable("receiver", new Register(null, "rcx"), owner) { ParameterIndex = 0 };
+        var objArg = new LocalVariable("obj", new Register(null, "rdx"), app.SystemTypes.SystemStringType) { ParameterIndex = 1 };
+        var boolParam = new LocalVariable("flag", new Register(null, "r8"), boolType) { ParameterIndex = 2 };
+        var ext = new LocalVariable("ext", new Register(null, "ext"), int64Type);
+        var ins = new LocalVariable("ins", new Register(null, "r8_1"), int64Type);
+        var bCall = new Instruction(2, OpCode.CallVoid, new Immediate((long)address), receiver, objArg, ins);
+        var bCaller = new InjectedMethodAnalysisContext(owner, "CallBool", app.SystemTypes.SystemVoidType, Reflection.MethodAttributes.Static, [owner, app.SystemTypes.SystemStringType, boolType])
+        {
+            ParameterLocals = [receiver, objArg, boolParam],
+            Locals = [receiver, objArg, boolParam, ext, ins],
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.IntegerExtract, ext, boolParam, new Immediate(8), new Immediate(0), new Immediate(0)),
+                new Instruction(1, OpCode.IntegerInsert, ins, new Immediate(0), ext, new Immediate(32), new Immediate(0)),
+                bCall, new Instruction(3, OpCode.Return),
+            ]),
+        };
+        var resolvedBool = NativeSharedCallRecovery.Find(bCaller, bCall, [bFirst, bSecond], Inputs(Convert.FromHexString("c3"), address));
+        Assert.That(resolvedBool, Is.SameAs(bFirst));
+
+        // 2. Identical Single parameter
+        var fFirst = new NativeMethod(owner, address, "WrapFloat", app.SystemTypes.SystemVoidType, [app.SystemTypes.SystemObjectType, singleType]);
+        var fSecond = new NativeMethod(owner, address, "WrapFloatStr", app.SystemTypes.SystemVoidType, [app.SystemTypes.SystemStringType, singleType]);
+        var fArg = new LocalVariable("f", new Register(null, "xmm2"), singleType) { ParameterIndex = 2 };
+        var fCall = new Instruction(0, OpCode.CallVoid, new Immediate((long)address), receiver, objArg, fArg);
+        var fCaller = new InjectedMethodAnalysisContext(owner, "CallFloat", app.SystemTypes.SystemVoidType, Reflection.MethodAttributes.Static, [owner, app.SystemTypes.SystemStringType, singleType])
+        {
+            ParameterLocals = [receiver, objArg, fArg],
+            Locals = [receiver, objArg, fArg],
+            ControlFlowGraph = new ISILControlFlowGraph([fCall, new Instruction(1, OpCode.Return)]),
+        };
+        var resolvedFloat = NativeSharedCallRecovery.Find(fCaller, fCall, [fFirst, fSecond], Inputs(Convert.FromHexString("c3"), address));
+        Assert.That(resolvedFloat, Is.SameAs(fFirst));
+
+        // 3. Mixed Int64/UInt64 return (IntPtr must still be rejected)
+        var qFirst = new NativeMethod(owner, address, "WrapI64", int64Type, [app.SystemTypes.SystemObjectType]);
+        var qSecond = new NativeMethod(owner, address, "WrapU64", uint64Type, [app.SystemTypes.SystemStringType]);
+        var qPtr = new NativeMethod(owner, address, "WrapPtr", app.SystemTypes.SystemIntPtrType, [app.SystemTypes.SystemStringType]);
+        var qRes = new LocalVariable("res", new Register(null, "rax"), int64Type);
+        var qCall = new Instruction(0, OpCode.Call, new Immediate((long)address), qRes, receiver, objArg);
+        var qCaller = new InjectedMethodAnalysisContext(owner, "CallQword", int64Type, Reflection.MethodAttributes.Static, [owner, app.SystemTypes.SystemStringType])
+        {
+            ParameterLocals = [receiver, objArg],
+            Locals = [receiver, objArg, qRes],
+            ControlFlowGraph = new ISILControlFlowGraph([qCall, new Instruction(1, OpCode.Return, qRes)]),
+        };
+        Assert.That(NativeSharedCallRecovery.Find(qCaller, qCall, [qFirst, qSecond], Inputs(Convert.FromHexString("c3"), address)), Is.SameAs(qFirst));
+        Assert.That(NativeSharedCallRecovery.Find(qCaller, qCall, [qFirst, qPtr], Inputs(Convert.FromHexString("c3"), address)), Is.Null,
+            "IntPtr cannot merge with Int64");
+    }
+
+    [Test]
+    public void StackMethodInfoProofEnforcesNonAliasingAndRejectsUnsafeStackReads()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var refMethod = app.SystemTypes.SystemObjectType.Methods.First(m => m.Name == "Equals" && !m.IsStatic && m.Parameters.Count == 1);
+        Assert.That(X86StackInputs.IsManagedNonAliasingCallee(refMethod), Is.True);
+
+        var intMethod = app.SystemTypes.SystemInt32Type.Methods.First(m => m.Name == "ToString" && !m.IsStatic && m.Parameters.Count == 0);
+        Assert.That(X86StackInputs.IsManagedNonAliasingCallee(intMethod), Is.False);
+
+        Assert.That(X86StackInputs.DoesNotRead(app, refMethod.UnderlyingPointer, 0x20), Is.False);
+        Assert.That(X86StackInputs.DoesNotRead(app, refMethod.UnderlyingPointer, 0x29), Is.False);
+    }
+
     private static InjectedTypeAnalysisContext Owner(ApplicationAnalysisContext app)
         => app.AssembliesByName["Assembly-CSharp"].InjectType("Tests", "Calls", app.SystemTypes.SystemObjectType, Reflection.TypeAttributes.Public);
 

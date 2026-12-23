@@ -464,8 +464,7 @@ public static class MetadataResolver
 
             if (NativeSharedCallRecovery.Find(method, instruction, candidates, inputs) is { } canonical)
             {
-                instruction.SetOperand(0, canonical);
-                canonical.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, canonical);
+                NativeSharedCallRecovery.Bind(instruction, canonical);
                 NativeSharedCallRecovery.NormalizeProvenDwordReturn(method, instruction, candidates, canonical, inputs!);
                 changed = true;
                 continue;
@@ -478,10 +477,12 @@ public static class MetadataResolver
                     || NativeSharedCallRecovery.MethodInfoNotRead(candidates[0], inputs)))
             {
                 var preferred = PreferredOf(candidates);
-                instruction.SetOperand(0, preferred);
-                preferred.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, preferred);
-                changed = true;
-                continue;
+                if (NativeSharedCallRecovery.HasAllManagedOperands(instruction, preferred))
+                {
+                    NativeSharedCallRecovery.Bind(instruction, preferred);
+                    changed = true;
+                    continue;
+                }
             }
 
             if (GetReceiver(instruction) is not { Type: { } receiverType } receiver)
