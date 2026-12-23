@@ -61,8 +61,11 @@ internal static class NativeReferenceValueCopies
             var body = block.Instructions.ToArray();
             for (var position = 0; position < body.Length; position++)
             {
-                if (body[position] is not { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable destination } firstStore, _] }
-                    || destination.Type is not { } type || !ContainsReferences(type)) continue;
+                if (body[position] is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable destination } firstStore, _] }
+                    || !(firstStore.IsLocalStorage || destination.Type is ByRefTypeAnalysisContext { ElementType.IsValueType: true })) continue;
+                var type = destination.Type is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destination.Type;
+                if (type == null || !type.IsValueType || type.IsEnumType || (!firstStore.IsLocalStorage && !ContainsReferences(type))) continue;
+                if (firstStore.IsLocalStorage && !ContainsReferences(type)) continue;
                 var size = RequireCompleteLayout(type);
                 var stores = new List<Instruction>(); var reads = new List<Instruction>();
                 var covered = new bool[size];
@@ -71,33 +74,36 @@ internal static class NativeReferenceValueCopies
                 for (var end = position; end < body.Length; end++)
                 {
                     var instruction = body[end];
-                    if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable written } store, var source] }
-                        && written == destination)
+                    if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable written } store, var source] }
+                        && store.IsLocalStorage == firstStore.IsLocalStorage && written == destination)
                     {
-                        if (store.Index != null || store.Scale != 0 || store.WidthBits != 128 || store.Addend < 0 || store.Addend + 16 > size)
+                        var widthBytes = store.WidthBits / 8;
+                        if (store.Index != null || store.Scale != 0 || store.WidthBits is not (64 or 128) || store.Addend < 0 || store.Addend + widthBytes > size)
                         { valid = false; break; }
-                        for (var offset = (int)store.Addend; offset < store.Addend + 16; offset++)
+                        for (var offset = (int)store.Addend; offset < store.Addend + widthBytes; offset++)
                         {
                             if (covered[offset]) { valid = false; break; }
                             covered[offset] = true;
                         }
                         if (!valid) break;
                         var origin = Resolve(source);
-                        if (origin is VectorZeroLiteral)
+                        if (origin is VectorZeroLiteral or Immediate { Value: 0 } or DoubleLiteral { Value: 0.0 })
                         {
                             if (sourceValue != null) { valid = false; break; }
                             zero = true;
                         }
                         else if (origin is LocalVariable vector && definitions.TryGetValue(vector, out var load)
-                            && load is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, WidthBits: 128 } memory] }
+                            && load is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0 } memory] }
+                            && memory.WidthBits == store.WidthBits
                             && memory.Addend == store.Addend && memory.RequiredAlignment == 0
-                            && Resolve(owner) is LocalVariable { Type: { } sourceType } value && sourceType.FullName == type.FullName)
+                            && Resolve(owner) is LocalVariable { Type: { } rawSourceType } value)
                         {
-                            if (zero || sourceValue != null && sourceValue != owner || owner == destination || !SafeSource(value)) { valid = false; break; }
+                            var sourceType = rawSourceType is ByRefTypeAnalysisContext byRefSrc ? byRefSrc.ElementType : rawSourceType;
+                            if (sourceType.FullName != type.FullName || zero || sourceValue != null && sourceValue != owner || owner == destination || !SafeSource(value)) { valid = false; break; }
                             var atRead = System.Array.IndexOf(body, load);
                             if (atRead < 0 || atRead >= end) { valid = false; break; }
                             firstRead = System.Math.Min(firstRead, atRead);
-                            owner.Type ??= sourceType;
+                            owner.Type ??= rawSourceType;
                             sourceValue = owner; reads.Add(load);
                         }
                         else { valid = false; break; }
@@ -118,7 +124,10 @@ internal static class NativeReferenceValueCopies
                             if (!valid) break;
                             foreach (var removed in stores.Concat(reads)) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
                             instruction.OpCode = OpCode.Move;
-                            instruction.SetOperands(destination, zero ? new VectorZeroLiteral() : sourceValue!);
+                            IOperand dstOp = destination.Type is ByRefTypeAnalysisContext
+                                ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
+                                : destination;
+                            instruction.SetOperands(dstOp, zero ? new VectorZeroLiteral() : sourceValue!);
                             changed = true; position = end;
                             break;
                         }

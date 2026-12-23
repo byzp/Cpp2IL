@@ -92,7 +92,8 @@ public static class RgctxResolver
         if (definition.Definition is not { } typeDefinition)
             return null;
 
-        var typeArguments = (instance as GenericInstanceTypeAnalysisContext)?.GenericArguments ?? [];
+        var typeArguments = (instance as GenericInstanceTypeAnalysisContext)?.GenericArguments
+            ?? (IReadOnlyList<TypeAnalysisContext>)definition.GenericParameters;
 
         return ResolveEntry(typeDefinition.RgctXs, index, typeArguments, [], instance.AppContext);
     }

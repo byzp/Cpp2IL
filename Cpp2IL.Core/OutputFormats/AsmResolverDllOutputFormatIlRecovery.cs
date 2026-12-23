@@ -85,6 +85,17 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             return;
         }
 
+        if (methodContext.DeclaringType?.DeclaringAssembly.Name == "__Generated"
+            && methodContext.DeclaringType.IsInterface && !methodContext.IsStatic && methodContext.IsVirtual
+            && methodContext.UnderlyingPointer == 0
+            && methodDefinition.DeclaringType?.IsInterface == true && !methodDefinition.IsStatic && methodDefinition.IsVirtual)
+        {
+            methodDefinition.IsAbstract = true;
+            methodDefinition.CilMethodBody = null;
+            methodContext.PutExtraData("IlRecoveryStatus", "ExternalOrAbstract");
+            return;
+        }
+
         methodDefinition.CilMethodBody = new();
         var instructions = methodDefinition.CilMethodBody.Instructions;
 

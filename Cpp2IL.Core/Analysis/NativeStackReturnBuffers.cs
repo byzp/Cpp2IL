@@ -111,6 +111,208 @@ internal static class NativeStackReturnBuffers
             }
         }
         NativeReturnBufferInitialization.Verify(method, storageTypes);
+        BindLocalStructCopies(method, graph, storageTypes);
+    }
+
+    // Recognizes complete piecewise copies of a bound >8B return buffer into another private
+    // stack slot (e.g., IFix.Core.Call::Begin returning 40B in [rsp+78h..A0h] copied via
+    // movups/movups/movsd into [rsp+50h..78h], even with interleaved reads of already-copied bytes).
+    private static void BindLocalStructCopies(MethodAnalysisContext method, ISILControlFlowGraph graph,
+        Dictionary<string, TypeAnalysisContext> storageTypes)
+    {
+        if (storageTypes.Count == 0) return;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+
+        // Gather bound storage registers that represent >8B value types.
+        var storageSizes = new Dictionary<string, (TypeAnalysisContext Type, int Size)>();
+        foreach (var pair in storageTypes)
+        {
+            var sz = TypeSizes.UnboxedSize(pair.Value, ptrSize);
+            if (sz is > 8 and <= 4096)
+                storageSizes[pair.Key] = (pair.Value, (int)sz);
+        }
+        if (storageSizes.Count == 0) return;
+
+        var copyRegions = new List<Region>();
+        var copyCount = 0;
+
+        foreach (var block in graph.Blocks)
+        {
+            var body = block.Instructions.ToArray();
+            for (var startIdx = 0; startIdx < body.Length; startIdx++)
+            {
+                // Look for first chunk store: Move StackOffset(destOff, width), reg
+                // where reg was loaded from MemoryOperand(srcStorage, addend: 0..size) in the same block!
+                if (body[startIdx] is not { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 8 or 16 or 32 or 64 or 128 } firstDest, Register firstSrcReg] })
+                    continue;
+                var firstLoadIdx = FindChunkLoadInBlock(body, startIdx, firstSrcReg, storageSizes, out var srcStorageOpt, out var srcLoadOffset);
+                if (firstLoadIdx < 0 || srcStorageOpt is not { } srcStorage) continue;
+
+                var (type, size) = storageSizes[srcStorage.Name];
+                var destBase = firstDest.Offset - srcLoadOffset;
+                if (destBase >= 0 || (long)destBase + size > 0) continue;
+
+                // Validate layout (allow references; IFix.Core.Call has Object[] managedStack).
+                try { NativeStackValueArguments.RequireStorageLayout(type, emitted: false, allowReferences: true); }
+                catch (DecompilerException) { continue; }
+
+                // Collect chunk stores covering [destBase .. destBase + size).
+                var covered = new bool[size];
+                var stores = new List<Instruction>();
+                var loads = new List<Instruction>();
+                var interleavedReads = new List<(int Idx, StackOffset Slot)>();
+                var valid = true;
+                var endIdx = startIdx;
+
+                for (var cur = startIdx; cur < body.Length; cur++)
+                {
+                    var ins = body[cur];
+                    if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                    { valid = false; break; }
+
+                    if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 8 or 16 or 32 or 64 or 128 } destSlot, Register srcReg] }
+                        && destSlot.Offset >= destBase && (long)destSlot.Offset + destSlot.WidthBits / 8 <= (long)destBase + size)
+                    {
+                        var relOff = destSlot.Offset - destBase;
+                        var widthBytes = destSlot.WidthBits / 8;
+                        var loadIdx = FindChunkLoadInBlock(body, cur, srcReg, storageSizes, out var curSrcOpt, out var curSrcOff);
+                        if (loadIdx < 0 || curSrcOpt is not { } curSrc || curSrc.Name != srcStorage.Name || curSrcOff != relOff
+                            || body[loadIdx].Operands[1] is not MemoryOperand loadMem || loadMem.WidthBits != destSlot.WidthBits)
+                        { valid = false; break; }
+
+                        for (var b = relOff; b < relOff + widthBytes; b++)
+                        {
+                            if (covered[b]) { valid = false; break; }
+                            covered[b] = true;
+                        }
+                        if (!valid) break;
+                        stores.Add(ins);
+                        loads.Add(body[loadIdx]);
+                        endIdx = cur;
+                        if (covered.All(x => x)) break;
+                        continue;
+                    }
+
+                    // Check intervening instruction: must NOT write srcStorage or destination range,
+                    // and any read of destination range must read ONLY already-covered bytes!
+                    if (ins.Destination is MemoryOperand { Base: Register wb } && wb.Name == srcStorage.Name)
+                    { valid = false; break; }
+                    if (ins.Destination is StackOffset ws && ws.Offset < (long)destBase + size && (long)ws.Offset + System.Math.Max(1, ws.WidthBits / 8) > destBase)
+                    { valid = false; break; }
+                    foreach (var op in ins.Operands)
+                    {
+                        if (op is AddressOf { Target: StackOffset ao } && ao.Offset >= destBase && ao.Offset < (long)destBase + size)
+                        { valid = false; break; }
+                        if (op is StackOffset rs && rs.Offset < (long)destBase + size && (long)rs.Offset + System.Math.Max(1, rs.WidthBits / 8) > destBase)
+                        {
+                            if (rs.Offset < destBase || (long)rs.Offset + rs.WidthBits / 8 > (long)destBase + size)
+                            { valid = false; break; }
+                            for (var b = rs.Offset - destBase; b < rs.Offset - destBase + rs.WidthBits / 8; b++)
+                                if (!covered[b]) { valid = false; break; }
+                            if (!valid) break;
+                            interleavedReads.Add((cur, rs));
+                        }
+                    }
+                    if (!valid) break;
+                }
+
+                if (!valid || !covered.All(x => x)) continue;
+
+                // Ensure no existing copyRegion overlaps with incompatible layout.
+                var existing = copyRegions.FirstOrDefault(r => r.Start < (long)destBase + size && destBase < r.End);
+                if (existing != null && (existing.Start != destBase || existing.Size != size || existing.Type.FullName != type.FullName))
+                    continue;
+
+                var destStorage = existing?.Storage ?? new Register(null, "native_stack_copy_" + (-destBase).ToString("X") + "_" + ++copyCount) { IsStorage = true };
+                if (existing == null)
+                {
+                    copyRegions.Add(new Region(destBase, size, type, destStorage));
+                    storageTypes[destStorage.Name] = type;
+                    storageSizes[destStorage.Name] = (type, size);
+                }
+
+                // Hoist whole-struct copy `Move destStorage, srcStorage` to startIdx (before any interleaved read),
+                // Nop the piecewise stores (and loads whose temp register is unused outside the stores).
+                var storeSet = new HashSet<Instruction>(stores);
+                foreach (var load in loads.Distinct())
+                {
+                    if (load.Destination is Register loadReg)
+                    {
+                        var lIdx = System.Array.IndexOf(body, load);
+                        var usedElsewhere = false;
+                        for (var k = lIdx + 1; k < body.Length; k++)
+                        {
+                            var cand = body[k];
+                            if (storeSet.Contains(cand)) continue;
+                            if (cand.Operands.Any(o => o is Register r && r.Number == loadReg.Number && !ReferenceEquals(o, cand.Destination)))
+                            { usedElsewhere = true; break; }
+                            if (cand.Destination is Register dr && dr.Number == loadReg.Number) break;
+                        }
+                        if (!usedElsewhere) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+                    }
+                }
+                foreach (var st in stores) { st.OpCode = OpCode.Nop; st.SetOperands(); }
+                stores[0].OpCode = OpCode.Move;
+                stores[0].SetOperands(destStorage, srcStorage);
+
+                startIdx = endIdx;
+            }
+        }
+
+        if (copyRegions.Count == 0) return;
+
+        // Rewrite all remaining StackOffset accesses inside bound copyRegions into MemoryOperand(destStorage, addend: delta).
+        method.PutExtraData(TypesKey, storageTypes);
+        foreach (var instruction in graph.Instructions)
+        {
+            for (var index = 0; index < instruction.Operands.Count; index++)
+            {
+                var operand = instruction.Operands[index];
+                var addressed = operand as AddressOf;
+                var slot = (addressed?.Target ?? operand) as StackOffset?;
+                if (slot is not { } stack) continue;
+                var region = copyRegions.FirstOrDefault(r => stack.Offset >= r.Start && stack.Offset < r.End);
+                if (region == null) continue;
+                if (addressed != null)
+                {
+                    if (stack.Offset == region.Start)
+                        instruction.SetOperand(index, new AddressOf(region.Storage));
+                }
+                else if (stack.WidthBits > 0 && (long)stack.Offset + stack.WidthBits / 8 <= region.End)
+                {
+                    instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: stack.Offset - region.Start)
+                    {
+                        WidthBits = stack.WidthBits, RequiredAlignment = stack.RequiredAlignment,
+                        IsFloatingPoint = stack.IsFloatingPoint, SignExtend = stack.SignExtend, ClearUpper32 = stack.ClearUpper32,
+                    });
+                }
+            }
+        }
+    }
+
+    private static int FindChunkLoadInBlock(Instruction[] body, int beforeIdx, Register reg,
+        Dictionary<string, (TypeAnalysisContext Type, int Size)> storageSizes,
+        out Register? srcStorage, out int srcOffset)
+    {
+        srcStorage = null;
+        srcOffset = 0;
+        for (var i = beforeIdx - 1; i >= 0; i--)
+        {
+            var ins = body[i];
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return -1;
+            if (ins.Destination is Register dst && dst.Number == reg.Number)
+            {
+                if (ins is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: Register { IsStorage: true } sb, Index: null, Scale: 0 } mem] }
+                    && storageSizes.ContainsKey(sb.Name) && mem.Addend >= 0 && mem.WidthBits is 8 or 16 or 32 or 64 or 128)
+                {
+                    srcStorage = sb;
+                    srcOffset = (int)mem.Addend;
+                    return i;
+                }
+                return -1;
+            }
+        }
+        return -1;
     }
 
     internal static int? Address(IOperand operand, Dictionary<int, int> state) => operand switch
@@ -149,10 +351,21 @@ internal static class NativeStackReturnBuffers
                     if (address is { } offset) state[destination.Number] = offset;
                 }
                 if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall)
+                {
+                    int? returnedBufferOffset = instruction.HasNativeReturnBuffer && instruction.NativeReturnBuffer != null
+                        ? Address(instruction.NativeReturnBuffer, state)
+                        : null;
                     foreach (var pair in state.ToArray())
                     {
                         if (!savedRegisters.Contains(pair.Key)) state.Remove(pair.Key);
                     }
+                    // Windows x64 ABI guarantees hidden-return-buffer callees return the buffer pointer in RAX.
+                    if (windows && returnedBufferOffset is { } retOff)
+                    {
+                        if (instruction.Destination is Register callDest) state[callDest.Number] = retOff;
+                        else if (instruction.ImplicitDefinition is { } impDest) state[impDest.Number] = retOff;
+                    }
+                }
             }
             if (state.Count == outputs[block].Count && state.All(pair => outputs[block].TryGetValue(pair.Key, out var value) && value == pair.Value)) continue;
             outputs[block] = state;

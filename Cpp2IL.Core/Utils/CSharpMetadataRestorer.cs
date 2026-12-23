@@ -80,16 +80,18 @@ public static class CSharpMetadataRestorer
                 }
                 foreach (var method in type.Methods)
                 {
-                    if (preserveMethodBodies)
-                    {
-                        if (method.CilMethodBody != null) method.CilMethodBody.ComputeMaxStackOnBuild = false;
-                        continue;
-                    }
-                    if (module.Assembly!.Name == "__Generated" && type.IsInterface && !method.IsStatic && method.IsVirtual)
+                    if (module.Assembly!.Name == "__Generated" && type.IsInterface && !method.IsStatic && method.IsVirtual
+                        && (!method.IsAbstract || method.CilMethodBody != null))
                     {
                         method.IsAbstract = true;
                         method.CilMethodBody = null;
                         report.Add($"{module.Name}: {method.FullName}: restored generated interface contract");
+                        continue;
+                    }
+                    if (preserveMethodBodies)
+                    {
+                        if (method.CilMethodBody != null) method.CilMethodBody.ComputeMaxStackOnBuild = false;
+                        continue;
                     }
                     RepairMethodTermination(method, report);
                 }
