@@ -525,6 +525,14 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.UnboxAny:
+                if (instruction.Operands is not [_, TypeAnalysisContext unboxType, var boxedObject] || !KeyFunctionRecovery.IsInstTarget(unboxType) || !unboxType.IsValueType)
+                    throw new DecompilerException("Cannot recover unboxing without a valid managed value type token");
+                LoadOperand(boxedObject, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
+                instructions.Add(CilOpCodes.Unbox_Any, unboxType.ToTypeSignature().ToTypeDefOrRef());
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.GetElementType:
                 if (instruction.Operands[1] is not LocalVariable { Type.FullName: "System.Type" })
                     throw new DecompilerException("Cannot recover an array element type without its managed runtime type");

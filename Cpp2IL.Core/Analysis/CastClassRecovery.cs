@@ -43,8 +43,15 @@ internal static class CastClassRecovery
         foreach (var guard in cfg.Blocks.ToList())
         {
             if (guard.Successors.Count != 2
-                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } guardJump
-                || NullPredicate(guardJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } nullPred)
+                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } guardJump)
+                continue;
+
+            // Direct IsInst + invalid-cast raiser (produced by HierarchyIsInstRecovery or il2cpp_vm_object_is_inst
+            // when the outer null-check was in an earlier block or guarded by NullCheck).
+            if (TryMatchDirectIsInstCast(method, cfg, guard, guardJump, definitions, bits))
+                return true;
+
+            if (NullPredicate(guardJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } nullPred)
                 continue;
 
             var obj = nullPred.Object;
@@ -70,6 +77,118 @@ internal static class CastClassRecovery
             // Try Shape 2: Sealed exact-class-equality + RaiseInvalidCast (both 2-step cmove and direct branch)
             if (TryMatchSealedCast(method, cfg, guard, guardJump, obj, nullEdge, check, checkJump, definitions, bits))
                 return true;
+        }
+        return false;
+    }
+
+    // Handles the case where `block` directly runs:
+    //   IsInst tmp, T, obj
+    //   if (tmp == null) goto throwBlock (Call RaiseInvalidCast(obj, T)) else goto okBlock
+    // When `obj` is already known non-null (preceding null check skipped to okBlock or threw NRE),
+    // replacing `IsInst + if (tmp == null) RaiseInvalidCast` with `CastClass tmp, T, obj` and
+    // jumping directly to `okBlock` is 100% semantically equivalent and eliminates `Call 180431230`
+    // and types `tmp` as `T`!
+    private static bool TryMatchDirectIsInstCast(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block block,
+        Instruction jump, Dictionary<LocalVariable, Instruction> definitions, int bits)
+    {
+        if (NullPredicate(jump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } resNullPred)
+            return false;
+        if (!definitions.TryGetValue(resNullPred.Object, out var isInstDef)
+            || isInstDef is not { OpCode: OpCode.IsInst, Operands: [LocalVariable tmp, TypeAnalysisContext castType, LocalVariable obj] }
+            || !ReferenceEquals(tmp, resNullPred.Object)
+            || !IsCastReferenceTarget(castType)
+            || !block.Instructions.Contains(isInstDef))
+            return false;
+
+        var target = JumpTarget(cfg, jump);
+        if (target == null || !block.Successors.Contains(target)) return false;
+        var other = block.Successors.Single(s => s != target);
+        var throwBlock = resNullPred.IsNull ? target : other;
+        var okBlock = resNullPred.IsNull ? other : target;
+
+        if (!IsMatchingThrowBlock(method, throwBlock, obj, castType, definitions)) return false;
+
+        // Require either a preceding NullCheck on `obj` in `block` OR a dominating null-check edge proving `obj != null`,
+        // because if `obj == null` then `IsInst(null, T) == null` would call `RaiseInvalidCast(null, T)` (NRE),
+        // whereas `CastClass(null, T)` succeeds with null unless guarded!
+        var hasLocalNullCheck = block.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
+            && MetadataValueProof.SameValue(i.Operands[0], obj, definitions));
+        if (!hasLocalNullCheck && !IsDominatedByNonNullCheck(cfg, definitions, obj, block))
+            return false;
+
+        // Replace `IsInst tmp, T, obj` with `CastClass tmp, T, obj`, remove the conditional jump to throwBlock,
+        // and replace uses of `obj` dominated by `okBlock`? Keeping `tmp` typed as `castType` is already clean,
+        // AND if `tmp` has 0 other uses we can keep `CastClass tmp, T, obj` (side-effecting cast check!).
+        isInstDef.OpCode = OpCode.CastClass;
+        tmp.Type = castType;
+
+        block.Instructions.RemoveAt(block.Instructions.Count - 1);
+        block.Instructions.Add(new Instruction(jump.Index, OpCode.Jump, okBlock));
+
+        block.Successors.Remove(throwBlock);
+        throwBlock.Predecessors.Remove(block);
+        if (throwBlock.Predecessors.Count == 0)
+        {
+            foreach (var s in throwBlock.Successors) s.Predecessors.Remove(throwBlock);
+            cfg.Blocks.Remove(throwBlock);
+        }
+
+        block.CalculateBlockType();
+
+        // In blocks strictly dominated by `okBlock`, `obj` is guaranteed to be an instance of `castType`.
+        // Re-point field/memory/call reads of `obj` in `okBlock`-dominated blocks to `tmp` (which has type `castType`)
+        // so downstream field offsets on the derived class (like `[x+10]` -> `SecT193FieldElement.x`) resolve cleanly!
+        var domAfter = new DominatorInfo(cfg);
+        foreach (var domBlock in cfg.Blocks)
+        {
+            if (!domAfter.Dominates(okBlock, domBlock)) continue;
+            foreach (var ins in domBlock.Instructions)
+            {
+                if (ReferenceEquals(ins, isInstDef)) continue;
+                for (var opIdx = 0; opIdx < ins.Operands.Count; opIdx++)
+                {
+                    if (ins.Operands[opIdx] is MemoryOperand mem)
+                    {
+                        var changedMem = false;
+                        if (ReferenceEquals(mem.Base, obj)) { mem.Base = tmp; changedMem = true; }
+                        if (changedMem) ins.SetOperand(opIdx, mem);
+                    }
+                    else if (ReferenceEquals(ins.Operands[opIdx], obj) && !ReferenceEquals(ins.Destination, obj))
+                    {
+                        ins.SetOperand(opIdx, tmp);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool IsDominatedByNonNullCheck(ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
+        LocalVariable obj, Block atBlock)
+    {
+        var dominators = new DominatorInfo(cfg);
+        var canonical = MetadataValueProof.Origin(obj, definitions) as LocalVariable ?? obj;
+        var visited = new HashSet<Block>();
+        var cur = atBlock;
+        while (cur != null && cur != cfg.EntryBlock && visited.Add(cur))
+        {
+            if (cur.Predecessors is [var pred] && pred.Successors.Count == 2
+                && pred.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } predJump)
+            {
+                var target = JumpTarget(cfg, predJump);
+                if (target != null && pred.Successors.Contains(target)
+                    && NullPredicate(predJump.Operands[1], definitions, 64, new HashSet<LocalVariable>()) is { } predInfo)
+                {
+                    var testedCanon = MetadataValueProof.Origin(predInfo.Object, definitions) as LocalVariable ?? predInfo.Object;
+                    if (ReferenceEquals(testedCanon, canonical))
+                    {
+                        var nonNullEdge = predInfo.IsNull ? pred.Successors.Single(s => s != target) : target;
+                        if (cur == nonNullEdge) return true;
+                    }
+                }
+            }
+            if (!dominators.ImmediateDominators.TryGetValue(cur, out var idom) || idom == cur) break;
+            cur = idom;
         }
         return false;
     }

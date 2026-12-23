@@ -167,6 +167,7 @@ public class Instruction : IOperand
             case OpCode.GetType:
             case OpCode.IsInst:
             case OpCode.CastClass:
+            case OpCode.UnboxAny:
             case OpCode.GetElementType:
             case OpCode.DynamicIsInst:
             case OpCode.CompareExchange:
@@ -216,7 +217,7 @@ public class Instruction : IOperand
 
             OpCode.NewException => _operands.Skip(1).ToList(),
 
-            OpCode.Box or OpCode.IsInst or OpCode.CastClass => [_operands[2]],
+            OpCode.Box or OpCode.IsInst or OpCode.CastClass or OpCode.UnboxAny => [_operands[2]],
             OpCode.DynamicIsInst => [_operands[1], _operands[2]],
             OpCode.NewArr => [_operands[2]],
             OpCode.NullCheck or OpCode.Throw or OpCode.IndirectJump => [_operands[0]],

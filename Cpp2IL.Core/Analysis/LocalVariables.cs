@@ -254,6 +254,9 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.IsInst or OpCode.CastClass, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
                 result.Type = KeyFunctionRecovery.IsInstResultType(target, method.AppContext);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.UnboxAny, Operands: [LocalVariable unboxed, TypeAnalysisContext targetValue, _] })
+                unboxed.Type = targetValue;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.DynamicIsInst, Destination: LocalVariable dynamicResult })
                 dynamicResult.Type = method.AppContext.SystemTypes.SystemObjectType;
         CompareExchangeRecovery.ResolveResultTypes(method);

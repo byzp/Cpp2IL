@@ -118,4 +118,108 @@ public class CastClassRecoveryTests
         var ex = Assert.Throws<TargetInvocationException>(() => loaded.Invoke(null, [123]));
         Assert.That(ex!.InnerException, Is.InstanceOf<InvalidCastException>());
     }
+
+    [Test]
+    public void UnboxAnyOpCodeEmitsManagedUnboxAnyWithExactClrSemantics()
+    {
+        var input = new LocalVariable("obj", new Register(null, "rcx"), app.SystemTypes.SystemObjectType) { ParameterIndex = 0 };
+        var unboxed = new LocalVariable("val", new Register(null, "xmm0"), app.SystemTypes.SystemSingleType);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "UnboxFloat",
+            app.SystemTypes.SystemSingleType, MethodAttributes.Public | MethodAttributes.Static, [app.SystemTypes.SystemObjectType])
+        {
+            ParameterLocals = [input],
+            Locals = [input, unboxed],
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.UnboxAny, unboxed, app.SystemTypes.SystemSingleType, input),
+                new Instruction(1, OpCode.Return, unboxed),
+            ]),
+        };
+
+        var assembly = new AssemblyDefinition("UnboxAnyTest" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("Test.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var owner = new TypeDefinition("Tests", "Runner", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);
+        var method = new MethodDefinition("UnboxFloat", A.MethodAttributes.Public | A.MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Single, [module.CorLibTypeFactory.Object]));
+        owner.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+
+        using var stream = new MemoryStream();
+        assembly.WriteManifest(stream);
+        var loaded = Assembly.Load(stream.ToArray()).GetType("Tests.Runner")!.GetMethod("UnboxFloat")!;
+        Assert.That(loaded.Invoke(null, [3.5f]), Is.EqualTo(3.5f));
+        var nre = Assert.Throws<TargetInvocationException>(() => loaded.Invoke(null, [null]));
+        Assert.That(nre!.InnerException, Is.InstanceOf<NullReferenceException>());
+        var ice = Assert.Throws<TargetInvocationException>(() => loaded.Invoke(null, ["not a float"]));
+        Assert.That(ice!.InnerException, Is.InstanceOf<InvalidCastException>());
+    }
+
+    [Test]
+    public void HierarchyIsInstRecoveryFoldsTypeHierarchyCheckIntoManagedIsInst()
+    {
+        var baseType = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "BaseEntity",
+            app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var derivedType = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "DerivedEntity",
+            baseType, TypeAttributes.Public);
+
+        var obj = new LocalVariable("obj", new Register(null, "rdx"), baseType) { ParameterIndex = 0 };
+        var tgtKlass = new LocalVariable("tgtKlass", new Register(null, "tgtKlass"), new RuntimeClassTypeAnalysisContext(derivedType, derivedType.DeclaringAssembly));
+        var objKlass = new LocalVariable("objKlass", new Register(null, "objKlass"), new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly));
+        var tgtDepth = new LocalVariable("tgtDepth", new Register(null, "tgtDepth"));
+        var objDepth = new LocalVariable("objDepth", new Register(null, "objDepth"));
+        var cf = new LocalVariable("cf", new Register(null, "cf"), app.SystemTypes.SystemBooleanType);
+        var hier = new LocalVariable("hier", new Register(null, "hier"));
+        var entry = new LocalVariable("entry", new Register(null, "entry"));
+        var zf = new LocalVariable("zf", new Register(null, "zf"), app.SystemTypes.SystemBooleanType);
+        var notEq = new LocalVariable("notEq", new Register(null, "notEq"), app.SystemTypes.SystemBooleanType);
+
+        var entryBlk = new Block { ID = 0 };
+        var depthBlk = new Block { ID = 1 };
+        var hierBlk = new Block { ID = 2 };
+        var matchBlk = new Block { ID = 3, Instructions = [new(20, OpCode.Return, new Immediate(1))] };
+        var failBlk = new Block { ID = 4, Instructions = [new(21, OpCode.Return, new Immediate(0))] };
+        var exitBlk = new Block { ID = 5 };
+
+        depthBlk.Instructions.AddRange([
+            new(1, OpCode.Move, tgtKlass, derivedType),
+            new(2, OpCode.Move, objKlass, new MemoryOperand(obj, addend: 0) { WidthBits = 64 }),
+            new(3, OpCode.Move, tgtDepth, new MemoryOperand(tgtKlass, addend: 0x12C) { WidthBits = 8 }),
+            new(4, OpCode.Move, objDepth, new MemoryOperand(objKlass, addend: 0x12C) { WidthBits = 8 }),
+            new(5, OpCode.IntegerCompareFlag, cf, objDepth, tgtDepth, new Immediate(8), new Immediate((int)IntegerFlag.Carry)),
+            new(6, OpCode.ConditionalJump, failBlk, cf),
+        ]);
+        hierBlk.Instructions.AddRange([
+            new(7, OpCode.Move, hier, new MemoryOperand(objKlass, addend: 0xC8) { WidthBits = 64 }),
+            new(8, OpCode.Move, entry, new MemoryOperand(hier, tgtDepth, -8, 8) { WidthBits = 64 }),
+            new(9, OpCode.IntegerCompareFlag, zf, entry, derivedType, new Immediate(64), new Immediate((int)IntegerFlag.Zero)),
+            new(10, OpCode.Not, notEq, zf),
+            new(11, OpCode.ConditionalJump, failBlk, notEq),
+        ]);
+
+        entryBlk.Successors = [depthBlk]; depthBlk.Predecessors = [entryBlk];
+        depthBlk.Successors = [hierBlk, failBlk]; hierBlk.Predecessors = [depthBlk];
+        hierBlk.Successors = [matchBlk, failBlk]; matchBlk.Predecessors = [hierBlk];
+        failBlk.Predecessors = [depthBlk, hierBlk];
+        matchBlk.Successors = [exitBlk]; failBlk.Successors = [exitBlk]; exitBlk.Predecessors = [matchBlk, failBlk];
+
+        var cfg = new ISILControlFlowGraph([]);
+        cfg.Blocks.Clear();
+        cfg.Blocks.AddRange([entryBlk, depthBlk, hierBlk, matchBlk, failBlk, exitBlk]);
+        cfg.EntryBlock = entryBlk;
+        cfg.ExitBlock = exitBlk;
+
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "IsDerived",
+            app.SystemTypes.SystemBooleanType, MethodAttributes.Static, [baseType])
+        {
+            ParameterLocals = [obj],
+            Locals = [obj, tgtKlass, objKlass, tgtDepth, objDepth, cf, hier, entry, zf, notEq],
+            ControlFlowGraph = cfg,
+        };
+
+        Assert.That(HierarchyIsInstRecovery.Run(method), Is.True);
+        Assert.That(cfg.Instructions.Any(i => i.OpCode == OpCode.IsInst), Is.True);
+        Assert.That(cfg.Instructions.Any(i => i.Operands.OfType<MemoryOperand>().Any(m => m.Addend is 0x12C or 0xC8)), Is.False);
+    }
 }
