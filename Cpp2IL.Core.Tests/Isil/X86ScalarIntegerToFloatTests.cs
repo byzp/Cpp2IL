@@ -105,7 +105,7 @@ public class X86ScalarIntegerToFloatTests
     [TestCase("0f 5b c0 f3 0f 11 02 c3")]
     [TestCase("0f 5b 01 f3 0f 11 02 c3")]
     [TestCase("66 0f 6e c1 0f 5b c0 ff d0 c3")]
-    [TestCase("66 0f 6e c1 0f 5b c0 74 01 90 c3")]
+    [TestCase("66 0f 6e c1 0f 5b c0 74 03 0f 11 02 c3")] // branch reaching packed movups [rdx], xmm0
     [TestCase("eb 04 66 0f 6e c1 0f 5b c0 f3 0f 11 02 c3")]
     public void PackedOrUnprovenConversionUsesCannotBecomeAnOrdinaryMove(string program)
     {
@@ -114,6 +114,28 @@ public class X86ScalarIntegerToFloatTests
             Reflection.MethodAttributes.Static, [app.SystemTypes.SystemInt32Type]);
         var body = Decode(Hex(program)); var isil = new X86InstructionSet().ConvertMethodInstructions(context, body);
         Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.True);
+    }
+
+    [Test]
+    public void CfgAwareCvtdq2psSqrtAndPsrldqMovdLiftCleanly()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var singleCtx = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Calc", app.SystemTypes.SystemSingleType,
+            Reflection.MethodAttributes.Static, [app.SystemTypes.SystemInt32Type]);
+        // test edx, edx; je +9 (skip); movd xmm0, ecx; cvtdq2ps xmm0, xmm0; sqrtss xmm0, xmm0; ret
+        var body = Decode(Hex("85 d2 74 0b 66 0f 6e c1 0f 5b c0 f3 0f 51 c0 c3"));
+        var isil = new X86InstructionSet().ConvertMethodInstructions(singleCtx, body);
+        Assert.That(isil.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+        Assert.That(isil.Any(i => i.OpCode == OpCode.Int32ToFloatSingle), Is.True);
+        Assert.That(isil.Any(i => i.OpCode == OpCode.FloatSqrt), Is.True);
+
+        // psrldq xmm0, 8; movd eax, xmm0; xorps xmm0, xmm0; ret
+        var intCtx = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Shift", app.SystemTypes.SystemInt32Type,
+            Reflection.MethodAttributes.Static, []);
+        var shiftBody = Decode(Hex("66 0f 73 d8 08 66 0f 7e c0 0f 57 c0 c3"));
+        var shiftIsil = new X86InstructionSet().ConvertMethodInstructions(intCtx, shiftBody);
+        Assert.That(shiftIsil.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+        Assert.That(shiftIsil.Any(i => i is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 64 }, Immediate { Value: 0 }] }), Is.True);
     }
 
     private static AssemblyDefinition Assembly()

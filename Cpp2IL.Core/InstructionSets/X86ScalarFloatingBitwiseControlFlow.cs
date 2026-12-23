@@ -35,7 +35,23 @@ internal static class X86ScalarFloatingBitwiseControlFlow
             inputs[index] = new Dictionary<Register, int>(state);
             var instruction = body[index];
             var width = X86ScalarFloatingBitwise.DefinedPrecision(instruction, state, pe, out _);
-            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall) state.Clear();
+            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                // Win64 ABI preserves callee-saved XMM6..XMM15 across calls; clear only volatile XMM0..XMM5.
+                state.Remove(Register.XMM0.GetFullRegister());
+                state.Remove(Register.XMM1.GetFullRegister());
+                state.Remove(Register.XMM2.GetFullRegister());
+                state.Remove(Register.XMM3.GetFullRegister());
+                state.Remove(Register.XMM4.GetFullRegister());
+                state.Remove(Register.XMM5.GetFullRegister());
+                if (instruction.FlowControl == FlowControl.Call && instruction.Op0Kind == OpKind.NearBranch64
+                    && context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)
+                    && callees.Count > 0)
+                {
+                    if (callees.All(c => c.ReturnType.FullName == "System.Single")) state[Register.XMM0.GetFullRegister()] = 32;
+                    else if (callees.All(c => c.ReturnType.FullName == "System.Double")) state[Register.XMM0.GetFullRegister()] = 64;
+                }
+            }
             foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
                 if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
                     state.Remove(used.Register.GetFullRegister());
@@ -95,8 +111,16 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                     successors[index].Add(index + 1); break;
                 case FlowControl.ConditionalBranch:
                 case FlowControl.UnconditionalBranch:
-                    if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
-                        || !addresses.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
+                    if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64))
+                        return false;
+                    if (!addresses.TryGetValue(instruction.NearBranchTarget, out var target))
+                    {
+                        // External tail-call jump to a known managed method exits like Return.
+                        if (instruction.FlowControl == FlowControl.UnconditionalBranch
+                            && context.AppContext.MethodsByAddress.ContainsKey(instruction.NearBranchTarget))
+                        { returns++; break; }
+                        return false;
+                    }
                     successors[index].Add(target);
                     if (instruction.FlowControl == FlowControl.ConditionalBranch)
                     {

@@ -152,8 +152,10 @@ internal static class X86ScalarFloatingBitwise
     internal static bool IsBitwise(Mnemonic mnemonic) => mnemonic is Mnemonic.Andps or Mnemonic.Andpd or Mnemonic.Orps or Mnemonic.Orpd or Mnemonic.Xorps or Mnemonic.Xorpd;
     internal static int ScalarPrecision(Mnemonic mnemonic) => mnemonic switch
     {
-        Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss => 32,
-        Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd => 64,
+        Mnemonic.Movss or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
+            or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Sqrtss or Mnemonic.Vsqrtss => 32,
+        Mnemonic.Movsd or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
+            or Mnemonic.Minsd or Mnemonic.Maxsd or Mnemonic.Sqrtsd or Mnemonic.Vsqrtsd => 64,
         _ => -1,
     };
     internal static bool TouchesFloatingState(Mnemonic mnemonic) => mnemonic is

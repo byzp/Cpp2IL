@@ -221,4 +221,7 @@ public enum OpCode
 
     /// <summary>Unboxes the boxed value type at op 3 to the managed value type at op 2 into op 1 (CIL unbox.any).</summary>
     UnboxAny,
+
+    /// <summary>Scalar floating-point square root: result, source, precision (32 or 64).</summary>
+    FloatSqrt,
 }

@@ -371,7 +371,7 @@ internal static class NativeReturnBufferInitialization
                     OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.IntegerInsert or OpCode.IntegerExtract
                     or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.Int32ToFloatSingle or OpCode.FloatToInteger
-                    or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.FloatArithmetic or OpCode.PackFloat32Pair)
+                    or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.FloatArithmetic or OpCode.FloatSqrt or OpCode.PackFloat32Pair)
                 && !IsFloatingDivision(instruction) && !IsFloatingBitwise(instruction))
             || !body.Any(instruction => instruction.OpCode == OpCode.Return)) return Unknown(size);
         var aliases = new HashSet<IOperand> { buffer };

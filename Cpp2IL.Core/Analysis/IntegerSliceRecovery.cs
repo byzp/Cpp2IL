@@ -95,7 +95,40 @@ public static class IntegerSliceRecovery
         foreach (var instruction in cfg.Instructions.ToArray())
         {
             if (instruction is not { OpCode: OpCode.IntegerExtract, Operands: [_, var source, Immediate width, Immediate offset, Immediate sign] }
-                || width.Value is not (8 or 16 or 32 or 64) || offset.Value < 0 || offset.Value + width.Value > 64 || sign.Value is not (0 or 1))
+                || width.Value is not (8 or 16 or 32 or 64) || offset.Value < 0 || sign.Value is not (0 or 1))
+                continue;
+            // Fold `Move v, [base + disp]` (128-bit load) followed by `IntegerExtract dst, v, width, offset, sign`
+            // (where offset % 8 == 0 and offset + width <= 128) directly into a single narrow memory load
+            // `[base + disp + offset/8]` when `v` has NO other uses (and the load is in the same block with
+            // no intervening calls or stores). This resolves `movups xmm0,[rcx+B0h]; psrldq xmm0,8; movd eax,xmm0`
+            // straight into `[rcx+B8h]` -> `this.errorState.code`!
+            if (offset.Value % 8 == 0 && offset.Value + width.Value <= 128 && source is LocalVariable srcWide
+                && definitions.TryGetValue(srcWide, out var wideDef) && wideDef != null
+                && wideDef is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 128, IsLocalStorage: false } wideMem] }
+                && blocks.TryGetValue(wideDef, out var defBlk) && blocks.TryGetValue(instruction, out var useBlk) && defBlk == useBlk
+                && !cfg.Instructions.Any(other => !ReferenceEquals(other, instruction) && DeadCodeEliminator.UsedLocals(other).Contains(srcWide)))
+            {
+                var defIdx = defBlk.Instructions.IndexOf(wideDef);
+                var useIdx = defBlk.Instructions.IndexOf(instruction);
+                if (defIdx >= 0 && useIdx > defIdx && !HasInterveningStoreOrCall(defBlk, defIdx, useIdx))
+                {
+                    var narrowMem = wideMem;
+                    narrowMem.Addend = checked(wideMem.Addend + offset.Value / 8);
+                    narrowMem.WidthBits = (int)width.Value;
+                    narrowMem.IsFloatingPoint = false;
+                    narrowMem.SignExtend = sign.Value != 0;
+                    narrowMem.ClearUpper32 = width.Value == 32 && sign.Value == 0;
+                    narrowMem.RequiredAlignment = 0;
+
+                    wideDef.OpCode = OpCode.Nop;
+                    wideDef.SetOperands();
+                    instruction.OpCode = OpCode.Move;
+                    instruction.SetOperands(instruction.Operands[0], narrowMem);
+                    changed = true;
+                    continue;
+                }
+            }
+            if (offset.Value + width.Value > 64)
                 continue;
             var (producer, bitOffset, exact) = Resolve(source, width.Value, offset.Value, sign.Value);
             if (exact)
@@ -220,6 +253,19 @@ public static class IntegerSliceRecovery
             }
             return (source, bitOffset, false);
         }
+    }
+
+    private static bool HasInterveningStoreOrCall(Block block, int startExclusive, int endExclusive)
+    {
+        for (var i = startExclusive + 1; i < endExclusive; i++)
+        {
+            var ins = block.Instructions[i];
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.AtomicOr or OpCode.CompareExchange or OpCode.MemoryBarrier)
+                return true;
+            if (ins.OpCode == OpCode.Move && ins.Operands.Count > 0 && ins.Operands[0] is MemoryOperand or FieldReference or ArrayAccess)
+                return true;
+        }
+        return false;
     }
 
     // Returns true iff a strictly dominating single-predecessor branch edge proves all 64 bits

@@ -79,6 +79,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
+        var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand));
         Func<Instruction, bool>? constantCode = null;
         if (context.UnderlyingPointer != 0)
             constantCode = context.AppContext.Binary is LibCpp2IL.PE.PE constantPe
@@ -109,6 +110,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.Int32ToFloatSingle,
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op0Register)),
                     new ISIL.Register(null, X86Utils.GetRegisterName(native[index].Op1Register))), native[index].IP);
+            else if (vectorByteShifts.TryGetValue(index, out var shiftRows))
+                foreach (var row in shiftRows) Append(row, native[index].IP);
             else if (scalarShuffleInputs.TryGetValue(index, out var shuffled))
             {
                 foreach (var instruction in shuffled) Append(instruction, native[index].IP);
@@ -405,6 +408,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Add(instruction.IP, ISIL.OpCode.IntegerExtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), Imm(64), Imm(0), Imm(0));
                     break;
                 }
+                if (instruction.Mnemonic == Mnemonic.Movd && instruction.Op0Kind == OpKind.Register
+                    && instruction.Op0Register.IsGPR32() && instruction.Op1Kind == OpKind.Register && instruction.Op1Register.GetSize() == 16)
+                {
+                    Add(instruction.IP, ISIL.OpCode.IntegerExtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1), Imm(32), Imm(0), Imm(0));
+                    break;
+                }
                 if (instruction.Mnemonic == Mnemonic.Mov && (instruction.Op0Kind == OpKind.Register
                         && (instruction.Op0Register.IsGPR8() || instruction.Op0Register.IsGPR16())
                     || instruction.Op0Kind == OpKind.Memory && instruction.Op1Kind == OpKind.Register
@@ -620,6 +629,50 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Mfence:
                 Add(instruction.IP, ISIL.OpCode.MemoryBarrier);
                 break;
+            case Mnemonic.Sqrtss:
+            case Mnemonic.Vsqrtss:
+                {
+                    var srcIdx = instruction.OpCount == 3 ? 2 : 1;
+                    Add(instruction.IP, ISIL.OpCode.FloatSqrt, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, srcIdx, true, context), Imm(32));
+                    break;
+                }
+            case Mnemonic.Sqrtsd:
+            case Mnemonic.Vsqrtsd:
+            case Mnemonic.Sqrtpd:
+                {
+                    var srcIdx = instruction.OpCount == 3 ? 2 : 1;
+                    Add(instruction.IP, ISIL.OpCode.FloatSqrt, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, srcIdx, false, context), Imm(64));
+                    break;
+                }
+            case Mnemonic.Bt:
+            case Mnemonic.Btc:
+                if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() is 2 or 4 or 8)
+                {
+                    var width = instruction.Op0Register.GetSize() * 8;
+                    var dest = ConvertOperand(instruction, 0);
+                    var bit = ConvertOperand(instruction, 1);
+                    var srcBits = new ISIL.Register(null, "TEMP_BT_SRC");
+                    var shift = new ISIL.Register(null, "TEMP_BT_SHIFT");
+                    var shifted = new ISIL.Register(null, "TEMP_BT_VAL");
+                    Add(instruction.IP, ISIL.OpCode.IntegerExtract, srcBits, dest, Imm(width), Imm(0), Imm(0));
+                    Add(instruction.IP, ISIL.OpCode.And, shift, bit, Imm(width - 1));
+                    Add(instruction.IP, ISIL.OpCode.ShiftRightUnsigned, shifted, srcBits, shift);
+                    Add(instruction.IP, ISIL.OpCode.And, new ISIL.Register(null, "CF"), shifted, Imm(1));
+                    Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, "OF"));
+                    Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, "SF"));
+                    Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, "ZF"));
+                    Add(instruction.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, "PF"));
+                    if (instruction.Mnemonic == Mnemonic.Btc)
+                    {
+                        var mask = new ISIL.Register(null, "TEMP_BTC_MASK");
+                        var updated = new ISIL.Register(null, "TEMP_BTC_NEW");
+                        Add(instruction.IP, ISIL.OpCode.ShiftLeft, mask, Imm(1), shift);
+                        Add(instruction.IP, ISIL.OpCode.Xor, updated, srcBits, mask);
+                        Add(instruction.IP, ISIL.OpCode.IntegerInsert, dest, dest, updated, Imm(width), Imm(0));
+                    }
+                    break;
+                }
+                goto default;
             case Mnemonic.Bts: // CF = old bit, then set it
                 {
                     var dest = ConvertOperand(instruction, 0);

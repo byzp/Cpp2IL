@@ -279,6 +279,9 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.FloatArithmetic, Operands: [LocalVariable arithmeticFloat, _, _, _, Immediate precision] })
                 arithmeticFloat.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.FloatSqrt, Operands: [LocalVariable sqrtFloat, _, Immediate sqrtPrecision] })
+                sqrtFloat.Type = sqrtPrecision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.PackFloat32Pair, Destination: LocalVariable pair })
                 pair.Type = method.AppContext.SystemTypes.SystemDoubleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)

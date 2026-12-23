@@ -455,6 +455,19 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.FloatSqrt:
+                if (instruction.Operands is not [_, var sqrtInput, Immediate { Value: 32 or 64 } sqrtPrecision])
+                    throw new DecompilerException("Invalid native scalar floating square root");
+                EmitScalarFloatConversion(new Instruction(-1, OpCode.FloatConvert, instruction.Operands[0], sqrtInput, sqrtPrecision, sqrtPrecision),
+                    context, method, locals, writeLine);
+                if (sqrtPrecision.Value == 32) instructions.Add(CilOpCodes.Conv_R8);
+                var mathSqrt = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Math")
+                    .CreateMemberReference("Sqrt", MethodSignature.CreateStatic(module.CorLibTypeFactory.Double, [module.CorLibTypeFactory.Double]));
+                instructions.Add(CilOpCodes.Call, mathSqrt);
+                if (sqrtPrecision.Value == 32) instructions.Add(CilOpCodes.Conv_R4);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.Int32ToFloatSingle:
                 EmitInt32ToFloatSingle(instruction, context, method, locals, writeLine);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
@@ -1347,9 +1360,19 @@ public static class IlGenerator
         var width = (int)((Immediate)instruction.Operands[2]).Value;
         var offset = (int)((Immediate)instruction.Operands[3]).Value;
         var signed = ((Immediate)instruction.Operands[4]).Value != 0;
+        var il = method.CilMethodBody!.Instructions;
+
+        // 16-byte struct upper/lower lane extraction (e.g. psrldq xmm, 8/12 + movd/movq).
+        if (width is 8 or 16 or 32 or 64 && offset >= 0 && offset % 8 == 0 && width + offset <= 128
+            && DestinationType(instruction.Operands[1]) is { IsValueType: true, IsEnumType: false } wideStruct
+            && Utils.TypeSizes.UnboxedSize(wideStruct, wideStruct.AppContext.Binary.PointerSizeBytes) == 16
+            && TryEmitWideStructIntegerExtract(instruction.Operands[1], wideStruct, width, offset / 8, signed, method, locals, writeLine))
+        {
+            return;
+        }
+
         if (width is not (8 or 16 or 32 or 64) || offset < 0 || width + offset > 64)
             throw new DecompilerException("Invalid integer register extraction");
-        var il = method.CilMethodBody!.Instructions;
         if (!TryLoadScalarRegisterBits(instruction.Operands[1], width + offset, method, locals, writeLine))
         {
             if (!IsNativeIntegerValue(instruction.Operands[1]))
@@ -1373,6 +1396,114 @@ public static class IlGenerator
                 _ => CilOpCodes.Conv_I4,
             });
         il.Add(signed ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+    }
+
+    private static bool TryEmitWideStructIntegerExtract(IOperand source, TypeAnalysisContext valueType, int widthBits,
+        int byteOffset, bool signed, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var widthBytes = widthBits / 8;
+        var il = method.CilMethodBody!.Instructions;
+
+        // 1. Preferred path: exact scalar field chain at byteOffset with matching width (safe even on structs with GC refs at other offsets).
+        if (TryFindScalarFieldChain(valueType, byteOffset, widthBytes, out var chain)
+            && chain.All(f => !NativePropertyFieldReads.IsPrivateOutsideOwner(f, method)))
+        {
+            var temp = new CilLocalVariable(valueType.ToTypeSignature());
+            method.CilMethodBody.LocalVariables.Add(temp);
+            LoadOperand(source, method, locals, writeLine, valueType);
+            il.Add(CilOpCodes.Stloc, temp);
+            il.Add(CilOpCodes.Ldloca, temp);
+            for (var i = 0; i < chain.Count - 1; i++)
+                il.Add(CilOpCodes.Ldflda, chain[i].ToFieldDescriptor());
+            il.Add(CilOpCodes.Ldfld, chain[^1].ToFieldDescriptor());
+            var leafType = chain[^1].FieldType;
+            if (leafType.FullName is "System.Single" or "System.Double")
+            {
+                var fltTemp = new CilLocalVariable(leafType.ToTypeSignature());
+                method.CilMethodBody.LocalVariables.Add(fltTemp);
+                il.Add(CilOpCodes.Stloc, fltTemp);
+                il.Add(CilOpCodes.Ldloca, fltTemp);
+                il.Add(widthBits == 32 ? (signed ? CilOpCodes.Ldind_I4 : CilOpCodes.Ldind_U4) : CilOpCodes.Ldind_I8);
+            }
+            else if (widthBits != 64)
+            {
+                il.Add((widthBits, signed) switch
+                {
+                    (8, false) => CilOpCodes.Conv_U1,
+                    (8, true) => CilOpCodes.Conv_I1,
+                    (16, false) => CilOpCodes.Conv_U2,
+                    (16, true) => CilOpCodes.Conv_I2,
+                    (32, false) => CilOpCodes.Conv_U4,
+                    _ => CilOpCodes.Conv_I4,
+                });
+            }
+            il.Add(signed ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+            return true;
+        }
+
+        // 2. Fallback for reference-free 16-byte sequential/explicit value types (e.g., Baselib_ErrorState, Vector4, Guid).
+        try
+        {
+            NativeAggregateFieldAnalysisContext.Create(valueType).RequireManagedLayout();
+        }
+        catch (DecompilerException)
+        {
+            return false;
+        }
+
+        var rawTemp = new CilLocalVariable(valueType.ToTypeSignature());
+        method.CilMethodBody.LocalVariables.Add(rawTemp);
+        LoadOperand(source, method, locals, writeLine, valueType);
+        il.Add(CilOpCodes.Stloc, rawTemp);
+        il.Add(CilOpCodes.Ldloca, rawTemp);
+        if (byteOffset != 0)
+        {
+            il.Add(CilOpCodes.Ldc_I4, byteOffset);
+            il.Add(CilOpCodes.Add);
+        }
+        il.Add((widthBits, signed) switch
+        {
+            (8, false) => CilOpCodes.Ldind_U1,
+            (8, true) => CilOpCodes.Ldind_I1,
+            (16, false) => CilOpCodes.Ldind_U2,
+            (16, true) => CilOpCodes.Ldind_I2,
+            (32, false) => CilOpCodes.Ldind_U4,
+            (32, true) => CilOpCodes.Ldind_I4,
+            _ => CilOpCodes.Ldind_I8,
+        });
+        il.Add(signed ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+        return true;
+    }
+
+    private static bool TryFindScalarFieldChain(TypeAnalysisContext owner, int targetOffset, int targetWidth, out List<FieldAnalysisContext> chain)
+    {
+        chain = [];
+        var generic = owner as GenericInstanceTypeAnalysisContext;
+        var def = generic?.GenericType ?? owner;
+        foreach (var field in def.Fields)
+        {
+            if (field.IsStatic || (field.Attributes & System.Reflection.FieldAttributes.Literal) != 0 || field.Offset < 0) continue;
+            var actualType = generic == null ? field.FieldType : Utils.GenericInstantiation.Instantiate(field.FieldType, generic.GenericArguments, []);
+            var actualField = generic != null ? new ConcreteGenericFieldAnalysisContext(field, generic) : field;
+            if (field.Offset == targetOffset && NativeScalarValueLayout.Width(actualType) == targetWidth)
+            {
+                chain.Add(actualField);
+                return true;
+            }
+            if (actualType.IsValueType && !actualType.IsEnumType && NativeScalarValueLayout.Width(actualType) == null
+                && field.Offset <= targetOffset)
+            {
+                var subSize = Utils.TypeSizes.UnboxedSize(actualType, owner.AppContext.Binary.PointerSizeBytes);
+                if (subSize > 0 && targetOffset - field.Offset + targetWidth <= subSize
+                    && TryFindScalarFieldChain(actualType, targetOffset - field.Offset, targetWidth, out var subChain))
+                {
+                    chain.Add(actualField);
+                    chain.AddRange(subChain);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void EmitIntegerInsert(Instruction instruction, MethodDefinition method,

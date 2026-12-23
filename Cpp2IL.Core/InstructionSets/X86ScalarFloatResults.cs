@@ -12,8 +12,10 @@ internal static class X86ScalarFloatResults
 {
     internal static int? OutputPrecision(Mnemonic mnemonic) => mnemonic switch
     {
-        Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss => 32,
-        Mnemonic.Cvtsi2sd or Mnemonic.Vcvtsi2sd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd => 64,
+        Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss
+            or Mnemonic.Sqrtss or Mnemonic.Vsqrtss => 32,
+        Mnemonic.Cvtsi2sd or Mnemonic.Vcvtsi2sd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd
+            or Mnemonic.Sqrtsd or Mnemonic.Vsqrtsd or Mnemonic.Sqrtpd => 64,
         Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
             or Mnemonic.Vaddsd or Mnemonic.Vsubsd or Mnemonic.Vmulsd or Mnemonic.Vdivsd => 64,
         _ => null
@@ -41,7 +43,8 @@ internal static class X86ScalarFloatResults
             var instruction = body[index];
             if (instruction.IsInvalid) return false;
             if (instruction.Mnemonic is Mnemonic.Fxsave or Mnemonic.Fxsave64 or Mnemonic.Xsave or Mnemonic.Xsave64
-                or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64 or Mnemonic.Xsaves or Mnemonic.Xsaves64)
+                or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64 or Mnemonic.Xsaves or Mnemonic.Xsaves64
+                or Mnemonic.Stmxcsr or Mnemonic.Ldmxcsr)
                 return false;
             if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
                 && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
@@ -127,11 +130,13 @@ internal static class X86ScalarFloatResults
     private static int? ReadWidth(Mnemonic mnemonic) => mnemonic switch
     {
         Mnemonic.Movss or Mnemonic.Movd or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
-            or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Comiss or Mnemonic.Ucomiss
+            or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Sqrtss or Mnemonic.Vsqrtss
+            or Mnemonic.Comiss or Mnemonic.Ucomiss
             or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd or Mnemonic.Cvttss2si or Mnemonic.Vcvttss2si => 32,
         Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
             or Mnemonic.Vaddsd or Mnemonic.Vsubsd or Mnemonic.Vmulsd or Mnemonic.Vdivsd
-            or Mnemonic.Minsd or Mnemonic.Maxsd or Mnemonic.Comisd or Mnemonic.Ucomisd
+            or Mnemonic.Minsd or Mnemonic.Maxsd or Mnemonic.Sqrtsd or Mnemonic.Vsqrtsd or Mnemonic.Sqrtpd
+            or Mnemonic.Comisd or Mnemonic.Ucomisd
             or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss or Mnemonic.Cvttsd2si or Mnemonic.Vcvttsd2si => 64,
         _ => null
     };

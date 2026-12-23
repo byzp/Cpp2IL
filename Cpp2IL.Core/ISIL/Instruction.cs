@@ -131,6 +131,7 @@ public class Instruction : IOperand
             case OpCode.IntegerToFloat:
             case OpCode.FloatConvert:
             case OpCode.FloatArithmetic:
+            case OpCode.FloatSqrt:
             case OpCode.Int32ToFloatSingle:
             case OpCode.PackFloat32Pair:
             case OpCode.FloatExtract:
@@ -213,7 +214,7 @@ public class Instruction : IOperand
         var sources = OpCode switch
         {
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
-            OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
+            OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.FloatSqrt or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.FloatExtract
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.GetType or OpCode.GetElementType
