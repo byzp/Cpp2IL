@@ -367,9 +367,10 @@ public static class IlGenerator
                     if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
                     {
                         if (TryStorePrivateScalarField(field, instruction.Operands[1], method, locals, writeLine)) break;
-                        LoadScalarFieldAddress(field, method, locals);
+                        var pinned = LoadScalarFieldAddress(field, method, locals, pinPointer: true);
                         LoadScalarStackBits(instruction.Operands[1], scalar.WidthBytes, method, locals, writeLine);
                         instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Stind_I1, 2 => CilOpCodes.Stind_I2, 4 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 });
+                        ReleaseScalarFieldPin(pinned, method);
                         break;
                     }
                     if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
@@ -1803,11 +1804,12 @@ public static class IlGenerator
             case FieldReference field:
                 if (field.Field is NativeScalarFieldAccessAnalysisContext scalarAccess)
                 {
-                    LoadScalarFieldAddress(field, method, locals, true);
+                    var pinned = LoadScalarFieldAddress(field, method, locals, true, true);
                     var leaf = scalarAccess.FieldPath.LastOrDefault() ?? scalarAccess.Storage;
                     if (scalarAccess.ByteOffset == 0 && scalarAccess.WidthBytes is 4 or 8
                         && NativeScalarValueLayout.Width(leaf.FieldType) == scalarAccess.WidthBytes
-                        && leaf.FieldType.FullName != field.Field.FieldType.FullName)
+                        && leaf.FieldType.FullName != field.Field.FieldType.FullName
+                        && leaf.FieldType is not PointerTypeAnalysisContext)
                     {
                         // Copy the declared scalar before a bit view. A copied
                         // struct property is a value, not a C# ref expression.
@@ -1824,6 +1826,7 @@ public static class IlGenerator
                         "System.Single" => CilOpCodes.Ldind_R4, "System.Double" => CilOpCodes.Ldind_R8,
                         _ => CilOpCodes.Ldind_I8,
                     });
+                    ReleaseScalarFieldPin(pinned, method, scalarAccess.FieldType.ToTypeSignature());
                     if (expectedType?.FullName is "System.Int64" or "System.UInt64" && field.Field.FieldType.FullName is not ("System.Double" or "System.UInt64"))
                     {
                         if (scalarAccess.ClearUpper32)
@@ -1857,6 +1860,9 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Conv_U8);
                 break;
             case MemoryOperand memory:
+                if (memory.Base is LocalVariable { Type.FullName: "System.IntPtr" or "System.UIntPtr" }
+                    && expectedType is { IsValueType: false } and not PointerTypeAnalysisContext)
+                    throw new DecompilerException("Cannot recover a managed reference through an opaque native address");
                 if (NativeMemoryStorageType(memory) is { } memoryType)
                 {
                     LoadNativeMemoryAddress(memory, method, locals, writeLine, memoryType);
@@ -2093,8 +2099,8 @@ public static class IlGenerator
             LoadLocal(local, method, locals);
     }
 
-    private static void LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals,
-        bool allowGetterCopy = false)
+    private static CilLocalVariable? LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals,
+        bool allowGetterCopy = false, bool pinPointer = false)
     {
         var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
         var storage = access.Storage;
@@ -2143,11 +2149,42 @@ public static class IlGenerator
             }
             else method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, component.ToFieldDescriptor());
         }
+        CilLocalVariable? pinned = null;
+        var leaf = access.FieldPath.LastOrDefault() ?? storage;
+        if (pinPointer && leaf.FieldType is PointerTypeAnalysisContext)
+        {
+            // A raw pointer cannot be a C# Unsafe.As<T> type argument. Keep
+            // the field's managed address pinned while a typed native pointer
+            // performs exactly this access, then release it before continuing.
+            pinned = new CilLocalVariable(leaf.FieldType.ToTypeSignature().MakeByReferenceType().MakePinnedType());
+            method.CilMethodBody!.LocalVariables.Add(pinned);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, pinned);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloc, pinned);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Conv_U);
+        }
         if (access.ByteOffset != 0)
         {
             method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, access.ByteOffset);
             method.CilMethodBody.Instructions.Add(CilOpCodes.Add);
         }
+        if (pinned != null)
+        {
+            var pointer = new CilLocalVariable(access.FieldType.ToTypeSignature().MakePointerType());
+            method.CilMethodBody!.LocalVariables.Add(pointer);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, pointer);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloc, pointer);
+        }
+        return pinned;
+    }
+
+    private static void ReleaseScalarFieldPin(CilLocalVariable? pinned, MethodDefinition method, TypeSignature? resultType = null)
+    {
+        if (pinned == null) return;
+        var il = method.CilMethodBody!.Instructions;
+        var result = resultType == null ? null : new CilLocalVariable(resultType);
+        if (result != null) { method.CilMethodBody.LocalVariables.Add(result); il.Add(CilOpCodes.Stloc, result); }
+        il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Conv_U); il.Add(CilOpCodes.Stloc, pinned);
+        if (result != null) il.Add(CilOpCodes.Ldloc, result);
     }
 
     private static bool TryStorePrivateScalarField(FieldReference field, IOperand source, MethodDefinition method,
@@ -2479,6 +2516,8 @@ public static class IlGenerator
         {
             LocalVariable { Type: PointerTypeAnalysisContext pointer } => pointer.ElementType,
             LocalVariable { Type: ByRefTypeAnalysisContext reference } => reference.ElementType,
+            LocalVariable { Type: { FullName: "System.IntPtr" or "System.UIntPtr" } address } when memory.WidthBits != 0
+                => address.AppContext.SystemTypes.SystemByteType,
             _ => null,
         };
         if (referent == null)
@@ -2545,7 +2584,8 @@ public static class IlGenerator
             instructions.Add(CilOpCodes.Conv_I);
             instructions.Add(CilOpCodes.Add);
         }
-        if (memory.IsLocalStorage || memory.Base is LocalVariable { Type: PointerTypeAnalysisContext pointer } && pointer.ElementType.FullName != storageType.FullName)
+        if (memory.IsLocalStorage || memory.Base is LocalVariable { Type.FullName: "System.IntPtr" or "System.UIntPtr" }
+            || memory.Base is LocalVariable { Type: PointerTypeAnalysisContext pointer } && pointer.ElementType.FullName != storageType.FullName)
         {
             // Carry the actual access type into C# decompilation. ILSpy can
             // otherwise infer a byte* dereference for ldind.i1 and lose its sign.
@@ -2622,12 +2662,13 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Call, helper);
                         break;
                     }
-                    LoadScalarFieldAddress(field, method, locals); instructions.Add(CilOpCodes.Ldloc, value);
+                    var pinned = LoadScalarFieldAddress(field, method, locals, pinPointer: true); instructions.Add(CilOpCodes.Ldloc, value);
                     instructions.Add(scalar.FieldType.FullName switch
                     {
                         "System.Single" => CilOpCodes.Stind_R4, "System.Double" => CilOpCodes.Stind_R8,
                         _ => scalar.WidthBytes switch { 1 => CilOpCodes.Stind_I1, 2 => CilOpCodes.Stind_I2, 4 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 },
                     });
+                    ReleaseScalarFieldPin(pinned, method);
                     break;
                 }
                 if (field.Field is NativeAggregateFieldAnalysisContext aggregate)

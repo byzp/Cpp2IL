@@ -39,8 +39,9 @@ internal static class NativeScalarValueLayout
         }
     }
 
-    internal static int? Width(TypeAnalysisContext type) => type.IsEnumType && type.EnumUnderlyingType is { } underlying
-        ? Width(underlying) : type.FullName switch
+    internal static int? Width(TypeAnalysisContext type) => type is PointerTypeAnalysisContext
+        || type.FullName is "System.IntPtr" or "System.UIntPtr" ? type.AppContext.Binary.PointerSizeBytes
+        : type.IsEnumType && type.EnumUnderlyingType is { } underlying ? Width(underlying) : type.FullName switch
         {
             "System.Boolean" or "System.Byte" or "System.SByte" => 1,
             "System.Char" or "System.Int16" or "System.UInt16" => 2,
@@ -50,6 +51,13 @@ internal static class NativeScalarValueLayout
         };
 
     internal static int RequireCopy(TypeAnalysisContext value, int copiedBytes) => RequireLayout(value, copiedBytes, false);
+
+    internal static void RequireAggregateLayout(TypeAnalysisContext value, bool emitted)
+    {
+        var layout = ProveLayout(value, new HashSet<string>(), 0, 16, emitted);
+        if (layout.Size != 16 || layout.Bytes.Any(initialized => !initialized))
+            throw new DecompilerException("Cannot prove all copied native aggregate bytes");
+    }
 
     private static int RequireLayout(TypeAnalysisContext value, int copiedBytes, bool fromMemory)
     {
@@ -67,16 +75,17 @@ internal static class NativeScalarValueLayout
         internal bool[] Bytes { get; } = bytes;
     }
 
-    private static Layout ProveLayout(TypeAnalysisContext value, HashSet<string> path, int depth)
+    private static Layout ProveLayout(TypeAnalysisContext value, HashSet<string> path, int depth,
+        int maximumSize = 8, bool emitted = true)
     {
         var identity = value.DeclaringAssembly.Name + "|" + value.FullName;
         if (depth > 64 || !path.Add(identity))
             throw new DecompilerException("Cannot prove a recursive native scalar value layout");
-        try { return ProveFields(value, path, depth); }
+        try { return ProveFields(value, path, depth, maximumSize, emitted); }
         finally { path.Remove(identity); }
     }
 
-    private static Layout ProveFields(TypeAnalysisContext value, HashSet<string> path, int depth)
+    private static Layout ProveFields(TypeAnalysisContext value, HashSet<string> path, int depth, int maximumSize, bool requireEmitted)
     {
         var generic = value as GenericInstanceTypeAnalysisContext;
         var definition = generic?.GenericType ?? value;
@@ -88,20 +97,20 @@ internal static class NativeScalarValueLayout
             || explicitLayout && generic != null)
             throw new DecompilerException("Cannot prove a native scalar value layout");
         var managed = definition.GetExtraData<TypeDefinition>("AsmResolverType");
-        if (managed == null || (explicitLayout ? !managed.IsExplicitLayout : !managed.IsSequentialLayout)
-            || managed.BaseType?.FullName != "System.ValueType")
+        if (requireEmitted && (managed == null || (explicitLayout ? !managed.IsExplicitLayout : !managed.IsSequentialLayout)
+            || managed.BaseType?.FullName != "System.ValueType"))
             throw new DecompilerException("Cannot prove the emitted scalar value layout");
         var fields = definition.Fields.Where(field => !field.IsStatic && (field.Attributes & Reflection.FieldAttributes.Literal) == 0).ToArray();
-        var emitted = managed.Fields.Where(field => !field.IsStatic).ToArray();
-        if (fields.Length == 0 || fields.Length != emitted.Length)
+        var emitted = managed?.Fields.Where(field => !field.IsStatic).ToArray() ?? [];
+        if (fields.Length == 0 || requireEmitted && fields.Length != emitted.Length)
             throw new DecompilerException("Native scalar fields differ from emitted fields");
         // The packing bits are unused when metadata selects the default. Match
         // the same effective packing that the assembly builder emits.
         var nativePacking = definition.Definition is { PackingSizeIsDefault: false } native ? native.PackingSize : 0;
-        var managedPacking = managed.ClassLayout?.PackingSize ?? 0;
-        if (nativePacking != managedPacking || nativePacking is not (0 or 1 or 2 or 4 or 8 or 16 or 32 or 64 or 128))
+        var managedPacking = managed?.ClassLayout?.PackingSize ?? 0;
+        if (requireEmitted && nativePacking != managedPacking || nativePacking is not (0 or 1 or 2 or 4 or 8 or 16 or 32 or 64 or 128))
             throw new DecompilerException("Native scalar packing differs from emitted packing");
-        var bytes = new bool[8]; var offset = 0; var extent = 0; var alignment = 1;
+        var bytes = new bool[maximumSize]; var offset = 0; var extent = 0; var alignment = 1;
         for (var index = 0; index < fields.Length; index++)
         {
             var original = fields[index];
@@ -111,16 +120,16 @@ internal static class NativeScalarValueLayout
             // treating their padding as data would expose undefined ABI bits.
             var fieldLayout = Width(type) is { } scalarWidth
                 ? new Layout(scalarWidth, scalarWidth, Enumerable.Repeat(true, scalarWidth).ToArray())
-                : ProveLayout(type, path, depth + 1);
+                : ProveLayout(type, path, depth + 1, maximumSize, requireEmitted);
             var width = fieldLayout.Size;
             var field = original.GetExtraData<FieldDefinition>("AsmResolverField");
-            if (field == null || !ReferenceEquals(emitted[index], field) || field.DeclaringType != managed
-                || field.Signature?.FieldType.FullName != original.FieldType.ToTypeSignature().FullName)
+            if (requireEmitted && (field == null || !ReferenceEquals(emitted[index], field) || field.DeclaringType != managed
+                || field.Signature?.FieldType.FullName != original.FieldType.ToTypeSignature().FullName))
                 throw new DecompilerException("Native scalar field types or order differ from emitted fields");
             var fieldAlignment = nativePacking == 0 ? fieldLayout.Alignment : Math.Min(fieldLayout.Alignment, (int)nativePacking);
             alignment = Math.Max(alignment, fieldAlignment);
             offset = explicitLayout ? original.Offset : (offset + fieldAlignment - 1) & -fieldAlignment;
-            if (explicitLayout && (offset < 0 || field.FieldOffset != offset))
+            if (explicitLayout && (offset < 0 || requireEmitted && field!.FieldOffset != offset))
                 throw new DecompilerException("Native scalar field offsets differ from emitted explicit layout");
             if (generic == null && original.Offset != offset)
                 throw new DecompilerException("Native scalar field offsets differ from sequential layout");
@@ -133,8 +142,8 @@ internal static class NativeScalarValueLayout
         // Overlapping reference-free explicit fields describe the same bytes.
         // The extent, rather than the sum of the field widths, is their size.
         var size = (extent + alignment - 1) & -alignment;
-        if (size is <= 0 or > 8
-            || managed.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
+        if (size <= 0 || size > maximumSize
+            || requireEmitted && managed?.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
             throw new DecompilerException("Cannot prove all copied native scalar value bytes");
         var nativeSize = TypeSizes.UnboxedSize(value, value.AppContext.Binary.PointerSizeBytes);
         if (nativeSize != 0 && nativeSize != size)

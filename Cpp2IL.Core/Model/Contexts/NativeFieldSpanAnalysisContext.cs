@@ -56,7 +56,8 @@ internal sealed class NativeFieldSpanAnalysisContext : InjectedFieldAnalysisCont
             throw new DecompilerException("Cannot prove an automatic managed field layout for a native word span");
     }
 
-    internal static int? Width(TypeAnalysisContext type) => type.FullName switch
+    internal static int? Width(TypeAnalysisContext type) => type is PointerTypeAnalysisContext
+        || type.FullName is "System.IntPtr" or "System.UIntPtr" ? type.AppContext.Binary.PointerSizeBytes : type.FullName switch
     {
         "System.Boolean" or "System.Byte" or "System.SByte" => 1,
         "System.Char" or "System.Int16" or "System.UInt16" => 2,

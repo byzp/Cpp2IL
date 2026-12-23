@@ -244,7 +244,7 @@ public static class MetadataResolver
             return new FieldReference(span, field.Local, field.Offset);
         }
         if (memory.WidthBits != 0 && NativeFieldSpanAnalysisContext.Width(field.Field.FieldType) is { } scalarWidth
-            && scalarWidth <= 8 && field.Field.FieldType.IsValueType
+            && scalarWidth <= 8 && (field.Field.FieldType.IsValueType || field.Field.FieldType is PointerTypeAnalysisContext)
             && (memory.WidthBits != scalarWidth * 8 || !store && memory.IsFloatingPoint != (field.Field.FieldType.FullName is "System.Single" or "System.Double")))
         {
             if (memory.WidthBits > scalarWidth * 8)
@@ -277,7 +277,8 @@ public static class MetadataResolver
                 return null;
             owner = byRef.ElementType;
         }
-        if (owner.IsEnumType || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8)
+        if (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
+            || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8)
             return null;
         var genericOwner = owner as GenericInstanceTypeAnalysisContext;
 
