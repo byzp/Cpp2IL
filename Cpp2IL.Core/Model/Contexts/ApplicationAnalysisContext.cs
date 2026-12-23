@@ -163,6 +163,15 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
                 MethodsByAddress.Add(ptr, []);
 
             MethodsByAddress[ptr].Add(m);
+
+            if (ptr != 0 && InstructionSet.GetPureJumpTarget(this, ptr) is not 0 and var jumpTarget && jumpTarget != ptr)
+            {
+                if (!MethodsByAddress.TryGetValue(jumpTarget, out var atJump))
+                    MethodsByAddress[jumpTarget] = atJump = [];
+
+                if (!atJump.Contains(m))
+                    atJump.Add(m);
+            }
         });
 
         Logger.VerboseNewline("\tProcessing internal calls...");

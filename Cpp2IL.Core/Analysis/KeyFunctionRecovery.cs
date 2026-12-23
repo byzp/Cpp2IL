@@ -390,5 +390,8 @@ public static class KeyFunctionRecovery
 
         instruction.OpCode = OpCode.Newobj;
         instruction.SetOperands(result, klass);
+        if (result is LocalVariable resultLocal && klass is TypeAnalysisContext klassType
+            && ObjectAllocationRecovery.CanAllocate(klassType))
+            resultLocal.Type = klassType;
     }
 }

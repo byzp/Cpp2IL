@@ -81,7 +81,15 @@ internal static class X86VectorByteShifts
                 }
                 if (use.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
                 {
-                    // Do not cross calls while shifted reg is live (unless non-arg volatile? Be conservative: reject!).
+                    // On Windows x64, XMM0..XMM5 are volatile across calls. If a direct callee
+                    // provably does not read `reg`, the call kills `reg` cleanly without observing
+                    // the shifted lanes.
+                    var xmmReg = ToXmmRegister(reg);
+                    if (use.FlowControl == FlowControl.Call && use.Op0Kind == OpKind.NearBranch64
+                        && xmmReg is Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3 or Register.XMM4 or Register.XMM5
+                        && (xmmReg is Register.XMM4 or Register.XMM5
+                            || X86RegisterInputs.ForApplication(context.AppContext)?.DoesNotRead(use.NearBranchTarget, xmmReg) == true))
+                        continue;
                     valid = false;
                     break;
                 }
@@ -177,6 +185,17 @@ internal static class X86VectorByteShifts
         }
 
         return result;
+    }
+
+    private static Register ToXmmRegister(Register fullReg)
+    {
+        if (fullReg == Register.XMM0.GetFullRegister()) return Register.XMM0;
+        if (fullReg == Register.XMM1.GetFullRegister()) return Register.XMM1;
+        if (fullReg == Register.XMM2.GetFullRegister()) return Register.XMM2;
+        if (fullReg == Register.XMM3.GetFullRegister()) return Register.XMM3;
+        if (fullReg == Register.XMM4.GetFullRegister()) return Register.XMM4;
+        if (fullReg == Register.XMM5.GetFullRegister()) return Register.XMM5;
+        return Register.None;
     }
 
     private static bool IsSupportedShiftedConsumer(Instruction ins, Register reg, int shiftBytes)

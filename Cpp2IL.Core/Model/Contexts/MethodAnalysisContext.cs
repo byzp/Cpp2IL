@@ -463,6 +463,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaticStorageReadRecovery.Run(this);
         InterfaceDispatchRecovery.Run(this);
 
+        // Ensure newly recovered Newobj allocations carry their exact type BEFORE ResolveAmbiguousCalls
+        // so COMDAT-folded exception constructors (e.g. ArgumentException/InvalidOperationException) disambiguate.
+        if (ObjectAllocationRecovery.ResolveKnownTypes(this))
+            LocalVariables.ResolveTypesAndFields(this);
+
         // Copy propagation can expose the exact captured stack MethodInfo.
         // Bind while definitions still have SSA identity, before void-result
         // handling and unused metadata/argument cleanup.
@@ -527,6 +532,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Every call that was going to resolve now has. Any argument registers it ended up
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
+        NativeNullCheckRecovery.Run(this);
+        ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
         DynamicArrayTypeTestRecovery.Run(this);
         NativeArrayHelperRecovery.Run(this);
         KeyFunctionRecovery.RecoverClassInitializers(this);

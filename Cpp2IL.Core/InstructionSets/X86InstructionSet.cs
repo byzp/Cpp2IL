@@ -275,6 +275,23 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         return 0;
     }
 
+    public override ulong GetPureJumpTarget(ApplicationAnalysisContext context, ulong address)
+    {
+        if (address == 0) return 0;
+        var binary = context.Binary;
+        if (!binary.TryMapVirtualAddressToRaw(address, out var rawAddress)) return 0;
+        var raw = binary.GetRawBinaryContent();
+        var length = (int)Math.Min(16, raw.Length - rawAddress);
+        if (length <= 0) return 0;
+        var decoder = Decoder.Create(binary.is32Bit ? 32 : 64, new ByteArrayCodeReader(raw.Slice((int)rawAddress, length).ToArray()), address);
+        var instruction = decoder.Decode();
+        if (!instruction.IsInvalid
+            && instruction.FlowControl == FlowControl.UnconditionalBranch
+            && instruction.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+            return instruction.NearBranchTarget;
+        return 0;
+    }
+
     public override ulong GetInternalCallTarget(MethodAnalysisContext method)
     {
         var start = GetPointerForMethod(method);

@@ -118,9 +118,12 @@ public static class NativeArrayHelperRecovery
                 && value is not LocalVariable { Type.FullName: "System.Boolean" })
                 return false;
             // stelem.ref checks covariance, while this native store does not. A
-            // null value or a proven exact allocation cannot introduce that check.
+            // null value, a sealed reference element type (arrays of sealed types
+            // cannot be covariant), or a proven exact allocation cannot introduce
+            // an ArrayTypeMismatchException.
             if (helper.References && value is not Immediate { Value: 0 }
-                && (!IsExactAllocation(method, array) || !AssignableValue(arrayType.ElementType, value))
+                && !((IsSealedReferenceElement(arrayType.ElementType) || IsExactAllocation(method, array))
+                    && AssignableValue(arrayType.ElementType, value))
                 && !ArrayStoreTypeGuard.IsProven(method, instruction, array, value))
                 return false;
             instruction.OpCode = OpCode.Move;
@@ -194,13 +197,32 @@ public static class NativeArrayHelperRecovery
         return false;
     }
 
+    private static bool IsSealedReferenceElement(TypeAnalysisContext element) =>
+        !element.IsValueType && !element.IsInterface
+        && (element.Attributes & System.Reflection.TypeAttributes.Sealed) != 0
+        && element is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or GenericParameterTypeAnalysisContext);
+
     private static bool IsExactAllocation(MethodAnalysisContext method, LocalVariable array)
     {
-        if (method.ControlFlowGraph!.Instructions.Any(i => i.Operands.Any(o => o is AddressOf address && Reads(address, array))))
+        var graph = method.ControlFlowGraph!;
+        var seen = new System.Collections.Generic.HashSet<LocalVariable>();
+        var current = array;
+        while (seen.Add(current))
+        {
+            if (graph.Instructions.Any(i => i.Operands.Any(o => o is AddressOf address && Reads(address, current))))
+                return false;
+            var definitions = graph.Instructions.Where(i =>
+                ReferenceEquals(i.Destination, current) || i.OpCode == OpCode.NewArr && ReferenceEquals(i.Operands[0], current)).ToList();
+            if (definitions is [{ OpCode: OpCode.NewArr }])
+                return true;
+            if (definitions is [{ OpCode: OpCode.Move, Operands: [_, LocalVariable source] }])
+            {
+                current = source;
+                continue;
+            }
             return false;
-        var definitions = method.ControlFlowGraph!.Instructions.Where(i =>
-            ReferenceEquals(i.Destination, array) || i.OpCode == OpCode.NewArr && ReferenceEquals(i.Operands[0], array)).ToList();
-        return definitions is [{ OpCode: OpCode.NewArr }];
+        }
+        return false;
     }
 
     private static bool AssignableValue(TypeAnalysisContext element, IOperand value)

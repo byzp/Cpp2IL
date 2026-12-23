@@ -68,6 +68,12 @@ public abstract class Cpp2IlInstructionSet
     public virtual ulong GetThunkTarget(ApplicationAnalysisContext context, ulong thunkAddress) => 0;
 
     /// <summary>
+    /// Returns the direct jump target if the function at <paramref name="address"/> begins immediately
+    /// with an unconditional direct branch (0 preceding instructions — never an adjustor thunk).
+    /// </summary>
+    public virtual ulong GetPureJumpTarget(ApplicationAnalysisContext context, ulong address) => 0;
+
+    /// <summary>
     /// For an internal call, returns the address of the runtime function it tail-calls into.
     /// Unlike a thunk these can do a small amount of work before the jump, so implementations must scan the whole body, unlike for <see cref="GetThunkTarget"/>.
     /// Returns 0 if there isn't exactly one such target, or if this instruction set does not implement it.

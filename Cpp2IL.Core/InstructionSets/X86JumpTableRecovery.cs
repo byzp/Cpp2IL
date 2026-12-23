@@ -17,6 +17,7 @@ internal static class X86JumpTableRecovery
     {
         var result = new List<Dispatch>();
         var hoisted = new HashSet<Dispatch>();
+        var hoistedIndex = new HashSet<Dispatch>();
         var boundaries = new HashSet<ulong>(body.Select(i => i.IP));
         for (var lookup = 2; lookup + 2 < body.Count; lookup++)
         {
@@ -40,20 +41,32 @@ internal static class X86JumpTableRecovery
                 || compare.Op0Register.GetFullRegister() != load.MemoryIndex || !compare.Op1Kind.IsImmediate()
                 || compare.GetImmediate(1) >= int.MaxValue / 4 || !boundaries.Contains(body[branch].NearBranchTarget)) continue;
             var guardStart = branch - 1;
+            var needsHoistedIndexProof = false;
             if (!extendedAfterGuard)
             {
                 var definition = guardStart - 1;
                 while (definition >= 0 && guardStart - definition <= 4 && !Writes(body[definition], load.MemoryIndex)) definition--;
-                if (definition < 0 || guardStart - definition > 4 || !Normalizes32(body[definition], load.MemoryIndex)) continue;
-                // Intervening instructions cannot branch/call or modify the index.
-                if (body.Skip(definition + 1).Take(guardStart - definition - 1).Any(i => i.FlowControl != FlowControl.Next)) continue;
-                guardStart = definition;
+                if (definition >= 0 && guardStart - definition <= 4 && Normalizes32(body[definition], load.MemoryIndex)
+                    && !body.Skip(definition + 1).Take(guardStart - definition - 1).Any(i => i.FlowControl != FlowControl.Next))
+                {
+                    guardStart = definition;
+                }
+                else if (windows64HoistedImage && Nonvolatile(load.MemoryIndex))
+                {
+                    // MSVC frequently hoists `movsxd rdi, edx` / `movsxd rsi, r8d` into the prologue
+                    // before metadata-init or hotfix calls; verify 32-bit normalization via CFG dataflow below.
+                    needsHoistedIndexProof = true;
+                }
+                else
+                {
+                    continue;
+                }
             }
             // No alternate entry may bypass the index normalization or its range check.
             if (body.Any(i => i.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
                 && i.NearBranchTarget > body[guardStart].IP && i.NearBranchTarget <= jump.IP)) continue;
             var count = checked((int)compare.GetImmediate(1) + 1);
-            if (!adjacentImage && count > 4096) continue;
+            if ((!adjacentImage || needsHoistedIndexProof) && count > 4096) continue;
             var images = adjacentImage ? new[] { image } : body.Where(candidate => Image(candidate, load.MemoryBase)).ToArray();
             // Different possible constants need separate state proofs. Avoid
             // choosing a base merely because one table happens to look valid.
@@ -72,16 +85,20 @@ internal static class X86JumpTableRecovery
             }
             if (!valid) continue;
             var dispatch = new Dispatch(lookup, guardStart, load.MemoryIndex, load.Op0Register, imageBase, body[branch].NearBranchTarget, rvas, targets);
-            result.Add(dispatch); if (!adjacentImage) hoisted.Add(dispatch);
+            result.Add(dispatch);
+            if (!adjacentImage) hoisted.Add(dispatch);
+            if (needsHoistedIndexProof) hoistedIndex.Add(dispatch);
         }
         // Other proven switches are also incoming CFG edges. They must not
         // enter the middle of a dispatch and bypass its range/width proof.
         var tableTargets = result.SelectMany(d => d.Targets).ToArray();
         result = result.Where(d => !tableTargets.Any(target => target > body[d.GuardStart].IP && target <= body[d.Lookup + 2].IP)).ToList();
         // All provisional switch edges form a closed graph. Every hoisted
-        // base must be established before any such graph can be committed.
+        // base and hoisted 32-bit index must be established before committing.
         if (result.Where(hoisted.Contains).Any(dispatch => !ConstantImage(body, dispatch, result)))
             result.RemoveAll(hoisted.Contains);
+        if (result.Where(hoistedIndex.Contains).Any(dispatch => !NormalizedIndex(body, dispatch, result)))
+            result.RemoveAll(hoistedIndex.Contains);
         return result;
     }
 
@@ -140,6 +157,62 @@ internal static class X86JumpTableRecovery
         }
         return reached;
     }
+
+    private static bool NormalizedIndex(IReadOnlyList<Instruction> body, Dispatch dispatch, IReadOnlyList<Dispatch> switches)
+    {
+        if (body.Count == 0 || body.Count > 4096) return false;
+        var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
+        var jumps = switches.ToDictionary(candidate => candidate.Lookup + 2, candidate => candidate.Targets);
+        if (body.Select((instruction, index) => (instruction, index)).Any(pair => pair.instruction.FlowControl == FlowControl.IndirectBranch
+            && !jumps.ContainsKey(pair.index))) return false;
+        var register = body[dispatch.Lookup].MemoryIndex;
+        if (!Nonvolatile(register)) return false;
+        var pending = new Stack<(int Index, bool Normalized)>(); pending.Push((0, false));
+        var seen = new HashSet<(int, bool)>(); var info = new InstructionInfoFactory(); var reached = false;
+        while (pending.Count != 0)
+        {
+            var (index, normalized) = pending.Pop();
+            if (index < 0 || index >= body.Count) return false;
+            if (!seen.Add((index, normalized))) continue;
+            var instruction = body[index]; if (instruction.IsInvalid) return false;
+            if (index == dispatch.GuardStart) { if (!normalized) return false; reached = true; }
+            if (Normalizes32Wide(instruction, register)) normalized = true;
+            else if (instruction.FlowControl is not (FlowControl.Call or FlowControl.IndirectCall)
+                && info.GetInfo(instruction).GetUsedRegisters().Any(used => used.Register.GetFullRegister() == register
+                    && used.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite))
+                normalized = false;
+            // Windows x64 callees preserve nonvolatile registers.
+            switch (instruction.FlowControl)
+            {
+                case FlowControl.Next:
+                case FlowControl.Call:
+                case FlowControl.IndirectCall: pending.Push((index + 1, normalized)); break;
+                case FlowControl.ConditionalBranch:
+                    if (instruction.Op0Kind != OpKind.NearBranch64 || !byAddress.TryGetValue(instruction.NearBranchTarget, out var conditional)) return false;
+                    pending.Push((conditional, normalized)); pending.Push((index + 1, normalized)); break;
+                case FlowControl.UnconditionalBranch:
+                    if (instruction.Op0Kind != OpKind.NearBranch64) return false;
+                    if (byAddress.TryGetValue(instruction.NearBranchTarget, out var direct)) pending.Push((direct, normalized));
+                    break;
+                case FlowControl.IndirectBranch:
+                    if (!jumps.TryGetValue(index, out var targets)) return false;
+                    foreach (var target in targets)
+                    { if (!byAddress.TryGetValue(target, out var destination)) return false; pending.Push((destination, normalized)); }
+                    break;
+                case FlowControl.Return:
+                case FlowControl.Interrupt:
+                case FlowControl.Exception: break;
+                default: return false;
+            }
+        }
+        return reached;
+    }
+
+    private static bool Normalizes32Wide(Instruction instruction, Register register) =>
+        Normalizes32(instruction, register)
+        || instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == register
+            && instruction.Op0Register.GetSize() == 4
+            && instruction.Mnemonic is Mnemonic.Xor or Mnemonic.Add or Mnemonic.Sub or Mnemonic.And or Mnemonic.Or or Mnemonic.Lea or Mnemonic.Shr or Mnemonic.Sar or Mnemonic.Shl;
 
     private static bool Writes(Instruction instruction, Register register) => instruction.Op0Kind == OpKind.Register
         && instruction.Op0Register.GetFullRegister() == register && instruction.Mnemonic is not (Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Push);

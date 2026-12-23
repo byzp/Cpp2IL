@@ -40,11 +40,12 @@ internal static class NativeGenericMethodCallRecovery
             foreach (var original in origins)
             {
                 if (original.IsPartialInstantiation || original.IsAbstract || original.IsVirtual && !original.IsFinal
-                    || original.DeclaringType == null || !MetadataValueProof.IsClosedClassToken(original.DeclaringType)
-                    || !original.IsStatic && original.DeclaringType.IsValueType) continue;
+                    || original.DeclaringType == null || !MetadataValueProof.IsClosedClassToken(original.DeclaringType)) continue;
+                var isValueTypeInstance = !original.IsStatic && original.DeclaringType.IsValueType;
                 var target = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
                     original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray());
-                if (target is not ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { AdjustorThunkPtr: 0 } }
+                if (target is not ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
+                    || (!isValueTypeInstance && regEntry.AdjustorThunkPtr != 0)
                     || target.UnderlyingPointer != address.UnsignedValue || convention.ReturnsViaHiddenBuffer(target)) continue;
                 if (target.IsVoid ? !(call.OpCode == OpCode.CallVoid
                         || call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable unusedRet
@@ -72,7 +73,10 @@ internal static class NativeGenericMethodCallRecovery
                 if (rebound.Operands.Count != firstArg + count + 1
                     || Origin(rebound.Operands[firstArg + count], call) is not { } hidden
                     || !ReferenceEquals(hidden.RepresentedMethod, original)) continue;
-                if (!target.IsStatic && !NativeMethodInfoDispatchRecovery.Compatible(rebound.Operands[firstArg], target.DeclaringType!)) continue;
+                var expectedReceiver = isValueTypeInstance
+                    ? (TypeAnalysisContext)new ByRefTypeAnalysisContext(target.DeclaringType!)
+                    : target.DeclaringType!;
+                if (!target.IsStatic && !NativeMethodInfoDispatchRecovery.Compatible(rebound.Operands[firstArg], expectedReceiver)) continue;
                 var addressedToType = new List<(LocalVariable Local, TypeAnalysisContext ElementType, LocalVariable? ByRefAlias)>();
                 if (target.Parameters.Where((parameter, index) => !Compatible(
                     rebound.Operands[firstArg + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType, addressedToType)).Any()) continue;

@@ -97,6 +97,14 @@ public static class IntegerSliceRecovery
             if (instruction is not { OpCode: OpCode.IntegerExtract, Operands: [_, var source, Immediate width, Immediate offset, Immediate sign] }
                 || width.Value is not (8 or 16 or 32 or 64) || offset.Value < 0 || sign.Value is not (0 or 1))
                 continue;
+            // Extracting any bit range within 0..128 of a 128-bit zero vector is identically 0.
+            if (source is VectorZeroLiteral && offset.Value + width.Value <= 128)
+            {
+                instruction.OpCode = OpCode.Move;
+                instruction.SetOperands(instruction.Operands[0], new Immediate(0));
+                changed = true;
+                continue;
+            }
             // Fold `Move v, [base + disp]` (128-bit load) followed by `IntegerExtract dst, v, width, offset, sign`
             // (where offset % 8 == 0 and offset + width <= 128) directly into a single narrow memory load
             // `[base + disp + offset/8]` when `v` has NO other uses (and the load is in the same block with

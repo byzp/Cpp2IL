@@ -51,6 +51,10 @@ internal static class CastClassRecovery
             if (TryMatchDirectIsInstCast(method, cfg, guard, guardJump, definitions, bits))
                 return true;
 
+            // Direct sealed exact-class check + invalid-cast raiser when obj is already proven non-null.
+            if (TryMatchDirectSealedCast(method, cfg, guard, guardJump, definitions, bits))
+                return true;
+
             if (NullPredicate(guardJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } nullPred)
                 continue;
 
@@ -163,6 +167,109 @@ internal static class CastClassRecovery
         return true;
     }
 
+    private static bool TryMatchDirectSealedCast(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block block,
+        Instruction jump, Dictionary<LocalVariable, Instruction> definitions, int bits)
+    {
+        if (AnyClassEqualityPredicate(jump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } eqPred)
+            return false;
+        var obj = eqPred.Object;
+        var castType = eqPred.TargetType;
+        if (!IsManagedReference(obj.Type) || !IsSealedReferenceClass(castType))
+            return false;
+
+        var target = JumpTarget(cfg, jump);
+        if (target == null || !block.Successors.Contains(target)) return false;
+        var other = block.Successors.Single(s => s != target);
+        var okBlock = eqPred.IsEqual ? target : other;
+        var throwBlock = eqPred.IsEqual ? other : target;
+
+        if (!IsMatchingThrowBlock(method, throwBlock, obj, castType, definitions))
+            return false;
+
+        var hasLocalNullCheck = block.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
+            && MetadataValueProof.SameValue(i.Operands[0], obj, definitions));
+        if (!hasLocalNullCheck && !IsDominatedByNonNullCheck(cfg, definitions, obj, block))
+            return false;
+
+        var castDest = new LocalVariable("casted_" + block.ID, new Register(null, "CAST_SEALED_" + block.ID), castType);
+        method.Locals.Add(castDest);
+
+        block.Instructions.RemoveAt(block.Instructions.Count - 1);
+        var castIns = new Instruction(jump.Index, OpCode.CastClass, castDest, castType, obj);
+        block.Instructions.Add(castIns);
+        block.Instructions.Add(new Instruction(jump.Index, OpCode.Jump, okBlock));
+
+        block.Successors.Remove(throwBlock);
+        throwBlock.Predecessors.Remove(block);
+        if (throwBlock.Predecessors.Count == 0)
+        {
+            foreach (var s in throwBlock.Successors) s.Predecessors.Remove(throwBlock);
+            cfg.Blocks.Remove(throwBlock);
+        }
+        block.CalculateBlockType();
+
+        // Re-point uses of obj in blocks dominated by okBlock to castDest (typed as castType).
+        var domAfter = new DominatorInfo(cfg);
+        foreach (var domBlock in cfg.Blocks)
+        {
+            if (!domAfter.Dominates(okBlock, domBlock)) continue;
+            foreach (var ins in domBlock.Instructions)
+            {
+                if (ReferenceEquals(ins, castIns)) continue;
+                for (var opIdx = 0; opIdx < ins.Operands.Count; opIdx++)
+                {
+                    if (ins.Operands[opIdx] is MemoryOperand mem && ReferenceEquals(mem.Base, obj))
+                    {
+                        mem.Base = castDest;
+                        ins.SetOperand(opIdx, mem);
+                    }
+                    else if (ReferenceEquals(ins.Operands[opIdx], obj) && !ReferenceEquals(ins.Destination, obj))
+                    {
+                        ins.SetOperand(opIdx, castDest);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static (LocalVariable Object, TypeAnalysisContext TargetType, bool IsEqual)? AnyClassEqualityPredicate(
+        IOperand operand, Dictionary<LocalVariable, Instruction> definitions, int bits, HashSet<LocalVariable> seen)
+    {
+        if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return AnyClassEqualityPredicate(src, definitions, bits, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && AnyClassEqualityPredicate(inner, definitions, bits, seen) is { } inv)
+            return (inv.Object, inv.TargetType, !inv.IsEqual);
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var left, var right, Immediate width, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && width.Value == bits)
+        {
+            if (HeaderOwner(left, bits, definitions) is { } lo && MetadataValueProof.ExactType(right, definitions) is { } rt) return (lo, rt, true);
+            if (HeaderOwner(right, bits, definitions) is { } ro && MetadataValueProof.ExactType(left, definitions) is { } lt) return (ro, lt, true);
+        }
+        if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] })
+        {
+            var isEq = def.OpCode == OpCode.CheckEqual;
+            if (HeaderOwner(a, bits, definitions) is { } ao && MetadataValueProof.ExactType(b, definitions) is { } bt) return (ao, bt, isEq);
+            if (HeaderOwner(b, bits, definitions) is { } bo && MetadataValueProof.ExactType(a, definitions) is { } at) return (bo, at, isEq);
+        }
+        return null;
+    }
+
+    private static LocalVariable? HeaderOwner(IOperand operand, int bits, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def))
+        {
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { operand = src; continue; }
+            if (def is { OpCode: OpCode.GetType, Operands: [_, LocalVariable recv] }) return recv;
+            return null;
+        }
+        return operand is MemoryOperand { Base: LocalVariable baseLocal, Index: null, Scale: 0, Addend: 0,
+            IsFloatingPoint: false, SignExtend: false, IsLocalStorage: false } mem
+            && mem.WidthBits == bits && (bits == 32 || !mem.ClearUpper32)
+            ? baseLocal : null;
+    }
+
     private static bool IsDominatedByNonNullCheck(ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
         LocalVariable obj, Block atBlock)
     {
@@ -172,23 +279,46 @@ internal static class CastClassRecovery
         var cur = atBlock;
         while (cur != null && cur != cfg.EntryBlock && visited.Add(cur))
         {
-            if (cur.Predecessors is [var pred] && pred.Successors.Count == 2
-                && pred.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } predJump)
+            // A dominating NullCheck on obj proves obj != null at atBlock.
+            if (cur != atBlock && cur.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
+                && ReferenceEquals(MetadataValueProof.Origin(i.Operands[0], definitions) as LocalVariable ?? i.Operands[0] as LocalVariable, canonical)))
+                return true;
+
+            if (cur.Successors.Count == 2
+                && cur.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } predJump)
             {
                 var target = JumpTarget(cfg, predJump);
-                if (target != null && pred.Successors.Contains(target)
+                if (target != null && cur.Successors.Contains(target)
                     && NullPredicate(predJump.Operands[1], definitions, 64, new HashSet<LocalVariable>()) is { } predInfo)
                 {
                     var testedCanon = MetadataValueProof.Origin(predInfo.Object, definitions) as LocalVariable ?? predInfo.Object;
                     if (ReferenceEquals(testedCanon, canonical))
                     {
-                        var nonNullEdge = predInfo.IsNull ? pred.Successors.Single(s => s != target) : target;
-                        if (cur == nonNullEdge) return true;
+                        var nullEdge = predInfo.IsNull ? target : cur.Successors.Single(s => s != target);
+                        var nonNullEdge = predInfo.IsNull ? cur.Successors.Single(s => s != target) : target;
+                        // Check that atBlock is reachable from nonNullEdge and CANNOT be reached from nullEdge without going back through cur.
+                        if (nonNullEdge == atBlock || (!CanReachWithout(nullEdge, atBlock, cur) && CanReachWithout(nonNullEdge, atBlock, cur)))
+                            return true;
                     }
                 }
             }
             if (!dominators.ImmediateDominators.TryGetValue(cur, out var idom) || idom == cur) break;
             cur = idom;
+        }
+        return false;
+    }
+
+    private static bool CanReachWithout(Block start, Block target, Block barrier)
+    {
+        var seen = new HashSet<Block> { barrier };
+        var stack = new Stack<Block>();
+        stack.Push(start);
+        while (stack.Count > 0)
+        {
+            var b = stack.Pop();
+            if (b == target) return true;
+            if (!seen.Add(b)) continue;
+            foreach (var s in b.Successors) stack.Push(s);
         }
         return false;
     }
@@ -611,11 +741,18 @@ internal static class CastClassRecovery
     private static bool IsCastReferenceTarget(TypeAnalysisContext type) =>
         MetadataValueProof.IsClosedClassToken(type) && !type.IsValueType && KeyFunctionRecovery.IsInstTarget(type);
 
-    private static bool IsSealedReferenceClass(TypeAnalysisContext type) =>
-        IsCastReferenceTarget(type)
-        && (type.Attributes & TypeAttributes.Sealed) != 0
-        && !type.IsInterface
-        && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext);
+    private static bool IsSealedReferenceClass(TypeAnalysisContext type)
+    {
+        if (!IsCastReferenceTarget(type)) return false;
+        if (type is SzArrayTypeAnalysisContext szArray)
+        {
+            var elem = szArray.ElementType;
+            return elem.IsValueType || (!elem.IsInterface && (elem.Attributes & TypeAttributes.Sealed) != 0);
+        }
+        return (type.Attributes & TypeAttributes.Sealed) != 0
+            && !type.IsInterface
+            && type is not ArrayTypeAnalysisContext;
+    }
 
     private static bool IsManagedReference(TypeAnalysisContext? type) => type is { IsValueType: false }
         && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext

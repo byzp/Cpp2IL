@@ -9,12 +9,23 @@ namespace Cpp2IL.Core.Analysis;
 
 internal static class ObjectAllocationRecovery
 {
-    internal static void ResolveKnownTypes(MethodAnalysisContext context)
+    internal static bool ResolveKnownTypes(MethodAnalysisContext context)
     {
         var instructions = context.ControlFlowGraph!.Instructions;
         var definitions = MetadataValueProof.Definitions(instructions);
+        var changed = false;
         foreach (var instruction in instructions)
         {
+            if (instruction is { OpCode: OpCode.Newobj, Operands: [LocalVariable directResult, TypeAnalysisContext directType] }
+                && CanAllocate(directType))
+            {
+                if (!ReferenceEquals(directResult.Type, directType))
+                {
+                    directResult.Type = directType;
+                    changed = true;
+                }
+                continue;
+            }
             if (instruction is not { OpCode: OpCode.Newobj, Operands: [LocalVariable result, LocalVariable klass] }
                 || MetadataValueProof.ExactType(klass, definitions) is not { } type || !CanAllocate(type)) continue;
             // Consume the proven token while SSA still describes every input.
@@ -22,7 +33,9 @@ internal static class ObjectAllocationRecovery
             // The original metadata initializer and any other use remain live.
             instruction.SetOperand(1, type);
             result.Type = type;
+            changed = true;
         }
+        return changed;
     }
 
     internal static TypeAnalysisContext ResolveType(MethodAnalysisContext context, Instruction allocation)
@@ -42,7 +55,7 @@ internal static class ObjectAllocationRecovery
         return exact;
     }
 
-    private static bool CanAllocate(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type) && !ContainsGenericVariable(type)
+    internal static bool CanAllocate(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type) && !ContainsGenericVariable(type)
         && !type.IsValueType && !type.IsAbstract && !type.IsInterface
         && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext) && type.FullName != "System.String";
 
