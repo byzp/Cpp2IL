@@ -118,20 +118,20 @@ public static class KeyFunctionRecovery
             return;
         var instructions = method.ControlFlowGraph!.Instructions;
         var definitions = MetadataValueProof.Definitions(instructions);
-        var type = MetadataValueProof.ExactType(instruction.Operands[argumentIndex], definitions);
+        var type = MetadataValueProof.ExactType(instruction.Operands[argumentIndex], definitions, method);
 
-        // Post-SSA fallback: if local has multiple definitions all moving the same exact closed type.
+        // Post-SSA fallback: if local has multiple definitions all moving the same exact class token.
         if (type == null && instruction.Operands[argumentIndex] is LocalVariable multiDefLocal)
         {
             var defs = instructions.Where(i => ReferenceEquals(i.Destination, multiDefLocal)).ToArray();
             if (defs.Length > 1 && defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, var src] }
-                && MetadataValueProof.ExactType(src, definitions) is { } t && ReferenceEquals(t, MetadataValueProof.ExactType(defs[0].Operands[1], definitions))))
-                type = MetadataValueProof.ExactType(defs[0].Operands[1], definitions);
+                && MetadataValueProof.ExactType(src, definitions, method) is { } t && ReferenceEquals(t, MetadataValueProof.ExactType(defs[0].Operands[1], definitions, method))))
+                type = MetadataValueProof.ExactType(defs[0].Operands[1], definitions, method);
         }
 
         // A class read from an object's header can be a derived runtime type.
         // Only a real constant metadata type establishes this exact target.
-        if (type == null || !MetadataValueProof.IsClosedClassToken(type))
+        if (type == null || !MetadataValueProof.IsValidClassTokenInMethod(type, method))
             return;
         if (instruction.Destination is LocalVariable result && instructions.Any(reader => !ReferenceEquals(reader, instruction)
             && reader.Operands.Any(o => !(o is LocalVariable destination && ReferenceEquals(destination, reader.Destination))

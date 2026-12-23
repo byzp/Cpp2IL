@@ -41,7 +41,7 @@ internal static class ClassInitializationGuardRecovery
         {
             if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump)
                 continue;
-            if (MetadataFlagPredicate(jump.Operands[1], definitions, new HashSet<LocalVariable>()) is not { } pred)
+            if (MetadataFlagPredicate(jump.Operands[1], definitions, method, new HashSet<LocalVariable>()) is not { } pred)
                 continue;
 
             var target = jump.Operands[0] switch { Block b => b, Instruction ins => cfg.FindBlockByInstruction(ins), _ => null };
@@ -67,8 +67,8 @@ internal static class ClassInitializationGuardRecovery
                     if (initCall == null && ins.OpCode == OpCode.Call && ins.Operands.Count >= 3
                         && ins.Operands[0] is Immediate { UnsignedValue: var callVa }
                         && X86ClassInitHelpers.IsMetadataInitializer(method.AppContext, callVa)
-                        && MetadataValueProof.ExactType(ins.Operands[2], definitions) is { } callType
-                        && ReferenceEquals(callType, pred.Type))
+                        && MetadataValueProof.ExactType(ins.Operands[2], definitions, method) is { } callType
+                        && NativeMethodInfoDispatchRecovery.SameType(callType, pred.Type))
                     {
                         initCall = ins;
                         continue;
@@ -100,8 +100,8 @@ internal static class ClassInitializationGuardRecovery
                     var initVal = phi.Operands[edge + 1];
                     if (MetadataValueProof.SameValue(initVal, bypassVal, definitions)) continue;
                     if (ChasesTo(initVal, callResult, definitions)
-                        && MetadataValueProof.ExactType(bypassVal, definitions) is { } bypassType
-                        && ReferenceEquals(bypassType, pred.Type))
+                        && MetadataValueProof.ExactType(bypassVal, definitions, method) is { } bypassType
+                        && NativeMethodInfoDispatchRecovery.SameType(bypassType, pred.Type))
                         continue;
                     phisOk = false;
                     break;
@@ -151,29 +151,29 @@ internal static class ClassInitializationGuardRecovery
         }
 
         static (TypeAnalysisContext Type, bool JumpIfZero, HashSet<Instruction> Reads)? MetadataFlagPredicate(
-            IOperand operand, Dictionary<LocalVariable, Instruction> defs, HashSet<LocalVariable> seen)
+            IOperand operand, Dictionary<LocalVariable, Instruction> defs, MethodAnalysisContext ownerMethod, HashSet<LocalVariable> seen)
         {
             if (operand is not LocalVariable local || !seen.Add(local) || !defs.TryGetValue(local, out var def))
                 return null;
             if (def is { OpCode: OpCode.Move, Operands: [_, var src] })
-                return MetadataFlagPredicate(src, defs, seen);
+                return MetadataFlagPredicate(src, defs, ownerMethod, seen);
             if (def is { OpCode: OpCode.Not, Operands: [_, var inv] }
-                && MetadataFlagPredicate(inv, defs, seen) is { } inner)
+                && MetadataFlagPredicate(inv, defs, ownerMethod, seen) is { } inner)
                 return (inner.Type, !inner.JumpIfZero, inner.Reads);
             if (def is { OpCode: OpCode.CheckEqual, Operands: [_, var eqL, Immediate { Value: 0 }] }
-                && MetadataFlagPredicate(eqL, defs, seen) is { } eqInner)
+                && MetadataFlagPredicate(eqL, defs, ownerMethod, seen) is { } eqInner)
                 return (eqInner.Type, !eqInner.JumpIfZero, eqInner.Reads);
             if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, var lhs, var rhs, Immediate { Value: 8 }, Immediate { Value: (int)IntegerFlag.Zero }] })
             {
                 var flagOp = rhs is Immediate { Value: 1 } ? lhs : lhs is Immediate { Value: 1 } ? rhs : null;
-                if (flagOp != null && MatchMetadataFlagRead(flagOp, defs) is { } flag)
+                if (flagOp != null && MatchMetadataFlagRead(flagOp, defs, ownerMethod) is { } flag)
                     return (flag.Type, true, flag.Reads);
             }
             return null;
         }
 
         static (TypeAnalysisContext Type, HashSet<Instruction> Reads)? MatchMetadataFlagRead(
-            IOperand operand, Dictionary<LocalVariable, Instruction> defs)
+            IOperand operand, Dictionary<LocalVariable, Instruction> defs, MethodAnalysisContext ownerMethod)
         {
             var reads = new HashSet<Instruction>();
             var seen = new HashSet<LocalVariable>();
@@ -186,7 +186,7 @@ internal static class ClassInitializationGuardRecovery
             // Il2CppClass::initialized_and_no_error bit 0 lives at a positive byte offset (0x132 in metadata v31 / 2021.3).
             if (operand is not MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, WidthBits: 8, IsFloatingPoint: false } mem
                 || mem.Addend is <= 0 or > 0x200
-                || MetadataValueProof.ExactType(owner, defs) is not { } type)
+                || MetadataValueProof.ExactType(owner, defs, ownerMethod) is not { } type)
                 return null;
             return (type, reads);
         }

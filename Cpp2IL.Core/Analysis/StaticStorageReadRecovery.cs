@@ -34,12 +34,14 @@ internal static class StaticStorageReadRecovery
                     MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, IsFloatingPoint: false } memory] }
                 || memory.Addend != offset
                 || memory.WidthBits != method.AppContext.Binary.PointerSizeBytes * 8
-                || !ReferenceEquals(MetadataValueProof.ExactType(owner, definitions), storage.OwnerType)
-                || !ObjectAllocationRecovery.IsInitializedBefore(method, instruction, storage.OwnerType)
-                    && (storage.OwnerType.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0
-                || !storage.OwnerType.Fields.Any(f => f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0)
+                || MetadataValueProof.ExactType(owner, definitions, method) is not { } exactOwner
+                || !NativeMethodInfoDispatchRecovery.SameType(exactOwner, storage.OwnerType)) continue;
+            var ownerDef = storage.OwnerType is GenericInstanceTypeAnalysisContext git ? git.GenericType : storage.OwnerType;
+            if (!ObjectAllocationRecovery.IsInitializedBefore(method, instruction, storage.OwnerType)
+                    && (ownerDef.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0
+                || !ownerDef.Fields.Any(f => f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0)
                 || instructions.SelectMany(i => i.Operands).OfType<FieldReference>().Any(f => ReferenceEquals(f.Local, result)
-                    && (!f.Field.IsStatic || !ReferenceEquals(f.Field.DeclaringType, storage.OwnerType)))) continue;
+                    && (!f.Field.IsStatic || !NativeMethodInfoDispatchRecovery.SameType(f.Field.DeclaringType, storage.OwnerType)))) continue;
             reads.Add(instruction);
         }
         return reads;

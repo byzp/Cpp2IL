@@ -19,7 +19,8 @@ internal static class MetadataValueProof
         return operand;
     }
 
-    internal static TypeAnalysisContext? ExactType(IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    internal static TypeAnalysisContext? ExactType(IOperand operand, Dictionary<LocalVariable, Instruction> definitions,
+        MethodAnalysisContext? ownerMethod = null)
     {
         var pending = new Stack<IOperand>(); pending.Push(operand);
         var visited = new HashSet<LocalVariable>();
@@ -29,7 +30,8 @@ internal static class MetadataValueProof
             var value = pending.Pop();
             if (value is RuntimeClassTypeAnalysisContext runtimeClass)
                 value = runtimeClass.RepresentedType;
-            if (value is TypeAnalysisContext type && IsClosedClassToken(type))
+            if (value is TypeAnalysisContext type
+                && (ownerMethod != null ? IsValidClassTokenInMethod(type, ownerMethod) : IsClosedClassToken(type)))
             {
                 if (result != null && !ReferenceEquals(result, type)) return null;
                 result = type;
@@ -51,6 +53,22 @@ internal static class MetadataValueProof
     internal static bool IsClosedClassToken(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type)
         && (type is not ReferencedTypeAnalysisContext || type is GenericInstanceTypeAnalysisContext)
         && !HasGenericVariable(type);
+
+    internal static bool IsValidClassTokenInMethod(TypeAnalysisContext type, MethodAnalysisContext method) =>
+        IsClosedClassToken(type)
+        || KeyFunctionRecovery.IsInstTarget(type)
+            && (type is not ReferencedTypeAnalysisContext || type is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+            && OnlyOwnedGenericVariables(type, method);
+
+    private static bool OnlyOwnedGenericVariables(TypeAnalysisContext type, MethodAnalysisContext method) => type switch
+    {
+        GenericParameterTypeAnalysisContext gp =>
+            ReferenceEquals(gp.Owner, method) || ReferenceEquals(gp.Owner, method.DeclaringType)
+            || method is OpenGenericSharedMethodAnalysisContext open && ReferenceEquals(gp.Owner, open.OpenDefinition),
+        GenericInstanceTypeAnalysisContext generic => generic.GenericArguments.All(arg => OnlyOwnedGenericVariables(arg, method)),
+        WrappedTypeAnalysisContext wrapped => OnlyOwnedGenericVariables(wrapped.ElementType, method),
+        _ => type.GenericParameters.Count == 0,
+    };
 
     private static bool HasGenericVariable(TypeAnalysisContext type) => type switch
     {

@@ -342,6 +342,18 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
     protected MethodAnalysisContext(ApplicationAnalysisContext context) : base(0, context)
     { }
 
+    protected MethodAnalysisContext(MethodAnalysisContext source) : base(source.Token, source.AppContext)
+    {
+        DeclaringType = source.DeclaringType;
+        Definition = source.Definition;
+        Parameters = source.Parameters;
+        _genericParameters = source.GenericParameters;
+        OverrideAttributes = source.OverrideAttributes;
+        OverrideImplAttributes = source.OverrideImplAttributes;
+        OverrideReturnType = source.OverrideReturnType;
+        OverrideName = source.OverrideName;
+    }
+
     [MemberNotNull(nameof(ConvertedIsil))]
     public void Analyze() => Analyze(allowLargeMethods: false);
 

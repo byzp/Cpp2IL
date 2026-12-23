@@ -15,6 +15,30 @@ public static class GenericInstanceFieldLayout
         return FindField(owner, targetOffset, pointerSize, ref offset, [], out _);
     }
 
+    public static FieldAnalysisContext? FindStaticFieldAtOffset(TypeAnalysisContext owner, long targetOffset)
+    {
+        var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
+        var instance = owner as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? owner;
+        var offset = 0L;
+        foreach (var declaredField in definition.Fields)
+        {
+            if (!declaredField.IsStatic || (declaredField.Attributes & System.Reflection.FieldAttributes.Literal) != 0)
+                continue;
+            // ThreadStatic fields live in TLS, not in static_fields storage.
+            if (declaredField.CustomAttributes?.Any(a => a.Constructor?.DeclaringType?.FullName == "System.ThreadStaticAttribute") == true)
+                continue;
+            var field = instance == null ? declaredField : new ConcreteGenericFieldAnalysisContext(declaredField, instance);
+            if (GetSizeAndAlignment(field.FieldType, pointerSize) is not var (size, alignment))
+                return null;
+            offset = (offset + alignment - 1) & ~(alignment - 1);
+            if (offset == targetOffset)
+                return field;
+            offset += size;
+        }
+        return null;
+    }
+
     private static FieldAnalysisContext? FindField(TypeAnalysisContext owner, long targetOffset, int pointerSize,
         ref long offset, HashSet<TypeAnalysisContext> visited, out bool layoutKnown)
     {

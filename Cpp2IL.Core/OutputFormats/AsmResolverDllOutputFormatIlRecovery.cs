@@ -116,6 +116,38 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
                 methodContext.PutExtraData("IlRecoveryStatus", "Recovered");
                 Interlocked.Increment(ref SuccessfulMethodCount);
             }
+            else if (methodContext.UnderlyingPointer == 0
+                && OpenGenericBodyResolution.TryCreateAnalysisContext(methodContext) is { } sharedContext)
+            {
+                try
+                {
+                    sharedContext.EnsureRawBytes();
+                    sharedContext.Analyze(allowLargeMethods: true);
+                    if (sharedContext.ConvertedIsil.Count == 0)
+                    {
+                        FillMethodBodyWithStub(methodDefinition);
+                        methodContext.PutExtraData("IlRecoveryStatus", "NoRecoveredInstructions");
+                    }
+                    else
+                    {
+                        IlGenerator.GenerateIl(sharedContext, methodDefinition);
+                        if (sharedContext.AnalysisWarnings.Count != 0)
+                            methodContext.AnalysisWarnings.AddRange(sharedContext.AnalysisWarnings);
+                        var issues = sharedContext.GetExtraData<string[]>("IlGenerationIssues");
+                        if (issues is { Length: > 0 })
+                            methodContext.PutExtraData("IlGenerationIssues", issues);
+                        var partial = sharedContext.AnalysisWarnings.Count != 0 || issues is { Length: > 0 }
+                            || methodDefinition.CilMethodBody!.Instructions.Any(i =>
+                            i.Operand is IMethodDescriptor descriptor && descriptor.Name == "NoteDecompilerIssue");
+                        methodContext.PutExtraData("IlRecoveryStatus", partial ? "Partial" : "Recovered");
+                        Interlocked.Increment(ref SuccessfulMethodCount);
+                    }
+                }
+                finally
+                {
+                    sharedContext.ReleaseAnalysisData();
+                }
+            }
             else
             {
                 methodContext.Analyze(allowLargeMethods: true);

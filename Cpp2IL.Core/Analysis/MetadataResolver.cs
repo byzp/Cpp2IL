@@ -513,6 +513,22 @@ public static class MetadataResolver
         if (staticOwner == null && (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
             || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8))
             return null;
+        if (staticOwner == null && owner is GenericParameterTypeAnalysisContext gpOwner)
+        {
+            // Follow non-interface base-class constraints on a generic parameter (e.g. T : MonoBehaviour -> UnityEngine.Object.m_CachedPtr).
+            foreach (var constraint in gpOwner.ConstraintTypes)
+            {
+                if (constraint.IsInterface || constraint.IsValueType) continue;
+                for (var candidate = constraint; candidate != null; candidate = candidate.BaseType)
+                {
+                    var found = candidate.Fields.FirstOrDefault(f => !f.IsStatic
+                        && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0 && f.Offset == offset);
+                    if (found != null)
+                        return new FieldReference(found, local, (int)offset);
+                }
+            }
+            return null;
+        }
         var genericOwner = owner as GenericInstanceTypeAnalysisContext;
 
         FieldAnalysisContext? field;
@@ -525,6 +541,12 @@ public static class MetadataResolver
         else if (staticOwner == null && owner.GenericParameters.Count > 0)
         {
             field = GenericInstanceFieldLayout.FindFieldAtOffset(owner, offset);
+        }
+        else if (staticOwner != null && (genericOwner != null || staticOwner.GenericParameters.Count > 0))
+        {
+            var staticGit = genericOwner ?? new GenericInstanceTypeAnalysisContext(staticOwner, staticOwner.GenericParameters);
+            field = GenericInstanceFieldLayout.FindStaticFieldAtOffset(staticGit, offset);
+            return field == null ? null : new FieldReference(field, local, (int)offset);
         }
         else
         {

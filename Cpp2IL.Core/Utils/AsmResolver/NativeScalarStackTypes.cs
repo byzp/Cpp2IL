@@ -21,11 +21,20 @@ internal static class NativeScalarStackTypes
             if (assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")?.ManifestModule is not { } module) continue;
             foreach (var method in assembly.Types.SelectMany(type => type.Methods))
             {
-                if (method.UnderlyingPointer == 0 || method.GetExtraData<MethodDefinition>("AsmResolverMethod") is not { } definition
+                if (method.GetExtraData<MethodDefinition>("AsmResolverMethod") is not { } definition
                     || !shouldRecover(definition) || !definition.IsManagedMethodWithBody()) continue;
+                var analysisMethod = method;
+                OpenGenericSharedMethodAnalysisContext? sharedAdapter = null;
+                if (method.UnderlyingPointer == 0)
+                {
+                    sharedAdapter = OpenGenericBodyResolution.TryCreateAnalysisContext(method);
+                    if (sharedAdapter == null) continue;
+                    sharedAdapter.EnsureRawBytes();
+                    analysisMethod = sharedAdapter;
+                }
                 try
                 {
-                    foreach (var size in NativeScalarStackStorage.CollectSizes(method)) _ = Get(module, size);
+                    foreach (var size in NativeScalarStackStorage.CollectSizes(analysisMethod)) _ = Get(module, size);
                 }
                 catch (Exception)
                 {
@@ -33,6 +42,10 @@ internal static class NativeScalarStackTypes
                     // analysis failure. An unexpected size cannot be added to
                     // the already collected metadata tree during serialization.
                     continue;
+                }
+                finally
+                {
+                    sharedAdapter?.ReleaseAnalysisData();
                 }
             }
             Prepared.GetValue(module, _ => new object());

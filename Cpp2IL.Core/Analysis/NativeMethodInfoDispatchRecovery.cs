@@ -127,7 +127,15 @@ internal static class NativeMethodInfoDispatchRecovery
 
     internal static bool Compatible(IOperand value, TypeAnalysisContext expected)
     {
-        if (expected is PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
+        if (expected is PointerTypeAnalysisContext) return false;
+        if (expected is GenericParameterTypeAnalysisContext expectedGp)
+        {
+            if (!OpenGenericBodyResolution.IsReferenceConstrained(expectedGp)) return false;
+            if (value is Immediate { Value: 0 }) return true;
+            var actualGpType = value switch { LocalVariable local => local.Type, FieldReference field => field.Field.FieldType,
+                ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var elem } } => elem, _ => null };
+            return actualGpType != null && SameType(actualGpType, expectedGp);
+        }
         if (expected is ByRefTypeAnalysisContext expectedByRef)
         {
             if (value is LocalVariable { Type: ByRefTypeAnalysisContext actualByRef })
@@ -147,8 +155,17 @@ internal static class NativeMethodInfoDispatchRecovery
             StringLiteral => expected.AppContext.SystemTypes.SystemStringType, _ => null };
         if (actual == null || actual is RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
             or StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
-            || actual is ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext)) return false;
+            || actual is ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or GenericParameterTypeAnalysisContext)) return false;
         if (SameType(actual, expected)) return true;
+        if (actual is GenericParameterTypeAnalysisContext actualGp)
+        {
+            if (!OpenGenericBodyResolution.IsReferenceConstrained(actualGp)) return false;
+            if (ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemObjectType)) return true;
+            foreach (var constraint in actualGp.ConstraintTypes)
+                for (var c = constraint; c != null; c = c.BaseType)
+                    if (SameType(c, expected) || ImplementsInterface(c, expected)) return true;
+            return false;
+        }
         if (actual.IsValueType || expected.IsValueType) return false;
         if (ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemObjectType)) return true;
         for (var current = actual; current != null; current = current.BaseType)
@@ -175,6 +192,8 @@ internal static class NativeMethodInfoDispatchRecovery
     internal static bool SameType(TypeAnalysisContext actual, TypeAnalysisContext expected)
     {
         if (ReferenceEquals(actual, expected)) return true;
+        if (actual is GenericParameterTypeAnalysisContext ga && expected is GenericParameterTypeAnalysisContext gb)
+            return ga.Type == gb.Type && ga.Index == gb.Index && ReferenceEquals(ga.Owner, gb.Owner);
         if (actual is GenericInstanceTypeAnalysisContext a && expected is GenericInstanceTypeAnalysisContext b)
             return SameType(a.GenericType, b.GenericType) && a.GenericArguments.Count == b.GenericArguments.Count
                 && a.GenericArguments.Zip(b.GenericArguments, SameType).All(equal => equal);

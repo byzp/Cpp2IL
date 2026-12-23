@@ -534,7 +534,8 @@ public static class IlGenerator
                 if (instruction.Operands is not [_, TypeAnalysisContext castType, var castObject] || !KeyFunctionRecovery.IsInstTarget(castType) || castType.IsValueType)
                     throw new DecompilerException("Cannot recover type cast without a valid managed reference type token");
                 LoadOperand(castObject, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
-                instructions.Add(CilOpCodes.Castclass, castType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(castType is GenericParameterTypeAnalysisContext ? CilOpCodes.Unbox_Any : CilOpCodes.Castclass,
+                    castType.ToTypeSignature().ToTypeDefOrRef());
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -581,6 +582,8 @@ public static class IlGenerator
 
             case OpCode.NullCheck:
                 LoadOperand(instruction.Operands[0], method, locals, writeLine);
+                if (DestinationType(instruction.Operands[0]) is GenericParameterTypeAnalysisContext nullCheckedGp)
+                    instructions.Add(CilOpCodes.Box, nullCheckedGp.ToTypeSignature().ToTypeDefOrRef());
                 var checkedObject = new CilInstruction(CilOpCodes.Nop);
                 instructions.Add(CilOpCodes.Brtrue, checkedObject.CreateLabel());
                 if (instruction.Operands is [_, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true,
@@ -813,9 +816,10 @@ public static class IlGenerator
                                 AddressOf { Target: ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } } => array.ElementType,
                                 LocalVariable { Type: ByRefTypeAnalysisContext reference } => reference.ElementType,
                                 LocalVariable { Type: { IsValueType: true } valueType } => valueType,
+                                LocalVariable { Type: GenericParameterTypeAnalysisContext gpType } => gpType,
                                 _ => null,
                             };
-                        if (constrainedType != null && receiver is LocalVariable { Type.IsValueType: true } value)
+                        if (constrainedType != null && receiver is LocalVariable { Type: { IsValueType: true } or GenericParameterTypeAnalysisContext } value)
                             LoadLocalAddress(value, method, locals);
                         else
                             LoadOperand(receiver, method, locals, writeLine, targetMethod.DeclaringType);
@@ -964,6 +968,8 @@ public static class IlGenerator
                     || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
                 var comparisonType = !hasFloatConversion && instruction.OpCode is (OpCode.CheckEqual or OpCode.CheckNotEqual)
                     ? DestinationType(instruction.Operands[1]) ?? DestinationType(instruction.Operands[2]) : null;
+                if (comparisonType is GenericParameterTypeAnalysisContext)
+                    comparisonType = context.AppContext.SystemTypes.SystemObjectType;
 
                 if (scalarArithmetic && IsNativeScalarAggregate(instruction.Operands[1]))
                     LoadScalarStackBits(instruction.Operands[1], 8, method, locals, writeLine);
@@ -1672,6 +1678,8 @@ public static class IlGenerator
         }
         var referenceType = ManagedReference(left is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(left))
             ?? ManagedReference(right is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(right));
+        if (referenceType is GenericParameterTypeAnalysisContext)
+            referenceType = context.AppContext.SystemTypes.SystemObjectType;
         if (referenceType != null)
         {
             if (width == 64 && !test && flag == IntegerFlag.Carry && IsZeroConstant(left))
@@ -1897,12 +1905,45 @@ public static class IlGenerator
             return;
         }
 
+        // A zero constant targeting an open generic parameter T must use initobj !T (valid for both
+        // value and reference instantiations in verifiable CIL) rather than ldnull.
+        if (expectedType is GenericParameterTypeAnalysisContext && IsZeroConstant(operand))
+        {
+            var defaultLocal = new CilLocalVariable(expectedType.ToTypeSignature());
+            method.CilMethodBody.LocalVariables.Add(defaultLocal);
+            instructions.Add(CilOpCodes.Ldloca, defaultLocal);
+            instructions.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+            instructions.Add(CilOpCodes.Ldloc, defaultLocal);
+            return;
+        }
+
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
         if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
         {
             instructions.Add(CilOpCodes.Ldnull);
             return;
+        }
+
+        // Coercions between an open generic parameter T and a reference type (e.g. System.Object or
+        // a base/interface constraint): box !T -> object, and object -> unbox.any !T.
+        if (expectedType != null && operand is LocalVariable or FieldReference or ArrayAccess)
+        {
+            var actualOpType = DestinationType(operand);
+            if (actualOpType is GenericParameterTypeAnalysisContext actualGp
+                && expectedType is not GenericParameterTypeAnalysisContext && !expectedType.IsValueType)
+            {
+                LoadOperand(operand, method, locals, writeLine, actualGp);
+                instructions.Add(CilOpCodes.Box, actualGp.ToTypeSignature().ToTypeDefOrRef());
+                return;
+            }
+            if (expectedType is GenericParameterTypeAnalysisContext expectedGp
+                && actualOpType is { IsValueType: false } and not GenericParameterTypeAnalysisContext)
+            {
+                LoadOperand(operand, method, locals, writeLine, actualOpType);
+                instructions.Add(CilOpCodes.Unbox_Any, expectedGp.ToTypeSignature().ToTypeDefOrRef());
+                return;
+            }
         }
 
         // A scalar stack argument can carry a complete reference-free value
@@ -2185,7 +2226,7 @@ public static class IlGenerator
                         "System.Double" => CilOpCodes.Ldind_R8,
                         "System.IntPtr" or "System.UIntPtr" => CilOpCodes.Ldind_I,
                         _ when memoryType is PointerTypeAnalysisContext => CilOpCodes.Ldind_I,
-                        _ => memoryType.IsValueType ? CilOpCodes.Ldobj : CilOpCodes.Ldind_Ref,
+                        _ => memoryType.IsValueType || memoryType is GenericParameterTypeAnalysisContext ? CilOpCodes.Ldobj : CilOpCodes.Ldind_Ref,
                     };
                     instructions.Add(loadCode == CilOpCodes.Ldobj
                         ? new CilInstruction(loadCode, memoryType.ToTypeSignature().ToTypeDefOrRef()) : new CilInstruction(loadCode));
@@ -2402,7 +2443,11 @@ public static class IlGenerator
         if (local.Type is { IsValueType: true })
             LoadLocalAddress(local, method, locals);
         else
+        {
             LoadLocal(local, method, locals);
+            if (local.Type is GenericParameterTypeAnalysisContext gp)
+                method.CilMethodBody!.Instructions.Add(CilOpCodes.Box, gp.ToTypeSignature().ToTypeDefOrRef());
+        }
     }
 
     private static CilLocalVariable? LoadScalarFieldAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals,
@@ -3224,7 +3269,7 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Stloc, scratchValue);
                     LoadNativeMemoryAddress(memory, method, locals, writeLine, memoryType);
                     instructions.Add(CilOpCodes.Ldloc, scratchValue);
-                    instructions.Add(memoryType.IsValueType || memoryType is PointerTypeAnalysisContext
+                    instructions.Add(memoryType.IsValueType || memoryType is PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext
                         ? new CilInstruction(CilOpCodes.Stobj, memoryType.ToTypeSignature().ToTypeDefOrRef())
                         : new CilInstruction(CilOpCodes.Stind_Ref));
                     break;
