@@ -1373,7 +1373,19 @@ public static class IlGenerator
 
         if (width is not (8 or 16 or 32 or 64) || offset < 0 || width + offset > 64)
             throw new DecompilerException("Invalid integer register extraction");
-        if (!TryLoadScalarRegisterBits(instruction.Operands[1], width + offset, method, locals, writeLine))
+        // Multi-field AutoLayout scalar structs (e.g. ValueTuple<bool, int>) are marshaled field-by-field
+        // and must reject any extraction observing undefined native padding bytes.
+        if (offset % 8 == 0 && DestinationType(instruction.Operands[1]) is { IsValueType: true, IsEnumType: false } autoStruct
+            && NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(autoStruct, true, out var autoPlan))
+        {
+            var startByte = offset / 8;
+            var byteCount = width / 8;
+            if (startByte + byteCount > autoPlan.SizeBytes
+                || Enumerable.Range(startByte, byteCount).Any(b => !autoPlan.DefinedBytes[b]))
+                throw new DecompilerException("Cannot prove all copied native scalar value bytes");
+            EmitPackAutoLayoutBits(instruction.Operands[1], autoStruct, autoPlan, autoPlan.SizeBytes, method, locals, writeLine);
+        }
+        else if (!TryLoadScalarRegisterBits(instruction.Operands[1], width + offset, method, locals, writeLine))
         {
             if (!IsNativeIntegerValue(instruction.Operands[1]))
                 throw new DecompilerException("Cannot recover integer extraction from an unavailable native register value");
@@ -1556,7 +1568,9 @@ public static class IlGenerator
         && value.AppContext.InstructionSet is InstructionSets.X86InstructionSet
         // Larger values use an address in the Windows argument register.
         // A packed XMM aggregate also has a separate scalar-lane recovery path.
-        && (Cpp2IL.Core.Utils.TypeSizes.UnboxedSize(value, 8) is 1 or 2 or 4 or 8 || NativeScalarValueLayout.RegisterWidth(value) != null);
+        && (Cpp2IL.Core.Utils.TypeSizes.UnboxedSize(value, 8) is 1 or 2 or 4 or 8
+            || NativeScalarValueLayout.RegisterWidth(value) != null
+            || NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(value, false, out _));
 
     private static bool TryLoadScalarRegisterBits(IOperand source, int consumedBits, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
@@ -1901,13 +1915,22 @@ public static class IlGenerator
             && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
             && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
         {
-            var width = NativeScalarValueLayout.MemoryWidth(expectedType)
-                ?? throw new DecompilerException("Cannot recover a scalar stack value with an unproven layout");
-            if (scalarBytes.WidthBits != width)
-                throw new DecompilerException("Scalar stack value read differs from its native width");
-            LoadNativeMemoryAddress(scalarBytes, method, locals, writeLine, expectedType);
-            instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
-            return;
+            if (NativeScalarValueLayout.MemoryWidth(expectedType) is { } width)
+            {
+                if (scalarBytes.WidthBits != width)
+                    throw new DecompilerException("Scalar stack value read differs from its native width");
+                LoadNativeMemoryAddress(scalarBytes, method, locals, writeLine, expectedType);
+                instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+                return;
+            }
+            if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out var stackPlan))
+            {
+                if (scalarBytes.WidthBits != stackPlan.SizeBytes * 8)
+                    throw new DecompilerException("Scalar stack value read differs from its native width");
+                EmitLoadAutoLayoutFromStack(scalarBytes, expectedType, stackPlan, method, locals, writeLine);
+                return;
+            }
+            throw new DecompilerException("Cannot recover a scalar stack value with an unproven layout");
         }
 
         if (expectedType is { IsValueType: true, IsEnumType: false }
@@ -1916,15 +1939,22 @@ public static class IlGenerator
             && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
             && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
         {
-            var width = NativeScalarValueLayout.RegisterWidth(expectedType)
-                ?? throw new DecompilerException("Cannot recover a native scalar value from integer bits with an unproven layout");
-            LoadScalarFieldBits(operand, width / 8, method, locals, writeLine);
-            var bits = new CilLocalVariable(width == 64 ? module.CorLibTypeFactory.Int64 : module.CorLibTypeFactory.Int32);
-            method.CilMethodBody!.LocalVariables.Add(bits);
-            instructions.Add(CilOpCodes.Stloc, bits);
-            instructions.Add(CilOpCodes.Ldloca, bits);
-            instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
-            return;
+            if (NativeScalarValueLayout.RegisterWidth(expectedType) is { } width)
+            {
+                LoadScalarFieldBits(operand, width / 8, method, locals, writeLine);
+                var bits = new CilLocalVariable(width == 64 ? module.CorLibTypeFactory.Int64 : module.CorLibTypeFactory.Int32);
+                method.CilMethodBody!.LocalVariables.Add(bits);
+                instructions.Add(CilOpCodes.Stloc, bits);
+                instructions.Add(CilOpCodes.Ldloca, bits);
+                instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+                return;
+            }
+            if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out var regPlan))
+            {
+                EmitLoadAutoLayoutFromBits(operand, expectedType, regPlan, method, locals, writeLine);
+                return;
+            }
+            throw new DecompilerException("Cannot recover a native scalar value from integer bits with an unproven layout");
         }
 
         // Native registers retain their full bits, but a managed signature
@@ -1985,8 +2015,14 @@ public static class IlGenerator
                 if (expectedType is { IsValueType: true } && expectedType.FullName is not ("System.Int64" or "System.UInt64")
                     && NativeFieldSpanAnalysisContext.Width(expectedType) == null)
                 {
-                    if (NativeReferenceValueCopies.ContainsReferences(expectedType)) NativeReferenceValueCopies.RequireCompleteLayout(expectedType);
-                    else NativeAggregateFieldAnalysisContext.Create(expectedType).RequireManagedLayout();
+                    if (NativeReferenceValueCopies.ContainsReferences(expectedType))
+                        NativeReferenceValueCopies.RequireCompleteLayout(expectedType);
+                    else if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out _))
+                    { /* initobj zero-initializes every AutoLayout field cleanly */ }
+                    else if (Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) > 16)
+                        NativeStackValueArguments.RequireStorageLayout(expectedType, emitted: true, allowReferences: true);
+                    else
+                        NativeAggregateFieldAnalysisContext.Create(expectedType).RequireManagedLayout();
                     var value = new CilLocalVariable(expectedType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(value);
                     instructions.Add(CilOpCodes.Ldloca, value); instructions.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
                     instructions.Add(CilOpCodes.Ldloc, value);
@@ -2545,6 +2581,13 @@ public static class IlGenerator
         if (DestinationType(source) is { IsValueType: true, IsEnumType: false } value
             && NativeScalarValueLayout.Width(value) == null)
         {
+            if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(value, true, out var autoPlan))
+            {
+                if (widthBytes <= 0 || widthBytes > autoPlan.SizeBytes)
+                    throw new DecompilerException("Cannot prove all copied native scalar value bytes");
+                EmitPackAutoLayoutBits(source, value, autoPlan, widthBytes, method, locals, writeLine);
+                return;
+            }
             NativeScalarValueLayout.RequireCopy(value, widthBytes);
             var temporary = new CilLocalVariable(value.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(temporary);
             LoadOperand(source, method, locals, writeLine, value);
@@ -2553,6 +2596,183 @@ public static class IlGenerator
             il.Add(widthBytes switch { 1 => CilOpCodes.Ldind_U1, 2 => CilOpCodes.Ldind_U2, 4 => CilOpCodes.Ldind_U4, _ => CilOpCodes.Ldind_I8 });
         }
         else LoadScalarFieldBits(source, widthBytes, method, locals, writeLine);
+    }
+
+    private static void EmitLoadAutoLayoutFromStack(MemoryOperand scalarBytes, TypeAnalysisContext expectedType,
+        NativeScalarValueLayout.AutoLayoutFieldPlan plan, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var result = new CilLocalVariable(expectedType.ToTypeSignature());
+        method.CilMethodBody.LocalVariables.Add(result);
+        il.Add(CilOpCodes.Ldloca, result);
+        il.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+
+        foreach (var f in plan.Fields)
+        {
+            il.Add(CilOpCodes.Ldloca, result);
+            var slice = new MemoryOperand(scalarBytes.Base, addend: scalarBytes.Addend + f.NativeOffset)
+            {
+                IsLocalStorage = true,
+                WidthBits = f.WidthBytes * 8,
+            };
+            var underlying = f.InstantiatedType.IsEnumType && f.InstantiatedType.EnumUnderlyingType is { } u ? u : f.InstantiatedType;
+            LoadNativeMemoryAddress(slice, method, locals, writeLine, underlying);
+            il.Add(underlying.FullName switch
+            {
+                "System.Boolean" or "System.Byte" => CilOpCodes.Ldind_U1,
+                "System.SByte" => CilOpCodes.Ldind_I1,
+                "System.UInt16" or "System.Char" => CilOpCodes.Ldind_U2,
+                "System.Int16" => CilOpCodes.Ldind_I2,
+                "System.UInt32" => CilOpCodes.Ldind_U4,
+                "System.Int32" => CilOpCodes.Ldind_I4,
+                "System.Int64" or "System.UInt64" => CilOpCodes.Ldind_I8,
+                "System.Single" => CilOpCodes.Ldind_R4,
+                "System.Double" => CilOpCodes.Ldind_R8,
+                _ => CilOpCodes.Ldind_I,
+            });
+            if (underlying.FullName == "System.Boolean")
+            {
+                il.Add(CilOpCodes.Ldc_I4_0);
+                il.Add(CilOpCodes.Cgt_Un);
+            }
+            il.Add(CilOpCodes.Stfld, f.Field.ToFieldDescriptor());
+        }
+
+        il.Add(CilOpCodes.Ldloc, result);
+    }
+
+    private static void EmitLoadAutoLayoutFromBits(IOperand source, TypeAnalysisContext expectedType,
+        NativeScalarValueLayout.AutoLayoutFieldPlan plan, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        LoadScalarFieldBits(source, plan.SizeBytes, method, locals, writeLine);
+        il.Add(CilOpCodes.Conv_U8);
+        var bits = new CilLocalVariable(factory.UInt64);
+        method.CilMethodBody.LocalVariables.Add(bits);
+        il.Add(CilOpCodes.Stloc, bits);
+
+        var result = new CilLocalVariable(expectedType.ToTypeSignature());
+        method.CilMethodBody.LocalVariables.Add(result);
+        il.Add(CilOpCodes.Ldloca, result);
+        il.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+
+        foreach (var f in plan.Fields)
+        {
+            il.Add(CilOpCodes.Ldloca, result);
+            il.Add(CilOpCodes.Ldloc, bits);
+            if (f.NativeOffset != 0)
+            {
+                il.Add(CilOpCodes.Ldc_I4, f.NativeOffset * 8);
+                il.Add(CilOpCodes.Shr_Un);
+            }
+            var underlying = f.InstantiatedType.IsEnumType && f.InstantiatedType.EnumUnderlyingType is { } u ? u : f.InstantiatedType;
+            if (underlying.FullName == "System.Single")
+            {
+                var tmpI4 = new CilLocalVariable(factory.Int32);
+                method.CilMethodBody.LocalVariables.Add(tmpI4);
+                il.Add(CilOpCodes.Conv_I4);
+                il.Add(CilOpCodes.Stloc, tmpI4);
+                il.Add(CilOpCodes.Ldloca, tmpI4);
+                il.Add(CilOpCodes.Ldind_R4);
+            }
+            else if (underlying.FullName == "System.Double")
+            {
+                var tmpI8 = new CilLocalVariable(factory.Int64);
+                method.CilMethodBody.LocalVariables.Add(tmpI8);
+                il.Add(CilOpCodes.Conv_I8);
+                il.Add(CilOpCodes.Stloc, tmpI8);
+                il.Add(CilOpCodes.Ldloca, tmpI8);
+                il.Add(CilOpCodes.Ldind_R8);
+            }
+            else
+            {
+                il.Add(underlying.FullName switch
+                {
+                    "System.Boolean" or "System.Byte" => CilOpCodes.Conv_U1,
+                    "System.SByte" => CilOpCodes.Conv_I1,
+                    "System.UInt16" or "System.Char" => CilOpCodes.Conv_U2,
+                    "System.Int16" => CilOpCodes.Conv_I2,
+                    "System.UInt32" => CilOpCodes.Conv_U4,
+                    "System.Int32" => CilOpCodes.Conv_I4,
+                    "System.Int64" => CilOpCodes.Conv_I8,
+                    "System.UInt64" => CilOpCodes.Conv_U8,
+                    "System.IntPtr" => CilOpCodes.Conv_I,
+                    _ => CilOpCodes.Conv_U,
+                });
+                if (underlying.FullName == "System.Boolean")
+                {
+                    il.Add(CilOpCodes.Ldc_I4_0);
+                    il.Add(CilOpCodes.Cgt_Un);
+                }
+            }
+            il.Add(CilOpCodes.Stfld, f.Field.ToFieldDescriptor());
+        }
+
+        il.Add(CilOpCodes.Ldloc, result);
+    }
+
+    private static void EmitPackAutoLayoutBits(IOperand source, TypeAnalysisContext valueType,
+        NativeScalarValueLayout.AutoLayoutFieldPlan plan, int widthBytes, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var il = method.CilMethodBody!.Instructions;
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+        var temp = new CilLocalVariable(valueType.ToTypeSignature());
+        method.CilMethodBody.LocalVariables.Add(temp);
+        LoadOperand(source, method, locals, writeLine, valueType);
+        il.Add(CilOpCodes.Stloc, temp);
+
+        var packed = new CilLocalVariable(factory.UInt64);
+        method.CilMethodBody.LocalVariables.Add(packed);
+        il.Add(CilOpCodes.Ldc_I8, 0L);
+        il.Add(CilOpCodes.Stloc, packed);
+
+        foreach (var f in plan.Fields)
+        {
+            if (f.NativeOffset >= widthBytes) continue;
+            il.Add(CilOpCodes.Ldloc, packed);
+            il.Add(CilOpCodes.Ldloca, temp);
+            il.Add(CilOpCodes.Ldfld, f.Field.ToFieldDescriptor());
+            var underlying = f.InstantiatedType.IsEnumType && f.InstantiatedType.EnumUnderlyingType is { } u ? u : f.InstantiatedType;
+            if (underlying.FullName == "System.Single")
+            {
+                var tmpF = new CilLocalVariable(factory.Single);
+                method.CilMethodBody.LocalVariables.Add(tmpF);
+                il.Add(CilOpCodes.Stloc, tmpF);
+                il.Add(CilOpCodes.Ldloca, tmpF);
+                il.Add(CilOpCodes.Ldind_U4);
+                il.Add(CilOpCodes.Conv_U8);
+            }
+            else if (underlying.FullName == "System.Double")
+            {
+                var tmpD = new CilLocalVariable(factory.Double);
+                method.CilMethodBody.LocalVariables.Add(tmpD);
+                il.Add(CilOpCodes.Stloc, tmpD);
+                il.Add(CilOpCodes.Ldloca, tmpD);
+                il.Add(CilOpCodes.Ldind_I8);
+                il.Add(CilOpCodes.Conv_U8);
+            }
+            else
+            {
+                if (f.WidthBytes == 1) il.Add(CilOpCodes.Conv_U1);
+                else if (f.WidthBytes == 2) il.Add(CilOpCodes.Conv_U2);
+                else if (f.WidthBytes == 4) il.Add(CilOpCodes.Conv_U4);
+                il.Add(CilOpCodes.Conv_U8);
+            }
+            if (f.NativeOffset != 0)
+            {
+                il.Add(CilOpCodes.Ldc_I4, f.NativeOffset * 8);
+                il.Add(CilOpCodes.Shl);
+            }
+            il.Add(CilOpCodes.Or);
+            il.Add(CilOpCodes.Stloc, packed);
+        }
+
+        il.Add(CilOpCodes.Ldloc, packed);
+        il.Add(widthBytes switch { 1 => CilOpCodes.Conv_U1, 2 => CilOpCodes.Conv_U2, 4 => CilOpCodes.Conv_U4, _ => CilOpCodes.Conv_I8 });
     }
 
     private static bool TryStoreScalarFieldBits(FieldReference field, IOperand source, MethodDefinition method,

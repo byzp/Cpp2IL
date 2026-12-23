@@ -192,7 +192,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                         // meaning is resolved or the unused metadata is trimmed.
                         var width = par == null || !par.ParameterType.IsValueType ? ptrSize * 8
                             : NativeScalarValueLayout.Width(par.ParameterType) is { } bytes
-                                ? bytes * 8 : NativeScalarValueLayout.RegisterWidth(par.ParameterType);
+                                ? bytes * 8 : NativeScalarValueLayout.AbiRegisterWidth(par.ParameterType);
                         if (width is { } bits)
                         {
                             stack.WidthBits = bits;

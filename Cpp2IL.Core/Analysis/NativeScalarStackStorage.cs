@@ -378,8 +378,21 @@ internal static class NativeScalarStackStorage
                 if (width <= 0 || memory.Addend < 0 || memory.Addend + width > size)
                     throw new DecompilerException("Cannot prove a scalar stack byte range");
                 var write = index == 0 && instruction.OpCode == OpCode.Move;
-                foreach (var offset in Enumerable.Range((int)memory.Addend, width))
+                // Multi-field AutoLayout structs (e.g. ValueTuple<bool, int>) are marshaled field-by-field:
+                // writing one initializes ONLY its defined field bytes (not native padding), and reading
+                // directly into one observes ONLY its defined field bytes.
+                var autoLayoutType = write
+                    ? (instruction.Operands.Count > 1 ? OperandType(instruction.Operands[1]) : null)
+                    : ExpectedReadType(graph, instruction, index, method);
+                bool[]? definedMask = autoLayoutType != null
+                    && NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(autoLayoutType, false, out var autoPlan)
+                    && autoPlan.SizeBytes == width
+                    ? autoPlan.DefinedBytes
+                    : null;
+                for (var rel = 0; rel < width; rel++)
                 {
+                    if (definedMask != null && !definedMask[rel]) continue;
+                    var offset = (int)memory.Addend + rel;
                     if (!write && validate && !initialized.Contains((local.Register.Name, offset)))
                         throw new DecompilerException("Native scalar stack read depends on an uninitialized byte");
                     if (write) written.Add((local.Register.Name, offset));
@@ -445,6 +458,89 @@ internal static class NativeScalarStackStorage
                 throw new DecompilerException("Cannot prove a bounded native scalar stack address escape");
             }
         }
+    }
+
+    private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
+    {
+        LocalVariable local => local.Type,
+        FieldReference field => field.Field.FieldType,
+        _ => null,
+    };
+
+    private static TypeAnalysisContext? ExpectedReadType(ISILControlFlowGraph graph, Instruction instruction, int operandIndex, MethodAnalysisContext method)
+    {
+        if (instruction.OpCode == OpCode.Move && operandIndex == 1 && instruction.Operands[0] is LocalVariable dest)
+        {
+            if (dest.Type != null && NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(dest.Type, false, out _))
+                return dest.Type;
+            // If `dest` is a single-definition scratch local whose EVERY consumer (following Move and
+            // full-width 0-offset IntegerExtract) expects the same AutoLayoutFieldPlan type, propagate
+            // that expected AutoLayout type so padding bytes aren't falsely required to be initialized.
+            var consumerType = UniqueAutoLayoutConsumerType(graph, instruction, dest, method, new HashSet<LocalVariable>());
+            if (consumerType != null)
+                return consumerType;
+            return dest.Type;
+        }
+        if (instruction.OpCode == OpCode.Return && operandIndex == 0 && !method.IsVoid)
+            return method.ReturnType;
+        if (instruction.OpCode is OpCode.Call or OpCode.CallVoid && instruction.Operands[0] is MethodAnalysisContext calleeDirect
+            && instruction.NativeArgumentRegisters == null)
+        {
+            var argStart = (instruction.OpCode == OpCode.Call ? 2 : 1) + (calleeDirect.IsStatic ? 0 : 1);
+            var paramIdx = operandIndex - argStart;
+            if (paramIdx >= 0 && paramIdx < calleeDirect.Parameters.Count)
+                return calleeDirect.Parameters[paramIdx].ParameterType;
+        }
+        return null;
+    }
+
+    private static TypeAnalysisContext? UniqueAutoLayoutConsumerType(ISILControlFlowGraph graph, Instruction producer,
+        LocalVariable dest, MethodAnalysisContext method, HashSet<LocalVariable> visited)
+    {
+        if (!visited.Add(dest)) return null;
+        if (graph.Instructions.Count(i => ReferenceEquals(i.Destination, dest)) != 1) return null;
+
+        TypeAnalysisContext? consumerType = null;
+        var anyUse = false;
+        foreach (var ins in graph.Instructions)
+        {
+            if (ReferenceEquals(ins, producer)) continue;
+            if (!DeadCodeEliminator.UsedLocals(ins).Contains(dest)) continue;
+            anyUse = true;
+            TypeAnalysisContext? expected = null;
+            if (ins.OpCode == OpCode.Return && ins.Operands.Count == 1 && ReferenceEquals(ins.Operands[0], dest) && !method.IsVoid)
+                expected = method.ReturnType;
+            else if (ins.OpCode == OpCode.Move && ins.Operands is [FieldReference field, var src] && ReferenceEquals(src, dest))
+                expected = field.Field.FieldType;
+            else if (ins.OpCode == OpCode.Move && ins.Operands is [LocalVariable nextDest, var copySrc] && ReferenceEquals(copySrc, dest))
+                expected = UniqueAutoLayoutConsumerType(graph, ins, nextDest, method, visited);
+            else if (ins.OpCode == OpCode.IntegerExtract
+                && ins.Operands is [LocalVariable extDest, var extSrc, Immediate extWidth, Immediate { Value: 0 }, Immediate { Value: 0 }]
+                && ReferenceEquals(extSrc, dest))
+            {
+                var nested = UniqueAutoLayoutConsumerType(graph, ins, extDest, method, visited);
+                if (nested != null && NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(nested, false, out var plan)
+                    && plan.SizeBytes * 8 == extWidth.Value)
+                    expected = nested;
+            }
+            else if (ins.OpCode is OpCode.Call or OpCode.CallVoid && ins.Operands[0] is MethodAnalysisContext callee && ins.NativeArgumentRegisters == null)
+            {
+                var argStart = (ins.OpCode == OpCode.Call ? 2 : 1) + (callee.IsStatic ? 0 : 1);
+                for (var a = argStart; a < ins.Operands.Count; a++)
+                {
+                    if (!ReferenceEquals(ins.Operands[a], dest)) continue;
+                    var pIdx = a - argStart;
+                    if (pIdx >= 0 && pIdx < callee.Parameters.Count)
+                        expected = callee.Parameters[pIdx].ParameterType;
+                }
+            }
+            if (expected == null || !NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expected, false, out _))
+                return null;
+            if (consumerType != null && consumerType.FullName != expected.FullName)
+                return null;
+            consumerType = expected;
+        }
+        return anyUse ? consumerType : null;
     }
 
     private static bool TryGetManagedByRefEscape(Instruction instruction, int operandIndex, out int widthBytes, out bool isPureOut)

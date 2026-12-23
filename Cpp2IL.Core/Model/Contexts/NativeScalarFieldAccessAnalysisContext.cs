@@ -76,6 +76,15 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
             var access = Create(storage, memory);
             return new NativeScalarFieldAccessAnalysisContext(storage, access.FieldType, width, 0, memory.ClearUpper32, path, byteOffset);
         }
+        if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(storage.FieldType, true, out var autoPlan))
+        {
+            var matched = autoPlan.Fields.Where(f => f.NativeOffset == byteOffset && f.WidthBytes == width).ToArray();
+            if (matched.Length == 1)
+            {
+                var access = Create(storage, memory);
+                return new NativeScalarFieldAccessAnalysisContext(storage, access.FieldType, width, 0, memory.ClearUpper32, [matched[0].Field], byteOffset);
+            }
+        }
         if (size > 8)
             NativeStackValueArguments.RequireLayout(storage.FieldType, true);
         else

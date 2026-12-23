@@ -337,6 +337,7 @@ public static class LocalVariables
             changed |= MetadataResolver.ResolveAmbiguousCalls(method);
             changed |= MetadataResolver.ResolveVirtualCalls(method);
             changed |= NativeInterfaceCallRecovery.Run(method);
+            changed |= NativeReferenceValueCopies.Run(method);
             changed |= MetadataResolver.ResolveFieldOffsets(method);
             changed |= CompareExchangeRecovery.ResolveResultTypes(method);
             changed |= RgctxResolver.Run(method);
@@ -625,7 +626,7 @@ public static class LocalVariables
         // A complete eight-byte value in a Windows register is an integer
         // operand to native arithmetic. Keep the argument's managed type;
         // only the operation result has the physical integer representation.
-        if (type != null && NativeScalarValueLayout.RegisterWidth(type) == 64)
+        if (type != null && NativeScalarValueLayout.AbiRegisterWidth(type) == 64)
             return method.AppContext.SystemTypes.SystemInt64Type;
 
         return type?.FullName switch

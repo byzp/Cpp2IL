@@ -15,7 +15,96 @@ namespace Cpp2IL.Core.Analysis;
 // register. Copy their field bits, not a numeric conversion or a boxed object.
 internal static class NativeScalarValueLayout
 {
+    internal sealed record AutoLayoutField(FieldAnalysisContext Field, TypeAnalysisContext InstantiatedType, int NativeOffset, int WidthBytes);
+    internal sealed record AutoLayoutFieldPlan(int SizeBytes, AutoLayoutField[] Fields, bool[] DefinedBytes);
+
     internal static int? RegisterWidth(TypeAnalysisContext value) => CopyWidth(value, false);
+
+    // ABI width in bits for passing/returning a small scalar value type in a Windows x64 register,
+    // including multi-field AutoLayout scalar structs (e.g. System.ValueTuple<T1, T2>) that are
+    // marshaled field-by-field rather than via raw ldobj/ldind byte punning.
+    internal static int? AbiRegisterWidth(TypeAnalysisContext value) =>
+        RegisterWidth(value) ?? (TryGetAutoLayoutFieldPlan(value, false, out var plan) ? plan.SizeBytes * 8 : (int?)null);
+
+    // Proves a field-by-field marshaling plan for closed multi-field (or single-field) AutoLayout
+    // value types whose instance fields are all public scalars/enums/pointers (no GC references)
+    // and whose IL2CPP sequential size is 1, 2, 4, or 8 bytes (e.g. System.ValueTuple<bool, int>).
+    // Because CoreCLR may reorder AutoLayout fields, callers MUST use ldfld/stfld via this plan
+    // and NEVER raw ldobj/ldind punning.
+    internal static bool TryGetAutoLayoutFieldPlan(TypeAnalysisContext value, bool requireEmitted, out AutoLayoutFieldPlan plan)
+    {
+        plan = null!;
+        if (value.AppContext.Binary is not PE { is32Bit: false } || value.AppContext.InstructionSet is not X86InstructionSet
+            || !value.IsValueType || value.IsEnumType || Width(value) != null
+            || value.FullName is "System.IntPtr" or "System.UIntPtr")
+            return false;
+
+        var generic = value as GenericInstanceTypeAnalysisContext;
+        var definition = generic?.GenericType ?? value;
+        if (generic == null && definition.GenericParameters.Count != 0)
+            return false;
+        if ((definition.Attributes & Reflection.TypeAttributes.LayoutMask) != Reflection.TypeAttributes.AutoLayout)
+            return false;
+
+        var managed = definition.GetExtraData<TypeDefinition>("AsmResolverType");
+        if (requireEmitted && (managed == null || !managed.IsAutoLayout || managed.BaseType?.FullName != "System.ValueType"))
+            return false;
+
+        var fields = definition.Fields.Where(f => !f.IsStatic && (f.Attributes & Reflection.FieldAttributes.Literal) == 0).ToArray();
+        var emitted = managed?.Fields.Where(f => !f.IsStatic).ToArray() ?? [];
+        if (fields.Length == 0 || requireEmitted && fields.Length != emitted.Length)
+            return false;
+
+        var nativePacking = definition.Definition is { PackingSizeIsDefault: false } native ? native.PackingSize : 0;
+        var managedPacking = managed?.ClassLayout?.PackingSize ?? 0;
+        if (requireEmitted && nativePacking != managedPacking || nativePacking is not (0 or 1 or 2 or 4 or 8))
+            return false;
+
+        var planned = new List<AutoLayoutField>(fields.Length);
+        var bytes = new bool[8];
+        var offset = 0;
+        var alignment = 1;
+
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var original = fields[i];
+            if ((original.Attributes & Reflection.FieldAttributes.FieldAccessMask) != Reflection.FieldAttributes.Public)
+                return false;
+            var instType = generic == null ? original.FieldType : GenericInstantiation.Instantiate(original.FieldType, generic.GenericArguments, []);
+            if (Width(instType) is not { } fieldWidth)
+                return false;
+            var fieldDef = original.GetExtraData<FieldDefinition>("AsmResolverField");
+            if (requireEmitted && (fieldDef == null || !ReferenceEquals(emitted[i], fieldDef) || fieldDef.DeclaringType != managed))
+                return false;
+
+            var fieldAlign = nativePacking == 0 ? fieldWidth : Math.Min(fieldWidth, (int)nativePacking);
+            alignment = Math.Max(alignment, fieldAlign);
+            offset = (offset + fieldAlign - 1) & -fieldAlign;
+            if (generic == null && original.Offset != offset)
+                return false;
+            if (offset + fieldWidth > 8)
+                return false;
+
+            for (var b = 0; b < fieldWidth; b++)
+                bytes[offset + b] = true;
+
+            var fieldContext = generic == null ? original : new ConcreteGenericFieldAnalysisContext(original, generic);
+            planned.Add(new AutoLayoutField(fieldContext, instType, offset, fieldWidth));
+            offset += fieldWidth;
+        }
+
+        var size = (offset + alignment - 1) & -alignment;
+        if (size is not (1 or 2 or 4 or 8))
+            return false;
+        if (requireEmitted && managed?.ClassLayout is { ClassSize: > 0 } layout && layout.ClassSize != size)
+            return false;
+        var nativeSize = TypeSizes.UnboxedSize(value, value.AppContext.Binary.PointerSizeBytes);
+        if (nativeSize != 0 && nativeSize != size)
+            return false;
+
+        plan = new AutoLayoutFieldPlan(size, planned.ToArray(), bytes.Take(size).ToArray());
+        return true;
+    }
 
     // A byte range has independent initialization proof. Preserve padding
     // from that storage; loading the value does not access its static state.

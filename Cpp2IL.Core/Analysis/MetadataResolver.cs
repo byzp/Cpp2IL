@@ -477,8 +477,14 @@ public static class MetadataResolver
         }
         if (memory.WidthBits is 8 or 16 or 32 or 64 && field.Field.FieldType.IsValueType
             && NativeScalarValueLayout.Width(field.Field.FieldType) == null
-            && TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) is 1 or 2 or 4 or 8)
+            && (TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) is 1 or 2 or 4 or 8
+                || NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(field.Field.FieldType, false, out _)))
         {
+            // Multi-field AutoLayout scalar structs (e.g. ValueTuple<bool, int>) must be accessed
+            // as managed fields and marshaled field-by-field, NEVER via raw byte punning.
+            if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(field.Field.FieldType, true, out var autoPlan)
+                && memory.WidthBits == autoPlan.SizeBytes * 8 && field.Offset == field.Field.Offset)
+                return field;
             // A small struct's native field access reads/writes its storage
             // bytes. Require the emitted sequential, reference-free layout;
             // treating the struct value as an integer would lose that proof.
