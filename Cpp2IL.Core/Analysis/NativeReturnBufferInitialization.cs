@@ -22,7 +22,9 @@ internal static class NativeReturnBufferInitialization
         var graph = method.ControlFlowGraph!;
         var sizes = storageTypes.ToDictionary(pair => pair.Key, pair => checked((int)TypeSizes.UnboxedSize(pair.Value, method.AppContext.Binary.PointerSizeBytes)));
         var valueArguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
-        var escapedBuffers = FindEscapedBuffers(graph, sizes.Keys);
+        var escapedAt = FindEscapedBuffersAtInstructions(graph, sizes.Keys,
+            trackVolatileKills: method.AppContext.InstructionSet is X86InstructionSet,
+            windows: method.AppContext.Binary is LibCpp2IL.PE.PE);
         var universe = new HashSet<(string, int)>(sizes.SelectMany(pair => Enumerable.Range(0, pair.Value).Select(offset => (pair.Key, offset))));
         var outputs = graph.Blocks.ToDictionary(block => block, block => block == graph.EntryBlock ? new HashSet<(string, int)>() : new HashSet<(string, int)>(universe));
         var inputs = new Dictionary<Block, HashSet<(string, int)>>();
@@ -103,7 +105,8 @@ internal static class NativeReturnBufferInitialization
                 && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var candidates)
                 && candidates.Count == 1) target = candidates[0];
             var summary = target != null && !instruction.IsVirtualCall
-                ? GetSummary(target, size, allowEntryOverwrite: !escapedBuffers.Contains(buffer.Name) && !BufferAliasesOtherCallOperand(instruction, buffer))
+                ? GetSummary(target, size, allowEntryOverwrite: !(escapedAt.TryGetValue(instruction, out var esc) && esc.Contains(buffer.Name))
+                    && !BufferAliasesOtherCallOperand(instruction, buffer))
                 : Unknown(size);
             if (validate && summary.Required.Any(offset => !initialized.Contains((buffer.Name, offset))))
                 throw new DecompilerException("Native callee may read an uninitialized return-buffer byte");
@@ -111,65 +114,191 @@ internal static class NativeReturnBufferInitialization
         }
     }
 
-    private static HashSet<string> FindEscapedBuffers(ISILControlFlowGraph graph, IEnumerable<string> bufferNames)
+    private static Dictionary<Instruction, HashSet<string>> FindEscapedBuffersAtInstructions(
+        ISILControlFlowGraph graph, IEnumerable<string> bufferNames, bool trackVolatileKills, bool windows)
     {
         var known = new HashSet<string>(bufferNames);
-        var escaped = new HashSet<string>();
-        // Track registers that may ever hold an AddressOf a known return buffer.
-        var aliasRegs = new Dictionary<int, HashSet<string>>();
-        var changed = true;
-        while (changed)
+        var escapedAt = new Dictionary<Instruction, HashSet<string>>();
+        if (known.Count == 0) return escapedAt;
+
+        var savedRegisters = new HashSet<string>(StringComparer.Ordinal) { "rbx", "rbp", "r12", "r13", "r14", "r15" };
+        if (windows) { savedRegisters.Add("rsi"); savedRegisters.Add("rdi"); }
+
+        // Collect the register number -> register name map once from the CFG so volatile kills preserve callee-saved registers.
+        var regNames = new Dictionary<int, string>();
+        foreach (var ins in graph.Instructions)
         {
-            changed = false;
-            foreach (var instruction in graph.Instructions)
+            if (ins.ImplicitDefinition is { } impReg) regNames[impReg.Number] = impReg.Name;
+            foreach (var op in ins.Operands)
             {
-                if (instruction.OpCode == OpCode.Move && instruction.Operands is [Register dst, AddressOf { Target: Register { IsStorage: true } reg }]
-                    && known.Contains(reg.Name))
+                if (op is Register r) regNames[r.Number] = r.Name;
+                else if (op is AddressOf { Target: Register ar }) regNames[ar.Number] = ar.Name;
+                else if (op is MemoryOperand m)
                 {
-                    if (!aliasRegs.TryGetValue(dst.Number, out var set)) aliasRegs[dst.Number] = set = [];
-                    changed |= set.Add(reg.Name);
-                }
-                else if (instruction.OpCode == OpCode.Move && instruction.Operands is [Register dst2, Register src]
-                    && aliasRegs.TryGetValue(src.Number, out var srcSet))
-                {
-                    if (!aliasRegs.TryGetValue(dst2.Number, out var dstSet)) aliasRegs[dst2.Number] = dstSet = [];
-                    foreach (var name in srcSet) changed |= dstSet.Add(name);
+                    if (m.Base is Register mb) regNames[mb.Number] = mb.Name;
+                    if (m.Index is Register mi) regNames[mi.Number] = mi.Name;
                 }
             }
         }
-        foreach (var instruction in graph.Instructions)
+        var savedNumbers = new HashSet<int>(regNames.Where(pair => savedRegisters.Contains(pair.Value)).Select(pair => pair.Key));
+
+        // Forward flow-sensitive may-alias / may-escape analysis (pre-SSA physical Register.Number).
+        var blockOutRegs = graph.Blocks.ToDictionary(b => b, _ => new Dictionary<int, HashSet<string>>());
+        var blockOutEsc = graph.Blocks.ToDictionary(b => b, _ => new HashSet<string>());
+        var queue = new Queue<Block>(graph.Blocks);
+        var queued = new HashSet<Block>(graph.Blocks);
+        var visits = 0;
+
+        while (queue.Count > 0)
         {
+            if (++visits > 500000)
+            {
+                // Conservative fallback: mark every buffer escaped at every instruction.
+                foreach (var ins in graph.Instructions)
+                    escapedAt[ins] = new HashSet<string>(known);
+                return escapedAt;
+            }
+            var block = queue.Dequeue();
+            queued.Remove(block);
+
+            var regs = new Dictionary<int, HashSet<string>>();
+            var esc = new HashSet<string>();
+            if (block != graph.EntryBlock)
+            {
+                foreach (var pred in block.Predecessors)
+                {
+                    esc.UnionWith(blockOutEsc[pred]);
+                    foreach (var pair in blockOutRegs[pred])
+                    {
+                        if (!regs.TryGetValue(pair.Key, out var set)) regs[pair.Key] = set = [];
+                        set.UnionWith(pair.Value);
+                    }
+                }
+            }
+
+            foreach (var instruction in block.Instructions)
+                StepEscape(instruction, regs, esc, known, savedNumbers, trackVolatileKills, record: null);
+
+            if (SameEscapeState(blockOutRegs[block], blockOutEsc[block], regs, esc)) continue;
+            blockOutRegs[block] = regs;
+            blockOutEsc[block] = esc;
+            foreach (var succ in block.Successors)
+                if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+
+        // Final recording pass using converged incoming states.
+        foreach (var block in graph.Blocks)
+        {
+            var regs = new Dictionary<int, HashSet<string>>();
+            var esc = new HashSet<string>();
+            if (block != graph.EntryBlock)
+            {
+                foreach (var pred in block.Predecessors)
+                {
+                    esc.UnionWith(blockOutEsc[pred]);
+                    foreach (var pair in blockOutRegs[pred])
+                    {
+                        if (!regs.TryGetValue(pair.Key, out var set)) regs[pair.Key] = set = [];
+                        set.UnionWith(pair.Value);
+                    }
+                }
+            }
+            foreach (var instruction in block.Instructions)
+                StepEscape(instruction, regs, esc, known, savedNumbers, trackVolatileKills, record: escapedAt);
+        }
+
+        return escapedAt;
+    }
+
+    private static void StepEscape(Instruction instruction, Dictionary<int, HashSet<string>> regs, HashSet<string> esc,
+        HashSet<string> known, HashSet<int> savedNumbers, bool trackVolatileKills,
+        Dictionary<Instruction, HashSet<string>>? record)
+    {
+        if (instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented)
+        {
+            foreach (var set in regs.Values) esc.UnionWith(set);
+        }
+        else
+        {
+            var destSlot = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+            var hasRegDest = instruction.Destination is Register;
+            var isFullWidthInsert = instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] };
+
             for (var index = 0; index < instruction.Operands.Count; index++)
             {
                 var operand = instruction.Operands[index];
                 if (operand is AddressOf { Target: Register { IsStorage: true } reg } && known.Contains(reg.Name))
                 {
                     if (!(instruction.HasNativeReturnBuffer && index == instruction.Operands.Count - 1)
-                        && !(instruction.OpCode == OpCode.Move && index == 1 && instruction.Destination is Register))
-                        escaped.Add(reg.Name);
+                        && !(instruction.OpCode == OpCode.Move && index == 1 && hasRegDest))
+                        esc.Add(reg.Name);
                     continue;
                 }
-                if (operand is Register maybeAlias && aliasRegs.TryGetValue(maybeAlias.Number, out var names))
+                if (operand is AddressOf { Target: MemoryOperand addressedMem })
                 {
-                    // Writing to the register itself, copying it to another register, or
-                    // passing it in the dedicated return-buffer slot does not escape it.
-                    if (index == 0 && instruction.Destination is Register) continue;
-                    if (instruction.OpCode == OpCode.Move && index == 1 && instruction.Destination is Register) continue;
+                    if (addressedMem.Base is Register ab && regs.TryGetValue(ab.Number, out var abNames)) esc.UnionWith(abNames);
+                    if (addressedMem.Index is Register ai && regs.TryGetValue(ai.Number, out var aiNames)) esc.UnionWith(aiNames);
+                    continue;
+                }
+                if (operand is Register maybeAlias && regs.TryGetValue(maybeAlias.Number, out var names))
+                {
+                    if (hasRegDest && index == destSlot) continue;
+                    if (instruction.OpCode == OpCode.Move && index == 1 && hasRegDest) continue;
                     if (instruction.HasNativeReturnBuffer && index == instruction.Operands.Count - 1) continue;
-                    // Using the alias as an indirect call or ordinary call argument or storing it to memory escapes it.
-                    foreach (var name in names) escaped.Add(name);
+                    if (isFullWidthInsert && index == 1) continue;
+                    esc.UnionWith(names);
                 }
-                else if (operand is MemoryOperand { Base: Register memBase } && aliasRegs.TryGetValue(memBase.Number, out var memNames))
+                else if (operand is MemoryOperand { Index: Register memIdx } && regs.TryGetValue(memIdx.Number, out var idxNames))
                 {
-                    foreach (var name in memNames) escaped.Add(name);
-                }
-                else if (operand is MemoryOperand { Index: Register memIdx } && aliasRegs.TryGetValue(memIdx.Number, out var idxNames))
-                {
-                    foreach (var name in idxNames) escaped.Add(name);
+                    esc.UnionWith(idxNames);
                 }
             }
         }
-        return escaped;
+
+        if (record != null)
+            record[instruction] = new HashSet<string>(esc);
+
+        // Compute register alias updates from this instruction.
+        HashSet<string>? nextDst = null;
+        if (instruction.OpCode == OpCode.Move && instruction.Operands is [Register, AddressOf { Target: Register { IsStorage: true } srcBuf }]
+            && known.Contains(srcBuf.Name))
+            nextDst = [srcBuf.Name];
+        else if (instruction.OpCode == OpCode.Move && instruction.Operands is [Register, Register srcReg]
+            && regs.TryGetValue(srcReg.Number, out var copied))
+            nextDst = new HashSet<string>(copied);
+
+        HashSet<string>? callReturnAlias = null;
+        if (instruction.HasNativeReturnBuffer && instruction.NativeReturnBuffer is AddressOf { Target: Register { IsStorage: true } retBuf }
+            && known.Contains(retBuf.Name))
+            callReturnAlias = [retBuf.Name];
+
+        if ((instruction.IsCall || instruction.OpCode == OpCode.IndirectCall) && trackVolatileKills)
+        {
+            var volatileKeys = regs.Keys.Where(k => !savedNumbers.Contains(k)).ToArray();
+            foreach (var k in volatileKeys) regs.Remove(k);
+        }
+
+        if (instruction.Destination is Register dstReg)
+        {
+            regs.Remove(dstReg.Number);
+            if (nextDst != null) regs[dstReg.Number] = nextDst;
+            else if (callReturnAlias != null && instruction.OpCode == OpCode.Call) regs[dstReg.Number] = callReturnAlias;
+        }
+        if (instruction.ImplicitDefinition is { } imp)
+        {
+            regs.Remove(imp.Number);
+            if (callReturnAlias != null && instruction.OpCode == OpCode.CallVoid) regs[imp.Number] = callReturnAlias;
+        }
+    }
+
+    private static bool SameEscapeState(Dictionary<int, HashSet<string>> prevRegs, HashSet<string> prevEsc,
+        Dictionary<int, HashSet<string>> curRegs, HashSet<string> curEsc)
+    {
+        if (!prevEsc.SetEquals(curEsc) || prevRegs.Count != curRegs.Count) return false;
+        foreach (var pair in curRegs)
+            if (!prevRegs.TryGetValue(pair.Key, out var prevSet) || !prevSet.SetEquals(pair.Value))
+                return false;
+        return true;
     }
 
     private static bool BufferAliasesOtherCallOperand(Instruction call, Register buffer)
