@@ -244,6 +244,43 @@ public unsafe class X86SavedStackBarrierTests
         finally { Marshal.FreeHGlobal((nint)table); }
     }
 
+    [Test]
+    public void ShrinkWrapPrologueRecursiveCallInterleavedR11SetupAndWindowsIndirectCallProveFences()
+    {
+        // 1. Shrink-wrapped early-exit prologue: test dl, dl; je ret; push rbx; sub rsp, 20h; lock or [rsp], 0; add rsp, 20h; pop rbx; ret
+        // 0: 84 d2 (2)
+        // 2: 74 0f (2) -> jumps to 4 + 15 = 19 (ret)
+        // 4: 53 (1)
+        // 5: 48 83 ec 20 (4)
+        // 9: f0 83 0c 24 00 (5)
+        // 14: 48 83 c4 20 (4)
+        // 18: 5b (1)
+        // 19: c3 (1)
+        Assert.That(X86StackBarrierRecovery.Find(Decode("84 d2 74 0f 53 48 83 ec 20 f0 83 0c 24 00 48 83 c4 20 5b c3")), Has.Count.EqualTo(1));
+
+        // 2. Recursive self-call (call entry IP 0):
+        // 0: 53 (1); 1: 48 83 ec 20 (4); 5: f0 83 0c 24 00 (5); 10: 85 d2 (2); 12: 74 05 (2 -> 19);
+        // 14: e8 ed ff ff ff (5, target = 19 - 19 = 0); 19: 48 83 c4 20 (4); 23: 5b (1); 24: c3 (1)
+        var recBody = Decode("53 48 83 ec 20 f0 83 0c 24 00 85 d2 74 05 e8 ed ff ff ff 48 83 c4 20 5b c3");
+        var recMap = recBody.ToDictionary(i => i.IP, i => i);
+        var recFlags = new X86FlagInputs(ip => recMap.TryGetValue(ip, out var ins) ? ins : null);
+        Assert.That(X86StackBarrierRecovery.FindWithCalls(recBody, recFlags), Has.Count.EqualTo(1));
+
+        // 3. Interleaved non-RSP/non-R11 return-value setup inside lea r11 epilogue:
+        // push rbx; sub rsp, 20h; lock or [rsp], 0; cmp rdx, 0; lea r11, [rsp+20h]; mov rax, rdi; mov rbx, [r11+10h]; mov rsp, r11; pop rbx; ret
+        Assert.That(X86StackBarrierRecovery.Find(
+            Decode("53 48 83 ec 20 f0 83 0c 24 00 48 83 fa 00 4c 8d 5c 24 20 48 89 f8 49 8b 5b 10 49 8b e3 5b c3")),
+            Has.Count.EqualTo(1));
+
+        // 4. Windows x64 ABI IndirectCall after lock or [rsp], 0 + test (AF live), then post-call add rsp, 20h kills AF:
+        // push rbx; sub rsp, 20h; lock or [rsp], 0; test rdx, rdx; call rax; add rsp, 20h; pop rbx; ret
+        var icallBody = Decode("53 48 83 ec 20 f0 83 0c 24 00 48 85 d2 ff d0 48 83 c4 20 5b c3");
+        var icallMap = icallBody.ToDictionary(i => i.IP, i => i);
+        var icallFlags = new X86FlagInputs(ip => icallMap.TryGetValue(ip, out var ins) ? ins : null);
+        Assert.That(X86StackBarrierRecovery.FindWithCalls(icallBody, icallFlags, windowsAbi: true), Has.Count.EqualTo(1));
+        Assert.That(X86StackBarrierRecovery.Find(icallBody), Is.Empty, "raw Find without flagInputs remains conservative");
+    }
+
     private static List<Instruction> Decode(string program)
     {
         var bytes = Hex(program);

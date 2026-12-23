@@ -33,7 +33,7 @@ internal static class X86StackBarrierRecovery
             // escaped addresses still observe the original bytes; retain all
             // those instructions and replace only the redundant zero write
             // with a full fence. A nonzero or unproven register OR stays atomic.
-            if (FlagsUnobservedWithCalls(body, index, byAddress, flagInputs, nonReturningCalls, switchTargets)) result.Add(index);
+            if (FlagsUnobservedWithCalls(body, index, byAddress, flagInputs, nonReturningCalls, switchTargets, windowsAbi)) result.Add(index);
         }
         return result;
     }
@@ -62,6 +62,48 @@ internal static class X86StackBarrierRecovery
         var pushes = new List<Register>();
         var first = 0;
         var hasPrologueAlias = false;
+        var factory = new InstructionInfoFactory();
+        // Optional MSVC shrink-wrapped early-exit prefix before frame setup:
+        // pure non-RSP instructions plus conditional branches jumping straight to a bare RET or external tail-JMP.
+        var preFrameBranches = new HashSet<int>();
+        var guardEnd = 0;
+        {
+            var probe = 0;
+            var sawBranch = false;
+            while (probe < body.Count && probe < 24)
+            {
+                var ins = body[probe];
+                if (ins.IsInvalid || ins.SegmentPrefix is Register.FS or Register.GS) { probe = 0; break; }
+                // Stop scanning shrink-wrap prefix once frame prologue begins (ShadowSave, mov rax,rsp, push, sub rsp).
+                if (ShadowSave(ins, false)
+                    || ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.RAX
+                        && ins.Op1Kind == OpKind.Register && ins.Op1Register == Register.RSP
+                    || ins.Mnemonic == Mnemonic.Push
+                    || ins.Mnemonic == Mnemonic.Sub && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.RSP)
+                    break;
+                if (ins.FlowControl == FlowControl.ConditionalBranch && ins.Op0Kind == OpKind.NearBranch64)
+                {
+                    sawBranch = true;
+                    preFrameBranches.Add(probe);
+                    probe++;
+                    continue;
+                }
+                if (ins.FlowControl == FlowControl.Next
+                    && !factory.GetInfo(ins).GetUsedRegisters().Any(r => r.Register.GetFullRegister() == Register.RSP)
+                    && ins.MemoryBase != Register.RSP && ins.MemoryIndex != Register.RSP)
+                {
+                    probe++;
+                    continue;
+                }
+                probe = 0;
+                break;
+            }
+            if (sawBranch && probe > 0)
+                guardEnd = probe;
+            else
+                preFrameBranches.Clear();
+        }
+        first = guardEnd;
         // MSVC prologue: MOV RAX, RSP before shadow saves, or LEA RBP, [RSP + disp] / MOV RBP, RSP
         // after pushes. Verify below that RAX/RBP never write RSP outside proven epilogues.
         while (first < body.Count)
@@ -101,7 +143,7 @@ internal static class X86StackBarrierRecovery
         for (var index = 0; index <= first; index++)
         {
             stackOffsets[index] = offset;
-            if (body[index].Mnemonic == Mnemonic.Push) offset -= 8;
+            if (index >= guardEnd && body[index].Mnemonic == Mnemonic.Push) offset -= 8;
         }
 
         var epilogues = new bool[body.Count];
@@ -151,11 +193,12 @@ internal static class X86StackBarrierRecovery
             if (aliasRestore)
             {
                 // The scratch address must reach MOV RSP without a call,
-                // branch, overwrite or escape. Only saved-register loads
-                // (integer or XMM) from the frame or caller shadow space may
-                // intervene. Normalization may already have rewritten those
-                // loads through RSP.
-                while (next < body.Count && (body[next].Mnemonic == Mnemonic.Nop || SavedLoad(body[next], size, pushes.Count))) next++;
+                // branch, overwrite or escape. Saved-register loads (integer
+                // or XMM) from the frame/shadow space and pure return-value
+                // setup instructions touching neither R11 nor RSP may intervene.
+                while (next < body.Count && (body[next].Mnemonic == Mnemonic.Nop
+                    || SavedLoad(body[next], size, pushes.Count)
+                    || EpilogueRegisterSetup(body[next], factory))) next++;
                 if (next == body.Count || body[next].Mnemonic != Mnemonic.Mov
                     || body[next].Op0Kind != OpKind.Register || body[next].Op0Register != Register.RSP
                     || body[next].Op1Kind != OpKind.Register || body[next].Op1Register != Register.R11) return false;
@@ -184,9 +227,23 @@ internal static class X86StackBarrierRecovery
             sawExit = true;
             index = next;
         }
+        // Verify every shrink-wrap early-exit branch targets a bare RET (which may be a shared epilogue exit)
+        // or an external tail-JMP, and never jumps into the middle of the frame.
+        foreach (var branchIdx in preFrameBranches)
+        {
+            var branch = body[branchIdx];
+            if (addresses.TryGetValue(branch.NearBranchTarget, out var bTarget))
+            {
+                if (body[bTarget].Mnemonic != Mnemonic.Ret || body[bTarget].OpCount != 0) return false;
+                exits[bTarget] = true;
+            }
+            else if (branch.NearBranchTarget >= body[0].IP && branch.NearBranchTarget < body[^1].NextIP)
+            {
+                return false;
+            }
+        }
         if (!sawExit) return false;
 
-        var factory = new InstructionInfoFactory();
         for (var index = 0; index < body.Count; index++)
         {
             if (!reachable[index]) continue;
@@ -206,6 +263,7 @@ internal static class X86StackBarrierRecovery
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
             {
                 if (exits[index]) continue; // A direct tailcall after a complete epilogue.
+                if (preFrameBranches.Contains(index)) continue; // Verified shrink-wrap early exit before frame setup.
                 if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                     || instruction.NearBranchTarget <= body[first].IP
                     || !addresses.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
@@ -215,7 +273,9 @@ internal static class X86StackBarrierRecovery
             if (index <= first || epilogues[index]) continue;
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
-                if (instruction.FlowControl == FlowControl.Call && instruction.NearBranchTarget >= body[0].IP
+                // Allow recursive self-calls to function entry (body[0].IP), which execute a normal
+                // Win64 call/return frame; reject interior calls (> body[0].IP).
+                if (instruction.FlowControl == FlowControl.Call && instruction.NearBranchTarget > body[0].IP
                     && instruction.NearBranchTarget < body[^1].NextIP) return false;
                 continue;
             }
@@ -302,12 +362,26 @@ internal static class X86StackBarrierRecovery
         return false;
     }
 
+    private static bool EpilogueRegisterSetup(Instruction instruction, InstructionInfoFactory factory)
+    {
+        if (instruction.FlowControl != FlowControl.Next || instruction.IsInvalid
+            || instruction.HasLockPrefix || instruction.SegmentPrefix is Register.FS or Register.GS
+            || instruction.MemoryBase is Register.RSP or Register.R11
+            || instruction.MemoryIndex is Register.RSP or Register.R11)
+            return false;
+        foreach (var used in factory.GetInfo(instruction).GetUsedRegisters())
+            if (used.Register.GetFullRegister() is Register.RSP or Register.R11)
+                return false;
+        return true;
+    }
+
     private static bool FlagsUnobserved(IReadOnlyList<Instruction> body, int fence, Dictionary<ulong, int> byAddress)
-        => FlagsUnobservedWithCalls(body, fence, byAddress, null, null, null);
+        => FlagsUnobservedWithCalls(body, fence, byAddress, null, null, null, windowsAbi: false);
 
     private static bool FlagsUnobservedWithCalls(IReadOnlyList<Instruction> body, int fence, Dictionary<ulong, int> byAddress,
-        X86FlagInputs? flagInputs, ISet<int>? nonReturningCalls, IReadOnlyDictionary<int, ulong[]>? switchTargets)
+        X86FlagInputs? flagInputs, ISet<int>? nonReturningCalls, IReadOnlyDictionary<int, ulong[]>? switchTargets, bool windowsAbi)
     {
+        const RflagsBits ArithmeticStatusFlags = RflagsBits.CF | RflagsBits.PF | RflagsBits.AF | RflagsBits.ZF | RflagsBits.SF | RflagsBits.OF;
         var pending = new Stack<(int Index, RflagsBits Flags)>();
         pending.Push((fence + 1, body[fence].RflagsModified));
         var seen = new HashSet<(int, RflagsBits)>();
@@ -329,6 +403,16 @@ internal static class X86StackBarrierRecovery
                 if (nonReturningCalls?.Contains(index) != true) pending.Push((index + 1, flags));
                 continue;
             }
+            if (instruction.FlowControl == FlowControl.IndirectCall)
+            {
+                // Under the Windows x64 ABI, indirect call targets (virtual/interface/delegate/icall
+                // pointers) do not consume incoming arithmetic status flags (CF/PF/AF/ZF/SF/OF).
+                // Keep live flags live across the call so the caller must still overwrite them before
+                // any flag read or return.
+                if (!windowsAbi || flagInputs == null || (flags & ~ArithmeticStatusFlags) != 0) return false;
+                if (nonReturningCalls?.Contains(index) != true) pending.Push((index + 1, flags));
+                continue;
+            }
             if (instruction.FlowControl == FlowControl.IndirectBranch && switchTargets != null
                 && switchTargets.TryGetValue(index, out var targets))
             {
@@ -339,7 +423,7 @@ internal static class X86StackBarrierRecovery
                 }
                 continue;
             }
-            if (instruction.FlowControl is FlowControl.IndirectCall or FlowControl.Return
+            if (instruction.FlowControl is FlowControl.Return
                 or FlowControl.IndirectBranch or FlowControl.Interrupt or FlowControl.Exception) return false;
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
             {
