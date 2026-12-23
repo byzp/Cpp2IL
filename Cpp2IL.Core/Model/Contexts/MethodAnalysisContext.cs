@@ -513,6 +513,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ConvertedIsil = null;
         ControlFlowGraph = null;
         DominatorInfo = null;
+        // These lists belong to the released analysis as well. Keeping them
+        // roots every recovered local until the entire application is dropped.
+        // Replace the lists so their backing arrays are released too.
+        Locals = [];
+        ParameterLocals = [];
+        ParameterOperands = [];
+        RemoveExtraData(NativeScalarStackStorage.SizesKey);
+        RemoveExtraData(NativeStackReturnBuffers.TypesKey);
+        RemoveExtraData(NativeStackValueArguments.TypesKey);
     }
 
     public ConcreteGenericMethodAnalysisContext MakeGenericInstanceMethod(params IEnumerable<TypeAnalysisContext> methodGenericParameters)

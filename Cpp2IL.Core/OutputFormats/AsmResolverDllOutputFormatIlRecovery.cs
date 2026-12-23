@@ -64,6 +64,18 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 
     protected override void FillMethodBody(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
     {
+        try
+        {
+            FillMethodBodyCore(methodDefinition, methodContext);
+        }
+        finally
+        {
+            methodContext.ReleaseAnalysisData();
+        }
+    }
+
+    private void FillMethodBodyCore(MethodDefinition methodDefinition, MethodAnalysisContext methodContext)
+    {
         var module = methodDefinition.DeclaringModule!;
         var shouldSkip = ShouldSkip(methodDefinition);
 
@@ -115,7 +127,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
             // Known analysis limitations (DecompilerException) get a one-line warning; anything
             // else is an unexpected bug and keeps its (collapsed) stack trace.
@@ -144,7 +156,6 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             instructions.Add(CilOpCodes.Throw);
         }
 
-        methodContext.ReleaseAnalysisData();
     }
 
     public static void WriteControlFlowGraph(MethodAnalysisContext method, string outputPath)
