@@ -108,6 +108,7 @@ internal static class ObjectAllocationRecovery
         var index = block.Instructions.IndexOf(allocation) + 1;
         var visited = new HashSet<Block>();
         var definitions = new HashSet<LocalVariable>();
+        HashSet<LocalVariable>? targetNullChecks = null;
         while (visited.Add(block))
         {
             var jumpedGuard = false;
@@ -119,6 +120,14 @@ internal static class ObjectAllocationRecovery
                     var receiver = candidate.OpCode == OpCode.CallVoid ? 1 : 2;
                     if (candidate.IsVirtualCall || !SameType(ctor.DeclaringType!, type) || candidate.Operands.Count < receiver + 1 + ctor.Parameters.Count
                         || !ReferenceEquals(candidate.Operands[receiver], allocation.Operands[0])) return null;
+                    // Any skipped non-allocation null check is ONLY valid for a proven virtual delegate
+                    // binding (`dup; ldvirtftn` throws NullReferenceException on the exact same target).
+                    if (targetNullChecks != null
+                        && !(type.IsDelegate && candidate.IsVirtualDelegateMethod
+                            && candidate.Operands.Count > receiver + 1
+                            && candidate.Operands[receiver + 1] is LocalVariable targetLocal
+                            && targetNullChecks.All(c => ReferenceEquals(c, targetLocal))))
+                        return null;
                     // A constructor can write through a ref/out argument. Hoisting
                     // it before a local copy could change the copied old value,
                     // including when the argument is an alias to that storage.
@@ -138,29 +147,37 @@ internal static class ObjectAllocationRecovery
                 }
                 if (candidate.OpCode == OpCode.Nop) continue;
                 if (candidate.OpCode == OpCode.NullCheck && candidate.Operands.Count >= 1
-                    && ReferenceEquals(candidate.Operands[0], allocation.Operands[0])) continue;
+                    && candidate.Operands[0] is LocalVariable nullChecked)
+                {
+                    if (ReferenceEquals(nullChecked, allocation.Operands[0])) continue;
+                    if (type.IsDelegate) { (targetNullChecks ??= []).Add(nullChecked); continue; }
+                    return null;
+                }
                 if (candidate.OpCode == OpCode.Jump && index == block.Instructions.Count - 1 && block.Successors.Count == 1) continue;
-                // Recognize an injected null-test guard immediately on the freshly allocated object:
+                // Recognize an injected null-test guard on the freshly allocated object (or on the
+                // virtual delegate target when type.IsDelegate):
                 //   IntegerTestFlag zf, obj, obj, 64, 0  (or CheckEqual zf, obj, 0)
                 //   ConditionalJump throwBlock, zf       (where throwBlock only throws NullReferenceException)
-                // Because newobj never returns null, the non-null fallthrough is the sole live path.
-                if (candidate is { OpCode: OpCode.IntegerTestFlag, Operands: [LocalVariable flag, var left, var right, Immediate { Value: 64 }, Immediate { Value: 0 }] }
-                    && ReferenceEquals(left, allocation.Operands[0]) && ReferenceEquals(right, allocation.Operands[0])
+                if (candidate is { OpCode: OpCode.IntegerTestFlag, Operands: [LocalVariable flag, LocalVariable left, LocalVariable right, Immediate { Value: 64 }, Immediate { Value: 0 }] }
+                    && ReferenceEquals(left, right)
+                    && (ReferenceEquals(left, allocation.Operands[0]) || type.IsDelegate)
                     && index + 1 < block.Instructions.Count
                     && TryMatchAllocatedNullJump(cfg, block, block.Instructions[index + 1], flag, out var nonNullSuccessor))
                 {
                     if (nonNullSuccessor.Predecessors is not [{ } onlyPred] || onlyPred != block) return null;
+                    if (!ReferenceEquals(left, allocation.Operands[0])) (targetNullChecks ??= []).Add(left);
                     block = nonNullSuccessor;
                     index = 0;
                     jumpedGuard = true;
                     break;
                 }
-                if (candidate is { OpCode: OpCode.CheckEqual, Operands: [LocalVariable eqFlag, var eqLeft, Immediate { Value: 0 }] }
-                    && ReferenceEquals(eqLeft, allocation.Operands[0])
+                if (candidate is { OpCode: OpCode.CheckEqual, Operands: [LocalVariable eqFlag, LocalVariable eqLeft, Immediate { Value: 0 }] }
+                    && (ReferenceEquals(eqLeft, allocation.Operands[0]) || type.IsDelegate)
                     && index + 1 < block.Instructions.Count
                     && TryMatchAllocatedNullJump(cfg, block, block.Instructions[index + 1], eqFlag, out var eqNonNull))
                 {
                     if (eqNonNull.Predecessors is not [{ } onlyPred2] || onlyPred2 != block) return null;
+                    if (!ReferenceEquals(eqLeft, allocation.Operands[0])) (targetNullChecks ??= []).Add(eqLeft);
                     block = eqNonNull;
                     index = 0;
                     jumpedGuard = true;

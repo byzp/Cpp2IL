@@ -211,6 +211,9 @@ public static class WriteBarrierRecovery
         }
     }
 
+    internal static BarrierInfo GetBarrierInfo(ApplicationAnalysisContext appContext) =>
+        BarrierCache.GetValue(appContext, FindBarrierInfo);
+
     private static BarrierInfo FindBarrierInfo(ApplicationAnalysisContext appContext)
     {
         var barrier = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;

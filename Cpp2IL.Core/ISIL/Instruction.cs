@@ -53,6 +53,10 @@ public class Instruction : IOperand
     // A recovered vtable dispatch must remain virtual even when its declaration is known.
     public bool IsVirtualCall;
 
+    // A proven virtual delegate constructor binding whose method pointer was resolved from
+    // the target receiver's vtable and must be emitted with dup + ldvirtftn.
+    public bool IsVirtualDelegateMethod;
+
     // The original call is retained; only its impossible normal fall-through is removed.
     public bool IsNonReturning;
 
@@ -314,7 +318,7 @@ public class Instruction : IOperand
         if (other is null)
             return false;
 
-        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall || HasNativeReturnBuffer != other.HasNativeReturnBuffer)
+        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall || IsVirtualDelegateMethod != other.IsVirtualDelegateMethod || HasNativeReturnBuffer != other.HasNativeReturnBuffer)
             return false;
 
         if (Index != other.Index)

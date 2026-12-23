@@ -468,6 +468,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         lateResolved |= NativeOrdinarySharedCallRecovery.Run(this);
         lateResolved |= NativeInterfaceCallRecovery.Run(this);
         lateResolved |= MetadataResolver.ResolveAmbiguousCalls(this);
+        lateResolved |= NativeDelegateConstructorRecovery.Run(this);
+        lateResolved |= VirtualDelegateRecovery.Run(this);
         if (lateResolved)
         {
             LocalVariables.ResolveTypesAndFields(this);

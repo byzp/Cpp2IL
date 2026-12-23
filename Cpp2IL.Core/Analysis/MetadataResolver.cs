@@ -955,8 +955,8 @@ public static class MetadataResolver
 
     // Offset of Il2CppClass::vtable, VirtualInvokeData entries of {methodPtr, MethodInfo*}.
     // TODO this is almost certainly not correct on every version
-    private const long VTableOffset64 = 0x138;
-    private const long VTableOffset32 = 0xC0;
+    internal const long VTableOffset64 = 0x138;
+    internal const long VTableOffset32 = 0xC0;
     
     // Resolves virtual dispatch through <c>[klass + vtableOffset + slot * sizeof(VirtualInvokeData)]</c>
     // as long as the klass local's represented type is known.
@@ -1134,21 +1134,38 @@ public static class MetadataResolver
             }
     }
 
-    private static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
+    internal static MethodAnalysisContext? ResolveVTableSlot(ApplicationAnalysisContext appContext, TypeAnalysisContext type, int slot)
     {
         var definition = (type as GenericInstanceTypeAnalysisContext)?.GenericType.Definition ?? type.Definition;
 
-        if (definition == null || slot >= definition.VtableCount)
+        if (definition == null || slot < 0 || slot >= definition.VtableCount)
             return null;
 
         if (appContext.ResolveContextForMethod(definition.VTable[slot]) is { } implementation)
+        {
+            if (implementation.DeclaringType is { GenericParameters.Count: > 0 } openDecl
+                && implementation is not ConcreteGenericMethodAnalysisContext)
+            {
+                for (var cur = type; cur != null; cur = cur.BaseType)
+                {
+                    if (cur is GenericInstanceTypeAnalysisContext closedBase && ReferenceEquals(closedBase.GenericType, openDecl))
+                        return new ConcreteGenericMethodAnalysisContext(implementation, closedBase.GenericArguments, []);
+                }
+                return null;
+            }
             return implementation;
+        }
 
         // an abstract method has no implementation, try to resolve it
         for (var declarer = type; declarer != null; declarer = declarer.BaseType)
         {
-            if (declarer.Methods.FirstOrDefault(m => m.Definition?.slot == slot) is { } declaration)
-                return declaration;
+            var declDef = declarer is GenericInstanceTypeAnalysisContext g ? g.GenericType : declarer;
+            if (declDef.Methods.FirstOrDefault(m => m.Definition?.slot == slot) is { } declaration)
+            {
+                return declarer is GenericInstanceTypeAnalysisContext closedDecl
+                    ? new ConcreteGenericMethodAnalysisContext(declaration, closedDecl.GenericArguments, [])
+                    : declaration;
+            }
         }
 
         return null;
