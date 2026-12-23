@@ -270,18 +270,34 @@ internal static class CastClassRecovery
             ? baseLocal : null;
     }
 
+    private static LocalVariable? PeelNonNullIdentity(IOperand op, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (op is LocalVariable local && seen.Add(local))
+        {
+            if (definitions.TryGetValue(local, out var def))
+            {
+                if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { op = src; continue; }
+                // `castclass` preserves nullness (null -> null, non-null -> non-null or throws InvalidCastException).
+                if (def is { OpCode: OpCode.CastClass, Operands: [_, _, var castSrc] }) { op = castSrc; continue; }
+            }
+            return local;
+        }
+        return op as LocalVariable;
+    }
+
     private static bool IsDominatedByNonNullCheck(ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
         LocalVariable obj, Block atBlock)
     {
         var dominators = new DominatorInfo(cfg);
-        var canonical = MetadataValueProof.Origin(obj, definitions) as LocalVariable ?? obj;
+        var canonical = PeelNonNullIdentity(obj, definitions) ?? obj;
         var visited = new HashSet<Block>();
         var cur = atBlock;
         while (cur != null && cur != cfg.EntryBlock && visited.Add(cur))
         {
             // A dominating NullCheck on obj proves obj != null at atBlock.
             if (cur != atBlock && cur.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
-                && ReferenceEquals(MetadataValueProof.Origin(i.Operands[0], definitions) as LocalVariable ?? i.Operands[0] as LocalVariable, canonical)))
+                && ReferenceEquals(PeelNonNullIdentity(i.Operands[0], definitions), canonical)))
                 return true;
 
             if (cur.Successors.Count == 2
@@ -291,7 +307,7 @@ internal static class CastClassRecovery
                 if (target != null && cur.Successors.Contains(target)
                     && NullPredicate(predJump.Operands[1], definitions, 64, new HashSet<LocalVariable>()) is { } predInfo)
                 {
-                    var testedCanon = MetadataValueProof.Origin(predInfo.Object, definitions) as LocalVariable ?? predInfo.Object;
+                    var testedCanon = PeelNonNullIdentity(predInfo.Object, definitions);
                     if (ReferenceEquals(testedCanon, canonical))
                     {
                         var nullEdge = predInfo.IsNull ? target : cur.Successors.Single(s => s != target);

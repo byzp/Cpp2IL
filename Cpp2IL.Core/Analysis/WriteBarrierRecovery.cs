@@ -38,7 +38,7 @@ public static class WriteBarrierRecovery
             if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, AddressOf { Target: FieldReference field }] }
                 && field.Field.IsStatic && (field.Field.Attributes & System.Reflection.FieldAttributes.Literal) == 0
                 && field.Local.Type is StaticFieldStorageTypeAnalysisContext storage
-                && ReferenceEquals(field.Field.DeclaringType, storage.OwnerType)
+                && NativeMethodInfoDispatchRecovery.SameType(field.Field.DeclaringType, storage.OwnerType)
                 && ObjectAllocationRecovery.IsInitializedBefore(method, instruction, storage.OwnerType))
                 // Taking an already initialized static field's address adds no
                 // managed read or null fault. Its uses must still remain wholly
@@ -142,6 +142,7 @@ public static class WriteBarrierRecovery
         var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select((instruction, index) => (instruction, block, index)))
             .ToDictionary(item => item.instruction, item => (item.block, item.index));
         var dominators = new DominatorInfo(cfg);
+        var defs = MetadataValueProof.Definitions(cfg.Instructions);
         foreach (var address in addresses)
         {
             var field = (FieldReference)((AddressOf)address.Operands[1]).Target;
@@ -150,11 +151,11 @@ public static class WriteBarrierRecovery
                 continue;
             var validOwner = false;
             for (var current = owner; current != null; current = current.BaseType)
-                if (ReferenceEquals(current, field.Field.DeclaringType)) { validOwner = true; break; }
+                if (NativeMethodInfoDispatchRecovery.SameType(current, field.Field.DeclaringType)) { validOwner = true; break; }
             if (!validOwner) continue;
             var after = homes[address];
             if (stores.Any(store => store.Operands[0] is FieldReference written
-                && ReferenceEquals(written.Field, field.Field) && ReferenceEquals(written.Local, field.Local)
+                && SameField(written.Field, field.Field) && MetadataValueProof.SameValue(written.Local, field.Local, defs)
                 && written.Offset == field.Offset && (homes[store].block == after.block
                     ? homes[store].index < after.index : dominators.Dominates(homes[store].block, after.block))))
                 // The original application write already established this exact
@@ -437,7 +438,7 @@ public static class WriteBarrierRecovery
             (LocalVariable la, LocalVariable lb) => ReferenceEquals(la, lb),
             (Immediate ia, Immediate ib) => ia.Value == ib.Value,
             (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
-            (FieldReference fa, FieldReference fb) => ReferenceEquals(fa.Field, fb.Field) && fa.Offset == fb.Offset
+            (FieldReference fa, FieldReference fb) => SameField(fa.Field, fb.Field) && fa.Offset == fb.Offset
                 && (fa.Field.IsStatic || EquivalentOperands(fa.Local, fb.Local, merge, guard, definitions)),
             (MemoryOperand ma, MemoryOperand mb) => ma.WidthBits == mb.WidthBits && ma.IsFloatingPoint == mb.IsFloatingPoint
                 && ma.SignExtend == mb.SignExtend && ma.ClearUpper32 == mb.ClearUpper32 && ma.Addend == mb.Addend && ma.Scale == mb.Scale
@@ -600,6 +601,55 @@ public static class WriteBarrierRecovery
             && ChaseValue(shift.Operands[2], definitions) is Immediate { Value: 12 };
     }
 
+    private static bool SameField(FieldAnalysisContext a, FieldAnalysisContext b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is ConcreteGenericFieldAnalysisContext ca && b is ConcreteGenericFieldAnalysisContext cb)
+            return ReferenceEquals(ca.BaseFieldContext, cb.BaseFieldContext)
+                && NativeMethodInfoDispatchRecovery.SameType(ca.DeclaringType, cb.DeclaringType)
+                && ca.Offset == cb.Offset;
+        return false;
+    }
+
+    private static bool TryResolveConstant(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, out long value)
+    {
+        var memo = new Dictionary<LocalVariable, (bool Ok, long Val)>();
+        return Resolve(operand, new HashSet<LocalVariable>(), out value);
+
+        bool Resolve(IOperand op, HashSet<LocalVariable> active, out long res)
+        {
+            res = 0;
+            op = ChaseValue(op, definitions);
+            if (op is Immediate imm) { res = imm.Value; return true; }
+            if (op is not LocalVariable local) return false;
+            if (memo.TryGetValue(local, out var cached)) { res = cached.Val; return cached.Ok; }
+            if (!definitions.TryGetValue(local, out var def)) { memo[local] = (false, 0); return false; }
+            if (!active.Add(local)) return false;
+            try
+            {
+                if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                {
+                    var hasValue = false;
+                    long unified = 0;
+                    for (var i = 1; i < def.Operands.Count; i++)
+                    {
+                        var inc = def.Operands[i];
+                        if (inc is LocalVariable incL && active.Contains(incL)) continue;
+                        if (!Resolve(inc, active, out var v)) { memo[local] = (false, 0); return false; }
+                        if (!hasValue) { unified = v; hasValue = true; }
+                        else if (unified != v) { memo[local] = (false, 0); return false; }
+                    }
+                    memo[local] = (hasValue, unified);
+                    res = unified;
+                    return hasValue;
+                }
+                memo[local] = (false, 0);
+                return false;
+            }
+            finally { active.Remove(local); }
+        }
+    }
+
     // Flatten LEA's different native encodings to bitmap + 8 * (maskedPage >> 6).
     private static bool TryBitmapAddress(MemoryOperand memory, Dictionary<LocalVariable, ISIL.Instruction> definitions, ulong bitmap, out IOperand page)
     {
@@ -614,6 +664,11 @@ public static class WriteBarrierRecovery
             if (operand is Immediate immediate)
             {
                 constant = unchecked(constant + immediate.Value * factor);
+                return true;
+            }
+            if (TryResolveConstant(operand, definitions, out var phiConst))
+            {
+                constant = unchecked(constant + phiConst * factor);
                 return true;
             }
             if (TryDefinition(operand, OpCode.Add, definitions, out var add))

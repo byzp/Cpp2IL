@@ -1379,7 +1379,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, operation, result, first, second);
             }
             var offset = instruction.Op0Kind == OpKind.Register && instruction.Op0Register is Register.AH or Register.BH or Register.CH or Register.DH ? 8 : 0;
-            if (instruction.Op0Kind == OpKind.Register)
+            if (operation == ISIL.OpCode.Xor && instruction.Op0Kind == OpKind.Register
+                && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register
+                && width >= 32)
+                Add(instruction.IP, ISIL.OpCode.Move, destination, Imm(0));
+            else if (instruction.Op0Kind == OpKind.Register)
                 Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, destination, result, Imm(width), Imm(offset));
             else
                 Add(instruction.IP, ISIL.OpCode.Move, destination, result);

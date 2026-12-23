@@ -340,15 +340,15 @@ internal static class NativeSharedCallRecovery
                 return memo[local] = hasLeaf;
             }
 
-            // Handle `movzx r8d, dil` / `movzx r8d, di` lifting:
-            //   temp = IntegerExtract(src, 8/16, 0, 0)
-            //   local = IntegerInsert(prev, temp, 32, 0)
-            if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 32 }, Immediate { Value: 0 }] })
+            // Handle `movzx r8d, dil` / `movzx r8d, di` (width 32) AND direct narrow `mov r9b, 1` / `mov r9w, imm` (width == bits):
+            if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate insWidthArg, Immediate { Value: 0 }] }
+                && (insWidthArg.Value == 32 || insWidthArg.Value == bits))
             {
                 if (inserted is LocalVariable innerLocal)
                 {
                     if (booleanOnly && innerLocal.Type?.FullName == "System.Boolean") return memo[local] = true;
                     if (!booleanOnly && innerLocal.Type != null && NativeScalarValueLayout.Width(innerLocal.Type) == bits / 8) return memo[local] = true;
+                    if (insWidthArg.Value == bits && !booleanOnly) return memo[local] = true;
                     if (!singleDefs.TryGetValue(innerLocal, out var innerDef) || !DominatesFast(homes, dominators, innerDef, def))
                         return memo[local] = false;
                     def = innerDef;

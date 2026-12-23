@@ -24,6 +24,59 @@ public static class GenericInstanceFieldLayout
         return FindField(owner, targetOffset, pointerSize, ref offset, [], out _);
     }
 
+    public static bool TryCollectFieldsInRange(TypeAnalysisContext owner, long start, long end,
+        out List<(FieldAnalysisContext Field, long Offset, long Size)> result)
+    {
+        result = [];
+        var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
+        var offset = owner.IsValueType ? 0L : 2L * pointerSize;
+        return CollectFields(owner, start, end, pointerSize, ref offset, [], result);
+    }
+
+    private static bool CollectFields(TypeAnalysisContext owner, long start, long end, int pointerSize,
+        ref long offset, HashSet<TypeAnalysisContext> visited, List<(FieldAnalysisContext Field, long Offset, long Size)> result)
+    {
+        var instance = owner as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? owner;
+        if (!visited.Add(definition)) return false;
+
+        var baseType = definition.BaseType;
+        if (baseType != null)
+        {
+            if (instance != null)
+                baseType = GenericInstantiation.Instantiate(baseType, instance.GenericArguments, []);
+            if (!CollectFields(baseType, start, end, pointerSize, ref offset, visited, result))
+                return false;
+            if (offset % pointerSize != 0)
+                return false;
+        }
+
+        foreach (var declaredField in definition.Fields)
+        {
+            if (declaredField.IsStatic || (declaredField.Attributes & System.Reflection.FieldAttributes.Literal) != 0)
+                continue;
+            var field = instance == null ? declaredField : new ConcreteGenericFieldAnalysisContext(declaredField, instance);
+            if (GetSizeAndAlignment(field.FieldType, pointerSize) is not var (size, alignment))
+                return false;
+            if (instance != null || definition.GenericParameters.Count > 0)
+            {
+                offset = (offset + alignment - 1) & ~(alignment - 1);
+            }
+            else
+            {
+                if (declaredField.Offset < 0) return false;
+                offset = declaredField.Offset;
+            }
+            if (offset < end && offset + size > start)
+            {
+                var concrete = instance == null ? declaredField : new ConcreteGenericFieldAnalysisContext(declaredField, instance, (int)offset);
+                result.Add((concrete, offset, size));
+            }
+            offset += size;
+        }
+        return true;
+    }
+
     public static FieldAnalysisContext? FindStaticFieldAtOffset(TypeAnalysisContext owner, long targetOffset)
     {
         var pointerSize = owner.AppContext.Binary.PointerSizeBytes;

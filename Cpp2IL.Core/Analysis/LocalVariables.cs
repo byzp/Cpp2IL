@@ -264,7 +264,8 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.AtomicOr, Operands: [LocalVariable updated, _, _, Immediate width] })
                 updated.Type = width.Value == 32 ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction is { OpCode: OpCode.IntegerInsert or OpCode.IntegerExtract, Destination: LocalVariable integer })
+            if (instruction is { OpCode: OpCode.IntegerInsert or OpCode.IntegerExtract, Destination: LocalVariable integer }
+                && !(instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }))
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.Int32ToFloatSingle, Destination: LocalVariable convertedSingle })
@@ -659,8 +660,9 @@ public static class LocalVariables
             or ByRefTypeAnalysisContext);
 
     // Strictly monotonic producer-driven refinement: null -> any type, OR
-    // System.Object (from a broad call parameter like Delegate..ctor(object, IntPtr)) -> specific
-    // non-Object managed reference type on single-definition non-parameter locals.
+    // broader managed reference type (e.g. System.Object or UnityEngine.Object from a base-typed
+    // call parameter) -> strict subtype (e.g. ScriptableRendererFeature) on single-definition
+    // non-parameter locals.
     private static bool SetProducerType(LocalVariable destination, TypeAnalysisContext? type, HashSet<LocalVariable> singleDefLocals)
     {
         if (type == null) return false;
@@ -669,13 +671,38 @@ public static class LocalVariables
             destination.Type = type;
             return true;
         }
-        if (destination.Type.FullName == "System.Object"
-            && !destination.IsThis && destination.ParameterIndex == null
+        if (!destination.IsThis && destination.ParameterIndex == null
             && singleDefLocals.Contains(destination)
-            && IsSpecificManagedReferenceType(type))
+            && IsSpecificManagedReferenceType(type)
+            && !NativeMethodInfoDispatchRecovery.SameType(destination.Type, type)
+            && IsStrictManagedSubtype(type, destination.Type))
         {
             destination.Type = type;
             return true;
+        }
+        return false;
+    }
+
+    private static bool IsStrictManagedSubtype(TypeAnalysisContext candidate, TypeAnalysisContext existing)
+    {
+        if (existing.FullName == "System.Object") return true;
+        if (existing.IsValueType || candidate.IsValueType) return false;
+        var seen = new HashSet<TypeAnalysisContext>();
+        for (var cur = candidate.BaseType; cur != null && seen.Add(cur); cur = cur.BaseType)
+            if (NativeMethodInfoDispatchRecovery.SameType(cur, existing)) return true;
+        if (existing.IsInterface || existing is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true })
+        {
+            var stack = new Stack<TypeAnalysisContext>();
+            for (var cur = candidate; cur != null; cur = cur.BaseType)
+                foreach (var iface in cur.InterfaceContexts) stack.Push(iface);
+            var visitedIfaces = new HashSet<TypeAnalysisContext>();
+            while (stack.Count > 0)
+            {
+                var iface = stack.Pop();
+                if (!visitedIfaces.Add(iface)) continue;
+                if (NativeMethodInfoDispatchRecovery.SameType(iface, existing)) return true;
+                foreach (var parent in iface.InterfaceContexts) stack.Push(parent);
+            }
         }
         return false;
     }
@@ -784,9 +811,9 @@ public static class LocalVariables
                 }
             }
         }
-        else if (destination.Type.FullName == "System.Object"
-            && !destination.IsThis && destination.ParameterIndex == null
-            && singleDefLocals.Contains(destination))
+        else if (!destination.IsThis && destination.ParameterIndex == null
+            && singleDefLocals.Contains(destination)
+            && !destination.Type.IsValueType)
         {
             TypeAnalysisContext? common = null;
             var allAgree = true;
@@ -805,7 +832,9 @@ public static class LocalVariables
                     break;
                 }
             }
-            if (allAgree && common != null)
+            if (allAgree && common != null
+                && !NativeMethodInfoDispatchRecovery.SameType(destination.Type, common)
+                && IsStrictManagedSubtype(common, destination.Type))
             {
                 destination.Type = common;
                 changed = true;

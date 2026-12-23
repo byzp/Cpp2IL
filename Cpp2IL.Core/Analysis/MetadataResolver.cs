@@ -166,6 +166,10 @@ public static class MetadataResolver
 
         foreach (var block in method.ControlFlowGraph!.Blocks)
         {
+            // Pass 1 (pre-pass on raw MemoryOperands): split coalesced wide constant stores,
+            // trailing-padding zero stores, and coalesced 128-bit load->store field-span transfers
+            // BEFORE Pass 2 resolves individual loads/stores (otherwise the preceding wide load
+            // throws before its consuming store is visited).
             for (var instIdx = 0; instIdx < block.Instructions.Count; instIdx++)
             {
                 var instruction = block.Instructions[instIdx];
@@ -180,6 +184,27 @@ public static class MetadataResolver
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable wideDstBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } wideDstMem, LocalVariable wideVecSrc]
                     && TrySplitCoalescedWideFieldSpanTransfer(block, ref instIdx, instruction, wideDstBase, wideDstMem, wideVecSrc, definitions, method))
                 {
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Pass 2: resolve individual MemoryOperands to FieldReferences.
+            for (var instIdx = 0; instIdx < block.Instructions.Count; instIdx++)
+            {
+                var instruction = block.Instructions[instIdx];
+                // Normalize all-zero 128-bit stores to a 16-byte struct field into VectorZeroLiteral
+                // so IlGenerator emits clean initobj without requiring a typed 128-bit source local.
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Operands is [MemoryOperand { Base: LocalVariable zBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } zMem, var zSrc]
+                    && zBase.Type != null && zSrc is not VectorZeroLiteral
+                    && TryResolveConstantBits(zSrc, 128, definitions, out var zLow, out var zHigh) && zLow == 0 && zHigh == 0
+                    && FindFieldReference(zBase, zMem.Addend, allowInterior: false) is { } zField
+                    && zField.Field.FieldType.IsValueType
+                    && TypeSizes.UnboxedSize(zField.Field.FieldType, method.AppContext.Binary.PointerSizeBytes) == 16)
+                {
+                    instruction.SetOperand(0, ResolveFieldAccess(zField, zMem, true));
+                    instruction.SetOperand(1, new VectorZeroLiteral());
                     changed = true;
                     continue;
                 }
@@ -285,6 +310,13 @@ public static class MetadataResolver
         }
 
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        // If BOTH source and destination are already complete 16-byte value-type aggregates
+        // (either whole ByRef/Pointer to a 16B struct at offset 0, or a 16B struct field at its exact offset),
+        // leave them for NativeAggregateFieldAnalysisContext so full emitted layout proofs still run.
+        if (IsWhole16ByteAggregateAccess(srcBase, srcMem.Addend, ptrSize)
+            && IsWhole16ByteAggregateAccess(dstBase, dstMem.Addend, ptrSize))
+            return false;
+
         if (!TryCollectContiguousScalarLeaves(srcBase.Type, srcMem.Addend, 16, ptrSize, out var srcLeaves)) return false;
         if (!TryCollectContiguousScalarLeaves(dstBase.Type, dstMem.Addend, 16, ptrSize, out var dstLeaves)) return false;
 
@@ -345,6 +377,21 @@ public static class MetadataResolver
             var slice = NativeScalarFieldAccessAnalysisContext.CreateSlice(leaf.RootField, mem, leaf.ByteOffsetInRoot);
             return new FieldReference(slice, owner, (int)leaf.AbsoluteOffset);
         }
+    }
+
+    private static bool IsWhole16ByteAggregateAccess(LocalVariable baseLocal, long addend, int ptrSize)
+    {
+        if (baseLocal.Type == null) return false;
+        var raw = baseLocal.Type is ByRefTypeAnalysisContext br ? br.ElementType
+            : baseLocal.Type is PointerTypeAnalysisContext ptr ? ptr.ElementType
+            : baseLocal.Type;
+        if (addend == 0 && raw.IsValueType && TypeSizes.UnboxedSize(raw, ptrSize) == 16)
+            return true;
+        if (FindFieldReference(baseLocal, addend, allowInterior: false) is { } f
+            && f.Offset == f.Field.Offset && f.Field.FieldType.IsValueType
+            && TypeSizes.UnboxedSize(f.Field.FieldType, ptrSize) == 16)
+            return true;
+        return false;
     }
 
     private static bool TryCollectContiguousScalarLeaves(TypeAnalysisContext rawOwner, long start, int widthBytes, int ptrSize,
@@ -470,13 +517,17 @@ public static class MetadataResolver
             if (!byRef.ElementType.IsValueType) return false;
             owner = byRef.ElementType;
         }
-        if (owner is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext) return false;
+        if (owner is ReferencedTypeAnalysisContext) return false;
         if (owner.GenericParameters.Count != 0) return false;
         if (staticOwner == null && (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
             || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8))
             return false;
 
         if (!TryResolveConstantBits(rawSource, memory.WidthBits, definitions, out var lowBits, out var highBits))
+            return false;
+
+        var isAllZero = lowBits == 0 && highBits == 0;
+        if (owner is GenericInstanceTypeAnalysisContext && (!isAllZero || staticOwner != null))
             return false;
 
         var start = memory.Addend;
@@ -487,9 +538,8 @@ public static class MetadataResolver
         if (directField != null)
         {
             var directWidth = NativeFieldSpanAnalysisContext.Width(directField.Field.FieldType)
-                ?? (directField.Field.FieldType.IsValueType
-                    ? (int?)TypeSizes.UnboxedSize(directField.Field.FieldType, method.AppContext.Binary.PointerSizeBytes)
-                    : null);
+                ?? (!directField.Field.FieldType.IsValueType ? (int?)method.AppContext.Binary.PointerSizeBytes
+                    : TypeSizes.UnboxedSize(directField.Field.FieldType, method.AppContext.Binary.PointerSizeBytes) is var u && u > 0 ? (int?)u : null);
             if (directWidth != null && directField.Offset == directField.Field.Offset && directWidth >= widthBytes)
                 return false;
             if (owner.IsValueType && staticOwner == null && widthBytes == 8
@@ -499,30 +549,66 @@ public static class MetadataResolver
 
         var leaves = new List<ConstantLeafField>();
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
-        for (var current = owner; current != null; current = current.BaseType)
+        if (owner is GenericInstanceTypeAnalysisContext gitOwner)
         {
-            foreach (var field in current.Fields)
+            if (!GenericInstanceFieldLayout.TryCollectFieldsInRange(gitOwner, start, end, out var gitFields))
+                return false;
+            foreach (var (field, fOff, fSize) in gitFields)
             {
-                if (field.IsStatic != (staticOwner != null) || (field.Attributes & FieldAttributes.Literal) != 0 || field.Offset < 0)
-                    continue;
-                var fieldSize = NativeFieldSpanAnalysisContext.Width(field.FieldType)
-                    ?? (field.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(field.FieldType, ptrSize) : ptrSize);
-                if (fieldSize is null or <= 0)
+                if (fOff < start || fOff + fSize > end)
                 {
-                    if (field.Offset >= start && field.Offset < end) return false;
-                    continue;
+                    if (!CollectConstantLeaves(field, field.FieldType, 0, fOff, start, end, ptrSize, leaves, allowReferences: true, allowWholeCompositeZero: true))
+                        return false;
                 }
-                if (field.Offset >= end || field.Offset + fieldSize.Value <= start) continue;
-                if (!CollectConstantLeaves(field, field.FieldType, 0, field.Offset, start, end, ptrSize, leaves))
-                    return false;
+                else if (NativeFieldSpanAnalysisContext.Width(field.FieldType) is { } sw)
+                {
+                    leaves.Add(new ConstantLeafField(field, 0, fOff, sw, field.FieldType));
+                }
+                else if (!field.FieldType.IsValueType && field.FieldType is not (ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext))
+                {
+                    leaves.Add(new ConstantLeafField(field, 0, fOff, ptrSize, field.FieldType));
+                }
+                else if (field.FieldType.IsValueType && fSize > 0)
+                {
+                    leaves.Add(new ConstantLeafField(field, 0, fOff, (int)fSize, field.FieldType));
+                }
+                else return false;
             }
-            if (staticOwner != null) break;
+        }
+        else
+        {
+            for (var current = owner; current != null; current = current.BaseType)
+            {
+                foreach (var field in current.Fields)
+                {
+                    if (field.IsStatic != (staticOwner != null) || (field.Attributes & FieldAttributes.Literal) != 0 || field.Offset < 0)
+                        continue;
+                    var fieldSize = NativeFieldSpanAnalysisContext.Width(field.FieldType)
+                        ?? (field.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(field.FieldType, ptrSize) : ptrSize);
+                    if (fieldSize is null or <= 0)
+                    {
+                        if (field.Offset >= start && field.Offset < end) return false;
+                        continue;
+                    }
+                    if (field.Offset >= end || field.Offset + fieldSize.Value <= start) continue;
+                    if (isAllZero && field.Offset >= start && field.Offset + fieldSize.Value <= end
+                        && field.FieldType.IsValueType && NativeFieldSpanAnalysisContext.Width(field.FieldType) == null)
+                    {
+                        leaves.Add(new ConstantLeafField(field, 0, field.Offset, fieldSize.Value, field.FieldType));
+                        continue;
+                    }
+                    if (!CollectConstantLeaves(field, field.FieldType, 0, field.Offset, start, end, ptrSize, leaves, allowReferences: isAllZero, allowWholeCompositeZero: isAllZero))
+                        return false;
+                }
+                if (staticOwner != null) break;
+            }
         }
 
-        if (leaves.Count < 2) return false;
+        if (leaves.Count == 0 || (!isAllZero && leaves.Count < 2)) return false;
+        if (isAllZero && leaves.Count == 1 && widthBytes != 16) return false;
         leaves.Sort((a, b) => a.AbsoluteOffset.CompareTo(b.AbsoluteOffset));
 
-        if (leaves[0].AbsoluteOffset != start || leaves[^1].AbsoluteOffset + leaves[^1].WidthBytes != end)
+        if (!isAllZero && (leaves[0].AbsoluteOffset != start || leaves[^1].AbsoluteOffset + leaves[^1].WidthBytes != end))
             return false;
 
         var replacements = new List<Instruction>(leaves.Count);
@@ -531,33 +617,42 @@ public static class MetadataResolver
         {
             if (leaf.AbsoluteOffset < prevEnd || leaf.AbsoluteOffset + leaf.WidthBytes > end) return false;
             if ((leaf.RootField.Attributes & FieldAttributes.InitOnly) != 0
-                && !((method.Name is ".ctor" or ".cctor") && ReferenceEquals(method.DeclaringType, leaf.RootField.DeclaringType)))
+                && !((method.Name is ".ctor" or ".cctor") && method.DeclaringType != null && NativeMethodInfoDispatchRecovery.SameType(method.DeclaringType, leaf.RootField.DeclaringType)))
                 return false;
 
             var relByte = (int)(leaf.AbsoluteOffset - start);
-            var leafBits = ExtractConstantBits(lowBits, highBits, relByte, leaf.WidthBytes);
-
-            if (!leaf.LeafType.IsValueType && leaf.LeafType is not PointerTypeAnalysisContext)
-            {
-                if (leafBits != 0) return false;
-            }
-            else if (leaf.LeafType.FullName == "System.Boolean" && leafBits is not (0 or 1))
-            {
-                return false;
-            }
-
+            var isWholeCompositeZero = isAllZero && leaf.ByteOffsetInRoot == 0 && leaf.LeafType.IsValueType
+                && NativeFieldSpanAnalysisContext.Width(leaf.LeafType) == null;
             IOperand valueOperand;
-            if (leaf.LeafType.FullName == "System.Single")
-                valueOperand = new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes(unchecked((int)leafBits)), 0));
-            else if (leaf.LeafType.FullName == "System.Double")
-                valueOperand = new DoubleLiteral(System.BitConverter.Int64BitsToDouble(unchecked((long)leafBits)));
+            if (isWholeCompositeZero)
+            {
+                valueOperand = new VectorZeroLiteral();
+            }
             else
-                valueOperand = new Immediate(unchecked((long)leafBits));
+            {
+                var leafBits = ExtractConstantBits(lowBits, highBits, relByte, leaf.WidthBytes);
+
+                if (!leaf.LeafType.IsValueType && leaf.LeafType is not PointerTypeAnalysisContext)
+                {
+                    if (leafBits != 0) return false;
+                }
+                else if (leaf.LeafType.FullName == "System.Boolean" && leafBits is not (0 or 1))
+                {
+                    return false;
+                }
+
+                if (leaf.LeafType.FullName == "System.Single")
+                    valueOperand = new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes(unchecked((int)leafBits)), 0));
+                else if (leaf.LeafType.FullName == "System.Double")
+                    valueOperand = new DoubleLiteral(System.BitConverter.Int64BitsToDouble(unchecked((long)leafBits)));
+                else
+                    valueOperand = new Immediate(unchecked((long)leafBits));
+            }
 
             FieldReference fieldRef;
             if (leaf.ByteOffsetInRoot == 0 && ReferenceEquals(leaf.LeafType, leaf.RootField.FieldType))
             {
-                fieldRef = new FieldReference(leaf.RootField, storeBase, leaf.RootField.Offset);
+                fieldRef = new FieldReference(leaf.RootField, storeBase, (int)leaf.AbsoluteOffset);
             }
             else
             {
@@ -582,12 +677,26 @@ public static class MetadataResolver
     }
 
     private static bool CollectConstantLeaves(FieldAnalysisContext rootField, TypeAnalysisContext currentType,
-        int offsetInRoot, long absOffset, long start, long end, int ptrSize, List<ConstantLeafField> leaves)
+        int offsetInRoot, long absOffset, long start, long end, int ptrSize, List<ConstantLeafField> leaves,
+        bool allowReferences = false, bool allowWholeCompositeZero = false)
     {
         if (NativeFieldSpanAnalysisContext.Width(currentType) is { } scalarWidth)
         {
             if (absOffset < start || absOffset + scalarWidth > end) return false;
             leaves.Add(new ConstantLeafField(rootField, offsetInRoot, absOffset, scalarWidth, currentType));
+            return true;
+        }
+        if (allowReferences && !currentType.IsValueType && currentType is not (ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext))
+        {
+            if (absOffset < start || absOffset + ptrSize > end) return false;
+            leaves.Add(new ConstantLeafField(rootField, offsetInRoot, absOffset, ptrSize, currentType));
+            return true;
+        }
+        if (allowWholeCompositeZero && offsetInRoot == 0 && currentType.IsValueType
+            && TypeSizes.UnboxedSize(currentType, ptrSize) is var compSz && compSz > 0
+            && absOffset >= start && absOffset + compSz <= end)
+        {
+            leaves.Add(new ConstantLeafField(rootField, 0, absOffset, (int)compSz, currentType));
             return true;
         }
         if (!currentType.IsValueType || currentType is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext
@@ -603,7 +712,7 @@ public static class MetadataResolver
             if (subSize is null or <= 0) return false;
             var subAbs = absOffset + sub.Offset;
             if (subAbs >= end || subAbs + subSize.Value <= start) continue;
-            if (!CollectConstantLeaves(rootField, sub.FieldType, offsetInRoot + sub.Offset, subAbs, start, end, ptrSize, leaves))
+            if (!CollectConstantLeaves(rootField, sub.FieldType, offsetInRoot + sub.Offset, subAbs, start, end, ptrSize, leaves, allowReferences, allowWholeCompositeZero))
                 return false;
         }
         return true;
