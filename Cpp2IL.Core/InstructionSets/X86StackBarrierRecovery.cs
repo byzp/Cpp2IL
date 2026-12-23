@@ -61,15 +61,36 @@ internal static class X86StackBarrierRecovery
         reachable = new bool[body.Count];
         var pushes = new List<Register>();
         var first = 0;
+        var hasPrologueAlias = false;
+        // MSVC prologue: MOV RAX, RSP before shadow saves, or LEA RBP, [RSP + disp] / MOV RBP, RSP
+        // after pushes. Verify below that RAX/RBP never write RSP outside proven epilogues.
         while (first < body.Count)
         {
             var instruction = body[first];
-            if (instruction.Mnemonic == Mnemonic.Nop || pushes.Count == 0 && ShadowSave(instruction)) { first++; continue; }
+            if (instruction.Mnemonic == Mnemonic.Nop || pushes.Count == 0 && ShadowSave(instruction, hasPrologueAlias)) { first++; continue; }
+            if (pushes.Count == 0 && !hasPrologueAlias && instruction.Mnemonic == Mnemonic.Mov
+                && instruction.Op0Kind == OpKind.Register && instruction.Op0Register == Register.RAX
+                && instruction.Op1Kind == OpKind.Register && instruction.Op1Register == Register.RSP)
+            {
+                hasPrologueAlias = true;
+                first++;
+                continue;
+            }
             if (instruction.Mnemonic != Mnemonic.Push || instruction.Op0Kind != OpKind.Register
                 || !Nonvolatile(instruction.Op0Register) || pushes.Contains(instruction.Op0Register)) break;
             pushes.Add(instruction.Op0Register);
             first++;
         }
+        // MSVC frame-pointer setup: MOV RBP, RSP or LEA RBP, [RSP + disp] immediately after pushes, before SUB RSP, size.
+        if (first < body.Count && pushes.Contains(Register.RBP)
+            && (body[first].Mnemonic == Mnemonic.Lea
+                    && body[first].Op0Kind == OpKind.Register && body[first].Op0Register == Register.RBP
+                    && body[first].Op1Kind == OpKind.Memory && body[first].MemoryBase == Register.RSP
+                    && body[first].MemoryIndex == Register.None
+                || body[first].Mnemonic == Mnemonic.Mov
+                    && body[first].Op0Kind == OpKind.Register && body[first].Op0Register == Register.RBP
+                    && body[first].Op1Kind == OpKind.Register && body[first].Op1Register == Register.RSP))
+            first++;
         if (first == body.Count || body[first].Mnemonic != Mnemonic.Sub || body[first].Op0Kind != OpKind.Register
             || body[first].Op0Register != Register.RSP || !body[first].Op1Kind.IsImmediate()
             || body[first].GetImmediate(1) is 0 or > 4096) return false;
@@ -131,9 +152,10 @@ internal static class X86StackBarrierRecovery
             {
                 // The scratch address must reach MOV RSP without a call,
                 // branch, overwrite or escape. Only saved-register loads
-                // above the allocated frame may intervene. Normalization
-                // may already have rewritten those loads through RSP.
-                while (next < body.Count && (body[next].Mnemonic == Mnemonic.Nop || SavedLoad(body[next], size))) next++;
+                // (integer or XMM) from the frame or caller shadow space may
+                // intervene. Normalization may already have rewritten those
+                // loads through RSP.
+                while (next < body.Count && (body[next].Mnemonic == Mnemonic.Nop || SavedLoad(body[next], size, pushes.Count))) next++;
                 if (next == body.Count || body[next].Mnemonic != Mnemonic.Mov
                     || body[next].Op0Kind != OpKind.Register || body[next].Op0Register != Register.RSP
                     || body[next].Op1Kind != OpKind.Register || body[next].Op1Register != Register.R11) return false;
@@ -228,13 +250,17 @@ internal static class X86StackBarrierRecovery
     private static bool Nonvolatile(Register register) => register is Register.RBX or Register.RBP or Register.RSI or Register.RDI
         or Register.R12 or Register.R13 or Register.R14 or Register.R15;
 
-    private static bool ShadowSave(Instruction instruction)
+    private static bool ShadowSave(Instruction instruction, bool allowRaxAlias)
     {
         // Parameter home stores precede SUB RSP just like nonvolatile saves.
         // They touch the caller-provided shadow space, above this frame's
         // private fence word. Keep their instructions and original widths.
+        // X86StackFrameRecovery rewrites [rax+disp] to [rsp+disp] when the
+        // prologue begins with MOV RAX, RSP, and a function without normalization
+        // may still address the shadow space directly through RAX.
         if (instruction.Mnemonic != Mnemonic.Mov || instruction.Op0Kind != OpKind.Memory
-            || instruction.MemoryBase != Register.RSP || instruction.MemoryIndex != Register.None
+            || instruction.MemoryBase != Register.RSP && !(allowRaxAlias && instruction.MemoryBase == Register.RAX)
+            || instruction.MemoryIndex != Register.None
             || instruction.SegmentPrefix is Register.FS or Register.GS
             || instruction.Op1Kind != OpKind.Register) return false;
         var width = instruction.MemorySize.GetSize();
@@ -253,13 +279,28 @@ internal static class X86StackBarrierRecovery
                 && instruction.MemoryIndex == Register.None && instruction.MemoryDisplacement64 == (ulong)size
                 && instruction.SegmentPrefix is not (Register.FS or Register.GS));
 
-    private static bool SavedLoad(Instruction instruction, int size) => instruction.Mnemonic == Mnemonic.Mov
-        && instruction.Op0Kind == OpKind.Register && Nonvolatile(instruction.Op0Register)
-        && instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() == 8
-        && instruction.MemoryIndex == Register.None && instruction.SegmentPrefix is not (Register.FS or Register.GS)
-        && (instruction.MemoryBase == Register.RSP && instruction.MemoryDisplacement64 >= (ulong)size
-            && instruction.MemoryDisplacement64 <= (ulong)size + 0x20
-            || instruction.MemoryBase == Register.R11 && instruction.MemoryDisplacement64 <= 0x20);
+    private static bool SavedLoad(Instruction instruction, int size, int pushCount)
+    {
+        var shadowTop = (ulong)pushCount * 8 + 0x20;
+        if (instruction.Op0Kind != OpKind.Register || instruction.Op1Kind != OpKind.Memory
+            || instruction.MemoryIndex != Register.None || instruction.SegmentPrefix is Register.FS or Register.GS)
+            return false;
+        if (instruction.Mnemonic == Mnemonic.Mov && Nonvolatile(instruction.Op0Register)
+            && instruction.MemorySize.GetSize() == 8)
+            return instruction.MemoryBase == Register.RSP
+                    && instruction.MemoryDisplacement64 >= (ulong)size
+                    && instruction.MemoryDisplacement64 <= (ulong)size + shadowTop
+                || instruction.MemoryBase == Register.R11 && instruction.MemoryDisplacement64 <= shadowTop;
+        if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups
+            && instruction.Op0Register is >= Register.XMM6 and <= Register.XMM15
+            && instruction.MemorySize.GetSize() == 16)
+        {
+            var disp = unchecked((long)instruction.MemoryDisplacement64);
+            return instruction.MemoryBase == Register.RSP && disp >= 0 && (ulong)disp + 16 <= (ulong)size
+                || instruction.MemoryBase == Register.R11 && disp >= -size && disp + 16 <= 0;
+        }
+        return false;
+    }
 
     private static bool FlagsUnobserved(IReadOnlyList<Instruction> body, int fence, Dictionary<ulong, int> byAddress)
         => FlagsUnobservedWithCalls(body, fence, byAddress, null, null, null);

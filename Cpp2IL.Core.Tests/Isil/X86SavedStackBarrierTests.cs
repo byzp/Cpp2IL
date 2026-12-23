@@ -177,6 +177,41 @@ public unsafe class X86SavedStackBarrierTests
         => Assert.That(X86StackBarrierRecovery.Find(Decode("53 48 83 ec 20 f0 83 0c 24 00 " + use + " 48 83 c4 20 5b c3")),
             Has.Count.EqualTo(1));
 
+    [TestCase("48 89 5c 24 10 48 89 74 24 20 57 41 56 41 57 48 83 ec 40 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 fa 00 4c 8d 5c 24 40 49 8b 5b 28 49 8b 73 38 49 8b e3 41 5f 41 5e 5f c3", 1)]
+    [TestCase("48 89 6c 24 10 48 89 74 24 18 57 48 83 ec 40 0f 29 74 24 30 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 fa 00 4c 8d 5c 24 40 49 8b 6b 18 49 8b 73 20 0f 28 74 24 30 49 8b e3 5f c3", 1)]
+    [TestCase("48 89 e0 48 89 58 10 48 89 70 20 57 48 83 ec 40 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 83 fa 00 4c 8d 5c 24 40 49 8b 5b 18 49 8b 73 28 49 8b e3 5f c3", 1)]
+    [TestCase("48 89 5c 24 18 55 48 8d 6c 24 e0 48 83 ec 40 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 8b 5c 24 60 48 83 c4 40 5d c3", 1)]
+    [TestCase("48 89 5c 24 18 55 48 89 e5 48 83 ec 40 48 85 d2 75 05 f0 83 0c 24 00 4c 89 c0 48 8b 5c 24 60 48 83 c4 40 5d c3", 1)]
+    public void MsvcPrologueAliasesFramePointersAndR11SavedRestoresProveThePrivateFrame(string program, int fences)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Native comparison requires an x64 Linux or Windows host.");
+        var body = Decode(program);
+        var normalized = X86StackFrameRecovery.Normalize(body, [], [], null, true).Native;
+        Assert.That(X86StackBarrierRecovery.Find(normalized).Count, Is.EqualTo(fences));
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var types = X86PointerMemoryTests.Compile(app, [("MsvcPrologueStackFence", program)], app.SystemTypes.SystemInt64Type);
+        var wrapper = "48 83 ec 28 e8 05 00 00 00 48 83 c4 28 c3 ";
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Hex(wrapper + program));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+        foreach (var type in types)
+        {
+            var recovered = (NativeCall)type.GetMethod("MsvcPrologueStackFence")!.CreateDelegate(typeof(NativeCall));
+            foreach (var condition in new[] { 0L, 1L, -1L, long.MinValue })
+            foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue })
+                Assert.That(recovered(null, condition, value), Is.EqualTo(native(null, condition, value)));
+        }
+    }
+
+    [TestCase("48 89 5c 24 10 57 48 83 ec 40 f0 83 0c 24 00 48 83 fa 00 4c 8d 5c 24 40 49 8b 5b 30 49 8b e3 5f c3")]
+    [TestCase("57 48 83 ec 40 f0 83 0c 24 00 48 83 fa 00 4c 8d 5c 24 40 0f 28 74 24 38 49 8b e3 5f c3")]
+    [TestCase("57 48 83 ec 40 f0 83 0c 24 00 48 83 fa 00 4c 8d 5c 24 40 0f 28 04 24 49 8b e3 5f c3")]
+    [TestCase("48 89 58 10 57 48 83 ec 40 f0 83 0c 24 00 48 83 c4 40 5f c3")]
+    [TestCase("53 48 8d 6c 24 e0 48 83 ec 40 f0 83 0c 24 00 48 83 c4 40 5b c3")]
+    public void InvalidMsvcPrologueOrR11EpilogueRestoresDoNotProvePrivateStorage(string program)
+        => Assert.That(X86StackBarrierRecovery.Find(Decode(program)), Is.Empty);
+
     [TestCase(false)]
     [TestCase(true)]
     public void CompleteIndirectTailcallsKeepPrivateFencesAndNativeReturnBits(bool virtualTarget)

@@ -28,8 +28,9 @@ internal static class X86ScalarFloatResults
         var seen = new HashSet<(int, int)>();
         var info = new InstructionInfoFactory();
         pending.Enqueue((conversion + 1, precision));
-        while (pending.TryDequeue(out var state))
+        while (pending.Count > 0)
         {
+            var state = pending.Dequeue();
             var (index, width) = state;
             if (index >= body.Count)
             {
