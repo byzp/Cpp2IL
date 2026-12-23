@@ -157,6 +157,33 @@ public class X86StackArgumentTests
         }
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void StackMetadataUsesItsActualPointerWidthBeforeUnusedArgumentsAreTrimmed(bool initialized)
+    {
+        var fixture = new Fixture(app);
+        var parameters = Enumerable.Repeat(app.SystemTypes.SystemInt64Type, 4).ToArray();
+        var target = fixture.Context("Target", app.SystemTypes.SystemVoidType, parameters);
+        var caller = fixture.Context("Run", app.SystemTypes.SystemVoidType, parameters);
+        var bytes = Hex("4883ec38" + (initialized ? "48894c2420" : "")
+            + "894c2424e8000000004883c438c3");
+        var decoder = Native.Decoder.Create(64, new Native.ByteArrayCodeReader(bytes));
+        var native = new List<Native.Instruction>(); while (decoder.IP < (ulong)bytes.Length) native.Add(decoder.Decode());
+        var call = native.Single(instruction => instruction.Mnemonic == Native.Mnemonic.Call);
+        app.MethodsByAddress[call.NearBranchTarget] = [target];
+        try { Lift(caller, bytes, 0); }
+        finally { app.MethodsByAddress.Remove(call.NearBranchTarget); }
+        var lifted = caller.ControlFlowGraph!.Instructions.Single(instruction => instruction.IsCall);
+        var metadata = lifted.Operands[^1];
+        Assert.That(metadata, Is.TypeOf<MemoryOperand>(), "overlapping outgoing metadata must remain addressable byte storage");
+        Assert.That(((MemoryOperand)metadata).WidthBits, Is.EqualTo(64));
+        if (initialized) NativeScalarStackStorage.VerifyInitialized(caller);
+        else Assert.That(() => NativeScalarStackStorage.VerifyInitialized(caller),
+            Throws.TypeOf<DecompilerException>().With.Message.Contains("uninitialized byte"));
+        CallArgumentTrimmer.Run(caller); DeadCodeEliminator.Run(caller);
+        Assert.That(lifted.Operands, Has.Count.EqualTo(5), "the trailing metadata disappears after the known signature is resolved");
+    }
+
     [Test]
     public void FifthBooleanArgumentIsBoundBeforeItsNativeByteExtraction()
     {

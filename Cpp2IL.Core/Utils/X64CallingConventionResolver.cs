@@ -185,14 +185,18 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                     // eight bytes, which a tail JMP does not push again.
                     var stackBase = ctx.AppContext.Binary.is32Bit ? 0 : atEntry ? 0x28 : 0x20;
                     var stack = new StackOffset(stackBase + (i - 4) * ptrSize);
-                    if (!ctx.AppContext.Binary.is32Bit && par != null)
+                    if (!ctx.AppContext.Binary.is32Bit)
                     {
-                        var width = NativeScalarValueLayout.Width(par.ParameterType) is { } bytes
-                            ? bytes * 8 : NativeScalarValueLayout.RegisterWidth(par.ParameterType);
+                        // Both the receiver and trailing MethodInfo are
+                        // physical pointer slots, even before their managed
+                        // meaning is resolved or the unused metadata is trimmed.
+                        var width = par == null || !par.ParameterType.IsValueType ? ptrSize * 8
+                            : NativeScalarValueLayout.Width(par.ParameterType) is { } bytes
+                                ? bytes * 8 : NativeScalarValueLayout.RegisterWidth(par.ParameterType);
                         if (width is { } bits)
                         {
                             stack.WidthBits = bits;
-                            stack.IsFloatingPoint = IsXMM(par);
+                            stack.IsFloatingPoint = par != null && IsXMM(par);
                         }
                     }
                     args.Add(stack);
