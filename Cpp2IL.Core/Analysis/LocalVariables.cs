@@ -243,7 +243,7 @@ public static class LocalVariables
         ObjectAllocationRecovery.ResolveKnownTypes(method);
         SeedNewobjResults(method);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction is { OpCode: OpCode.NewException, Operands: [LocalVariable exception, MethodAnalysisContext constructor] })
+            if (instruction is { OpCode: OpCode.NewException, Operands: [LocalVariable exception, MethodAnalysisContext constructor, ..] })
                 exception.Type = constructor.DeclaringType;
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);

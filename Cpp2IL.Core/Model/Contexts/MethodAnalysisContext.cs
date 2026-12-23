@@ -457,6 +457,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
         ObjectAllocationRecovery.ResolveKnownTypes(this);
+        ThrowHelperRecovery.RecoverLateMessageFactories(this);
+        ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
         NativeListClearRecovery.Run(this);
         NativeEmptyStringInitializationRecovery.Run(this);
         ExactTypeIdentityRecovery.Run(this);

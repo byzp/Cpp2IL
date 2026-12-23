@@ -13,10 +13,16 @@ namespace Cpp2IL.Core.InstructionSets;
 internal static class X86ExceptionHelpers
 {
     internal sealed record Functions(ulong CorlibSlot, ISet<ulong> ClassFromName, ISet<ulong> ObjectNew,
-        ISet<ulong> InitializeObject, ISet<ulong> Raise);
+        ISet<ulong> InitializeObject, ISet<ulong> Raise,
+        ISet<ulong>? FromNameMsg = null, ISet<ulong>? ArgumentNullFactory = null);
+
+    internal enum MessageFactoryKind { ExceptionMessage, ArgumentNullParamName }
+    internal sealed record MessageFactory(string FullTypeName, MessageFactoryKind Kind);
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Functions> Cache = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, string?>> DefaultFactories = new();
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, MessageFactory?>> MessageFactories = new();
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, bool>> NonNullAllocations = new();
 
     internal static string? GetThrownType(ApplicationAnalysisContext app, ulong address)
     {
@@ -67,6 +73,211 @@ internal static class X86ExceptionHelpers
         ? DefaultFactories.GetValue(app, _ => new()).GetOrAdd(address, target =>
             FindDefaultFactoryType(target, Cache.GetValue(app, FindFunctions), entry => ReadBody(app, entry), entry => ReadString(app, entry))) : null;
 
+    internal static MessageFactory? GetMessageFactory(ApplicationAnalysisContext app, ulong address) => Supported(app)
+        ? MessageFactories.GetValue(app, _ => new()).GetOrAdd(address, target =>
+            FindMessageFactory(target, Cache.GetValue(app, FindFunctions), entry => ReadBody(app, entry), entry => ReadString(app, entry))) : null;
+
+    internal static MessageFactory? FindMessageFactory(ulong address, Functions functions,
+        Func<ulong, IReadOnlyList<Instruction>?> readBody, Func<ulong, string?> readString)
+    {
+        var visited = new HashSet<ulong>();
+        while (address != 0 && visited.Count < 6 && visited.Add(address))
+        {
+            if (functions.ArgumentNullFactory?.Contains(address) == true)
+                return new MessageFactory("System.ArgumentNullException", MessageFactoryKind.ArgumentNullParamName);
+            var body = readBody(address);
+            if (body is { Count: 1 } && Direct(body[0], Mnemonic.Jmp)) { address = body[0].NearBranchTarget; continue; }
+            if (body is { Count: 5 } && functions.CorlibSlot != 0 && functions.FromNameMsg is { Count: > 0 }
+                && Move(body[0], Register.R9, Register.RCX)
+                && RipLea(body[1], Register.R8)
+                && RipLoad(body[2], Register.RCX) && body[2].IPRelativeMemoryAddress == functions.CorlibSlot
+                && RipLea(body[3], Register.RDX)
+                && Direct(body[4], Mnemonic.Jmp) && functions.FromNameMsg.Contains(body[4].NearBranchTarget)
+                && ExceptionName(body[1], body[3], readString) is { } name)
+                return new MessageFactory(name, MessageFactoryKind.ExceptionMessage);
+            return null;
+        }
+        return null;
+    }
+
+    internal static bool ReturnsNonNullAllocation(ApplicationAnalysisContext app, ulong address) => Supported(app) && address != 0
+        && NonNullAllocations.GetValue(app, _ => new()).GetOrAdd(address, target => ProveReturnsNonNullAllocation(app, target));
+
+    private static bool ProveReturnsNonNullAllocation(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe || !pe.IsExceptionHandlerFree(address)) return false;
+        var functions = Cache.GetValue(app, FindFunctions);
+        if (functions.ObjectNew.Count == 0) return false;
+        var infoFactory = new InstructionInfoFactory();
+        var decoded = new Dictionary<ulong, Instruction?>();
+        Instruction? Decode(ulong ip)
+        {
+            if (decoded.TryGetValue(ip, out var cached)) return cached;
+            if (!pe.TryReadReadOnlyBytes(ip, 15, out var bytes)) return decoded[ip] = null;
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes)); decoder.IP = ip;
+            var ins = decoder.Decode();
+            return decoded[ip] = ins.IsInvalid || !pe.TryReadReadOnlyExecutableBytes(ip, ins.Length, out _) ? null : ins;
+        }
+
+        // Abstract register state: 0 = unknown, >0 = fresh allocation ID, <0 = proven non-null fresh allocation (-id).
+        // Tracks the 16 64-bit GPRs plus optional zero-flag test of a fresh allocation ID.
+        var initial = new AllocState(0, 0, 0, 0);
+        var pending = new Stack<(ulong Ip, AllocState State, int TailDepth)>();
+        pending.Push((address, initial, 0));
+        var seen = new HashSet<(ulong, AllocState)>();
+        var returned = false;
+        var steps = 0;
+        const int MaxSteps = 1024;
+
+        while (pending.Count > 0)
+        {
+            var (ip, state, tailDepth) = pending.Pop();
+            if (!seen.Add((ip, state))) continue;
+            if (++steps > MaxSteps) return false;
+            if (Decode(ip) is not { } ins || ins.NextIP <= ip || !pe.IsExceptionHandlerFree(ip)) return false;
+
+            switch (ins.FlowControl)
+            {
+                case FlowControl.Return:
+                    if (state.Get(Register.RAX) != AllocTag.NonNullFresh) return false;
+                    returned = true;
+                    continue;
+                case FlowControl.Interrupt:
+                case FlowControl.Exception:
+                    continue;
+                case FlowControl.IndirectBranch:
+                    return false;
+                case FlowControl.UnconditionalBranch:
+                    if (ins.Op0Kind != OpKind.NearBranch64) return false;
+                    var nextDepth = tailDepth;
+                    if (ins.NearBranchTarget < address - 0x4000 || ins.NearBranchTarget > address + 0x4000)
+                    {
+                        if (++nextDepth > 4) return false;
+                    }
+                    pending.Push((ins.NearBranchTarget, state.ClearTest(), nextDepth));
+                    continue;
+                case FlowControl.ConditionalBranch:
+                {
+                    if (ins.Op0Kind != OpKind.NearBranch64) return false;
+                    var taken = state.ClearTest();
+                    var fallthrough = state.ClearTest();
+                    if (state.TestedReg != 0 && state.GetByIndex(state.TestedReg - 1) == AllocTag.Fresh)
+                    {
+                        if (ins.Mnemonic == Mnemonic.Je)
+                            fallthrough = fallthrough.PromoteFreshToNonNull();
+                        else if (ins.Mnemonic == Mnemonic.Jne)
+                            taken = taken.PromoteFreshToNonNull();
+                    }
+                    pending.Push((ins.NearBranchTarget, taken, tailDepth));
+                    pending.Push((ins.NextIP, fallthrough, tailDepth));
+                    continue;
+                }
+                case FlowControl.Call:
+                {
+                    if (ins.Op0Kind != OpKind.NearBranch64) return false;
+                    var target = ins.NearBranchTarget;
+                    if (ThrowHelperRecovery.GetThrownException(app, target) != null
+                        || IsPureRaiser(app, target)
+                        || GetStackResetRaiser(app, target) != null
+                        || X86NativeNonReturningCalls.ForApplication(app, target))
+                        continue;
+                    var next = state.ClearVolatile();
+                    if (functions.ObjectNew.Contains(target))
+                        next = next.ClearUntestedFresh().Set(Register.RAX, AllocTag.Fresh);
+                    pending.Push((ins.NextIP, next, tailDepth));
+                    continue;
+                }
+                case FlowControl.IndirectCall:
+                    // Indirect calls preserve Win64 non-volatile registers and clobber volatile registers.
+                    pending.Push((ins.NextIP, state.ClearVolatile(), tailDepth));
+                    continue;
+                case FlowControl.Next:
+                {
+                    var next = StepNonControl(ins, state, infoFactory);
+                    pending.Push((ins.NextIP, next, tailDepth));
+                    continue;
+                }
+                default:
+                    return false;
+            }
+        }
+        return returned;
+
+        static AllocState StepNonControl(Instruction ins, AllocState state, InstructionInfoFactory infoFactory)
+        {
+            if (ins.Code is Code.Mov_r64_rm64 or Code.Mov_rm64_r64 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register)
+                return state.Set(ins.Op0Register, state.Get(ins.Op1Register));
+            if (ins.Code is Code.Test_rm64_r64 && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register && GprIndex(ins.Op0Register) is { } testIdx)
+                return state.WithTest(testIdx + 1);
+            if (ins.Code == Code.Cmp_rm64_imm8 && ins.Op0Kind == OpKind.Register
+                && ins.Immediate8to64 == 0 && GprIndex(ins.Op0Register) is { } cmpIdx)
+                return state.WithTest(cmpIdx + 1);
+            if (ins.Code == Code.Cmp_rm64_imm32 && ins.Op0Kind == OpKind.Register
+                && ins.Immediate32to64 == 0 && GprIndex(ins.Op0Register) is { } cmpIdx32)
+                return state.WithTest(cmpIdx32 + 1);
+            var next = ins.RflagsModified != RflagsBits.None ? state.ClearTest() : state;
+            foreach (var used in infoFactory.GetInfo(ins).GetUsedRegisters())
+            {
+                if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                {
+                    var full = used.Register.GetFullRegister();
+                    if (GprIndex(full) != null)
+                        next = next.Set(full, AllocTag.Unknown);
+                }
+            }
+            return next;
+        }
+    }
+
+    private enum AllocTag : byte { Unknown = 0, Fresh = 1, NonNullFresh = 2 }
+
+    private readonly record struct AllocState(uint Tags, byte TestedReg, byte Unused1, byte Unused2)
+    {
+        public AllocTag Get(Register r) => GprIndex(r) is { } idx ? GetByIndex(idx) : AllocTag.Unknown;
+        public AllocTag GetByIndex(int idx) => (AllocTag)((Tags >> (idx * 2)) & 3u);
+        public AllocState Set(Register r, AllocTag tag) => GprIndex(r) is { } idx
+            ? this with { Tags = (Tags & ~(3u << (idx * 2))) | ((uint)tag << (idx * 2)) }
+            : this;
+        public AllocState WithTest(int testedOneBased) => this with { TestedReg = (byte)testedOneBased };
+        public AllocState ClearTest() => this with { TestedReg = 0 };
+        public AllocState ClearVolatile()
+        {
+            // Clear RAX(0), RCX(1), RDX(2), R8(8), R9(9), R10(10), R11(11)
+            const uint volatileMask = (3u << 0) | (3u << 2) | (3u << 4) | (3u << 16) | (3u << 18) | (3u << 20) | (3u << 22);
+            return this with { Tags = Tags & ~volatileMask, TestedReg = 0 };
+        }
+        public AllocState ClearUntestedFresh()
+        {
+            var t = Tags;
+            for (var i = 0; i < 16; i++)
+            {
+                if (((t >> (i * 2)) & 3u) == (uint)AllocTag.Fresh)
+                    t &= ~(3u << (i * 2));
+            }
+            return this with { Tags = t, TestedReg = 0 };
+        }
+        public AllocState PromoteFreshToNonNull()
+        {
+            var t = Tags;
+            for (var i = 0; i < 16; i++)
+            {
+                if (((t >> (i * 2)) & 3u) == (uint)AllocTag.Fresh)
+                    t = (t & ~(3u << (i * 2))) | ((uint)AllocTag.NonNullFresh << (i * 2));
+            }
+            return this with { Tags = t, TestedReg = 0 };
+        }
+    }
+
+    private static int? GprIndex(Register r) => r switch
+    {
+        Register.RAX => 0, Register.RCX => 1, Register.RDX => 2, Register.RBX => 3,
+        Register.RSP => 4, Register.RBP => 5, Register.RSI => 6, Register.RDI => 7,
+        Register.R8 => 8, Register.R9 => 9, Register.R10 => 10, Register.R11 => 11,
+        Register.R12 => 12, Register.R13 => 13, Register.R14 => 14, Register.R15 => 15,
+        _ => null,
+    };
+
     private static string? ReadString(ApplicationAnalysisContext app, ulong target)
     {
         // These names are baked into the helper, not writable runtime data.
@@ -85,7 +296,9 @@ internal static class X86ExceptionHelpers
         return new Functions(corlib?[0].IPRelativeMemoryAddress ?? 0, ExportTargets("il2cpp_class_from_name"),
             new HashSet<ulong>(new[] { keys.il2cpp_object_new, keys.il2cpp_vm_object_new, keys.il2cpp_codegen_object_new }.Where(a => a != 0)),
             ExportTargets("il2cpp_runtime_object_init_exception"),
-            new HashSet<ulong>(new[] { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise }.Where(a => a != 0)));
+            new HashSet<ulong>(new[] { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise }.Where(a => a != 0)),
+            ExportTargets("il2cpp_exception_from_name_msg"),
+            ExportTargets("il2cpp_get_exception_argument_null"));
 
         HashSet<ulong> ExportTargets(string name)
         {

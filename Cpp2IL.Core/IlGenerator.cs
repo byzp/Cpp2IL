@@ -686,10 +686,19 @@ public static class IlGenerator
                 break;
 
             case OpCode.NewException:
-                if (instruction.Operands is not [LocalVariable, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters.Count: 0, DeclaringType: { } constructedType } defaultCtor]
-                    || !IsExceptionType(constructedType))
-                    throw new DecompilerException("Cannot recover exception construction without its exact parameterless constructor");
-                instructions.Add(CilOpCodes.Newobj, defaultCtor.ToMethodDescriptor());
+                if (instruction.Operands is [LocalVariable, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters.Count: 0, DeclaringType: { } constructedType } defaultCtor]
+                    && IsExceptionType(constructedType))
+                {
+                    instructions.Add(CilOpCodes.Newobj, defaultCtor.ToMethodDescriptor());
+                }
+                else if (instruction.Operands is [LocalVariable, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters: [{ ParameterType.FullName: "System.String" }], DeclaringType: { } messageExceptionType } stringCtor, StringLiteral messageLiteral]
+                    && IsExceptionType(messageExceptionType))
+                {
+                    instructions.Add(CilOpCodes.Ldstr, messageLiteral.Value);
+                    instructions.Add(CilOpCodes.Newobj, stringCtor.ToMethodDescriptor());
+                }
+                else
+                    throw new DecompilerException("Cannot recover exception construction without its exact constructor");
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 

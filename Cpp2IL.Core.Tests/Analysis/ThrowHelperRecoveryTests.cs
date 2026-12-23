@@ -259,6 +259,98 @@ public class ThrowHelperRecoveryTests
         Assert.That(context.ControlFlowGraph!.Instructions.Any(i => i.OpCode == OpCode.Return), Is.True);
     }
 
+    [Test]
+    public void MessageFactoriesProveWrapperAndExportContracts()
+    {
+        const ulong fromNameMsg = 0xB000, argNull = 0xC000, wrapper = 0xD000;
+        var functions = Functions with
+        {
+            FromNameMsg = new HashSet<ulong> { fromNameMsg },
+            ArgumentNullFactory = new HashSet<ulong> { argNull },
+        };
+        var body = new List<Native.Instruction>
+        {
+            Move(Native.Register.R9, Native.Register.RCX),
+            Rip(Native.Code.Lea_r64_m, Native.Register.R8, Name),
+            Rip(Native.Code.Mov_r64_rm64, Native.Register.RCX, Corlib),
+            Rip(Native.Code.Lea_r64_m, Native.Register.RDX, Namespace),
+            Jump(fromNameMsg),
+        };
+        var bodies = new Dictionary<ulong, IReadOnlyList<Native.Instruction>>
+        {
+            [wrapper] = body,
+            [0xD100] = [Jump(wrapper)],
+            [0xD200] = [Jump(argNull)],
+        };
+        IReadOnlyList<Native.Instruction>? Read(ulong address) => bodies.GetValueOrDefault(address);
+        Assert.That(X86ExceptionHelpers.FindMessageFactory(wrapper, functions, Read, ReadString),
+            Is.EqualTo(new X86ExceptionHelpers.MessageFactory("System.IndexOutOfRangeException", X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage)));
+        Assert.That(X86ExceptionHelpers.FindMessageFactory(0xD100, functions, Read, ReadString),
+            Is.EqualTo(new X86ExceptionHelpers.MessageFactory("System.IndexOutOfRangeException", X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage)));
+        Assert.That(X86ExceptionHelpers.FindMessageFactory(0xD200, functions, Read, ReadString),
+            Is.EqualTo(new X86ExceptionHelpers.MessageFactory("System.ArgumentNullException", X86ExceptionHelpers.MessageFactoryKind.ArgumentNullParamName)));
+
+        for (var i = 0; i < body.Count; i++)
+        {
+            var original = body[i];
+            body[i] = Native.Instruction.Create(Native.Code.Nopd);
+            Assert.That(X86ExceptionHelpers.FindMessageFactory(wrapper, functions, Read, ReadString), Is.Null, $"mutated instruction {i}");
+            body[i] = original;
+        }
+    }
+
+    [Test]
+    public void StringExceptionConstructorsRequireMatchingParameterSemantics()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var missingMethod = app.ResolveContextForType(app.LibCpp2IlContext.ReflectionCache.GetType("MissingMethodException", "System")!)!;
+        var argNull = app.ResolveContextForType(app.LibCpp2IlContext.ReflectionCache.GetType("ArgumentNullException", "System")!)!;
+
+        Assert.That(ThrowHelperRecovery.FindStringConstructor(missingMethod, X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage), Is.Not.Null);
+        Assert.That(ThrowHelperRecovery.FindStringConstructor(missingMethod, X86ExceptionHelpers.MessageFactoryKind.ArgumentNullParamName), Is.Null);
+        Assert.That(ThrowHelperRecovery.FindStringConstructor(argNull, X86ExceptionHelpers.MessageFactoryKind.ArgumentNullParamName), Is.Not.Null);
+        Assert.That(ThrowHelperRecovery.FindStringConstructor(argNull, X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage), Is.Null);
+    }
+
+    [Test]
+    public void MessageFactoryNewExceptionGeneratesAndPreservesMessage()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        new Cpp2IL.Core.OutputFormats.AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var missingMethod = app.ResolveContextForType(app.LibCpp2IlContext.ReflectionCache.GetType("MissingMethodException", "System")!)!;
+        var ctor = ThrowHelperRecovery.FindStringConstructor(missingMethod, X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage)!;
+
+        var dest = new LocalVariable("ex", new Register(null, "rax"), missingMethod);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "ThrowMissing", app.SystemTypes.SystemVoidType,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, [])
+        {
+            Locals = [dest],
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.NewException, dest, ctor, new StringLiteral("UnityEngine.Application::Quit(System.Int32)")),
+                new Instruction(1, OpCode.Throw, dest),
+            ]),
+        };
+
+        var assembly = new AsmResolver.DotNet.AssemblyDefinition("MsgEx" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new AsmResolver.DotNet.ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var owner = new AsmResolver.DotNet.TypeDefinition("Tests", "Runner", AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);
+        var method = new AsmResolver.DotNet.MethodDefinition("ThrowMissing",
+            AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Public | AsmResolver.PE.DotNet.Metadata.Tables.MethodAttributes.Static,
+            AsmResolver.DotNet.Signatures.MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        owner.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+
+        using var stream = new System.IO.MemoryStream();
+        assembly.WriteManifest(stream);
+        var loaded = System.Reflection.Assembly.Load(stream.ToArray());
+        var ex = Assert.Throws<System.Reflection.TargetInvocationException>(() => loaded.GetType("Tests.Runner")!.GetMethod("ThrowMissing")!.Invoke(null, null));
+        Assert.That(ex!.InnerException, Is.InstanceOf<MissingMethodException>());
+        Assert.That(ex.InnerException!.Message, Is.EqualTo("UnityEngine.Application::Quit(System.Int32)"));
+    }
+
     private static List<Native.Instruction> FactoryBody() =>
     [
         Native.Instruction.Create(Native.Code.Push_r64, Native.Register.RBX), Sub(0x20), Rip(Native.Code.Mov_r64_rm64, Native.Register.RCX, Corlib),

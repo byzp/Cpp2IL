@@ -164,8 +164,11 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             // fixed class data (or a proven private empty string). They retain
             // construction/raise effects and have no incoming managed inputs.
             if (ThrowHelperRecovery.GetThrownException(app, address) != null
-                || X86ExceptionHelpers.GetDefaultFactoryType(app, address) != null) return true;
+                || X86ExceptionHelpers.GetDefaultFactoryType(app, address) != null
+                || X86ExceptionHelpers.GetMessageFactory(app, address) != null
+                || X86ExceptionHelpers.GetStackResetRaiser(app, address) != null) return true;
         }
+        if (register == Register.RDX && X86ExceptionHelpers.GetMessageFactory(app, address) != null) return true;
         if (!app.MethodsByAddress.TryGetValue(address, out var methods) || methods is not [{ } method]
             || method.UnderlyingPointer != address || method.Definition == null || method.GenericParameters.Count != 0
             || method.Definition.IsUnmanagedCallersOnly

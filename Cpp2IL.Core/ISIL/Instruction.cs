@@ -210,8 +210,10 @@ public class Instruction : IOperand
             OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.FloatExtract
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
-                or OpCode.Newobj or OpCode.NewException or OpCode.GetType or OpCode.GetElementType
+                or OpCode.Newobj or OpCode.GetType or OpCode.GetElementType
                 => [_operands[1]],
+
+            OpCode.NewException => _operands.Skip(1).ToList(),
 
             OpCode.Box or OpCode.IsInst => [_operands[2]],
             OpCode.DynamicIsInst => [_operands[1], _operands[2]],

@@ -368,6 +368,10 @@ public static class MetadataResolver
                     if (callInstruction.OpCode == OpCode.Throw) EndAtThrow(block);
                     continue;
                 }
+                if (ThrowHelperRecovery.RecoverMessageFactory(method, callInstruction, target))
+                {
+                    continue;
+                }
                 if (X86ClassInitHelpers.IsClassInitializer(method.AppContext, target))
                 {
                     callInstruction.SetOperand(0, new StringLiteral(nameof(BaseKeyFunctionAddresses.il2cpp_runtime_class_init_actual)));

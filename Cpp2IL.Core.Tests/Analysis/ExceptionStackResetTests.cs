@@ -125,6 +125,58 @@ public class ExceptionStackResetTests
         Assert.That(ThrowHelperRecovery.FindFreshException(context, call) != null, Is.EqualTo(expected));
     }
 
+    [TestCase("newobj ctor", true)]
+    [TestCase("newobj nullcheck ctor", true)]
+    [TestCase("newobj escape", false)]
+    [TestCase("newobj arg escape", false)]
+    [TestCase("newobj non-exception", false)]
+    [TestCase("message newexception", true)]
+    public void StackResetAcceptsFreshNewobjExceptionsAndMessageFactoriesWhileRejectingEscapes(string kind, bool expected)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var exceptionType = app.SystemTypes.SystemExceptionType;
+        var stringCtor = exceptionType.Methods.Single(m => m.Name == ".ctor" && !m.IsStatic && m.Parameters is [{ ParameterType.FullName: "System.String" }]);
+        var root = new LocalVariable("root", new Register(null, "root"));
+        var zf = new LocalVariable("zf", new Register(null, "zf"), app.SystemTypes.SystemBooleanType);
+        var call = new Instruction(10, OpCode.CallVoid, new Immediate(0x1234), root);
+        List<Instruction> instructions = kind switch
+        {
+            "newobj ctor" => [
+                new(0, OpCode.Newobj, root, exceptionType),
+                new(1, OpCode.CallVoid, stringCtor, root, new StringLiteral("boom")),
+                call, new(11, OpCode.Return),
+            ],
+            "newobj nullcheck ctor" => [
+                new(0, OpCode.Newobj, root, exceptionType),
+                new(1, OpCode.IntegerTestFlag, zf, root, root, new Immediate(64), new Immediate(0)),
+                new(2, OpCode.CallVoid, stringCtor, root, new StringLiteral("boom")),
+                call, new(11, OpCode.Return),
+            ],
+            "newobj escape" => [
+                new(0, OpCode.Newobj, root, exceptionType),
+                new(1, OpCode.CallVoid, stringCtor, root, new StringLiteral("boom")),
+                new(2, OpCode.CallVoid, new Immediate(0x5678), root),
+                call, new(11, OpCode.Return),
+            ],
+            "newobj arg escape" => [
+                new(0, OpCode.Newobj, root, exceptionType),
+                new(1, OpCode.CallVoid, stringCtor, root, root),
+                call, new(11, OpCode.Return),
+            ],
+            "newobj non-exception" => [
+                new(0, OpCode.Newobj, root, app.SystemTypes.SystemObjectType),
+                call, new(11, OpCode.Return),
+            ],
+            _ => [
+                new(0, OpCode.NewException, root, stringCtor, new StringLiteral("boom")),
+                call, new(11, OpCode.Return),
+            ],
+        };
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType, MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph(instructions) };
+        Assert.That(ThrowHelperRecovery.FindFreshException(context, call) != null, Is.EqualTo(expected));
+    }
+
     private static List<N.Instruction> Decode(string hex, ulong address)
     {
         var bytes = Convert.FromHexString(hex.Replace(" ", ""));
