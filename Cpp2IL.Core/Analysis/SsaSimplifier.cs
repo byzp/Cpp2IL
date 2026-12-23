@@ -17,6 +17,10 @@ public static class SsaSimplifier
         if (IntegerSliceRecovery.Run(cfg))
             DeadCodeEliminator.Run(cfg);
 
+        // Locals whose address is taken (e.g. passed to an out/ref parameter) can be mutated
+        // through that pointer; never forward their pre-call values or forward reads of them.
+        var addressed = CollectAddressedLocals(cfg);
+
         // dest -> value for every forwardable copy/constant. SSA's single-assignment property means a
         // local is defined at most once, so there is never a conflicting entry for the same key.
         var forwarded = new Dictionary<LocalVariable, IOperand>();
@@ -28,8 +32,9 @@ public static class SsaSimplifier
                     // Addressable storage deliberately stays mutable instead
                     // of receiving SSA versions. Calls can write through it.
                     && !dest.Register.IsStorage
+                    && !addressed.Contains(dest)
                     && !parameterLocals.Contains(dest)
-                    && IsForwardable(instruction.Operands[1]))
+                    && IsForwardable(instruction.Operands[1], addressed))
                     forwarded[dest] = instruction.Operands[1];
 
         if (forwarded.Count == 0)
@@ -138,6 +143,9 @@ public static class SsaSimplifier
                         case FieldReference field when field.Local is { } fieldLocal:
                             reads.Add(fieldLocal);
                             break;
+                        case AddressOf { Target: LocalVariable addressedLocal }:
+                            reads.Add(addressedLocal);
+                            break;
                         case AddressOf { Target: FieldReference addressedField }:
                             reads.Add(addressedField.Local);
                             break;
@@ -148,12 +156,23 @@ public static class SsaSimplifier
         return reads;
     }
 
+    private static HashSet<LocalVariable> CollectAddressedLocals(ISILControlFlowGraph cfg)
+    {
+        var addressed = new HashSet<LocalVariable>();
+        foreach (var block in cfg.Blocks)
+            foreach (var instruction in block.Instructions)
+                foreach (var operand in instruction.Operands)
+                    if (operand is AddressOf { Target: LocalVariable local })
+                        addressed.Add(local);
+        return addressed;
+    }
+
     // Pure values that are safe to duplicate across uses: other locals (copies) and constants. Memory
     // and field loads are excluded so a load is never re-executed; they are handled post-SSA instead.
-    private static bool IsForwardable(IOperand value) =>
+    private static bool IsForwardable(IOperand value, HashSet<LocalVariable> addressed) =>
         value switch
         {
-            LocalVariable { Register.IsStorage: false } => true,
+            LocalVariable { Register.IsStorage: false } local => !addressed.Contains(local),
             Immediate or FloatLiteral or DoubleLiteral or VectorZeroLiteral or StringLiteral or TypeAnalysisContext => true,
             _ => false
         };

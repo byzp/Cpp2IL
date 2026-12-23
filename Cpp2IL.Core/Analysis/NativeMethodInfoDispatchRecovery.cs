@@ -125,7 +125,15 @@ internal static class NativeMethodInfoDispatchRecovery
 
     internal static bool Compatible(IOperand value, TypeAnalysisContext expected)
     {
-        if (expected is PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
+        if (expected is PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
+        if (expected is ByRefTypeAnalysisContext expectedByRef)
+        {
+            if (value is LocalVariable { Type: ByRefTypeAnalysisContext actualByRef })
+                return SameType(actualByRef.ElementType, expectedByRef.ElementType);
+            if (value is AddressOf { Target: LocalVariable { Type: { } addressedType } })
+                return SameType(addressedType, expectedByRef.ElementType);
+            return false;
+        }
         if (value is Immediate immediate) return !expected.IsValueType ? immediate.Value == 0
             : expected.FullName == "System.Boolean" ? immediate.Value is 0 or 1
             : expected.IsEnumType || expected.FullName is "System.Byte" or "System.SByte" or "System.Char" or "System.Int16"
@@ -141,11 +149,27 @@ internal static class NativeMethodInfoDispatchRecovery
         if (actual.IsValueType || expected.IsValueType) return false;
         if (ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemObjectType)) return true;
         for (var current = actual; current != null; current = current.BaseType)
-            if (SameType(current, expected) || current.InterfaceContexts.Any(type => SameType(type, expected))) return true;
+            if (SameType(current, expected) || ImplementsInterface(current, expected)) return true;
         return false;
     }
 
-    private static bool SameType(TypeAnalysisContext actual, TypeAnalysisContext expected)
+    private static bool ImplementsInterface(TypeAnalysisContext type, TypeAnalysisContext expected)
+    {
+        if (type.InterfaceContexts.Count == 0) return false;
+        var visited = new HashSet<TypeAnalysisContext>();
+        var pending = new Stack<TypeAnalysisContext>();
+        foreach (var iface in type.InterfaceContexts) pending.Push(iface);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!visited.Add(current)) continue;
+            if (SameType(current, expected)) return true;
+            foreach (var parent in current.InterfaceContexts) pending.Push(parent);
+        }
+        return false;
+    }
+
+    internal static bool SameType(TypeAnalysisContext actual, TypeAnalysisContext expected)
     {
         if (ReferenceEquals(actual, expected)) return true;
         if (actual is GenericInstanceTypeAnalysisContext a && expected is GenericInstanceTypeAnalysisContext b)

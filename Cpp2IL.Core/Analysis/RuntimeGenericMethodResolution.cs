@@ -58,9 +58,12 @@ internal static class RuntimeGenericMethodResolution
             var app = definition.AppContext;
             if (app.MetadataVersion is < 29 or > 31.1f || app.Binary is not PE { is32Bit: false }
                 || app.InstructionSet is not X86InstructionSet || definition.DeclaringType!.IsValueType
-                || types.Length + arguments.Length == 0 || types.Concat(arguments).Any(type => type.IsValueType)) return null;
+                || types.Length + arguments.Length == 0) return null;
             var objectType = app.SystemTypes.SystemObjectType;
-            var referenceCode = Matches(bucket, types.Select(_ => objectType).ToArray(), arguments.Select(_ => objectType).ToArray());
+            var sharedTypes = types.Select(type => type.IsValueType ? type : objectType).ToArray();
+            var sharedArguments = arguments.Select(type => type.IsValueType ? type : objectType).ToArray();
+            if (SameArguments(types, sharedTypes) && SameArguments(arguments, sharedArguments)) return null;
+            var referenceCode = Matches(bucket, sharedTypes, sharedArguments);
             if (Unique(referenceCode) is not { UnderlyingPointer: not 0, NativeEntryRegistration: { AdjustorThunkPtr: 0 } entry }) return null;
             lock (shared)
             {

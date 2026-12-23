@@ -38,6 +38,10 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
 
     public sealed override TypeAnalysisContext? DefaultBaseType => _baseType.Value;
 
+    private readonly Lazy<List<TypeAnalysisContext>> _interfaceContexts;
+
+    public sealed override List<TypeAnalysisContext> InterfaceContexts => _interfaceContexts.Value;
+
     public sealed override Il2CppTypeEnum Type => Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST;
 
     public sealed override bool IsGenericInstance => true;
@@ -50,6 +54,7 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
     private GenericInstanceTypeAnalysisContext(Il2CppType rawType, ApplicationAnalysisContext context) : base(context.ResolveContextForAssembly(rawType.GetGenericClass().TypeDefinition.DeclaringAssembly!))
     {
         _baseType = new Lazy<TypeAnalysisContext?>(ResolveBaseType);
+        _interfaceContexts = new Lazy<List<TypeAnalysisContext>>(ResolveInterfaceContexts);
         var underConstruction = _underConstruction ??= new();
         underConstruction[(context, rawType)] = this;
         try
@@ -71,6 +76,7 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
     public GenericInstanceTypeAnalysisContext(TypeAnalysisContext genericType, IEnumerable<TypeAnalysisContext> genericArguments) : base(genericType.CustomAttributeAssembly)
     {
         _baseType = new Lazy<TypeAnalysisContext?>(ResolveBaseType);
+        _interfaceContexts = new Lazy<List<TypeAnalysisContext>>(ResolveInterfaceContexts);
         GenericType = genericType;
         GenericArguments.AddRange(genericArguments);
 
@@ -81,6 +87,9 @@ public class GenericInstanceTypeAnalysisContext : ReferencedTypeAnalysisContext
     // may mention the derived instance in one of its generic arguments.
     private TypeAnalysisContext? ResolveBaseType() => GenericType.BaseType is { } baseType
         ? GenericInstantiation.Instantiate(baseType, GenericArguments, []) : null;
+
+    private List<TypeAnalysisContext> ResolveInterfaceContexts() =>
+        GenericType.InterfaceContexts.Select(iface => GenericInstantiation.Instantiate(iface, GenericArguments, [])).ToList();
 
     /// <summary>
     /// Get or create a <see cref="GenericInstanceTypeAnalysisContext"/> from an <see cref="Il2CppType"/>.

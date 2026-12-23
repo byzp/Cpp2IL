@@ -441,6 +441,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SsaSimplifier.Run(this);
 
         KeyFunctionRecovery.Run(this);
+        if (SealedIsInstRecovery.Run(this))
+        {
+            LocalVariables.ResolveTypesAndFields(this);
+            SsaSimplifier.Run(this);
+        }
 
         // Later resolution/copy propagation can prove more guards. Keep the full
         // live-value check while SSA still describes every incoming edge.

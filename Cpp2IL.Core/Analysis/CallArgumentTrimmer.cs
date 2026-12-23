@@ -39,6 +39,7 @@ public static class CallArgumentTrimmer
             for (var i = instruction.Operands.Count - 1 - (instruction.HasNativeReturnBuffer ? 1 : 0); i >= expected; i--)
                 instruction.RemoveOperandAt(i);
             instruction.NativeArgumentRegisters = null;
+            instruction.NativeStackArgumentOffsets = null;
         }
     }
 
@@ -47,7 +48,8 @@ public static class CallArgumentTrimmer
         if (inputs == null || method.AppContext.InstructionSet is not X86InstructionSet
             || instruction.NativeArgumentRegisters is not { } registers) return;
         var argumentBase = instruction.OpCode == OpCode.Call ? 2 : 1;
-        if (instruction.Operands.Count != argumentBase + registers.Count) return;
+        var stackCount = instruction.NativeStackArgumentOffsets?.Count ?? 0;
+        if (instruction.Operands.Count != argumentBase + registers.Count + stackCount) return;
         var target = instruction.Operands[0] switch
         {
             Immediate address => address.UnsignedValue,

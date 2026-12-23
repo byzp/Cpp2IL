@@ -107,7 +107,7 @@ public class TypeAnalysisContext : HasGenericParameters, ITypeInfoProvider, ISIL
     public TypeAnalysisContext? DefaultEnumUnderlyingType => Definition == null ? null : AppContext.ResolveIl2CppType(Definition.EnumUnderlyingType);
 
     private List<TypeAnalysisContext>? _interfaceContexts;
-    public List<TypeAnalysisContext> InterfaceContexts
+    public virtual List<TypeAnalysisContext> InterfaceContexts
     {
         get
         {

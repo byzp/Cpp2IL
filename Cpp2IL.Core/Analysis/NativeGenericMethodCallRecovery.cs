@@ -71,8 +71,14 @@ internal static class NativeGenericMethodCallRecovery
                     || Origin(rebound.Operands[firstArg + count], call) is not { } hidden
                     || !ReferenceEquals(hidden.RepresentedMethod, original)) continue;
                 if (!target.IsStatic && !NativeMethodInfoDispatchRecovery.Compatible(rebound.Operands[firstArg], target.DeclaringType!)) continue;
+                var addressedToType = new List<(LocalVariable Local, TypeAnalysisContext ElementType, LocalVariable? ByRefAlias)>();
                 if (target.Parameters.Where((parameter, index) => !Compatible(
-                    rebound.Operands[firstArg + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)).Any()) continue;
+                    rebound.Operands[firstArg + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType, addressedToType)).Any()) continue;
+                foreach (var (local, elementType, byRefAlias) in addressedToType)
+                {
+                    local.Type = elementType;
+                    if (byRefAlias != null) byRefAlias.Type = new ByRefTypeAnalysisContext(elementType);
+                }
                 rebound.SetOperand(0, target);
                 call.SetOperands(rebound.Operands.ToList());
                 call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
@@ -81,11 +87,63 @@ internal static class NativeGenericMethodCallRecovery
                 break;
             }
 
-            bool Compatible(IOperand value, TypeAnalysisContext expected) => NativeMethodInfoDispatchRecovery.Compatible(value, expected)
+            bool Compatible(IOperand value, TypeAnalysisContext expected, List<(LocalVariable, TypeAnalysisContext, LocalVariable?)> addressedToType)
+            {
+                if (NativeMethodInfoDispatchRecovery.Compatible(value, expected)) return true;
                 // MOV EAX and dword extraction use Int64 scratch locals. Only
                 // their proven written bits become the declared integer input;
                 // IntegerCallArgumentRecovery keeps the projection before IL.
-                || IntegerSignature.WidthOf(expected) == 32 && NativeSharedCallRecovery.DwordInput(method, call, value);
+                if (IntegerSignature.WidthOf(expected) == 32 && NativeSharedCallRecovery.DwordInput(method, call, value)) return true;
+                // A zero-initialized or untyped scratch stack local passed by address
+                // (directly or via a dominating Move alias) to a managed ref/out
+                // reference-type parameter (e.g. Dictionary.TryGetValue).
+                if (expected is ByRefTypeAnalysisContext expectedByRef && !expectedByRef.ElementType.IsValueType
+                    && UnwrapAddressOf(value, call) is { } unwrapped)
+                {
+                    var (addressed, alias) = unwrapped;
+                    if (addressed.Type != null && NativeMethodInfoDispatchRecovery.SameType(addressed.Type, expectedByRef.ElementType))
+                    {
+                        if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                        return true;
+                    }
+                    if ((addressed.Type == null || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type))
+                        && OnlyZeroInitialized(addressed))
+                    {
+                        addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            (LocalVariable Target, LocalVariable? Alias)? UnwrapAddressOf(IOperand operand, Instruction consumer)
+            {
+                if (operand is AddressOf { Target: LocalVariable direct }) return (direct, null);
+                var alias = operand as LocalVariable;
+                var seen = new HashSet<LocalVariable>();
+                var current = operand;
+                while (current is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def)
+                    && def is { OpCode: OpCode.Move, Operands: [_, var src] }
+                    && (homes[def] == homes[consumer]
+                        ? homes[def].Instructions.IndexOf(def) < homes[consumer].Instructions.IndexOf(consumer)
+                        : dominators.Dominates(homes[def], homes[consumer])))
+                {
+                    if (src is AddressOf { Target: LocalVariable target }) return (target, alias);
+                    current = src;
+                    consumer = def;
+                }
+                return null;
+            }
+
+            bool OnlyZeroInitialized(LocalVariable local)
+            {
+                foreach (var ins in cfg.Instructions)
+                {
+                    if (!ReferenceEquals(ins.Destination, local)) continue;
+                    if (ins is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) return false;
+                }
+                return true;
+            }
         }
         return changed;
 

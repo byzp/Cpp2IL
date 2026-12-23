@@ -17,7 +17,7 @@ internal static class NativeStackCallArguments
         if (method.AppContext.Binary is not PE { is32Bit: false } || method.AppContext.InstructionSet is not X86InstructionSet) return;
         var graph = method.ControlFlowGraph!;
         var instructions = graph.Instructions.ToArray();
-        if (!instructions.Any(instruction => instruction.OpCode == OpCode.IndirectCall)
+        if (!instructions.Any(IsCapturableCall)
             || instructions.Any(instruction => instruction.OpCode is OpCode.NotImplemented or OpCode.Invalid
                 || instruction.Operands.Any(Escapes))) return;
         var convention = method.AppContext.InstructionSet.CallingConventionResolver!;
@@ -27,7 +27,7 @@ internal static class NativeStackCallArguments
             && stackStates.ContainsKey(instruction)).ToArray();
         foreach (var call in instructions)
         {
-            if (call.OpCode != OpCode.IndirectCall || call.IsNonReturning || call.HasNativeReturnBuffer || call.NativeStackArgumentOffsets != null
+            if (!IsCapturableCall(call) || call.IsNonReturning || call.HasNativeReturnBuffer || call.NativeStackArgumentOffsets != null
                 || !stackStates.TryGetValue(call, out var atCall) || !convention.HasRawArgumentLayout(call, method.AppContext)) continue;
             var offsets = writes.Select(write => (long)((StackOffset)write.Operands[0]).Offset + stackStates[write] - atCall)
                 .Where(offset => offset >= 0x20 && offset <= int.MaxValue && offset % 8 == 0 && atCall + offset >= atCall && atCall + offset + 8 <= 0)
@@ -77,6 +77,9 @@ internal static class NativeStackCallArguments
             return result;
         }
     }
+
+    private static bool IsCapturableCall(Instruction instruction) => instruction.OpCode == OpCode.IndirectCall
+        || instruction.OpCode is OpCode.Call or OpCode.CallVoid && instruction.Operands is [Immediate { UnsignedValue: not 0 }, ..];
 
     private static bool Escapes(IOperand operand) => operand switch
     {
