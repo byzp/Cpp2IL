@@ -72,7 +72,7 @@ internal static class NativeReferenceValueCopies
                 TypeAnalysisContext? type = null;
                 long baseOffset = 0;
                 FieldAnalysisContext? targetField = null;
-                var isStorageLocal = firstStore.IsLocalStorage || destination.Register.IsStorage;
+                var isStorageLocal = firstStore.IsLocalStorage || destination.Register.IsStorage || destination.Name == "returnBuffer";
                 if (isStorageLocal || destination.Type is ByRefTypeAnalysisContext { ElementType.IsValueType: true })
                 {
                     var candidate = destination.Type is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destination.Type;
@@ -391,6 +391,12 @@ internal static class NativeReferenceValueCopies
         if (instruction.OpCode == OpCode.Nop) return true;
         if (instruction.IsCall || !instruction.IsFallThrough || instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented) return false;
         if (instruction.Destination is not LocalVariable written || written == destination || written == source) return false;
+        // Copying a ByRef pointer itself (e.g. Win64 `mov rax, rcx` returning the hidden return buffer
+        // pointer between load and store) does not read any byte contents of `destination`.
+        if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable copiedRef] }
+            && ReferenceEquals(copiedRef, destination)
+            && (destination.Type is ByRefTypeAnalysisContext || destination.Name == "returnBuffer"))
+            return true;
         if (instruction.Operands.Skip(1).OfType<LocalVariable>().Any(read => read == destination)) return false;
         // Keep pure register/literal/address calculations (including format StringLiterals loaded
         // while copying a ParamsArray argument). Neither a storage address nor a copied literal

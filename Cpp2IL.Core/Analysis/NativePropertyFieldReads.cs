@@ -202,10 +202,13 @@ internal static class NativePropertyFieldReads
 
     internal static bool MatchBody(FieldAnalysisContext field, IReadOnlyList<Instruction> body, bool setter = false)
     {
-        if (!setter && field.FieldType.IsValueType && TypeSizes.UnboxedSize(field.FieldType, field.AppContext.Binary.PointerSizeBytes) > 8)
-            return MatchValueGetter(field, body);
+        var unboxedSize = field.FieldType.IsValueType ? TypeSizes.UnboxedSize(field.FieldType, field.AppContext.Binary.PointerSizeBytes) : 0;
+        if (field.FieldType.IsValueType && unboxedSize > 8)
+            return setter ? MatchValueSetter(field, body) : MatchValueGetter(field, body);
         var width = NativeScalarValueLayout.Width(field.FieldType)
-            ?? NativeScalarValueLayout.RegisterWidth(field.FieldType) / 8
+            ?? NativeScalarValueLayout.AbiRegisterWidth(field.FieldType) / 8
+            ?? (field.FieldType is GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Nullable`1" }
+                && unboxedSize is 1 or 2 or 4 or 8 ? (int)unboxedSize : (int?)null)
             ?? (NativeReferenceValueCopies.IsReference(field.FieldType) ? field.AppContext.Binary.PointerSizeBytes : 0);
         if (width == 0 || field.Offset < 0 || body.Count < 2 || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0) return false;
         if (!setter && width == 8 && field.FieldType.IsValueType && NativeScalarValueLayout.RegisterWidth(field.FieldType) == 64
@@ -420,7 +423,11 @@ internal static class NativePropertyFieldReads
     {
         int size;
         try { size = NativeReferenceValueCopies.RequireCompleteLayout(field.FieldType); }
-        catch (DecompilerException) { return false; }
+        catch (DecompilerException)
+        {
+            if (!NativeStackValueArguments.IsManagedWholeValueLayout(field.FieldType)) return false;
+            size = checked((int)TypeSizes.UnboxedSize(field.FieldType, field.AppContext.Binary.PointerSizeBytes));
+        }
         if (field.DeclaringType.IsValueType || field.IsStatic || field.Offset < 0 || size <= 8 || body.Count == 0
             || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0
             || field.DeclaringType.Definition is not { } owner || (long)field.Offset + size > owner.RawSizes.instance_size) return false;
@@ -456,5 +463,52 @@ internal static class NativePropertyFieldReads
             else return false;
         }
         return returned && words.Count == 0 && covered.All(value => value);
+    }
+
+    // Proves a >8B reference-free value-type auto-property setter: copies all `size` bytes from
+    // `[rdx + offset]` into `[rcx + field.Offset + offset]` and returns.
+    private static bool MatchValueSetter(FieldAnalysisContext field, IReadOnlyList<Instruction> body)
+    {
+        if (NativeReferenceValueCopies.ContainsReferences(field.FieldType)) return false;
+        int size;
+        try { size = NativeReferenceValueCopies.RequireCompleteLayout(field.FieldType); }
+        catch (DecompilerException)
+        {
+            if (!NativeStackValueArguments.IsManagedWholeValueLayout(field.FieldType)) return false;
+            size = checked((int)TypeSizes.UnboxedSize(field.FieldType, field.AppContext.Binary.PointerSizeBytes));
+        }
+        if (field.DeclaringType.IsValueType || field.IsStatic || field.Offset < 0 || size <= 8 || body.Count == 0
+            || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0
+            || field.DeclaringType.Definition is not { } owner || (long)field.Offset + size > owner.RawSizes.instance_size) return false;
+        var words = new Dictionary<Register, (long Offset, int Width)>();
+        var covered = new bool[size];
+        foreach (var instruction in body.Take(body.Count - 1))
+        {
+            if (instruction.IsInvalid || instruction.FlowControl != FlowControl.Next || instruction.HasLockPrefix
+                || instruction.HasXacquirePrefix || instruction.HasXreleasePrefix || instruction.SegmentPrefix != Register.None
+                || instruction.OpCount != 2) return false;
+            if (instruction.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movdqu or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movq))
+                return false;
+            var width = instruction.MemorySize.GetSize();
+            if (width is not (4 or 8 or 16) || instruction.MemoryIndex != Register.None) return false;
+            if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == Register.RDX)
+            {
+                var offset = (long)instruction.MemoryDisplacement64;
+                var register = instruction.Op0Register.GetFullRegister();
+                if (offset < 0 || offset + width > size || words.ContainsKey(register)
+                    || register is Register.RCX or Register.RDX) return false;
+                words[register] = (offset, width);
+            }
+            else if (instruction.Op0Kind == OpKind.Memory && instruction.Op1Kind == OpKind.Register && instruction.MemoryBase == Register.RCX
+                && words.TryGetValue(instruction.Op1Register.GetFullRegister(), out var source))
+            {
+                if ((long)instruction.MemoryDisplacement64 != field.Offset + source.Offset || width != source.Width) return false;
+                for (var offset = (int)source.Offset; offset < source.Offset + width; offset++)
+                { if (covered[offset]) return false; covered[offset] = true; }
+                words.Remove(instruction.Op1Register.GetFullRegister());
+            }
+            else return false;
+        }
+        return words.Count == 0 && covered.All(value => value);
     }
 }
