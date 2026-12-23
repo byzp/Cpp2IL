@@ -43,19 +43,52 @@ internal static class ClassInitializationGuardRecovery
             var cursor = init;
             Instruction? constructor = null;
             var valid = true;
-            while (cursor != merge)
+            var tailReturn = false;
+            if (init.Successors is [var initNext] && initNext == cfg.ExitBlock
+                && merge.Successors is [var mergeNext] && mergeNext == cfg.ExitBlock
+                && init.Predecessors is [var initPred] && initPred == guard
+                && init.Instructions.Count >= 2 && init.Instructions[^1].OpCode == OpCode.Return
+                && merge.Instructions.Count >= 1 && merge.Instructions[^1].OpCode == OpCode.Return
+                && SameReturnValue(init.Instructions[^1], merge.Instructions[^1], definitions))
             {
-                if (cursor == guard || cursor == cfg.ExitBlock || cursor.Successors.Count != 1 || !region.Add(cursor)
-                    || cursor.Predecessors.Any(p => p != guard && !region.Contains(p))) { valid = false; break; }
-                foreach (var instruction in cursor.Instructions)
+                // Tail-return pattern:
+                //   guard: if (cctor_finished != 0) goto merge;
+                //   init:  RunClassConstructor(T); Return [val];
+                //   merge: Return [val];
+                // Equivalent to unconditionally calling RunClassConstructor(T) and jumping to merge.
+                region.Add(init);
+                foreach (var instruction in init.Instructions.Take(init.Instructions.Count - 1))
                 {
                     if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
                         && ReferenceEquals(type, predicate.Type) && constructor == null) constructor = instruction;
-                    else if (instruction.OpCode is OpCode.Nop or OpCode.Jump) { }
+                    else if (instruction.OpCode is OpCode.Nop) { }
                     else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] }) { valid = false; break; }
                 }
-                if (!valid) break;
-                cursor = cursor.Successors[0];
+                if (valid && constructor != null && merge.Instructions.Take(merge.Instructions.Count - 1).All(i => i.OpCode == OpCode.Nop))
+                    tailReturn = true;
+                else
+                {
+                    region.Clear();
+                    constructor = null;
+                    valid = true;
+                }
+            }
+            if (!tailReturn)
+            {
+                while (cursor != merge)
+                {
+                    if (cursor == guard || cursor == cfg.ExitBlock || cursor.Successors.Count != 1 || !region.Add(cursor)
+                        || cursor.Predecessors.Any(p => p != guard && !region.Contains(p))) { valid = false; break; }
+                    foreach (var instruction in cursor.Instructions)
+                    {
+                        if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
+                            && ReferenceEquals(type, predicate.Type) && constructor == null) constructor = instruction;
+                        else if (instruction.OpCode is OpCode.Nop or OpCode.Jump) { }
+                        else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] }) { valid = false; break; }
+                    }
+                    if (!valid) break;
+                    cursor = cursor.Successors[0];
+                }
             }
             if (!valid || constructor == null || !KeepsValues(cfg, guard, merge, region, definitions)) continue;
             cfg.FindBlockByInstruction(constructor)!.Instructions.Remove(constructor);
@@ -114,6 +147,11 @@ internal static class ClassInitializationGuardRecovery
             return (type, reads);
         }
     }
+
+    private static bool SameReturnValue(Instruction left, Instruction right, Dictionary<LocalVariable, Instruction> definitions) =>
+        left.Operands.Count == right.Operands.Count
+        && (left.Operands.Count == 0
+            || left.Operands.Count == 1 && MetadataValueProof.SameValue(left.Operands[0], right.Operands[0], definitions));
 
     private static bool KeepsValues(ISILControlFlowGraph cfg, Block guard, Block merge, HashSet<Block> region, Dictionary<LocalVariable, Instruction> definitions)
     {

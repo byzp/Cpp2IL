@@ -277,8 +277,11 @@ public static class MetadataResolver
                 return null;
             owner = byRef.ElementType;
         }
-        if (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
-            || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8)
+        // Primitive/pointer/enum types have no ordinary managed instance fields to resolve by offset,
+        // but they DO have static fields (e.g. System.IntPtr.Zero, System.UIntPtr.Zero) accessed through
+        // StaticFieldStorageTypeAnalysisContext.
+        if (staticOwner == null && (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
+            || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8))
             return null;
         var genericOwner = owner as GenericInstanceTypeAnalysisContext;
 

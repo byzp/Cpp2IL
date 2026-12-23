@@ -114,5 +114,60 @@ public class ClassInitializationGuardRecoveryTests
         Assert.That(load.OpCode == OpCode.Nop, Is.EqualTo(removed));
     }
 
+    [TestCase(true, true)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void TailReturnClassInitializationGuardFoldsIntoUnconditionalInitializer(bool sameReturn, bool voidReturn)
+    {
+        var type = app.SystemTypes.SystemObjectType;
+        var klass = new LocalVariable("class", new Register(null, "class"), new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly));
+        var status = new LocalVariable("status", new Register(null, "status"), app.SystemTypes.SystemInt32Type);
+        var zf = new LocalVariable("zf", new Register(null, "zf"), app.SystemTypes.SystemBooleanType);
+        var nonzero = new LocalVariable("nonzero", new Register(null, "nonzero"), app.SystemTypes.SystemBooleanType);
+        var constructor = new Instruction(5, OpCode.RunClassConstructor, type);
+        var initRet = voidReturn ? new Instruction(6, OpCode.Return) : new Instruction(6, OpCode.Return, Imm(7));
+        var mergeRet = voidReturn ? new Instruction(7, OpCode.Return) : new Instruction(7, OpCode.Return, Imm(sameReturn ? 7 : 9));
+        var instructions = new List<Instruction>
+        {
+            new(0, OpCode.Move, klass, type),
+            new(1, OpCode.Move, status, new MemoryOperand(klass, addend: 0xe0) { WidthBits = 32 }),
+            new(2, OpCode.IntegerCompareFlag, zf, status, Imm(0), Imm(32), Imm((int)IntegerFlag.Zero)),
+            new(3, OpCode.Not, nonzero, zf),
+            new(4, OpCode.ConditionalJump, mergeRet, nonzero),
+            constructor,
+            initRet,
+            mergeRet,
+        };
+        var method = new InjectedMethodAnalysisContext(type, "Run", voidReturn ? app.SystemTypes.SystemVoidType : app.SystemTypes.SystemInt32Type, MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph(instructions) };
+        var cfg = method.ControlFlowGraph;
+        var originalBlock = cfg.FindBlockByInstruction(constructor)!;
+        ClassInitializationGuardRecovery.Run(method, 0xe0);
+        var expectRecovered = voidReturn || sameReturn;
+        Assert.That(!ReferenceEquals(cfg.FindBlockByInstruction(constructor), originalBlock), Is.EqualTo(expectRecovered));
+        Assert.That(cfg.Instructions.Count(i => ReferenceEquals(i, constructor)), Is.EqualTo(1));
+        if (expectRecovered)
+            Assert.That(cfg.Instructions.Any(i => i.Operands.OfType<MemoryOperand>().Any(m => m.Addend == 0xe0)), Is.False);
+    }
+
+    [Test]
+    public void PrimitiveStaticFieldsSuchAsIntPtrZeroResolveThroughStaticStorage()
+    {
+        var intPtr = app.SystemTypes.SystemIntPtrType;
+        var zeroField = intPtr.Fields.FirstOrDefault(f => f.IsStatic && f.Name == "Zero");
+        Assert.That(zeroField, Is.Not.Null);
+        var storage = new LocalVariable("storage", new Register(null, "storage"), new StaticFieldStorageTypeAnalysisContext(intPtr, intPtr.DeclaringAssembly));
+        var dest = new LocalVariable("zero", new Register(null, "zero"));
+        var load = new Instruction(0, OpCode.Move, dest, new MemoryOperand(storage, addend: zeroField!.Offset) { WidthBits = 64 });
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", intPtr, MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([load, new Instruction(1, OpCode.Return, dest)]),
+            Locals = [storage, dest],
+        };
+        Assert.That(MetadataResolver.ResolveFieldOffsets(method), Is.True);
+        Assert.That(load.Operands[1], Is.TypeOf<FieldReference>());
+        Assert.That(((FieldReference)load.Operands[1]).Field, Is.SameAs(zeroField));
+    }
+
     private static Immediate Imm(long value) => new(value);
 }
