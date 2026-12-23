@@ -154,7 +154,9 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             if (X86ClassInitHelpers.IsClassInitializer(app, address) || address == keys.il2cpp_vm_object_is_inst
                 || address == keys.il2cpp_object_new || address == keys.il2cpp_vm_object_new || address == keys.il2cpp_codegen_object_new
                 || address == keys.il2cpp_raise_exception || address == keys.il2cpp_vm_exception_raise
-                || address == keys.il2cpp_value_box || address == keys.il2cpp_vm_object_box) return true;
+                || address == keys.il2cpp_value_box || address == keys.il2cpp_vm_object_box
+                || address == keys.il2cpp_array_new_specific || address == keys.il2cpp_vm_array_new_specific
+                || address == keys.SzArrayNew) return true;
             // A completely matched checked access has two input slots for a
             // load and three for a store. Its bounds exception and GC barrier
             // remain effects; extra registers are not managed array inputs.

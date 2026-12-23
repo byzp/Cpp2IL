@@ -63,9 +63,14 @@ internal static class NativeListClearRecovery
         if (changed) DeadCodeEliminator.Run(method);
     }
 
-    private static LocalVariable? Mask(Instruction instruction, LocalVariable source) => instruction is
+    private static LocalVariable? Mask(Instruction instruction, LocalVariable source) => instruction switch
+    {
         { OpCode: OpCode.And, Operands: [LocalVariable destination, var value, Immediate { UnsignedValue: uint.MaxValue }] }
-        && ReferenceEquals(source, value) ? destination : null;
+            when ReferenceEquals(source, value) => destination,
+        { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable destination, var value, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+            when ReferenceEquals(source, value) => destination,
+        _ => null,
+    };
 
     private static LocalVariable? Receiver(IOperand operand) => operand switch
     {

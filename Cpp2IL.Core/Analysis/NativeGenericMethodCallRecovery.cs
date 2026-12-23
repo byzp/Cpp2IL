@@ -46,7 +46,9 @@ internal static class NativeGenericMethodCallRecovery
                     original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray());
                 if (target is not ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { AdjustorThunkPtr: 0 } }
                     || target.UnderlyingPointer != address.UnsignedValue || convention.ReturnsViaHiddenBuffer(target)) continue;
-                if (target.IsVoid ? call.OpCode != OpCode.CallVoid
+                if (target.IsVoid ? !(call.OpCode == OpCode.CallVoid
+                        || call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable unusedRet
+                            && !cfg.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(unusedRet)))
                     : call.OpCode != OpCode.Call || call.Operands[1] is not LocalVariable result
                         || result.Register.Name != convention.ReturnRegister(target).Name) continue;
                 if (cfg.Instructions.Any(instruction => (instruction.OpCode is OpCode.AtomicOr or OpCode.CompareExchange
@@ -90,10 +92,10 @@ internal static class NativeGenericMethodCallRecovery
             bool Compatible(IOperand value, TypeAnalysisContext expected, List<(LocalVariable, TypeAnalysisContext, LocalVariable?)> addressedToType)
             {
                 if (NativeMethodInfoDispatchRecovery.Compatible(value, expected)) return true;
-                // MOV EAX and dword extraction use Int64 scratch locals. Only
+                // MOV EAX and narrow/dword extractions use Int64 scratch locals. Only
                 // their proven written bits become the declared integer input;
                 // IntegerCallArgumentRecovery keeps the projection before IL.
-                if (IntegerSignature.WidthOf(expected) == 32 && NativeSharedCallRecovery.DwordInput(method, call, value)) return true;
+                if (NativeSharedCallRecovery.ScalarIntegerInput(method, call, value, expected)) return true;
                 // A zero-initialized or untyped scratch stack local passed by address
                 // (directly or via a dominating Move alias) to a managed ref/out
                 // reference-type parameter (e.g. Dictionary.TryGetValue).

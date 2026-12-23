@@ -62,8 +62,7 @@ internal static class NativeOrdinarySharedCallRecovery
         var arguments = expected.Take(count).Select(Physical).ToArray();
         if (arguments.Any(value => value == null) || !NativeMethodInfoDispatchRecovery.Compatible(arguments[0]!, target.DeclaringType!)
             || target.Parameters.Where((parameter, index) => !NativeMethodInfoDispatchRecovery.Compatible(arguments[index + 1]!, parameter.ParameterType)
-                && !(IntegerSignature.WidthOf(parameter.ParameterType) == 32
-                    && NativeSharedCallRecovery.DwordInput(caller, call, arguments[index + 1]!))).Any()) return false;
+                && !NativeSharedCallRecovery.ScalarIntegerInput(caller, call, arguments[index + 1]!, parameter.ParameterType)).Any()) return false;
         var metadata = Physical(expected[count]);
         var origin = metadata == null ? null : Origin(metadata);
         if (origin != null)

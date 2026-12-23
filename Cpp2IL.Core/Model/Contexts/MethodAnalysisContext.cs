@@ -461,15 +461,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Copy propagation can expose the exact captured stack MethodInfo.
         // Bind while definitions still have SSA identity, before void-result
         // handling and unused metadata/argument cleanup.
-        NativeMethodInfoDispatchRecovery.Run(this);
-        NativeGenericMethodCallRecovery.Run(this);
-        NativeOrdinarySharedCallRecovery.Run(this);
-        var lateResolved = NativeInterfaceCallRecovery.Run(this);
+        var lateResolved = NativeMethodInfoDispatchRecovery.Run(this);
+        lateResolved |= NativeGenericMethodCallRecovery.Run(this);
+        lateResolved |= NativeOrdinarySharedCallRecovery.Run(this);
+        lateResolved |= NativeInterfaceCallRecovery.Run(this);
         lateResolved |= MetadataResolver.ResolveAmbiguousCalls(this);
         if (lateResolved)
         {
             LocalVariables.ResolveTypesAndFields(this);
             SsaSimplifier.Run(this);
+            NativeInterfaceCallRecovery.Run(this);
+            WriteBarrierRecovery.Run(this);
+            ClassInitializationGuardRecovery.Run(this);
+            StaticStorageReadRecovery.Run(this);
         }
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
@@ -479,7 +483,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeListClearRecovery.Run(this);
         NativeEmptyStringInitializationRecovery.Run(this);
         ExactTypeIdentityRecovery.Run(this);
+        IntegerSliceRecovery.Run(this);
         IntegerStorageRecovery.Run(this);
+        KeyFunctionRecovery.RecoverClassInitializers(this);
+        ClassInitializationGuardRecovery.Run(this);
+        StaticStorageReadRecovery.Run(this);
         DeadCodeEliminator.Run(this);
         SsaForm.Remove(this);
 

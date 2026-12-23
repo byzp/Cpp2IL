@@ -36,6 +36,7 @@ internal static class StaticStorageReadRecovery
                 || memory.WidthBits != method.AppContext.Binary.PointerSizeBytes * 8
                 || !ReferenceEquals(MetadataValueProof.ExactType(owner, definitions), storage.OwnerType)
                 || !ObjectAllocationRecovery.IsInitializedBefore(method, instruction, storage.OwnerType)
+                    && (storage.OwnerType.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0
                 || !storage.OwnerType.Fields.Any(f => f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0)
                 || instructions.SelectMany(i => i.Operands).OfType<FieldReference>().Any(f => ReferenceEquals(f.Local, result)
                     && (!f.Field.IsStatic || !ReferenceEquals(f.Field.DeclaringType, storage.OwnerType)))) continue;

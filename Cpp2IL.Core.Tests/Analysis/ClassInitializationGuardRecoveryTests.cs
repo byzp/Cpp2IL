@@ -169,5 +169,83 @@ public class ClassInitializationGuardRecoveryTests
         Assert.That(((FieldReference)load.Operands[1]).Field, Is.SameAs(zeroField));
     }
 
+    [Test]
+    public void ProducerRefinementOverridesBroadObjectParameterTypeOnSingleDefLocals()
+    {
+        var corlib = app.AssembliesByName["mscorlib"];
+        var holder = new InjectedTypeAnalysisContext(corlib, "Tests", "Holder", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var target = new InjectedTypeAnalysisContext(corlib, "Tests", "Target", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var field = new InjectedFieldAnalysisContext("Instance", target, FieldAttributes.Public | FieldAttributes.Static, holder, 0);
+        holder.Fields.Add(field);
+
+        var sink = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "TakeObject", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, [app.SystemTypes.SystemObjectType]);
+
+        var klass = new LocalVariable("klass", new Register(null, "klass"));
+        var storage = new LocalVariable("storage", new Register(null, "storage"));
+        var loaded = new LocalVariable("loaded", new Register(null, "loaded"));
+
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, [])
+        {
+            Locals = [klass, storage, loaded],
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new(0, OpCode.Move, klass, holder),
+                new(1, OpCode.Move, storage, new MemoryOperand(klass, addend: 0xb8) { WidthBits = 64 }),
+                new(2, OpCode.Move, loaded, new MemoryOperand(storage, addend: 0) { WidthBits = 64 }),
+                new(3, OpCode.CallVoid, sink, loaded),
+                new(4, OpCode.Return),
+            ]),
+        };
+
+        LocalVariables.ResolveTypesAndFields(method);
+        Assert.That(loaded.Type, Is.SameAs(target), "static field producer type must refine broad System.Object call parameter");
+    }
+
+    [Test]
+    public void ZeroProvenBranchEdgeFoldsIntegerExtractOnReferenceLocal()
+    {
+        var obj = new LocalVariable("obj", new Register(null, "rax"), app.SystemTypes.SystemObjectType) { ParameterIndex = 0 };
+        var zf = new LocalVariable("zf", new Register(null, "zf"), app.SystemTypes.SystemBooleanType);
+        var retBits = new LocalVariable("retBits", new Register(null, "retBits"), app.SystemTypes.SystemInt64Type);
+
+        var extract = new Instruction(2, OpCode.IntegerExtract, retBits, obj, Imm(8), Imm(0), Imm(0));
+        var nonZeroRet = new Instruction(4, OpCode.Return, Imm(1));
+        var entry = new Block { ID = 0 };
+        var guard = new Block { ID = 1, Instructions = [
+            new(0, OpCode.IntegerTestFlag, zf, obj, obj, Imm(64), Imm(0)),
+            new(1, OpCode.ConditionalJump, nonZeroRet, new LocalVariable("notZf", new Register(null, "notZf"), app.SystemTypes.SystemBooleanType)),
+        ] };
+        var notZf = (LocalVariable)guard.Instructions[1].Operands[1];
+        guard.Instructions.Insert(1, new Instruction(10, OpCode.Not, notZf, zf));
+
+        var zeroBlock = new Block { ID = 2, Instructions = [extract, new(3, OpCode.Return, retBits)] };
+        var nonZeroBlock = new Block { ID = 3, Instructions = [nonZeroRet] };
+        var exit = new Block { ID = 4 };
+
+        entry.Successors = [guard]; guard.Predecessors = [entry];
+        guard.Successors = [zeroBlock, nonZeroBlock]; zeroBlock.Predecessors = [guard]; nonZeroBlock.Predecessors = [guard];
+        zeroBlock.Successors = [exit]; nonZeroBlock.Successors = [exit]; exit.Predecessors = [zeroBlock, nonZeroBlock];
+
+        var cfg = new ISILControlFlowGraph([]);
+        cfg.Blocks.Clear();
+        cfg.Blocks.AddRange([entry, guard, zeroBlock, nonZeroBlock, exit]);
+        cfg.EntryBlock = entry;
+        cfg.ExitBlock = exit;
+
+        var method = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Check", app.SystemTypes.SystemBooleanType,
+            MethodAttributes.Static, [app.SystemTypes.SystemObjectType])
+        {
+            ParameterLocals = [obj],
+            Locals = [obj, zf, notZf, retBits],
+            ControlFlowGraph = cfg,
+        };
+
+        Assert.That(IntegerSliceRecovery.Run(method), Is.True);
+        Assert.That(extract.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(extract.Operands[1], Is.TypeOf<Immediate>());
+        Assert.That(((Immediate)extract.Operands[1]).Value, Is.EqualTo(0));
+    }
+
     private static Immediate Imm(long value) => new(value);
 }

@@ -117,19 +117,21 @@ public static class KeyFunctionRecovery
         if (instruction.Operands.Count <= argumentIndex)
             return;
         var instructions = method.ControlFlowGraph!.Instructions;
-        var definitions = instructions.Where(i => i.Destination is LocalVariable)
-            .GroupBy(i => (LocalVariable)i.Destination!).Where(g => g.Count() == 1)
-            .ToDictionary(g => g.Key, g => g.Single());
-        IOperand argument = instruction.Operands[argumentIndex];
-        var visited = new HashSet<LocalVariable>();
-        while (argument is LocalVariable local && visited.Add(local)
-            && definitions.TryGetValue(local, out var definition)
-            && definition is { OpCode: OpCode.Move, Operands: [_, var source] })
-            argument = source;
+        var definitions = MetadataValueProof.Definitions(instructions);
+        var type = MetadataValueProof.ExactType(instruction.Operands[argumentIndex], definitions);
+
+        // Post-SSA fallback: if local has multiple definitions all moving the same exact closed type.
+        if (type == null && instruction.Operands[argumentIndex] is LocalVariable multiDefLocal)
+        {
+            var defs = instructions.Where(i => ReferenceEquals(i.Destination, multiDefLocal)).ToArray();
+            if (defs.Length > 1 && defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, var src] }
+                && MetadataValueProof.ExactType(src, definitions) is { } t && ReferenceEquals(t, MetadataValueProof.ExactType(defs[0].Operands[1], definitions))))
+                type = MetadataValueProof.ExactType(defs[0].Operands[1], definitions);
+        }
 
         // A class read from an object's header can be a derived runtime type.
         // Only a real constant metadata type establishes this exact target.
-        if (argument is not TypeAnalysisContext type || !MetadataValueProof.IsClosedClassToken(type))
+        if (type == null || !MetadataValueProof.IsClosedClassToken(type))
             return;
         if (instruction.Destination is LocalVariable result && instructions.Any(reader => !ReferenceEquals(reader, instruction)
             && reader.Operands.Any(o => !(o is LocalVariable destination && ReferenceEquals(destination, reader.Destination))

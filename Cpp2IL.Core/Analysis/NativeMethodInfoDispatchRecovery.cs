@@ -84,7 +84,9 @@ internal static class NativeMethodInfoDispatchRecovery
             var count = target.Parameters.Count + (target.IsStatic ? 0 : 1);
             if (rebound.Operands.Count < 2 + count) continue;
             if (!target.IsStatic && !Compatible(rebound.Operands[2], target.DeclaringType)) continue;
-            if (target.Parameters.Where((parameter, index) => !Compatible(rebound.Operands[2 + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)).Any()) continue;
+            if (target.Parameters.Where((parameter, index) =>
+                !Compatible(rebound.Operands[2 + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)
+                && !NativeSharedCallRecovery.ScalarIntegerInput(method, call, rebound.Operands[2 + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)).Any()) continue;
             var hidden = 2 + count;
             var supplied = hidden < rebound.Operands.Count ? rebound.Operands[hidden] : null;
             if (supplied == null || supplied is Immediate { Value: 0 })
@@ -141,6 +143,7 @@ internal static class NativeMethodInfoDispatchRecovery
         if (value is FloatLiteral) return ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemSingleType);
         if (value is DoubleLiteral) return ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemDoubleType);
         var actual = value switch { LocalVariable local => local.Type, FieldReference field => field.Field.FieldType,
+            ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var elem } } => elem,
             StringLiteral => expected.AppContext.SystemTypes.SystemStringType, _ => null };
         if (actual == null || actual is RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
             or StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
@@ -175,6 +178,10 @@ internal static class NativeMethodInfoDispatchRecovery
         if (actual is GenericInstanceTypeAnalysisContext a && expected is GenericInstanceTypeAnalysisContext b)
             return SameType(a.GenericType, b.GenericType) && a.GenericArguments.Count == b.GenericArguments.Count
                 && a.GenericArguments.Zip(b.GenericArguments, SameType).All(equal => equal);
+        if (actual is SzArrayTypeAnalysisContext sa && expected is SzArrayTypeAnalysisContext sb)
+            return SameType(sa.ElementType, sb.ElementType);
+        if (actual is ArrayTypeAnalysisContext aa && expected is ArrayTypeAnalysisContext ab)
+            return aa.Rank == ab.Rank && SameType(aa.ElementType, ab.ElementType);
         return false;
     }
 }

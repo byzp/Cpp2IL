@@ -89,6 +89,9 @@ public static class IntegerSliceRecovery
                 return partialWrites[input] = false;
             }
         }
+        DominatorInfo? dominators = null;
+        Dictionary<LocalVariable, Instruction>? singleDefs = null;
+
         foreach (var instruction in cfg.Instructions.ToArray())
         {
             if (instruction is not { OpCode: OpCode.IntegerExtract, Operands: [_, var source, Immediate width, Immediate offset, Immediate sign] }
@@ -106,6 +109,17 @@ public static class IntegerSliceRecovery
                 instruction.SetOperand(1, producer);
                 instruction.SetOperand(3, new Immediate(bitOffset));
                 changed = true;
+            }
+            else if (source is LocalVariable srcLocal && blocks.TryGetValue(instruction, out var insBlock))
+            {
+                dominators ??= new DominatorInfo(cfg);
+                singleDefs ??= MetadataValueProof.Definitions(cfg.Instructions);
+                if (IsProvenZeroAtBlock(cfg, dominators, singleDefs, srcLocal, insBlock))
+                {
+                    instruction.OpCode = OpCode.Move;
+                    instruction.SetOperands(instruction.Operands[0], new Immediate(0));
+                    changed = true;
+                }
             }
         }
         return changed;
@@ -206,5 +220,66 @@ public static class IntegerSliceRecovery
             }
             return (source, bitOffset, false);
         }
+    }
+
+    // Returns true iff a strictly dominating single-predecessor branch edge proves all 64 bits
+    // of `local` (an SSA single-definition local) are zero throughout `atBlock`.
+    internal static bool IsProvenZeroAtBlock(ISILControlFlowGraph cfg, DominatorInfo dominators,
+        Dictionary<LocalVariable, Instruction> definitions, LocalVariable local, Block atBlock)
+    {
+        var canonical = MetadataValueProof.Origin(local, definitions) as LocalVariable ?? local;
+        // Walk up the dominator tree from `atBlock` checking every single-predecessor edge `(pred -> cur)`.
+        var visited = new HashSet<Block>();
+        var cur = atBlock;
+        while (cur != null && cur != cfg.EntryBlock && visited.Add(cur))
+        {
+            if (cur.Predecessors is [var pred] && pred.Successors.Count == 2
+                && pred.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump, Operands: [var targetOp, var condOp] })
+            {
+                var target = targetOp switch
+                {
+                    Block b => b,
+                    Instruction ins => cfg.FindBlockByInstruction(ins),
+                    _ => null,
+                };
+                if (target != null && pred.Successors.Contains(target)
+                    && ZeroBranchPredicate(condOp, definitions, new HashSet<LocalVariable>()) is { } predInfo)
+                {
+                    var testedCanon = MetadataValueProof.Origin(predInfo.Tested, definitions) as LocalVariable ?? predInfo.Tested;
+                    if (ReferenceEquals(testedCanon, canonical))
+                    {
+                        var zeroEdgeTarget = predInfo.IsZeroWhenTrue ? target : pred.Successors.Single(s => s != target);
+                        if (cur == zeroEdgeTarget) return true;
+                    }
+                }
+            }
+            if (!dominators.ImmediateDominators.TryGetValue(cur, out var idom) || idom == cur) break;
+            cur = idom;
+        }
+        return false;
+    }
+
+    private static (LocalVariable Tested, bool IsZeroWhenTrue)? ZeroBranchPredicate(IOperand operand,
+        Dictionary<LocalVariable, Instruction> definitions, HashSet<LocalVariable> seen)
+    {
+        if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ZeroBranchPredicate(src, definitions, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ZeroBranchPredicate(inner, definitions, seen) is { } inv)
+            return (inv.Tested, !inv.IsZeroWhenTrue);
+        if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, LocalVariable left, LocalVariable right, Immediate { Value: 64 }, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && ReferenceEquals(left, right))
+            return (left, true);
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate { Value: 64 }, Immediate { Value: (int)IntegerFlag.Zero }] })
+        {
+            if (a is LocalVariable la && b is Immediate { Value: 0 }) return (la, true);
+            if (b is LocalVariable lb && a is Immediate { Value: 0 }) return (lb, true);
+        }
+        if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] })
+        {
+            var isZero = def.OpCode == OpCode.CheckEqual;
+            if (x is LocalVariable lx && y is Immediate { Value: 0 }) return (lx, isZero);
+            if (y is LocalVariable ly && x is Immediate { Value: 0 }) return (ly, isZero);
+        }
+        return null;
     }
 }

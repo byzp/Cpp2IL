@@ -309,6 +309,13 @@ public static class LocalVariables
         // receiver/base of the next step. Every pass is monotonic - it only resolves an operand or
         // fills a previously-unknown type. Resolved call returns may refine a broad
         // use-site constraint once; their structural signature then stays stable.
+        var singleDefLocals = new HashSet<LocalVariable>(
+            method.ControlFlowGraph!.Instructions
+                .Where(i => i.Destination is LocalVariable)
+                .GroupBy(i => (LocalVariable)i.Destination!)
+                .Where(g => g.Count() == 1)
+                .Select(g => g.Key));
+
         var changed = true;
         var loopCount = 0;
 
@@ -324,13 +331,13 @@ public static class LocalVariables
             changed |= MetadataResolver.ResolveAmbiguousCalls(method);
             changed |= MetadataResolver.ResolveVirtualCalls(method);
             changed |= NativeInterfaceCallRecovery.Run(method);
-            changed |= PropagateFromCallParameters(method);
             changed |= MetadataResolver.ResolveFieldOffsets(method);
             changed |= CompareExchangeRecovery.ResolveResultTypes(method);
             changed |= RgctxResolver.Run(method);
             changed |= PropagateStaticFieldStorage(method);
             changed |= TypeAddressedLocals(method);
-            changed |= PropagateTypesOnce(method);
+            changed |= PropagateTypesOnce(method, singleDefLocals);
+            changed |= PropagateFromCallParameters(method);
             changed |= DynamicArrayTypeTestRecovery.Run(method);
         }
     }
@@ -482,7 +489,7 @@ public static class LocalVariables
     }
 
     // A single propagation sweep over every move and phi. Returns whether it filled in any type.
-    private static bool PropagateTypesOnce(MethodAnalysisContext method)
+    private static bool PropagateTypesOnce(MethodAnalysisContext method, HashSet<LocalVariable> singleDefLocals)
     {
         var changed = false;
 
@@ -498,10 +505,10 @@ public static class LocalVariables
                         changed |= SetExactReturnType(vector, layout);
                     break;
                 case OpCode.Move:
-                    changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
+                    changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction);
+                    changed |= PropagatePhi(instruction, singleDefLocals);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
@@ -634,7 +641,37 @@ public static class LocalVariables
             _ => null,
         };
 
-    private static bool PropagateMove(Instruction move, int pointerSize)
+    private static bool IsSpecificManagedReferenceType(TypeAnalysisContext type) =>
+        !type.IsValueType && type.FullName != "System.Object"
+        && type is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+            or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext
+            or MethodRgctxTableTypeAnalysisContext or PointerTypeAnalysisContext
+            or ByRefTypeAnalysisContext);
+
+    // Strictly monotonic producer-driven refinement: null -> any type, OR
+    // System.Object (from a broad call parameter like Delegate..ctor(object, IntPtr)) -> specific
+    // non-Object managed reference type on single-definition non-parameter locals.
+    private static bool SetProducerType(LocalVariable destination, TypeAnalysisContext? type, HashSet<LocalVariable> singleDefLocals)
+    {
+        if (type == null) return false;
+        if (destination.Type == null)
+        {
+            destination.Type = type;
+            return true;
+        }
+        if (destination.Type.FullName == "System.Object"
+            && !destination.IsThis && destination.ParameterIndex == null
+            && singleDefLocals.Contains(destination)
+            && IsSpecificManagedReferenceType(type))
+        {
+            destination.Type = type;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool PropagateMove(Instruction move, int pointerSize, HashSet<LocalVariable> singleDefLocals)
     {
         var destination = move.Operands[0];
         var source = move.Operands[1];
@@ -649,14 +686,14 @@ public static class LocalVariables
                 ? scalarMemory.WidthBits == 32 ? storage.Type!.AppContext.SystemTypes.SystemSingleType : storage.Type!.AppContext.SystemTypes.SystemDoubleType
                 : storage.Type!.AppContext.SystemTypes.SystemInt64Type);
 
-        // Move local, local: copy a known type in whichever direction is missing it.
+        // Move local, local: copy a known type in whichever direction is missing it (refining System.Object forward).
         if (destination is LocalVariable destLocal && source is LocalVariable sourceLocal)
-            return SetTypeIfUnknown(destLocal, sourceLocal.Type) || SetTypeIfUnknown(sourceLocal, destLocal.Type);
+            return SetProducerType(destLocal, sourceLocal.Type, singleDefLocals) || SetTypeIfUnknown(sourceLocal, destLocal.Type);
 
         // Move local, field: a field load types its result with the field's type. This is the edge
         // that lets the loaded value go on to be the base of a further field access.
         if (destination is LocalVariable loadDest && source is FieldReference loadField)
-            return SetTypeIfUnknown(loadDest, loadField.Field.FieldType);
+            return SetProducerType(loadDest, loadField.Field.FieldType, singleDefLocals);
 
         // Move field, local: a field store types the stored value with the field's type.
         if (destination is FieldReference storeField && source is LocalVariable storeSource)
@@ -668,10 +705,10 @@ public static class LocalVariables
             return SetTypeIfUnknown(lengthDest, array.AppContext.SystemTypes.SystemInt32Type);
 
         // An element of T[] is a T, whether we loaded it (reference arrays) or only computed its address
-        if (destination is LocalVariable { Type: null } elementDest
+        if (destination is LocalVariable elementDest
             && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } } elementAccess
             && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize))
-            return SetTypeIfUnknown(elementDest, elementType);
+            return SetProducerType(elementDest, elementType, singleDefLocals);
 
         // A scalar or reference read through a managed pointer yields its referent.
         // Struct field accesses still require their actual field layout and width.
@@ -685,12 +722,12 @@ public static class LocalVariables
                 return SetTypeIfUnknown(nativeLoad, loadedType);
         }
 
-        if (destination is LocalVariable { Type: null } derefDest
+        if (destination is LocalVariable derefDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
             && (!referent.IsValueType || referent.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Char"
                 or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
                 or "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr"))
-            return SetTypeIfUnknown(derefDest, referent);
+            return SetProducerType(derefDest, referent, singleDefLocals);
 
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
         if (destination is LocalVariable { Type: null } klassDest
@@ -707,7 +744,7 @@ public static class LocalVariables
     // A phi joins distinct incoming values. Its result is not evidence of the
     // type of an unknown incoming value: physical registers can be reused for
     // unrelated types on different paths.
-    private static bool PropagatePhi(Instruction phi)
+    private static bool PropagatePhi(Instruction phi, HashSet<LocalVariable> singleDefLocals)
     {
         if (phi.Operands[0] is not LocalVariable destination)
             return false;
@@ -724,6 +761,33 @@ public static class LocalVariables
                     changed = SetTypeIfUnknown(destination, inputType);
                     break;
                 }
+            }
+        }
+        else if (destination.Type.FullName == "System.Object"
+            && !destination.IsThis && destination.ParameterIndex == null
+            && singleDefLocals.Contains(destination))
+        {
+            TypeAnalysisContext? common = null;
+            var allAgree = true;
+            for (var i = 1; i < phi.Operands.Count; i++)
+            {
+                var op = phi.Operands[i];
+                if (op is Immediate { Value: 0 }) continue;
+                if (op is LocalVariable { Type: { } t } && IsSpecificManagedReferenceType(t))
+                {
+                    if (common == null) common = t;
+                    else if (!NativeMethodInfoDispatchRecovery.SameType(common, t)) { allAgree = false; break; }
+                }
+                else
+                {
+                    allAgree = false;
+                    break;
+                }
+            }
+            if (allAgree && common != null)
+            {
+                destination.Type = common;
+                changed = true;
             }
         }
 

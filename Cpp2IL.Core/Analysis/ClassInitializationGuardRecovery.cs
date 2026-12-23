@@ -26,13 +26,14 @@ internal static class ClassInitializationGuardRecovery
             && i.SegmentPrefix is Native.Register.FS or Native.Register.GS)) return;
         var cfg = method.ControlFlowGraph!;
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var dominators = new DominatorInfo(cfg);
         var changed = false;
         var flagReads = new HashSet<Instruction>();
         var initializedTypes = new HashSet<TypeAnalysisContext>();
         foreach (var guard in cfg.Blocks.ToList())
         {
             if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump
-                || Predicate(jump.Operands[1], new HashSet<LocalVariable>()) is not { } predicate) continue;
+                || Predicate(jump.Operands[1], guard, new HashSet<LocalVariable>()) is not { } predicate) continue;
             var target = jump.Operands[0] switch { Block block => block, Instruction instruction => cfg.FindBlockByInstruction(instruction), _ => null };
             if (target == null || !guard.Successors.Contains(target)) continue;
             var other = guard.Successors.Single(s => s != target);
@@ -111,26 +112,52 @@ internal static class ClassInitializationGuardRecovery
         DeadCodeEliminator.Run(method);
         method.DominatorInfo = new DominatorInfo(cfg);
 
-        (TypeAnalysisContext Type, bool IsZero, bool Boolean, HashSet<Instruction> Reads)? Predicate(IOperand operand, HashSet<LocalVariable> seen)
+        (TypeAnalysisContext Type, bool IsZero, bool Boolean, HashSet<Instruction> Reads)? Predicate(IOperand operand, Block atBlock, HashSet<LocalVariable> seen)
         {
             if (Flag(operand) is { } direct) return (direct.Type, false, false, direct.Reads);
             if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var definition)) return null;
-            if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) return Predicate(source, seen);
-            if (definition is { OpCode: OpCode.Not, Operands: [_, var inverted] } && Predicate(inverted, seen) is { Boolean: true } inner)
+            if (definition is { OpCode: OpCode.Move, Operands: [_, var source] }) return Predicate(source, atBlock, seen);
+            if (definition is { OpCode: OpCode.Not, Operands: [_, var inverted] } && Predicate(inverted, atBlock, seen) is { Boolean: true } inner)
                 return (inner.Type, !inner.IsZero, true, inner.Reads);
+            if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            {
+                (TypeAnalysisContext Type, bool IsZero, bool Boolean, HashSet<Instruction> Reads)? combined = null;
+                foreach (var incoming in definition.Operands.Skip(1))
+                {
+                    if (Predicate(incoming, atBlock, new HashSet<LocalVariable>(seen)) is not { } part) return null;
+                    if (combined == null) combined = part;
+                    else if (!ReferenceEquals(combined.Value.Type, part.Type) || combined.Value.IsZero != part.IsZero || combined.Value.Boolean != part.Boolean)
+                        return null;
+                    else combined.Value.Reads.UnionWith(part.Reads);
+                }
+                return combined;
+            }
             if (definition is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, var right] })
             {
-                var tested = right is Immediate { Value: 0 } ? Flag(left) : left is Immediate { Value: 0 } ? Flag(right) : null;
+                var tested = IsZeroAt(right, atBlock) ? Flag(left) : IsZeroAt(left, atBlock) ? Flag(right) : null;
                 if (tested is { } directRead && definition.Operands.Any(o => o is MemoryOperand)) directRead.Reads.Add(definition);
                 return tested is { } flag ? (flag.Type, definition.OpCode == OpCode.CheckEqual, true, flag.Reads) : null;
             }
-            if (definition is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var value, Immediate { Value: 0 }, Immediate { Value: 32 }, Immediate { Value: (int)IntegerFlag.Zero }] }
-                && Flag(value) is { } compared)
+            if (definition is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var lhs, var rhs, Immediate { Value: 32 }, Immediate { Value: (int)IntegerFlag.Zero }] })
             {
-                if (value is MemoryOperand) compared.Reads.Add(definition);
-                return (compared.Type, true, true, compared.Reads);
+                var compared = IsZeroAt(rhs, atBlock) ? Flag(lhs) : IsZeroAt(lhs, atBlock) ? Flag(rhs) : null;
+                if (compared is { } cmpFlag)
+                {
+                    if (lhs is MemoryOperand || rhs is MemoryOperand) cmpFlag.Reads.Add(definition);
+                    return (cmpFlag.Type, true, true, cmpFlag.Reads);
+                }
             }
             return null;
+        }
+
+        bool IsZeroAt(IOperand operand, Block atBlock)
+        {
+            if (operand is Immediate { Value: 0 }) return true;
+            if (operand is not LocalVariable local) return false;
+            var chased = MetadataValueProof.Origin(local, definitions);
+            if (chased is Immediate { Value: 0 }) return true;
+            if (chased is not LocalVariable zeroCand) return false;
+            return IntegerSliceRecovery.IsProvenZeroAtBlock(cfg, dominators, definitions, zeroCand, atBlock);
         }
 
         (TypeAnalysisContext Type, HashSet<Instruction> Reads)? Flag(IOperand operand)

@@ -434,6 +434,8 @@ public static class WriteBarrierRecovery
             (LocalVariable la, LocalVariable lb) => ReferenceEquals(la, lb),
             (Immediate ia, Immediate ib) => ia.Value == ib.Value,
             (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
+            (FieldReference fa, FieldReference fb) => ReferenceEquals(fa.Field, fb.Field) && fa.Offset == fb.Offset
+                && (fa.Field.IsStatic || EquivalentOperands(fa.Local, fb.Local, merge, guard, definitions)),
             (MemoryOperand ma, MemoryOperand mb) => ma.WidthBits == mb.WidthBits && ma.IsFloatingPoint == mb.IsFloatingPoint
                 && ma.SignExtend == mb.SignExtend && ma.ClearUpper32 == mb.ClearUpper32 && ma.Addend == mb.Addend && ma.Scale == mb.Scale
                 && EquivalentNullable(ma.Base, mb.Base, merge, guard, definitions)

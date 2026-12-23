@@ -59,9 +59,8 @@ internal static class RuntimeGenericMethodResolution
             if (app.MetadataVersion is < 29 or > 31.1f || app.Binary is not PE { is32Bit: false }
                 || app.InstructionSet is not X86InstructionSet || definition.DeclaringType!.IsValueType
                 || types.Length + arguments.Length == 0) return null;
-            var objectType = app.SystemTypes.SystemObjectType;
-            var sharedTypes = types.Select(type => type.IsValueType ? type : objectType).ToArray();
-            var sharedArguments = arguments.Select(type => type.IsValueType ? type : objectType).ToArray();
+            var sharedTypes = types.Select(type => SharedType(type, app)).ToArray();
+            var sharedArguments = arguments.Select(type => SharedType(type, app)).ToArray();
             if (SameArguments(types, sharedTypes) && SameArguments(arguments, sharedArguments)) return null;
             var referenceCode = Matches(bucket, sharedTypes, sharedArguments);
             if (Unique(referenceCode) is not { UnderlyingPointer: not 0, NativeEntryRegistration: { AdjustorThunkPtr: 0 } entry }) return null;
@@ -84,6 +83,37 @@ internal static class RuntimeGenericMethodResolution
             => candidates.Count == 0 || candidates.Any(method => method.UnderlyingPointer != candidates[0].UnderlyingPointer
                 || method.NativeEntryRegistration?.AdjustorThunkPtr != candidates[0].NativeEntryRegistration?.AdjustorThunkPtr)
                 ? null : candidates[0];
+    }
+
+    private static TypeAnalysisContext SharedType(TypeAnalysisContext type, ApplicationAnalysisContext app)
+    {
+        if (!type.IsValueType) return app.SystemTypes.SystemObjectType;
+        if (type.IsEnumType && type.EnumUnderlyingType is { } underlying)
+        {
+            var canonicalName = underlying.FullName switch
+            {
+                "System.SByte" => "System.SByteEnum",
+                "System.Byte" => "System.ByteEnum",
+                "System.Int16" => "System.Int16Enum",
+                "System.UInt16" => "System.UInt16Enum",
+                "System.Int32" => "System.Int32Enum",
+                "System.UInt32" => "System.UInt32Enum",
+                "System.Int64" => "System.Int64Enum",
+                "System.UInt64" => "System.UInt64Enum",
+                _ => null,
+            };
+            if (canonicalName != null && app.AssembliesByName.TryGetValue("mscorlib", out var mscorlib)
+                && mscorlib.GetTypeByFullName(canonicalName) is { } canonicalEnum)
+                return canonicalEnum;
+            return type;
+        }
+        if (type is GenericInstanceTypeAnalysisContext generic)
+        {
+            var mapped = generic.GenericArguments.Select(arg => SharedType(arg, app)).ToArray();
+            if (!SameArguments(generic.GenericArguments, mapped))
+                return generic.GenericType.MakeGenericInstanceType(mapped);
+        }
+        return type;
     }
 
     private static bool SameArguments(IReadOnlyList<TypeAnalysisContext> a, IReadOnlyList<TypeAnalysisContext> b)

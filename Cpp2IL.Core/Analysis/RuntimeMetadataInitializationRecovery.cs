@@ -264,9 +264,22 @@ internal static class RuntimeMetadataInitializationRecovery
 
         if (kind is MetadataUsageType.MethodDef or MetadataUsageType.MethodRef)
         {
-            // Resolved managed calls accept trailing MethodInfo* (trimmed by CallArgumentTrimmer) or delegate .ctor target MethodInfo*.
-            if (ins.IsCall && ins.Operands.Count > 0 && ins.Operands[0] is MethodAnalysisContext)
+            // Resolved managed calls accept trailing hidden MethodInfo* (trimmed by CallArgumentTrimmer)
+            // OR parameter 1 (IntPtr) of a delegate constructor.
+            if (ins.IsCall && ins.Operands.Count > 0 && ins.Operands[0] is MethodAnalysisContext target)
+            {
+                var firstArg = ins.OpCode == OpCode.Call ? 2 : 1;
+                var managedEnd = firstArg + (target.IsStatic ? 0 : 1) + target.Parameters.Count;
+                for (var idx = firstArg; idx < ins.Operands.Count; idx++)
+                {
+                    if (!ReferenceEquals(ins.Operands[idx], local)) continue;
+                    var isTrailingHidden = idx >= managedEnd;
+                    var isDelegateCtorMethod = target is { Name: ".ctor", IsStatic: false, DeclaringType.IsDelegate: true }
+                        && target.Parameters.Count == 2 && idx == firstArg + 2;
+                    if (!isTrailingHidden && !isDelegateCtorMethod) return false;
+                }
                 return true;
+            }
             return false;
         }
 

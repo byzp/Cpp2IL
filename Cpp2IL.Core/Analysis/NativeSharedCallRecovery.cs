@@ -283,7 +283,19 @@ internal static class NativeSharedCallRecovery
     private static bool QwordIntInput(MethodAnalysisContext caller, IOperand argument) =>
         argument is Immediate || QwordInt(TypeOf(argument, caller.AppContext));
 
-    private static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly)
+    internal static bool ScalarIntegerInput(MethodAnalysisContext caller, Instruction call, IOperand argument, TypeAnalysisContext expected)
+    {
+        var width = IntegerSignature.WidthOf(expected);
+        return width switch
+        {
+            32 => DwordInput(caller, call, argument),
+            16 => NarrowIntInput(caller, call, argument, 16, booleanOnly: false),
+            8 => NarrowIntInput(caller, call, argument, 8, booleanOnly: expected.FullName == "System.Boolean"),
+            _ => false,
+        };
+    }
+
+    internal static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly)
     {
         if (argument is Immediate imm)
             return !booleanOnly || imm.Value is 0 or 1;
@@ -320,10 +332,17 @@ internal static class NativeSharedCallRecovery
             else return false;
         }
 
-        return def is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
-                && width.Value == bits
-            || def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate insWidth, Immediate { Value: 0 }] }
-                && insWidth.Value == bits;
+        if (def is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+            && width.Value == bits)
+            return true;
+        if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var narrowVal, Immediate insWidth, Immediate { Value: 0 }] }
+            && insWidth.Value == bits)
+        {
+            if (!booleanOnly) return true;
+            return narrowVal is Immediate { Value: 0 or 1 }
+                || narrowVal is LocalVariable { Type.FullName: "System.Boolean" };
+        }
+        return false;
     }
 
     internal static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument)
