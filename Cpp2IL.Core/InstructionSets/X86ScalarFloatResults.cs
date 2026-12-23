@@ -1,0 +1,137 @@
+using System.Collections.Generic;
+using System.Linq;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using Iced.Intel;
+
+namespace Cpp2IL.Core.InstructionSets;
+
+// Scalar conversions leave or merge upper XMM bits. Only lower the result to
+// a managed scalar when every reachable consumer observes its defined lane.
+internal static class X86ScalarFloatResults
+{
+    internal static int? OutputPrecision(Mnemonic mnemonic) => mnemonic switch
+    {
+        Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss => 32,
+        Mnemonic.Cvtsi2sd or Mnemonic.Vcvtsi2sd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd => 64,
+        Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
+            or Mnemonic.Vaddsd or Mnemonic.Vsubsd or Mnemonic.Vmulsd or Mnemonic.Vdivsd => 64,
+        _ => null
+    };
+
+    internal static bool CanRepresent(IReadOnlyList<Instruction> body, int conversion, MethodAnalysisContext context, int precision)
+    {
+        var register = body[conversion].Op0Register.GetFullRegister();
+        var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
+            .ToDictionary(group => group.Key, group => group.First().index);
+        var pending = new Queue<(int Index, int Precision)>();
+        var seen = new HashSet<(int, int)>();
+        var info = new InstructionInfoFactory();
+        pending.Enqueue((conversion + 1, precision));
+        while (pending.TryDequeue(out var state))
+        {
+            var (index, width) = state;
+            if (index >= body.Count)
+            {
+                if (!ValidReturn(width)) return false;
+                continue;
+            }
+            if (!seen.Add(state)) continue;
+            var instruction = body[index];
+            if (instruction.IsInvalid) return false;
+            if (instruction.Mnemonic is Mnemonic.Fxsave or Mnemonic.Fxsave64 or Mnemonic.Xsave or Mnemonic.Xsave64
+                or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64 or Mnemonic.Xsaves or Mnemonic.Xsaves64)
+                return false;
+            if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register == instruction.Op1Register && instruction.Op0Register.GetFullRegister() == register)
+                continue;
+            if (instruction.FlowControl == FlowControl.Return)
+            {
+                if (!ValidReturn(width)) return false;
+                continue;
+            }
+            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall
+                || instruction.FlowControl == FlowControl.UnconditionalBranch && !addresses.ContainsKey(instruction.NearBranchTarget))
+            {
+                if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                    || !context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)) return false;
+                foreach (var callee in callees)
+                {
+                    var arguments = new X64CallingConventionResolver().ResolveForManaged(callee);
+                    for (var parameter = 0; parameter < callee.Parameters.Count; parameter++)
+                    {
+                        var slot = parameter + (callee.IsStatic ? 0 : 1);
+                        if (slot < arguments.Length && arguments[slot] is ISIL.Register argument
+                            && argument.Name == X86Utils.GetRegisterName(body[conversion].Op0Register)
+                            && FloatingWidth(callee.Parameters[parameter].ParameterType.FullName) != width) return false;
+                    }
+                }
+                // The ABI permits a volatile register to be overwritten, but
+                // does not prove that the actual callee overwrote its upper
+                // bits. Keep checking uses after the call, including saves.
+                if (register == Register.XMM0.GetFullRegister())
+                    width = callees.Select(callee => FloatingWidth(callee.ReturnType.FullName) ?? width).Min();
+                if (instruction.FlowControl == FlowControl.UnconditionalBranch) continue;
+                pending.Enqueue((index + 1, width));
+                continue;
+            }
+            var used = info.GetInfo(instruction).GetUsedRegisters().Where(used => used.Register.GetFullRegister() == register).ToArray();
+            var reads = used.Any(used => used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite);
+            var explicitRead = false;
+            for (var operand = 0; operand < instruction.OpCount; operand++)
+            {
+                if (instruction.GetOpKind(operand) != OpKind.Register || instruction.GetOpRegister(operand).GetFullRegister() != register) continue;
+                var access = info.GetInfo(instruction).GetOpAccess(operand);
+                if (access is not (OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite)) continue;
+                explicitRead = true;
+                // Legacy destination reads and AVX merge operands only retain
+                // unknown upper bits. They do not numerically consume them.
+                if (instruction.Mnemonic is Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss or Mnemonic.Cvtsi2sd or Mnemonic.Vcvtsi2sd
+                        or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss
+                    && operand < instruction.OpCount - 1
+                    || instruction.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd && operand == 0) continue;
+                var readWidth = ReadWidth(instruction.Mnemonic);
+                if (readWidth == null || readWidth > width) return false;
+                if (readWidth < width && instruction.Mnemonic is not (Mnemonic.Movd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd)
+                    && !(instruction.Mnemonic == Mnemonic.Movss && instruction.Op0Kind == OpKind.Memory)) return false;
+            }
+            if (reads && !explicitRead) return false;
+            var destination = instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == register;
+            if (destination)
+            {
+                if (OutputPrecision(instruction.Mnemonic) is { } resultWidth) width = resultWidth;
+                else if (ReadWidth(instruction.Mnemonic) is { } scalarWidth
+                    && instruction.Mnemonic is not (Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd
+                        or Mnemonic.Cvttss2si or Mnemonic.Cvttsd2si or Mnemonic.Vcvttss2si or Mnemonic.Vcvttsd2si)) width = scalarWidth;
+                else if (used.Any(used => used.Access == OpAccess.Write && used.Register.GetSize() >= 16)) continue;
+            }
+            if (instruction.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
+            {
+                if (!addresses.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
+                pending.Enqueue((target, width));
+                if (instruction.FlowControl == FlowControl.UnconditionalBranch) continue;
+            }
+            else if (instruction.FlowControl != FlowControl.Next) return false;
+            pending.Enqueue((index + 1, width));
+        }
+        return true;
+
+        bool ValidReturn(int width) => register != Register.XMM0.GetFullRegister()
+            || FloatingWidth(context.ReturnType.FullName) is not { } returned || returned <= width;
+    }
+
+    private static int? FloatingWidth(string type) => type switch { "System.Single" => 32, "System.Double" => 64, _ => null };
+
+    private static int? ReadWidth(Mnemonic mnemonic) => mnemonic switch
+    {
+        Mnemonic.Movss or Mnemonic.Movd or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
+            or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Comiss or Mnemonic.Ucomiss
+            or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd or Mnemonic.Cvttss2si or Mnemonic.Vcvttss2si => 32,
+        Mnemonic.Movsd or Mnemonic.Movq or Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
+            or Mnemonic.Vaddsd or Mnemonic.Vsubsd or Mnemonic.Vmulsd or Mnemonic.Vdivsd
+            or Mnemonic.Minsd or Mnemonic.Maxsd or Mnemonic.Comisd or Mnemonic.Ucomisd
+            or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss or Mnemonic.Cvttsd2si or Mnemonic.Vcvttsd2si => 64,
+        _ => null
+    };
+}

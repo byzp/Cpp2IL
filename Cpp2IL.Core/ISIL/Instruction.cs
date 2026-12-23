@@ -124,6 +124,9 @@ public class Instruction : IOperand
             case OpCode.IntegerInsert:
             case OpCode.IntegerExtract:
             case OpCode.FloatToInteger:
+            case OpCode.IntegerToFloat:
+            case OpCode.FloatConvert:
+            case OpCode.FloatArithmetic:
             case OpCode.Int32ToFloatSingle:
             case OpCode.PackFloat32Pair:
             case OpCode.FloatExtract:
@@ -204,7 +207,7 @@ public class Instruction : IOperand
         var sources = OpCode switch
         {
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
-            OpCode.Move or OpCode.FloatToInteger or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
+            OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.FloatExtract
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
                 or OpCode.Newobj or OpCode.NewException or OpCode.GetType or OpCode.GetElementType
@@ -222,6 +225,7 @@ public class Instruction : IOperand
             OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
                 or OpCode.PackFloat32Pair
                 or OpCode.FloatBitwise
+                or OpCode.FloatArithmetic
                 or OpCode.IntegerInsert or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                 or OpCode.And or OpCode.Or or OpCode.Xor

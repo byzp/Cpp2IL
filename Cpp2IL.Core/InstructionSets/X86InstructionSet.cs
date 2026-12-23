@@ -143,7 +143,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             else
             {
                 var start = instructions.Count;
-                ConvertInstructionStatement(native[index], instructions, addresses, context);
+                if (X86ScalarFloatResults.OutputPrecision(native[index].Mnemonic) is { } conversionPrecision
+                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision))
+                    Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
+                        new ISIL.StringLiteral("Unproven upper SIMD conversion lanes: " + FormatInstruction(native[index]))), native[index].IP);
+                else
+                    ConvertInstructionStatement(native[index], instructions, addresses, context);
                 NormalizeDwordArithmetic(native[index], instructions, addresses);
                 if (nonReturning.Contains(index))
                     for (var i = start; i < instructions.Count; i++)
@@ -445,6 +450,25 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Movsd: // scalar double
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Movss, context));
                 break;
+            case Mnemonic.Cvtsi2ss:
+            case Mnemonic.Cvtsi2sd:
+            case Mnemonic.Vcvtsi2ss:
+            case Mnemonic.Vcvtsi2sd:
+                var integerSource = instruction.OpCount - 1;
+                var integerWidth = instruction.GetOpKind(integerSource) == OpKind.Register
+                    ? instruction.GetOpRegister(integerSource).GetSize() * 8 : instruction.MemorySize.GetSize() * 8;
+                Add(instruction.IP, ISIL.OpCode.IntegerToFloat, ConvertOperand(instruction, 0), ConvertOperand(instruction, integerSource),
+                    Imm(integerWidth), Imm(instruction.Mnemonic is Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss ? 32 : 64));
+                break;
+            case Mnemonic.Cvtss2sd:
+            case Mnemonic.Cvtsd2ss:
+            case Mnemonic.Vcvtss2sd:
+            case Mnemonic.Vcvtsd2ss:
+                var widening = instruction.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd;
+                Add(instruction.IP, ISIL.OpCode.FloatConvert, ConvertOperand(instruction, 0),
+                    ConvertScalarFloatOperand(instruction, instruction.OpCount - 1, widening, context),
+                    Imm(widening ? 32 : 64), Imm(widening ? 64 : 32));
+                break;
             case Mnemonic.Cvttss2si:
             case Mnemonic.Cvttsd2si:
             case Mnemonic.Vcvttss2si:
@@ -659,6 +683,22 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 else
                     goto default;
 
+                break;
+
+            case Mnemonic.Addsd:
+            case Mnemonic.Subsd:
+            case Mnemonic.Mulsd:
+            case Mnemonic.Divsd:
+            case Mnemonic.Vaddsd:
+            case Mnemonic.Vsubsd:
+            case Mnemonic.Vmulsd:
+            case Mnemonic.Vdivsd:
+                var doubleOperation = instruction.Mnemonic is Mnemonic.Addsd or Mnemonic.Vaddsd ? 0
+                    : instruction.Mnemonic is Mnemonic.Subsd or Mnemonic.Vsubsd ? 1
+                    : instruction.Mnemonic is Mnemonic.Mulsd or Mnemonic.Vmulsd ? 2 : 3;
+                var doubleLeft = instruction.OpCount == 3 ? ConvertScalarFloatOperand(instruction, 1, false, context) : ConvertOperand(instruction, 0);
+                Add(instruction.IP, ISIL.OpCode.FloatArithmetic, ConvertOperand(instruction, 0), doubleLeft,
+                    ConvertScalarFloatOperand(instruction, instruction.OpCount - 1, false, context), Imm(doubleOperation), Imm(64));
                 break;
 
             case Mnemonic.Divss: // Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = DEST[31:0] / SRC[31:0]

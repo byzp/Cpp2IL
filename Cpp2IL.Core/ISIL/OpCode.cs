@@ -35,6 +35,15 @@ public enum OpCode
     /// <summary>Truncates the scalar float in op 2 (width op 3) to a signed integer (width op 4), preserving the full register bits and x86 integer-indefinite result.</summary>
     FloatToInteger,
 
+    /// <summary>Converts the signed low op 3 bits of op 2 to a floating value of precision op 4 in op 1.</summary>
+    IntegerToFloat,
+
+    /// <summary>Converts the scalar floating bits of op 2 from precision op 3 to precision op 4 in op 1.</summary>
+    FloatConvert,
+
+    /// <summary>Scalar floating arithmetic: destination, inputs, operation (0 ADD, 1 SUB, 2 MUL, 3 DIV), precision.</summary>
+    FloatArithmetic,
+
     /// <summary>Converts the signed low dword in op 2 to a single-precision value in op 1.</summary>
     Int32ToFloatSingle,
 

@@ -267,6 +267,15 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.Int32ToFloatSingle, Destination: LocalVariable convertedSingle })
                 convertedSingle.Type = method.AppContext.SystemTypes.SystemSingleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.IntegerToFloat or OpCode.FloatConvert,
+                Operands: [LocalVariable convertedFloat, _, _, Immediate precision] })
+            {
+                convertedFloat.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
+            }
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+            if (instruction is { OpCode: OpCode.FloatArithmetic, Operands: [LocalVariable arithmeticFloat, _, _, _, Immediate precision] })
+                arithmeticFloat.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.PackFloat32Pair, Destination: LocalVariable pair })
                 pair.Type = method.AppContext.SystemTypes.SystemDoubleType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)

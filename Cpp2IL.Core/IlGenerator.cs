@@ -437,6 +437,24 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.IntegerToFloat:
+            case OpCode.FloatConvert:
+                EmitScalarFloatConversion(instruction, context, method, locals, writeLine);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.FloatArithmetic:
+                if (instruction.Operands is not [_, var floatLeft, var floatRight, Immediate { Value: >= 0 and <= 3 } floatOperation,
+                    Immediate { Value: 32 or 64 } floatPrecision])
+                    throw new DecompilerException("Invalid native scalar floating arithmetic");
+                foreach (var input in new[] { floatLeft, floatRight })
+                    EmitScalarFloatConversion(new Instruction(-1, OpCode.FloatConvert, instruction.Operands[0], input, floatPrecision, floatPrecision),
+                        context, method, locals, writeLine);
+                instructions.Add(floatOperation.Value switch { 0 => CilOpCodes.Add, 1 => CilOpCodes.Sub, 2 => CilOpCodes.Mul, _ => CilOpCodes.Div });
+                instructions.Add(floatPrecision.Value == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.Int32ToFloatSingle:
                 EmitInt32ToFloatSingle(instruction, context, method, locals, writeLine);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
@@ -1093,6 +1111,47 @@ public static class IlGenerator
         else
             LoadOperand(input, method, locals, writeLine, context.AppContext.SystemTypes.SystemInt32Type);
         il.Add(CilOpCodes.Conv_I4); il.Add(CilOpCodes.Conv_R4);
+    }
+
+    private static void EmitScalarFloatConversion(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.Operands is not [_, var input, Immediate { Value: 32 or 64 } width, Immediate { Value: 32 or 64 } precision])
+            throw new DecompilerException("Invalid native scalar floating conversion");
+        RequireAvailableScalar(input, method);
+        var il = method.CilMethodBody!.Instructions;
+        var floatingInput = instruction.OpCode == OpCode.FloatConvert;
+        var inputType = floatingInput
+            ? width.Value == 32 ? context.AppContext.SystemTypes.SystemSingleType : context.AppContext.SystemTypes.SystemDoubleType
+            : width.Value == 32 ? context.AppContext.SystemTypes.SystemInt32Type : context.AppContext.SystemTypes.SystemInt64Type;
+        if (input is MemoryOperand || DestinationType(input)?.FullName == inputType.FullName
+            || floatingInput && (width.Value == 32 && input is FloatLiteral || width.Value == 64 && input is DoubleLiteral))
+            LoadOperand(input, method, locals, writeLine, inputType);
+        else
+        {
+            // A register can carry a signed integer in an unsigned local, or
+            // floating bits in a MOVD/MOVQ integer/aggregate view. Read bits
+            // before applying the numeric conversion described by the opcode.
+            if (input is FieldReference && DestinationType(input) is { } fieldType
+                && NativeScalarValueLayout.Width(fieldType) is { } fieldBytes && fieldBytes >= width.Value / 8
+                && fieldType.FullName is not ("System.Single" or "System.Double"))
+            {
+                LoadOperand(input, method, locals, writeLine, fieldType);
+                il.Add(width.Value == 32 ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_I8);
+            }
+            else LoadScalarStackBits(input, (int)width.Value / 8, method, locals, writeLine);
+            if (floatingInput)
+            {
+                var bits = new CilLocalVariable(width.Value == 32 ? method.DeclaringModule!.CorLibTypeFactory.Int32
+                    : method.DeclaringModule!.CorLibTypeFactory.Int64);
+                method.CilMethodBody.LocalVariables.Add(bits);
+                il.Add(CilOpCodes.Stloc, bits); il.Add(CilOpCodes.Ldloca, bits);
+                il.Add(width.Value == 32 ? CilOpCodes.Ldind_R4 : CilOpCodes.Ldind_R8);
+            }
+        }
+        if (!floatingInput) il.Add(width.Value == 32 ? CilOpCodes.Conv_I4 : CilOpCodes.Conv_I8);
+        else il.Add(width.Value == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
+        il.Add(precision.Value == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
     }
 
     private static void EmitFloatToInteger(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
