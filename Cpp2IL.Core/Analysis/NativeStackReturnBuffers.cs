@@ -90,9 +90,12 @@ internal static class NativeStackReturnBuffers
                 {
                     if (stack.WidthBits <= 0 || (long)stack.Offset + stack.WidthBits / 8 > region.End)
                         throw new DecompilerException("Cannot prove the width of a native stack return-buffer access");
+                    var clearedAlign = stack.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
+                        && stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0
+                        ? 0 : stack.RequiredAlignment;
                     instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: stack.Offset - region.Start)
                     {
-                        WidthBits = stack.WidthBits, RequiredAlignment = stack.RequiredAlignment,
+                        WidthBits = stack.WidthBits, RequiredAlignment = clearedAlign,
                         IsFloatingPoint = stack.IsFloatingPoint, SignExtend = stack.SignExtend, ClearUpper32 = stack.ClearUpper32,
                     });
                 }
@@ -105,6 +108,9 @@ internal static class NativeStackReturnBuffers
                 if (region == null) continue;
                 if (memory.WidthBits <= 0 || offset + memory.WidthBits / 8 > region.End)
                     throw new DecompilerException("Cannot prove an aliased native stack return-buffer access");
+                if (memory.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
+                    && memory.WidthBits == 128 && memory.RequiredAlignment == 16 && (offset + 8) % 16 == 0)
+                    memory.RequiredAlignment = 0;
                 memory.Base = region.Storage;
                 memory.Addend = offset - region.Start;
                 instruction.SetOperand(index, memory);
@@ -152,9 +158,12 @@ internal static class NativeStackReturnBuffers
                 var destBase = firstDest.Offset - srcLoadOffset;
                 if (destBase >= 0 || (long)destBase + size > 0) continue;
 
-                // Validate layout (allow references; IFix.Core.Call has Object[] managedStack).
-                try { NativeStackValueArguments.RequireStorageLayout(type, emitted: false, allowReferences: true); }
-                catch (DecompilerException) { continue; }
+                // Validate layout (allow references & closed generic/AutoLayout whole-value structs).
+                if (!NativeStackValueArguments.IsManagedWholeValueLayout(type))
+                {
+                    try { NativeStackValueArguments.RequireStorageLayout(type, emitted: false, allowReferences: true); }
+                    catch (DecompilerException) { continue; }
+                }
 
                 // Collect chunk stores covering [destBase .. destBase + size).
                 var covered = new bool[size];
@@ -280,9 +289,12 @@ internal static class NativeStackReturnBuffers
                 }
                 else if (stack.WidthBits > 0 && (long)stack.Offset + stack.WidthBits / 8 <= region.End)
                 {
+                    var clearedAlign = stack.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
+                        && stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0
+                        ? 0 : stack.RequiredAlignment;
                     instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: stack.Offset - region.Start)
                     {
-                        WidthBits = stack.WidthBits, RequiredAlignment = stack.RequiredAlignment,
+                        WidthBits = stack.WidthBits, RequiredAlignment = clearedAlign,
                         IsFloatingPoint = stack.IsFloatingPoint, SignExtend = stack.SignExtend, ClearUpper32 = stack.ClearUpper32,
                     });
                 }

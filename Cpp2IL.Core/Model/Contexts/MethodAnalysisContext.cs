@@ -443,6 +443,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         DelegateInvokeRecovery.Run(this);
         BooleanFlagSimplifier.Run(this);
         DeadCodeEliminator.Run(this);
+        NativeReferenceValueCopies.Run(this);
 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
@@ -455,7 +456,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SsaSimplifier.Run(this);
 
         if (RuntimeMetadataInitializationRecovery.Run(this, latePass: false))
+        {
             SsaSimplifier.Run(this);
+            DeadCodeEliminator.Run(this);
+            NativeReferenceValueCopies.Run(this);
+        }
 
         KeyFunctionRecovery.Run(this);
         var castRecovered = HierarchyIsInstRecovery.Run(this);
@@ -546,6 +551,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Every call that was going to resolve now has. Any argument registers it ended up
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
+        DeadCodeEliminator.Run(this);
+        NativeReferenceValueCopies.Run(this);
         NativeNullCheckRecovery.Run(this);
         ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
         DynamicArrayTypeTestRecovery.Run(this);

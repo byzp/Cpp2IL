@@ -176,6 +176,12 @@ public static class MetadataResolver
                     changed = true;
                     continue;
                 }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable wideDstBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } wideDstMem, LocalVariable wideVecSrc]
+                    && TrySplitCoalescedWideFieldSpanTransfer(block, ref instIdx, instruction, wideDstBase, wideDstMem, wideVecSrc, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
                 for (var i = 0; i < instruction.Operands.Count; i++)
                 {
                     var operand = instruction.Operands[i];
@@ -236,6 +242,157 @@ public static class MetadataResolver
 
     private sealed record ConstantLeafField(FieldAnalysisContext RootField, int ByteOffsetInRoot, long AbsoluteOffset,
         int WidthBytes, TypeAnalysisContext LeafType);
+
+    // Splits a coalesced 128-bit non-constant transfer between two contiguous, gap-free, reference-free
+    // scalar leaf field spans (e.g., `movups xmm0, [serializableColor+10h]` reading R/G/B/A followed by
+    // `movups [minMaxGradient+28h], xmm0` writing Color.r/g/b/a) into aliasing-safe field-by-field managed moves.
+    private static bool TrySplitCoalescedWideFieldSpanTransfer(Block block, ref int storeIdx, Instruction storeIns,
+        LocalVariable dstBase, MemoryOperand dstMem, LocalVariable vecReg,
+        Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (dstBase.Type == null) return false;
+        if (!definitions.TryGetValue(vecReg, out var loadIns)) return false;
+        if (loadIns is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable srcBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } srcMem] })
+            return false;
+        if (srcBase.Type == null) return false;
+
+        var loadIdx = block.Instructions.IndexOf(loadIns);
+        if (loadIdx < 0 || loadIdx >= storeIdx) return false;
+
+        // Require `vecReg` to be consumed ONLY by this store (or dead local stores inside the same block with no intervening calls).
+        var cfg = method.ControlFlowGraph!;
+        var deadUses = new List<Instruction>();
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ReferenceEquals(ins, storeIns) || ReferenceEquals(ins, loadIns)) continue;
+            if (!DeadCodeEliminator.UsedLocals(ins).Contains(vecReg)) continue;
+            // Allow dead stack scratch writes like `movups [rsp+20h], xmm0` only if their destination is a dead local.
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable deadLocal, var uSrc] } && ReferenceEquals(uSrc, vecReg)
+                && !cfg.Instructions.Any(other => !ReferenceEquals(other, ins) && DeadCodeEliminator.UsedLocals(other).Contains(deadLocal)))
+            {
+                deadUses.Add(ins);
+                continue;
+            }
+            return false;
+        }
+
+        for (var k = loadIdx + 1; k < storeIdx; k++)
+        {
+            var mid = block.Instructions[k];
+            if (mid.IsCall || mid.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+        }
+
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        if (!TryCollectContiguousScalarLeaves(srcBase.Type, srcMem.Addend, 16, ptrSize, out var srcLeaves)) return false;
+        if (!TryCollectContiguousScalarLeaves(dstBase.Type, dstMem.Addend, 16, ptrSize, out var dstLeaves)) return false;
+
+        // Require matching relative offsets, widths, and scalar types (or float/int exact match).
+        if (srcLeaves.Count != dstLeaves.Count || srcLeaves.Count < 2) return false;
+        for (var i = 0; i < srcLeaves.Count; i++)
+        {
+            var sRel = srcLeaves[i].AbsoluteOffset - srcMem.Addend;
+            var dRel = dstLeaves[i].AbsoluteOffset - dstMem.Addend;
+            if (sRel != dRel || srcLeaves[i].WidthBytes != dstLeaves[i].WidthBytes
+                || srcLeaves[i].LeafType.FullName != dstLeaves[i].LeafType.FullName)
+                return false;
+            if ((dstLeaves[i].RootField.Attributes & FieldAttributes.InitOnly) != 0
+                && !((method.Name is ".ctor" or ".cctor") && ReferenceEquals(method.DeclaringType, dstLeaves[i].RootField.DeclaringType)))
+                return false;
+        }
+
+        // Snapshot all source leaves at loadIdx into fresh locals (aliasing-safe), then store into destination leaves at storeIdx!
+        var temps = new List<LocalVariable>(srcLeaves.Count);
+        var loadInsns = new List<Instruction>(srcLeaves.Count);
+        var storeInsns = new List<Instruction>(dstLeaves.Count);
+
+        for (var i = 0; i < srcLeaves.Count; i++)
+        {
+            var sl = srcLeaves[i];
+            var dl = dstLeaves[i];
+            var tmp = new LocalVariable($"wideSpanTmp_{loadIns.Index}_{i}",
+                new Register(null, $"WIDE_SPAN_TMP_{block.ID}_{loadIns.Index}_{i}"), sl.LeafType);
+            method.Locals.Add(tmp);
+            temps.Add(tmp);
+
+            var srcFieldRef = BuildLeafFieldReference(srcBase, sl);
+            var dstFieldRef = BuildLeafFieldReference(dstBase, dl);
+            loadInsns.Add(new Instruction(loadIns.Index, OpCode.Move, tmp, srcFieldRef));
+            storeInsns.Add(new Instruction(storeIns.Index, OpCode.Move, dstFieldRef, tmp));
+        }
+
+        foreach (var dead in deadUses) { dead.OpCode = OpCode.Nop; dead.SetOperands(); }
+        loadIns.OpCode = OpCode.Nop; loadIns.SetOperands();
+        storeIns.OpCode = OpCode.Nop; storeIns.SetOperands();
+
+        block.Instructions.InsertRange(loadIdx + 1, loadInsns);
+        storeIdx += loadInsns.Count;
+        block.Instructions.InsertRange(storeIdx + 1, storeInsns);
+        storeIdx += storeInsns.Count;
+        return true;
+
+        static FieldReference BuildLeafFieldReference(LocalVariable owner, ConstantLeafField leaf)
+        {
+            if (leaf.ByteOffsetInRoot == 0 && ReferenceEquals(leaf.RootField.FieldType, leaf.LeafType))
+                return new FieldReference(leaf.RootField, owner, (int)leaf.AbsoluteOffset);
+            var mem = new MemoryOperand
+            {
+                WidthBits = leaf.WidthBytes * 8,
+                IsFloatingPoint = leaf.LeafType.FullName is "System.Single" or "System.Double",
+                SignExtend = leaf.LeafType.FullName is "System.SByte" or "System.Int16" or "System.Int32",
+            };
+            var slice = NativeScalarFieldAccessAnalysisContext.CreateSlice(leaf.RootField, mem, leaf.ByteOffsetInRoot);
+            return new FieldReference(slice, owner, (int)leaf.AbsoluteOffset);
+        }
+    }
+
+    private static bool TryCollectContiguousScalarLeaves(TypeAnalysisContext rawOwner, long start, int widthBytes, int ptrSize,
+        out List<ConstantLeafField> leaves)
+    {
+        leaves = [];
+        var staticOwner = (rawOwner as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
+        var owner = staticOwner ?? rawOwner;
+        if (owner is ByRefTypeAnalysisContext byRef)
+        {
+            if (!byRef.ElementType.IsValueType) return false;
+            owner = byRef.ElementType;
+        }
+        if (owner is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext || owner.GenericParameters.Count != 0)
+            return false;
+
+        var end = start + widthBytes;
+        for (var cur = owner; cur != null; cur = cur.BaseType)
+        {
+            foreach (var field in cur.Fields)
+            {
+                if (field.IsStatic != (staticOwner != null) || (field.Attributes & FieldAttributes.Literal) != 0 || field.Offset < 0)
+                    continue;
+                var fSize = NativeFieldSpanAnalysisContext.Width(field.FieldType)
+                    ?? (field.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(field.FieldType, ptrSize) : ptrSize);
+                if (fSize is null or <= 0)
+                {
+                    if (field.Offset >= start && field.Offset < end) return false;
+                    continue;
+                }
+                if (field.Offset >= end || field.Offset + fSize.Value <= start) continue;
+                if (!CollectConstantLeaves(field, field.FieldType, 0, field.Offset, start, end, ptrSize, leaves))
+                    return false;
+            }
+            if (staticOwner != null) break;
+        }
+
+        if (leaves.Count < 2) return false;
+        leaves.Sort((a, b) => a.AbsoluteOffset.CompareTo(b.AbsoluteOffset));
+        long cursor = start;
+        foreach (var leaf in leaves)
+        {
+            if (leaf.AbsoluteOffset != cursor) return false;
+            if (!leaf.LeafType.IsValueType || NativeScalarValueLayout.Width(leaf.LeafType) != leaf.WidthBytes)
+                return false;
+            cursor += leaf.WidthBytes;
+        }
+        return cursor == end;
+    }
 
     private static bool TrySplitCoalescedConstantFieldStore(Block block, int instIdx, Instruction instruction,
         LocalVariable storeBase, MemoryOperand memory, IOperand rawSource,

@@ -65,36 +65,115 @@ public class StackAnalyzer
         graph.RemoveEmptyBlocks();
     }
 
-    // consider mov [reg], [stack pointer]
-    // now we need to handle [reg] as if it were a stack pointer, forever.
+    // Flow-sensitive frame-pointer alias resolution: tracks both `mov reg, rsp` and
+    // `lea reg, [rsp + disp]` (e.g. `lea rbp, [rsp - 1F8h]`), preserves Win64 callee-saved
+    // frame pointers across calls, kills on reassignment (e.g. epilogue `pop rbp`), and
+    // rewrites frame-relative memory accesses and address computations into StackOffsets.
     private void ResolveFrameAliases(ISILControlFlowGraph graph)
     {
-        var aliases = new Dictionary<string, int>();
+        var outputs = graph.Blocks.ToDictionary(b => b, _ => new Dictionary<string, int>());
+        var states = new Dictionary<Instruction, Dictionary<string, int>>();
+        var queue = new Queue<Block>(graph.Blocks);
+        var queued = new HashSet<Block>(graph.Blocks);
+        var visits = 0;
 
-        foreach (var instruction in graph.EntryBlock.Successors.SelectMany(b => b.Instructions))
+        while (queue.Count > 0)
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" }] }
-                && _instructionState.TryGetValue(instruction, out var atCopy))
-                aliases[destination.Name] = atCopy.Size;
+            if (++visits > 500000) return;
+            var block = queue.Dequeue();
+            queued.Remove(block);
+
+            var state = block == graph.EntryBlock || block.Predecessors.Count == 0
+                ? new Dictionary<string, int>()
+                : new Dictionary<string, int>(outputs[block.Predecessors[0]]);
+            foreach (var pred in block.Predecessors.Skip(1))
+            {
+                foreach (var pair in state.ToArray())
+                    if (!outputs[pred].TryGetValue(pair.Key, out var val) || val != pair.Value)
+                        state.Remove(pair.Key);
+            }
+
+            foreach (var instruction in block.Instructions)
+            {
+                states[instruction] = new Dictionary<string, int>(state);
+                int? newFrameOffset = null;
+
+                if (instruction is { OpCode: OpCode.Move, Operands: [Register dst, Register { Name: "rsp" }] }
+                    && _instructionState.TryGetValue(instruction, out var atCopy))
+                {
+                    newFrameOffset = atCopy.Size;
+                }
+                else if (instruction is { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset leaSlot }] }
+                    && _instructionState.TryGetValue(instruction, out var atLea))
+                {
+                    // Track only frame-pointer setup into nonvolatile GPRs (rbp/rbx/rsi/rdi/r12..r15) or direct rsp copy
+                    // so we don't over-rewrite ordinary scratch `lea rdx, [rsp+20h]` call arguments.
+                    if (instruction.Operands[0] is Register { Name: "rbp" or "rbx" or "rsi" or "rdi" or "r12" or "r13" or "r14" or "r15" })
+                        newFrameOffset = atLea.Size + leaSlot.Offset;
+                }
+                else if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register srcReg] }
+                    && state.TryGetValue(srcReg.Name, out var copiedOff))
+                {
+                    if (instruction.Operands[0] is Register { Name: "rbp" or "rbx" or "rsi" or "rdi" or "r12" or "r13" or "r14" or "r15" })
+                        newFrameOffset = copiedOff;
+                }
+
+                if (instruction.Destination is Register written)
+                {
+                    state.Remove(written.Name);
+                    if (newFrameOffset is { } off)
+                        state[written.Name] = off;
+                }
+
+                if (instruction.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                {
+                    // Win64 volatile GPRs are clobbered across calls; callee-saved frame pointers survive.
+                    foreach (var vol in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
+                        state.Remove(vol);
+                }
+            }
+
+            var prev = outputs[block];
+            if (state.Count == prev.Count && state.All(p => prev.TryGetValue(p.Key, out var v) && v == p.Value))
+                continue;
+            outputs[block] = state;
+            foreach (var succ in block.Successors)
+                if (queued.Add(succ)) queue.Enqueue(succ);
         }
 
-        if (aliases.Count == 0)
-            return;
-
-        // Following a register that gets reassigned would need flow analysis, so stop trusting it entirely
         foreach (var instruction in graph.Instructions)
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register { Name: "rsp" }] })
+            if (!_instructionState.TryGetValue(instruction, out var stackState)
+                || !states.TryGetValue(instruction, out var aliases) || aliases.Count == 0)
                 continue;
 
-            if (instruction.Destination is Register written)
-                aliases.Remove(written.Name);
-        }
+            // Rewrite `Add dst, frameBase, imm` / `Subtract dst, frameBase, imm` into `Move dst, AddressOf(StackOffset)`.
+            if (instruction is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [Register addrDst, Register frameSrc, Immediate disp] }
+                && aliases.TryGetValue(frameSrc.Name, out var addBase)
+                && addrDst.Name != "rsp")
+            {
+                var delta = instruction.OpCode == OpCode.Add ? disp.Value : -disp.Value;
+                var relOff = addBase + delta - stackState.Size;
+                if (relOff is >= int.MinValue and <= int.MaxValue)
+                {
+                    instruction.OpCode = OpCode.Move;
+                    instruction.SetOperands(addrDst, new AddressOf(new StackOffset((int)relOff)));
+                    continue;
+                }
+            }
 
-        foreach (var instruction in graph.Instructions)
-        {
-            if (!_instructionState.TryGetValue(instruction, out var state))
-                continue;
+            // Rewrite `Move dst, frameBase` (into a volatile arg reg like rcx/rdx/r8/r9) as `Move dst, AddressOf(StackOffset)`.
+            if (instruction is { OpCode: OpCode.Move, Operands: [Register copyDst, Register copySrc] }
+                && copyDst.Name is "rax" or "rcx" or "rdx" or "r8" or "r9" or "r10" or "r11"
+                && aliases.TryGetValue(copySrc.Name, out var copyBase))
+            {
+                var relOff = (long)copyBase - stackState.Size;
+                if (relOff is >= int.MinValue and <= int.MaxValue)
+                {
+                    instruction.SetOperand(1, new AddressOf(new StackOffset((int)relOff)));
+                    continue;
+                }
+            }
 
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
@@ -104,7 +183,7 @@ public class StackAnalyzer
                 if (!aliases.TryGetValue(frameBase.Name, out var frameOffset))
                     continue;
 
-                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - state.Size))
+                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - stackState.Size))
                 {
                     WidthBits = memory.WidthBits, RequiredAlignment = memory.RequiredAlignment,
                     IsFloatingPoint = memory.IsFloatingPoint, SignExtend = memory.SignExtend, ClearUpper32 = memory.ClearUpper32,

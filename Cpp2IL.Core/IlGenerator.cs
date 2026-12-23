@@ -2056,10 +2056,11 @@ public static class IlGenerator
                 if (expectedType is { IsValueType: true } && expectedType.FullName is not ("System.Int64" or "System.UInt64")
                     && NativeFieldSpanAnalysisContext.Width(expectedType) == null)
                 {
-                    if (NativeReferenceValueCopies.ContainsReferences(expectedType))
+                    if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out _)
+                        || (expectedType is GenericInstanceTypeAnalysisContext && NativeStackValueArguments.IsManagedWholeValueLayout(expectedType)))
+                    { /* initobj zero-initializes every managed field cleanly */ }
+                    else if (NativeReferenceValueCopies.ContainsReferences(expectedType))
                         NativeReferenceValueCopies.RequireCompleteLayout(expectedType);
-                    else if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out _))
-                    { /* initobj zero-initializes every AutoLayout field cleanly */ }
                     else if (Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) > 16)
                         NativeStackValueArguments.RequireStorageLayout(expectedType, emitted: true, allowReferences: true);
                     else
@@ -2095,7 +2096,11 @@ public static class IlGenerator
                 break;
             case LocalVariable local:
                 if (local.Register.IsNativeValueStorage)
-                    NativeStackValueArguments.RequireLayout(local.Type ?? throw new DecompilerException("Untyped native value argument storage"), true, true);
+                {
+                    var nativeArgType = local.Type ?? throw new DecompilerException("Untyped native value argument storage");
+                    if (!(nativeArgType is GenericInstanceTypeAnalysisContext && NativeStackValueArguments.IsManagedWholeValueLayout(nativeArgType)))
+                        NativeStackValueArguments.RequireLayout(nativeArgType, true, true);
+                }
                 LoadLocal(local, method, locals);
                 break;
             case ArrayLength arrayLength:

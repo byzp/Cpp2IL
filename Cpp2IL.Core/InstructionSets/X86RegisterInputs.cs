@@ -175,7 +175,12 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || NativeOutlinedHelperRecovery.GetTailForwardingTarget(app, address) != null) return true;
         }
         if (register is Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
-            && X86ClassInitHelpers.IsMetadataInitializer(app, address)) return true;
+            && (X86ClassInitHelpers.IsMetadataInitializer(app, address)
+                || X86ClassInitHelpers.IsClassInitializer(app, address)
+                || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address)
+                || X86RuntimeMetadataProtocol.Get(app) is { } metaProto
+                    && (address == metaProto.Initializer || metaProto.InlineThunk != 0 && address == metaProto.InlineThunk)))
+            return true;
         if (register is Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
             && X86ClassInitHelpers.IsMetadataInitializer2Arg(app, address)) return true;
         if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) != null

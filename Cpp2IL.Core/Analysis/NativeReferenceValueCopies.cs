@@ -67,20 +67,20 @@ internal static class NativeReferenceValueCopies
                 if (destination.Type == null) continue;
 
                 // Determine destination target:
-                //  (1) whole local value storage / ByRef<T> (baseOffset = 0, targetField = null)
+                //  (1) whole local value storage / IsStorage / ByRef<T> (baseOffset = 0, targetField = null)
                 //  (2) >8B struct field inside a typed class/struct/ByRef owner (baseOffset = field.Offset, targetField != null)
                 TypeAnalysisContext? type = null;
                 long baseOffset = 0;
                 FieldAnalysisContext? targetField = null;
-                if (firstStore.IsLocalStorage || destination.Type is ByRefTypeAnalysisContext { ElementType.IsValueType: true })
+                var isStorageLocal = firstStore.IsLocalStorage || destination.Register.IsStorage;
+                if (isStorageLocal || destination.Type is ByRefTypeAnalysisContext { ElementType.IsValueType: true })
                 {
                     var candidate = destination.Type is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destination.Type;
                     if (candidate.IsValueType && !candidate.IsEnumType)
                     {
                         var candidateSize = TypeSizes.UnboxedSize(candidate, ptrSize);
-                        if (firstStore.IsLocalStorage && ContainsReferences(candidate)
-                            || !firstStore.IsLocalStorage && candidateSize > 8 && candidateSize <= 4096
-                            || firstStore.IsLocalStorage && candidateSize > 16 && candidateSize <= 4096)
+                        if (isStorageLocal && (ContainsReferences(candidate) || candidate is GenericInstanceTypeAnalysisContext || candidateSize > 16)
+                            || !isStorageLocal && candidateSize > 8 && candidateSize <= 4096)
                             type = candidate;
                     }
                 }
@@ -102,7 +102,14 @@ internal static class NativeReferenceValueCopies
                 if (type == null || !type.IsValueType || type.IsEnumType) continue;
 
                 int size;
-                if (ContainsReferences(type))
+                var isClosedGenericOrAuto = type is GenericInstanceTypeAnalysisContext
+                    || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout;
+                if (isClosedGenericOrAuto)
+                {
+                    if (!NativeStackValueArguments.IsManagedWholeValueLayout(type)) continue;
+                    size = checked((int)TypeSizes.UnboxedSize(type, ptrSize));
+                }
+                else if (ContainsReferences(type))
                 {
                     size = RequireCompleteLayout(type);
                 }
@@ -112,7 +119,7 @@ internal static class NativeReferenceValueCopies
                     if (rawSize is <= 8 or > 4096) continue;
                     // For 16-byte reference-free structs on non-field destinations, let NativeAggregateFieldAnalysisContext handle
                     // single 128-bit moves; coalesce only multi-chunk (>16B or split 64+64) copies/zeros here.
-                    if (rawSize == 16 && firstStore.WidthBits == 128 && targetField == null && !firstStore.IsLocalStorage) continue;
+                    if (rawSize == 16 && firstStore.WidthBits == 128 && targetField == null && !isStorageLocal) continue;
                     try { NativeStackValueArguments.RequireStorageLayout(type, emitted: false, allowReferences: false); }
                     catch (DecompilerException) { continue; }
                     size = (int)rawSize;
@@ -151,7 +158,7 @@ internal static class NativeReferenceValueCopies
                             && load is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0 } memory] }
                             && memory.WidthBits == store.WidthBits
                             && memory.RequiredAlignment == 0
-                            && Resolve(owner) is LocalVariable { Type: { } rawSourceType } value)
+                            && (owner.Register.IsStorage ? owner : Resolve(owner)) is LocalVariable { Type: { } rawSourceType } value)
                         {
                             var srcType = rawSourceType is ByRefTypeAnalysisContext byRefSrc ? byRefSrc.ElementType : rawSourceType;
                             FieldAnalysisContext? curSrcField = null;
@@ -186,22 +193,41 @@ internal static class NativeReferenceValueCopies
                         stores.Add(instruction);
                         if (covered.All(bit => bit))
                         {
-                            // Require at least 2 chunks OR a >16B / local-storage / zero-init store so ordinary
-                            // single-chunk 16B ByRef moves (including managed-ref DictionaryEntry) stay on their existing paths.
-                            if (stores.Count == 1 && !firstStore.IsLocalStorage && !zero && size <= 16)
+                            // Require at least 2 chunks OR a >16B / local-storage / zero-init / closed-generic-or-AutoLayout store
+                            // so ordinary single-chunk 16B ByRef moves (including non-generic SequentialLayout DictionaryEntry)
+                            // stay on their existing paths.
+                            if (stores.Count == 1 && !isStorageLocal && !zero && size <= 16 && !isClosedGenericOrAuto)
                             { valid = false; break; }
                             // The source must stay stable and the partially
                             // written destination must remain unobserved.
                             var cluster = body.Skip(firstRead).Take(end - firstRead + 1).ToArray();
                             if (cluster.Any(i => !stores.Contains(i) && !reads.Contains(i) && !PrivateIndependent(i, destination, sourceValue)))
                             { valid = false; break; }
+                            var clobberedSpeculativeUses = new List<(Instruction Call, int OpIdx)>();
                             foreach (var read in reads)
                             {
                                 var vector = (LocalVariable)read.Destination!;
-                                if (graph.Instructions.Any(i => !stores.Contains(i) && !ReferenceEquals(i, read)
-                                    && DeadCodeEliminator.UsedLocals(i).Contains(vector))) { valid = false; break; }
+                                var isWin64VolatileXmm = method.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                                    && vector.Register.Name is "xmm0" or "xmm1" or "xmm2" or "xmm3" or "xmm4" or "xmm5";
+                                foreach (var other in graph.Instructions)
+                                {
+                                    if (stores.Contains(other) || ReferenceEquals(other, read)) continue;
+                                    if (!DeadCodeEliminator.UsedLocals(other).Contains(vector)) continue;
+                                    // A Win64 volatile XMM register (xmm0..xmm5) cannot survive an intervening call;
+                                    // any speculative argument slot on a later unresolved/indirect call after an intervening
+                                    // call is ABI-clobbered dead noise, not a live observation of this struct copy.
+                                    if (isWin64VolatileXmm && IsSpeculativeClobberedCallUse(graph, block, read, other, vector, out var opIndices))
+                                    {
+                                        foreach (var idx in opIndices) clobberedSpeculativeUses.Add((other, idx));
+                                        continue;
+                                    }
+                                    valid = false; break;
+                                }
+                                if (!valid) break;
                             }
                             if (!valid) break;
+                            foreach (var (specCall, opIdx) in clobberedSpeculativeUses)
+                                specCall.SetOperand(opIdx, new VectorZeroLiteral());
                             foreach (var removed in stores.Concat(reads)) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
                             instruction.OpCode = OpCode.Move;
                             IOperand dstOp = targetField != null
@@ -285,15 +311,92 @@ internal static class NativeReferenceValueCopies
         }
     }
 
+    private static bool IsSpeculativeClobberedCallUse(Graphs.ISILControlFlowGraph graph, Graphs.Block readBlock,
+        Instruction read, Instruction use, LocalVariable vector, out List<int> matchingOpIndices)
+    {
+        matchingOpIndices = [];
+        // Only unresolved calls / indirect calls / key-function calls carry speculative XMM slots.
+        if (!use.IsCall && use.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
+            return false;
+        if (use.IsCall && use.Operands.Count > 0 && use.Operands[0] is MethodAnalysisContext)
+            return false;
+
+        var startArg = use.OpCode == OpCode.CallVoid ? 1 : 2;
+        for (var i = 0; i < use.Operands.Count; i++)
+        {
+            if (i < startArg)
+            {
+                if (DeadCodeEliminator.UsedLocals(use).Contains(vector) && KeyFunctionRecovery.ReadLocals(use.Operands[i]).Contains(vector))
+                    return false;
+                continue;
+            }
+            if (ReferenceEquals(use.Operands[i], vector))
+                matchingOpIndices.Add(i);
+            else if (KeyFunctionRecovery.ReadLocals(use.Operands[i]).Contains(vector))
+                return false;
+        }
+        if (matchingOpIndices.Count == 0) return false;
+
+        // Verify that EVERY path from `read` to `use` passes through at least one intervening call
+        // (which clobbers Win64 volatile xmm0..xmm5).
+        var readIdx = readBlock.Instructions.IndexOf(read);
+        var useBlock = graph.FindBlockByInstruction(use);
+        if (readIdx < 0 || useBlock == null) return false;
+        var useIdx = useBlock.Instructions.IndexOf(use);
+
+        if (readBlock == useBlock && useIdx > readIdx)
+        {
+            for (var k = readIdx + 1; k < useIdx; k++)
+            {
+                var ins = readBlock.Instructions[k];
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return true;
+            }
+            return false;
+        }
+
+        // Check if there is any call-free path from (readBlock, readIdx+1) to (useBlock, useIdx).
+        for (var k = readIdx + 1; k < readBlock.Instructions.Count; k++)
+        {
+            var ins = readBlock.Instructions[k];
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return true; // all paths exiting readBlock hit a call!
+        }
+
+        var visited = new HashSet<Graphs.Block> { readBlock };
+        var stack = new Stack<Graphs.Block>();
+        foreach (var succ in readBlock.Successors) stack.Push(succ);
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            if (cur == useBlock)
+            {
+                var hitCallBeforeUse = false;
+                for (var k = 0; k < useIdx; k++)
+                {
+                    if (cur.Instructions[k].IsCall || cur.Instructions[k].OpCode is OpCode.IndirectCall)
+                    { hitCallBeforeUse = true; break; }
+                }
+                if (!hitCallBeforeUse) return false; // found a call-free path!
+                continue;
+            }
+            if (!visited.Add(cur)) continue;
+            var hasCall = cur.Instructions.Any(i => i.IsCall || i.OpCode is OpCode.IndirectCall);
+            if (hasCall) continue;
+            foreach (var succ in cur.Successors) stack.Push(succ);
+        }
+        return true;
+    }
+
     private static bool PrivateIndependent(Instruction instruction, LocalVariable destination, LocalVariable? source)
     {
         if (instruction.OpCode == OpCode.Nop) return true;
         if (instruction.IsCall || !instruction.IsFallThrough || instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented) return false;
         if (instruction.Destination is not LocalVariable written || written == destination || written == source) return false;
         if (instruction.Operands.Skip(1).OfType<LocalVariable>().Any(read => read == destination)) return false;
-        // Keep register address calculations. Neither a storage address nor a
-        // copied pointer reads the byte contents of the private value.
+        // Keep pure register/literal/address calculations (including format StringLiterals loaded
+        // while copying a ParamsArray argument). Neither a storage address nor a copied literal
+        // reads or modifies the byte contents of the private value.
         return instruction.Operands.Skip(1).All(operand => operand is LocalVariable or Immediate or VectorZeroLiteral
+            or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext
             || operand is AddressOf { Target: LocalVariable { Register.IsStorage: true } });
     }
 }

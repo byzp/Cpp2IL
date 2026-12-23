@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Model.Contexts;
@@ -92,23 +93,116 @@ public static class GenericInstanceFieldLayout
         return null;
     }
 
-    private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
+    public static (long Size, long Alignment)? ComputeUnboxedLayout(TypeAnalysisContext type, int pointerSize)
+        => ComputeUnboxedLayout(type, pointerSize, []);
+
+    private static (long Size, long Alignment)? ComputeUnboxedLayout(TypeAnalysisContext type, int pointerSize, HashSet<TypeAnalysisContext> visited)
     {
-        // TODO support user-defined value types
-        if (fieldType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext || !fieldType.IsValueType)
-            return (pointerSize, pointerSize);
+        if (!type.IsValueType) return null;
+        if (type.IsEnumType && type.EnumUnderlyingType is { } underlying)
+            return GetSizeAndAlignment(underlying, pointerSize, visited);
+        if (GetPrimitiveSizeAndAlignment(type, pointerSize) is { } prim)
+            return prim;
 
-        if (fieldType.IsEnumType && fieldType.Fields.FirstOrDefault(f => !f.IsStatic) is { } underlying)
-            return GetSizeAndAlignment(underlying.FieldType, pointerSize);
+        var instance = type as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? type;
+        if (instance == null)
+        {
+            if (definition.GenericParameters.Count != 0) return null;
+            if (definition.Definition?.RawSizes is { instance_size: var boxed } && boxed > 2L * pointerSize)
+            {
+                var unboxed = boxed - 2L * pointerSize;
+                // Compute alignment conservatively from fields if possible.
+                var align = ComputeFieldAlignment(definition, null, pointerSize, visited) ?? Math.Min(unboxed, pointerSize);
+                return (unboxed, Math.Max(1, align));
+            }
+            return null;
+        }
 
-        return fieldType.FullName switch
+        // Closed generic value type: reject any open generic parameters.
+        if (HasOpenGenericParameter(instance) || !visited.Add(definition))
+            return null;
+        try
+        {
+            var packing = definition.Definition is { PackingSizeIsDefault: false } rawDef ? rawDef.PackingSize : 0;
+            var offset = 0L;
+            var maxAlign = 1L;
+            var anyField = false;
+            foreach (var declaredField in definition.Fields)
+            {
+                if (declaredField.IsStatic || (declaredField.Attributes & System.Reflection.FieldAttributes.Literal) != 0)
+                    continue;
+                anyField = true;
+                var instType = GenericInstantiation.Instantiate(declaredField.FieldType, instance.GenericArguments, []);
+                if (GetSizeAndAlignment(instType, pointerSize, visited) is not var (size, align))
+                    return null;
+                var effAlign = packing == 0 ? align : Math.Min(align, packing);
+                if (effAlign <= 0) effAlign = 1;
+                maxAlign = Math.Max(maxAlign, effAlign);
+                offset = (offset + effAlign - 1) & ~(effAlign - 1);
+                offset += size;
+            }
+            if (!anyField) return (1, 1);
+            var totalSize = (offset + maxAlign - 1) & ~(maxAlign - 1);
+            return totalSize > 0 ? (totalSize, maxAlign) : null;
+        }
+        finally { visited.Remove(definition); }
+    }
+
+    private static long? ComputeFieldAlignment(TypeAnalysisContext definition, GenericInstanceTypeAnalysisContext? instance,
+        int pointerSize, HashSet<TypeAnalysisContext> visited)
+    {
+        if (!visited.Add(definition)) return null;
+        try
+        {
+            var packing = definition.Definition is { PackingSizeIsDefault: false } rawDef ? rawDef.PackingSize : 0;
+            var maxAlign = 1L;
+            foreach (var f in definition.Fields)
+            {
+                if (f.IsStatic || (f.Attributes & System.Reflection.FieldAttributes.Literal) != 0) continue;
+                var ft = instance == null ? f.FieldType : GenericInstantiation.Instantiate(f.FieldType, instance.GenericArguments, []);
+                if (GetSizeAndAlignment(ft, pointerSize, visited) is not var (_, align)) return null;
+                var effAlign = packing == 0 ? align : Math.Min(align, packing);
+                maxAlign = Math.Max(maxAlign, Math.Max(1, effAlign));
+            }
+            return maxAlign;
+        }
+        finally { visited.Remove(definition); }
+    }
+
+    private static bool HasOpenGenericParameter(TypeAnalysisContext type) => type switch
+    {
+        GenericParameterTypeAnalysisContext => true,
+        GenericInstanceTypeAnalysisContext git => git.GenericArguments.Any(HasOpenGenericParameter),
+        WrappedTypeAnalysisContext w => HasOpenGenericParameter(w.ElementType),
+        _ => type.GenericParameters.Count != 0,
+    };
+
+    private static (long Size, long Alignment)? GetPrimitiveSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize) =>
+        fieldType.FullName switch
         {
             "System.Boolean" or "System.Byte" or "System.SByte" => (1, 1),
             "System.Int16" or "System.UInt16" or "System.Char" => (2, 2),
             "System.Int32" or "System.UInt32" or "System.Single" => (4, 4),
             "System.Int64" or "System.UInt64" or "System.Double" => (8, 8),
             "System.IntPtr" or "System.UIntPtr" => (pointerSize, pointerSize),
-            _ => null // an arbitrary struct needs its own layout computed, bail rather than guess
+            _ => null,
         };
+
+    private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
+        => GetSizeAndAlignment(fieldType, pointerSize, []);
+
+    private static (long Size, long Alignment)? GetSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize, HashSet<TypeAnalysisContext> visited)
+    {
+        if (fieldType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext || !fieldType.IsValueType)
+            return (pointerSize, pointerSize);
+
+        if (fieldType.IsEnumType && fieldType.Fields.FirstOrDefault(f => !f.IsStatic) is { } underlying)
+            return GetSizeAndAlignment(underlying.FieldType, pointerSize, visited);
+
+        if (GetPrimitiveSizeAndAlignment(fieldType, pointerSize) is { } prim)
+            return prim;
+
+        return ComputeUnboxedLayout(fieldType, pointerSize, visited);
     }
 }

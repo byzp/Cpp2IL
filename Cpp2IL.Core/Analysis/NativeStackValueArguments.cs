@@ -50,7 +50,14 @@ internal static class NativeStackValueArguments
                 var receiverSize = TypeSizes.UnboxedSize(receiver, method.AppContext.Binary.PointerSizeBytes);
                 if (receiverSize is <= 8 or > 4096 || receiverStart >= 0 || (long)receiverStart + receiverSize > 0)
                     throw new DecompilerException("Cannot prove private native value constructor storage");
-                RequireLayout(receiver, false, true);
+                if (receiver is GenericInstanceTypeAnalysisContext)
+                {
+                    if (!IsManagedWholeValueLayout(receiver)) continue;
+                }
+                else
+                {
+                    RequireLayout(receiver, false, true);
+                }
                 var region = RegionAt(receiverStart, checked((int)receiverSize), receiver);
                 arguments[(call, first - 1)] = region;
                 receivers.Add((call, first - 1));
@@ -64,7 +71,14 @@ internal static class NativeStackValueArguments
                     continue;
                 if (start >= 0 || (long)start + size > 0)
                     throw new DecompilerException("Cannot prove a private native value argument copy");
-                RequireLayout(type, false, true);
+                if (type is GenericInstanceTypeAnalysisContext)
+                {
+                    if (!IsManagedWholeValueLayout(type)) continue;
+                }
+                else
+                {
+                    RequireLayout(type, false, true);
+                }
                 var region = RegionAt(start, checked((int)size), type);
                 arguments[(call, first + parameter)] = region;
             }
@@ -197,6 +211,31 @@ internal static class NativeStackValueArguments
 
     internal static void RequireStorageLayout(TypeAnalysisContext type, bool emitted, bool allowReferences)
         => RequireLayout(type, emitted, allowReferences, new HashSet<TypeAnalysisContext>());
+
+    // Whole-value managed layout proof for closed generic and/or AutoLayout value types
+    // (e.g., KeyValuePair<enum, Ref>, ValueTuple<Ref, int>) used ONLY for whole-value
+    // managed transfers (return buffer binding, value argument binding, whole-struct copy,
+    // initobj) where individual padding bytes are never observed and field accesses resolve
+    // via managed ldfld/stfld rather than raw byte punning.
+    internal static bool IsManagedWholeValueLayout(TypeAnalysisContext type)
+    {
+        if (!type.IsValueType || type.IsEnumType) return false;
+        var ptrSize = type.AppContext.Binary.PointerSizeBytes;
+        var size = TypeSizes.UnboxedSize(type, ptrSize);
+        if (size is <= 8 or > 4096) return false;
+        if (type is GenericInstanceTypeAnalysisContext)
+            return MetadataValueProof.IsClosedClassToken(type)
+                && GenericInstanceFieldLayout.ComputeUnboxedLayout(type, ptrSize) is { } layout && layout.Size == size;
+        try
+        {
+            RequireStorageLayout(type, emitted: false, allowReferences: true);
+            return true;
+        }
+        catch (DecompilerException)
+        {
+            return false;
+        }
+    }
 
     private static (int Size, int Alignment) RequireLayout(TypeAnalysisContext type, bool emitted, bool allowReferences, HashSet<TypeAnalysisContext> active)
     {
