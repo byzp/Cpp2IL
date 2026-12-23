@@ -11,11 +11,12 @@ namespace Cpp2IL.Core.InstructionSets;
 // calls, exception construction and memory effects remain in the original call.
 internal sealed class X86NativeNonReturningCalls(Func<ulong, Instruction?> read,
     Func<Instruction, (string Module, string Name)?> imported, ISet<ulong> trusted, int maximumInstructions = 1024,
-    Func<ulong, bool>? handlerFree = null)
+    Func<ulong, bool>? handlerFree = null, bool cacheFailedQueries = false)
 {
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, X86NativeNonReturningCalls> Cache = new();
     private readonly Dictionary<ulong, Instruction?> instructions = [];
     private readonly HashSet<ulong> proven = [];
+    private readonly Dictionary<ulong, int> failedQueries = [];
     private readonly InstructionInfoFactory info = new();
     private readonly object gate = new();
     private readonly record struct Inputs(uint? Flags = null, bool RaxIsCurrentProcess = false, bool RcxIsCurrentProcess = false);
@@ -37,7 +38,7 @@ internal sealed class X86NativeNonReturningCalls(Func<ulong, Instruction?> read,
                 return instruction.IsInvalid || !pe.TryReadReadOnlyExecutableBytes(current, instruction.Length, out _) ? null : instruction;
             }
             return new X86NativeNonReturningCalls(Read, instruction => ResolveImport(pe, instruction), raisers,
-                handlerFree: pe.IsExceptionSearchHandlerFree);
+                handlerFree: pe.IsExceptionSearchHandlerFree, cacheFailedQueries: true);
         }).DoesNotReturn(address);
     }
 
@@ -51,8 +52,19 @@ internal sealed class X86NativeNonReturningCalls(Func<ulong, Instruction?> read,
     {
         lock (gate)
         {
+            // Application code and trusted terminals are immutable. A failed
+            // root query has the same budget and inputs on its next attempt,
+            // until another query proves an additional terminal callee.
+            var generation = proven.Count;
+            if (cacheFailedQueries && failedQueries.TryGetValue(address, out var failedGeneration)
+                && failedGeneration == generation) return false;
             var remaining = maximumInstructions;
-            return Visit(address, 0, new HashSet<ulong>(), ref remaining);
+            var result = Visit(address, 0, new HashSet<ulong>(), ref remaining);
+            // Keep the generation from before the query: a nested proof can
+            // spend the last instruction and leave its caller unproven. That
+            // caller needs a fresh budget on its next query.
+            if (cacheFailedQueries && !result) failedQueries[address] = generation;
+            return result;
         }
     }
 

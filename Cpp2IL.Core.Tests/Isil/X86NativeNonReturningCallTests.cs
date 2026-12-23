@@ -140,6 +140,34 @@ public class X86NativeNonReturningCallTests
     }
 
     [Test]
+    public void RepeatedUnprovenQueriesDoNotWalkTheSameImmutableBodyAgain()
+    {
+        var inspections = 0;
+        var proof = Inputs(Decode("ff1500000000c3", 0x1000), _ => { inspections++; return null; });
+        for (var attempt = 0; attempt < 30; attempt++) Assert.That(proof.DoesNotReturn(0x1000), Is.False);
+        Assert.That(inspections, Is.EqualTo(1), "the same missing terminal contract must not be rediscovered for every caller");
+    }
+
+    [Test]
+    public void ANewTerminalCalleeInvalidatesAnEarlierUnprovenCaller()
+    {
+        var proof = Inputs(Decode("e8fb0f0000c3", 0x1000).Concat(Decode("cd29", 0x2000)), budget: 2);
+        Assert.That(proof.DoesNotReturn(0x1000), Is.False);
+        Assert.That(proof.DoesNotReturn(0x1000), Is.False);
+        Assert.That(proof.DoesNotReturn(0x2000), Is.True);
+        Assert.That(proof.DoesNotReturn(0x1000), Is.True, "new callee evidence must be considered with a fresh caller budget");
+    }
+
+    [Test]
+    public void AQueryThatSpendsItsBudgetProvingACalleeCanRetryWithThatEvidence()
+    {
+        var proof = Inputs(Decode("e8fb0f0000e9f61f0000", 0x1000)
+            .Concat(Decode("cd29", 0x2000)).Concat(Decode("c3", 0x3000)), budget: 4);
+        Assert.That(proof.DoesNotReturn(0x1000), Is.False);
+        Assert.That(proof.DoesNotReturn(0x1000), Is.True, "a nested proof discovered on the last instruction must invalidate this failed attempt");
+    }
+
+    [Test]
     public void ALocalExceptionHandlerCannotBeExcludedByAnOrdinaryControlFlowProof()
     {
         var native = Decode("ba01000000ff1500000000c3", 0x1000).ToDictionary(instruction => instruction.IP);
@@ -157,7 +185,7 @@ public class X86NativeNonReturningCallTests
     {
         var map = native.ToDictionary(instruction => instruction.IP);
         return new X86NativeNonReturningCalls(address => map.TryGetValue(address, out var instruction) ? instruction : null,
-            imported ?? (_ => null), new HashSet<ulong>(), budget);
+            imported ?? (_ => null), new HashSet<ulong>(), budget, cacheFailedQueries: true);
     }
 
     private static List<N.Instruction> Decode(string hex, ulong address)

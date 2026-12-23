@@ -12,7 +12,10 @@ internal static class X86PackedSinglePairsControlFlow
     internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context)
     {
         var candidates = new HashSet<int>();
-        if (body.Count == 0 || body.Count > 32768 || context.AppContext.Binary.is32Bit) return candidates;
+        if (body.Count == 0 || body.Count > 32768 || context.AppContext.Binary.is32Bit
+            || !body.Any(instruction => instruction.Mnemonic == Mnemonic.Unpcklps
+                && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register.GetSize() == 16 && instruction.Op1Register.GetSize() == 16)) return candidates;
         var pe = context.AppContext.Binary as PE;
         if (context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(context.UnderlyingPointer))) return candidates;
         var successors = Enumerable.Range(0, body.Count).Select(_ => new List<int>()).ToArray();
