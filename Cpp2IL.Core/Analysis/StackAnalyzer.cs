@@ -45,12 +45,18 @@ public class StackAnalyzer
         }
 
         analyzer.ResolveFrameAliases(graph);
+        NativeInternalCallRecovery.Run(method, (added, template) =>
+        {
+            if (analyzer._instructionState.TryGetValue(template, out var state))
+                analyzer._instructionState[added] = state;
+        });
         NativeStackCallArguments.Capture(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         analyzer.CorrectOffsets(graph);
         NativeZeroVectorStackWrites.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         NativeSmallReferenceStackValues.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         NativeStackValueArguments.Bind(method);
         NativeStackReturnBuffers.Bind(method);
+        NativeStackByRefLocals.Bind(method);
         NativeScalarStackStorage.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         ReplaceStackWithRegisters(method);
 

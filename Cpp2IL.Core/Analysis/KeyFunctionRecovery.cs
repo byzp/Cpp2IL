@@ -339,8 +339,10 @@ public static class KeyFunctionRecovery
         var parenthesis = signature.IndexOf('(');
         var methodName = parenthesis < 0 ? signature : signature[..parenthesis];
 
-        if (appContext.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(typeName) is not { } typeDefinition
-            || appContext.ResolveContextForType(typeDefinition) is not { } type)
+        var typeDefinition = appContext.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(typeName)
+            ?? (typeName.Contains('/') ? appContext.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(typeName.Replace('/', '+')) : null)
+            ?? (typeName.Contains('+') ? appContext.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(typeName.Replace('+', '/')) : null);
+        if (typeDefinition == null || appContext.ResolveContextForType(typeDefinition) is not { } type)
             return null;
 
         var candidates = type.Methods.Where(m => m.Name == methodName).ToList();
@@ -350,11 +352,28 @@ public static class KeyFunctionRecovery
 
         // Overloaded, so fall back on the parameter list in the name
         var parameters = parenthesis < 0 ? "" : signature[(parenthesis + 1)..].TrimEnd(')');
-        var count = parameters.Length == 0 ? 0 : parameters.Split(',').Length;
+        var parts = parameters.Length == 0 ? [] : parameters.Split(',').Select(p => p.Trim()).ToArray();
+        var byParameterCount = candidates.Where(m => m.Parameters.Count == parts.Length).ToList();
 
-        var byParameterCount = candidates.Where(m => m.Parameters.Count == count).ToList();
+        if (byParameterCount.Count == 1)
+            return byParameterCount[0];
+        if (byParameterCount.Count == 0 || parts.Length == 0)
+            return null;
 
-        return byParameterCount.Count == 1 ? byParameterCount[0] : null;
+        // Disambiguate overloads with the same arity by exact parameter type full names.
+        var byParameterTypes = byParameterCount.Where(m =>
+        {
+            for (var i = 0; i < parts.Length; i++)
+            {
+                var expected = parts[i].Replace('/', '+');
+                var actual = m.Parameters[i].ParameterType.FullName.Replace('/', '+');
+                if (!string.Equals(actual, expected, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }).ToList();
+
+        return byParameterTypes.Count == 1 ? byParameterTypes[0] : null;
     }
 
     private static void RewriteObjectNew(Instruction instruction, MethodAnalysisContext method, string name)

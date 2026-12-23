@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -384,10 +385,24 @@ internal static class NativeScalarStackStorage
                     if (write) written.Add((local.Register.Name, offset));
                 }
             }
+            // Also record bytes initialized by managed `out` parameters passed into this call.
+            for (var opIdx = 0; opIdx < instruction.Operands.Count; opIdx++)
+            {
+                var operand = instruction.Operands[opIdx];
+                var alias = Address(operand, aliases[instruction]);
+                if (alias == null || !sizes.TryGetValue(alias.Value.Name, out var size)) continue;
+                if (TryGetManagedByRefEscape(instruction, opIdx, out var byRefWidth, out var isPureOut)
+                    && alias.Value.Offset >= 0 && alias.Value.Offset + byRefWidth <= size && isPureOut)
+                {
+                    foreach (var offset in Enumerable.Range(alias.Value.Offset, byRefWidth))
+                        written.Add((alias.Value.Name, offset));
+                }
+            }
             initialized.UnionWith(written);
             if (!validate) return;
-            foreach (var operand in instruction.Operands)
+            for (var opIdx = 0; opIdx < instruction.Operands.Count; opIdx++)
             {
+                var operand = instruction.Operands[opIdx];
                 var alias = Address(operand, aliases[instruction]);
                 if (alias == null) continue;
                 if (!sizes.TryGetValue(alias.Value.Name, out var size))
@@ -409,6 +424,18 @@ internal static class NativeScalarStackStorage
                             throw new DecompilerException("Boxing reads an uninitialized native stack byte");
                     continue;
                 }
+                if (TryGetManagedByRefEscape(instruction, opIdx, out var byRefWidth, out var isPureOut))
+                {
+                    if (alias.Value.Offset + byRefWidth > size)
+                        throw new DecompilerException("Cannot prove a bounded native scalar stack address escape");
+                    if (!isPureOut)
+                    {
+                        foreach (var offset in Enumerable.Range(alias.Value.Offset, byRefWidth))
+                            if (!initialized.Contains((alias.Value.Name, offset)))
+                                throw new DecompilerException("Native scalar stack address escapes with uninitialized bytes");
+                    }
+                    continue;
+                }
                 foreach (var offset in Enumerable.Range(alias.Value.Offset, size - alias.Value.Offset))
                     if (!initialized.Contains((alias.Value.Name, offset)))
                         throw new DecompilerException("Native scalar stack address escapes with uninitialized bytes");
@@ -418,6 +445,47 @@ internal static class NativeScalarStackStorage
                 throw new DecompilerException("Cannot prove a bounded native scalar stack address escape");
             }
         }
+    }
+
+    private static bool TryGetManagedByRefEscape(Instruction instruction, int operandIndex, out int widthBytes, out bool isPureOut)
+    {
+        widthBytes = 0;
+        isPureOut = false;
+        if (instruction.OpCode is not (OpCode.Call or OpCode.CallVoid)
+            || instruction.NativeArgumentRegisters != null
+            || instruction.Operands.Count == 0
+            || instruction.Operands[0] is not MethodAnalysisContext callee)
+            return false;
+
+        var argStart = instruction.OpCode == OpCode.Call ? 2 : 1;
+        if (operandIndex < argStart) return false;
+
+        TypeAnalysisContext? elemType = null;
+        if (!callee.IsStatic && operandIndex == argStart)
+        {
+            if (callee.DeclaringType is { IsValueType: true } receiverType)
+                elemType = receiverType;
+        }
+        else
+        {
+            var paramIdx = operandIndex - argStart - (callee.IsStatic ? 0 : 1);
+            if (paramIdx >= 0 && paramIdx < callee.Parameters.Count)
+            {
+                var param = callee.Parameters[paramIdx];
+                if (param.ParameterType is ByRefTypeAnalysisContext byRef)
+                {
+                    elemType = byRef.ElementType;
+                    isPureOut = param.Attributes.HasFlag(ParameterAttributes.Out) && !param.Attributes.HasFlag(ParameterAttributes.In);
+                }
+            }
+        }
+
+        if (elemType == null) return false;
+        var width = NativeScalarValueLayout.Width(elemType)
+            ?? (NativeScalarValueLayout.MemoryWidth(elemType) is { } bits ? bits / 8 : (int?)null);
+        if (width is not > 0) return false;
+        widthBytes = width.Value;
+        return true;
     }
 
     private static (string Name, int Offset)? Address(IOperand operand, Dictionary<LocalVariable, (string Name, int Offset)> aliases)

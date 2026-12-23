@@ -1,0 +1,710 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.Il2CppApiFunctions;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using LibCpp2IL.PE;
+
+namespace Cpp2IL.Core.Analysis;
+
+// Recovers canonical IL2CPP inlined Unity internal-call dispatch diamonds:
+//   checkBlock:  reg = [cacheAddr]; if (reg != 0) goto callBlock; else goto slowBlock;
+//   slowBlock:   rax = InternalCalls_Resolve(nameVa); if (rax == 0) goto throwBlock; else goto storeBlock;
+//   throwBlock:  throw new MissingMethodException(nameVa);
+//   storeBlock:  [cacheAddr] = rax; [reg = rax]; goto callBlock;
+//   callBlock:   ... IndirectCall/IndirectJump reg, args...
+// Rewrites ONLY complete, proven guarded diamonds whose target resolves to a unique
+// [MethodImpl(InternalCall)] method and whose cached pointer has no escaping uses.
+// Standalone InternalCalls_Resolve lookups / caches remain untouched.
+internal static class NativeInternalCallRecovery
+{
+    private const int MaxIcallNameLength = 1024;
+
+    internal static void Run(MethodAnalysisContext method, Action<Instruction, Instruction> copyStackState)
+    {
+        if (method.AppContext.Binary is not PE { is32Bit: false }
+            || method.AppContext.InstructionSet is not X86InstructionSet)
+            return;
+
+        var graph = method.ControlFlowGraph;
+        if (graph == null) return;
+
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
+        if (keys.InternalCalls_Resolve == 0) return;
+
+        var convention = method.AppContext.InstructionSet.CallingConventionResolver;
+        if (convention == null) return;
+
+        var anyChanged = false;
+        while (true)
+        {
+            var matched = false;
+            foreach (var slowBlock in graph.Blocks.ToArray())
+            {
+                if (!graph.Blocks.Contains(slowBlock)) continue;
+                if (TryRecoverDiamond(method, graph, keys, convention, slowBlock, copyStackState))
+                {
+                    matched = true;
+                    anyChanged = true;
+                }
+            }
+            if (!matched) break;
+        }
+
+        if (anyChanged)
+        {
+            graph.RemoveUnreachableBlocks();
+            graph.RemoveNops();
+            graph.RemoveEmptyBlocks();
+        }
+    }
+
+    private static bool TryRecoverDiamond(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        BaseKeyFunctionAddresses keys,
+        Utils.BaseCallingConventionResolver convention,
+        Block slowBlock,
+        Action<Instruction, Instruction> copyStackState)
+    {
+        // slowBlock must have exactly 1 predecessor (checkBlock).
+        // Note: ISILControlFlowGraph splits a new block after every Call, so the post-call null test
+        // may either be in slowBlock itself OR in its sole single-predecessor successor slowTestBlock.
+        if (slowBlock.Predecessors.Count != 1)
+            return false;
+
+        var checkBlock = slowBlock.Predecessors[0];
+        if (checkBlock.Successors.Count != 2)
+            return false;
+
+        // 1. Verify slowBlock (+ optional split slowTestBlock): sets rcx = nameVa, calls InternalCalls_Resolve into rax, tests rax == 0 -> throwBlock / storeBlock.
+        if (!TryMatchSlowBlock(method, graph, keys, slowBlock, out var nameVa, out var resolvedMethod, out var storeBlock, out var throwBlock))
+            return false;
+
+        // 2. Verify throwBlock: constructs MissingMethodException(nameVa) and raises it with no other side effects.
+        if (!IsCanonicalMissingMethodThrowBlock(method, graph, keys, throwBlock, nameVa))
+            return false;
+
+        // 3. Verify storeBlock: stores rax to [cacheAddr], optionally copies rax -> ptrReg, jumps/falls through to callBlock.
+        if (!TryMatchStoreBlock(storeBlock, out var cacheAddr, out var storePtrReg, out var callBlock))
+            return false;
+
+        // 4. Verify checkBlock: loads ptrReg = [cacheAddr], tests ptrReg == 0 -> slowBlock / callBlock.
+        if (!TryMatchCheckBlock(graph, checkBlock, slowBlock, callBlock, cacheAddr, storePtrReg,
+                out var ptrReg, out var loadIdx, out var testStartIdx))
+            return false;
+
+        // 5. Verify callBlock: predecessors are strictly {checkBlock, storeBlock}, and dispatches via IndirectCall or IndirectJump on ptrReg.
+        if (callBlock.Predecessors.Count != 2
+            || !callBlock.Predecessors.Contains(checkBlock)
+            || !callBlock.Predecessors.Contains(storeBlock))
+            return false;
+
+        if (!TryFindIndirectDispatch(callBlock, ptrReg, out var callIdx, out var dispatchIns, out var isTailCall))
+            return false;
+
+        // 6. Verify tail-call compatibility and non-escaping ptrReg liveness.
+        Register? retReg = resolvedMethod.IsVoid ? null : convention.ReturnRegister(resolvedMethod);
+        if (isTailCall)
+        {
+            if (resolvedMethod.IsVoid != method.IsVoid)
+                return false;
+            if (!resolvedMethod.IsVoid)
+            {
+                if (retReg!.Value.Name != convention.ReturnRegister(method).Name)
+                    return false;
+                if (convention.ReturnsViaHiddenBuffer(resolvedMethod) != convention.ReturnsViaHiddenBuffer(method))
+                    return false;
+            }
+            if (callBlock.Successors.Count != 1 || callBlock.Successors[0] != graph.ExitBlock)
+                return false;
+        }
+        else
+        {
+            // Ensure ptrReg is NOT read after the IndirectCall before being overwritten.
+            if (!IsRegisterDeadAfterCall(callBlock, callIdx, ptrReg, retReg))
+                return false;
+        }
+
+        // 7. Build exact Win64 C++ internal-call arguments (no trailing MethodInfo* slot).
+        var managedArgs = isTailCall
+            ? convention.ResolveForManagedAtEntry(resolvedMethod)
+            : convention.ResolveForManaged(resolvedMethod);
+        if (managedArgs.Length == 0)
+            return false;
+        var icallArgs = managedArgs.Take(managedArgs.Length - 1).ToArray();
+
+        // 8. Rewrite IndirectCall / IndirectJump in place.
+        dispatchIns.NativeArgumentRegisters = null;
+        dispatchIns.NativeStackArgumentOffsets = null;
+        if (resolvedMethod.IsVoid)
+        {
+            dispatchIns.OpCode = OpCode.CallVoid;
+            var ops = new List<IOperand>(1 + icallArgs.Length) { resolvedMethod };
+            ops.AddRange(icallArgs);
+            dispatchIns.SetOperands(ops);
+        }
+        else
+        {
+            dispatchIns.OpCode = OpCode.Call;
+            var ops = new List<IOperand>(2 + icallArgs.Length) { resolvedMethod, retReg!.Value };
+            ops.AddRange(icallArgs);
+            dispatchIns.SetOperands(ops);
+        }
+        convention.AddNativeReturnBuffer(dispatchIns, resolvedMethod);
+
+        if (isTailCall)
+        {
+            // Append Return immediately after the converted tail call.
+            Instruction retIns;
+            if (resolvedMethod.IsVoid)
+            {
+                retIns = new Instruction(dispatchIns.Index, OpCode.Return);
+            }
+            else if (method.AppContext.Binary.PointerSizeBytes == 8
+                && (IntegerSignature.WidthOf(method.ReturnType) ?? NativeScalarValueLayout.RegisterWidth(method.ReturnType)) is { } returnWidth
+                && retReg!.Value.Name == "rax")
+            {
+                var returned = new Register(null, "TEMP_INTEGER_RETURN");
+                var extract = new Instruction(dispatchIns.Index, OpCode.IntegerExtract, returned, retReg.Value,
+                    new Immediate(returnWidth), new Immediate(0), new Immediate(0));
+                copyStackState(extract, dispatchIns);
+                callBlock.Instructions.Insert(callIdx + 1, extract);
+                callIdx++;
+                retIns = new Instruction(dispatchIns.Index, OpCode.Return, returned);
+            }
+            else
+            {
+                retIns = new Instruction(dispatchIns.Index, OpCode.Return, retReg!.Value);
+            }
+            copyStackState(retIns, dispatchIns);
+            callBlock.Instructions.Insert(callIdx + 1, retIns);
+            callBlock.CalculateBlockType();
+        }
+
+        // 9. Remove cache load + null-test + branch in checkBlock, rewiring directly to callBlock.
+        checkBlock.Instructions[loadIdx].OpCode = OpCode.Nop;
+        checkBlock.Instructions[loadIdx].SetOperands();
+        for (var i = testStartIdx; i < checkBlock.Instructions.Count - 1; i++)
+        {
+            checkBlock.Instructions[i].OpCode = OpCode.Nop;
+            checkBlock.Instructions[i].SetOperands();
+        }
+
+        var terminator = checkBlock.Instructions[^1];
+        terminator.OpCode = OpCode.Jump;
+        terminator.SetOperands(callBlock);
+
+        checkBlock.Successors.Remove(slowBlock);
+        slowBlock.Predecessors.Remove(checkBlock);
+        if (!checkBlock.Successors.Contains(callBlock))
+            checkBlock.Successors.Add(callBlock);
+        if (!callBlock.Predecessors.Contains(checkBlock))
+            callBlock.Predecessors.Add(checkBlock);
+        checkBlock.CalculateBlockType();
+
+        // Detach storeBlock from callBlock so callBlock has only checkBlock (and slowBlock/storeBlock become unreachable).
+        storeBlock.Successors.Remove(callBlock);
+        callBlock.Predecessors.Remove(storeBlock);
+
+        return true;
+    }
+
+    private static bool TryMatchSlowBlock(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        BaseKeyFunctionAddresses keys,
+        Block slowBlock,
+        out ulong nameVa,
+        out MethodAnalysisContext resolvedMethod,
+        out Block storeBlock,
+        out Block throwBlock)
+    {
+        nameVa = 0;
+        resolvedMethod = null!;
+        storeBlock = null!;
+        throwBlock = null!;
+
+        var insns = slowBlock.Instructions;
+        if (insns.Count == 0) return false;
+
+        // Find the InternalCalls_Resolve call.
+        var callIdx = -1;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var ins = insns[i];
+            if (ins.OpCode == OpCode.Call && ins.Operands.Count >= 3
+                && (ins.Operands[0] is Immediate target && target.UnsignedValue == keys.InternalCalls_Resolve
+                    || ins.Operands[0] is StringLiteral { Value: nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve) })
+                && ins.Operands[1] is Register { Name: "rax" })
+            {
+                if (callIdx >= 0) return false; // multiple resolve calls in one block
+                callIdx = i;
+            }
+        }
+        if (callIdx < 0) return false;
+
+        // Every instruction before callIdx must be pure register/constant setup (no calls, no memory stores, no branches).
+        ulong? foundNameVa = null;
+        if (insns[callIdx].Operands[2] is Immediate directVa)
+            foundNameVa = directVa.UnsignedValue;
+
+        for (var i = 0; i < callIdx; i++)
+        {
+            var ins = insns[i];
+            if (ins.OpCode == OpCode.Nop) continue;
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+            if (ins.Destination is MemoryOperand or StackOffset)
+                return false;
+            if (ins is { OpCode: OpCode.Move, Operands: [Register { Name: "rcx" }, Immediate imm] })
+                foundNameVa = imm.UnsignedValue;
+            else if (ins.Destination is Register { Name: "rcx" })
+                foundNameVa = null;
+        }
+        if (foundNameVa is null or 0) return false;
+
+        // The null test on rax -> throwBlock / storeBlock is either in slowBlock right after callIdx,
+        // OR in slowBlock's sole single-predecessor successor (because ISILControlFlowGraph splits blocks after Call).
+        Block testBlock;
+        int testMinIdx;
+        if (callIdx == insns.Count - 1 && slowBlock.Successors.Count == 1
+            && slowBlock.Successors[0].Predecessors.Count == 1
+            && slowBlock.Successors[0].Successors.Count == 2)
+        {
+            testBlock = slowBlock.Successors[0];
+            testMinIdx = 0;
+        }
+        else if (slowBlock.Successors.Count == 2)
+        {
+            testBlock = slowBlock;
+            testMinIdx = callIdx + 1;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!TryMatchZeroBranch(graph, testBlock, new Register(null, "rax"), testMinIdx,
+                out throwBlock, out storeBlock, out var testStart))
+            return false;
+        for (var i = testMinIdx; i < testStart; i++)
+            if (testBlock.Instructions[i].OpCode != OpCode.Nop) return false;
+
+        // Read the read-only icall name C-string and resolve it to a unique InternalCall method.
+        var name = ThrowHelperRecovery.ReadReadOnlyCStringAtVirtualAddress(method.AppContext, foundNameVa.Value, MaxIcallNameLength);
+        if (name == null || name.Length == 0) return false;
+
+        var targetMethod = KeyFunctionRecovery.ResolveInternalCallName(method.AppContext, name);
+        // Never rewrite an icall's own wrapper body into an infinitely recursive self-call.
+        if (targetMethod == null || ReferenceEquals(targetMethod, method) || targetMethod.IsAbstract)
+            return false;
+
+        nameVa = foundNameVa.Value;
+        resolvedMethod = targetMethod;
+        return true;
+    }
+
+    private static bool IsCanonicalMissingMethodThrowBlock(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        BaseKeyFunctionAddresses keys,
+        Block throwBlock,
+        ulong expectedNameVa)
+    {
+        // ISILControlFlowGraph splits a new block after every Call, so follow the linear
+        // fallthrough chain from throwBlock until the proven non-returning raise call.
+        var current = throwBlock;
+        var visited = new HashSet<Block>();
+        var seenFactory = false;
+        ulong? rcxVa = null;
+        Register? exceptionReg = null;
+
+        for (var step = 0; step < 5 && current != graph.ExitBlock; step++)
+        {
+            if (!visited.Add(current)) return false;
+            if (step > 0 && current.Predecessors.Count != 1) return false;
+
+            foreach (var ins in current.Instructions)
+            {
+                if (ins.OpCode is OpCode.Nop or OpCode.UnknownValue or OpCode.Interrupt)
+                    continue;
+
+                if (!seenFactory)
+                {
+                    if (ins.Destination is MemoryOperand or StackOffset)
+                        return false;
+                    if (ins is { OpCode: OpCode.Move, Operands: [Register { Name: "rcx" }, Immediate imm] })
+                    {
+                        rcxVa = imm.UnsignedValue;
+                        continue;
+                    }
+                    if (ins.OpCode == OpCode.Call && ins.Operands.Count >= 3 && ins.Operands[0] is Immediate factoryAddr
+                        && X86ExceptionHelpers.GetMessageFactory(method.AppContext, factoryAddr.UnsignedValue) is
+                        {
+                            FullTypeName: "System.MissingMethodException",
+                            Kind: X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage
+                        })
+                    {
+                        var argVa = ins.Operands[2] is Immediate direct ? direct.UnsignedValue : rcxVa;
+                        if (argVa != expectedNameVa)
+                            return false;
+                        seenFactory = true;
+                        exceptionReg = ins.Operands[1] is Register factoryRet ? factoryRet : null;
+                        continue;
+                    }
+                    if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                        return false;
+                    continue;
+                }
+
+                // After factory, before raise: only pure register setup (moving exception into rcx, zeroing rdx/r8, flags).
+                if (ins.Destination is MemoryOperand or StackOffset)
+                    return false;
+                if (ins is { OpCode: OpCode.Move, Operands: [Register dst, Register src] } && exceptionReg is { } curEx && src.Number == curEx.Number)
+                {
+                    exceptionReg = dst;
+                    continue;
+                }
+                if (ins.IsCall && ins.Operands.Count >= 2)
+                {
+                    var isRaise = false;
+                    if (ins.Operands[0] is Immediate raiseImm && raiseImm.UnsignedValue != 0)
+                    {
+                        var va = raiseImm.UnsignedValue;
+                        isRaise = va == keys.il2cpp_raise_exception
+                            || va == keys.il2cpp_vm_exception_raise
+                            || va == keys.il2cpp_codegen_raise_exception
+                            || X86ExceptionHelpers.GetStackResetRaiser(method.AppContext, va) != null;
+                    }
+                    else if (ins.Operands[0] is StringLiteral { Value: var keyName })
+                    {
+                        isRaise = keyName is nameof(BaseKeyFunctionAddresses.il2cpp_raise_exception)
+                            or nameof(BaseKeyFunctionAddresses.il2cpp_vm_exception_raise)
+                            or nameof(BaseKeyFunctionAddresses.il2cpp_codegen_raise_exception);
+                    }
+                    if (!isRaise) return false;
+                    var exArgIdx = ins.OpCode == OpCode.CallVoid ? 1 : 2;
+                    if (ins.Operands.Count <= exArgIdx || ins.Operands[exArgIdx] is not Register exArg
+                        || exceptionReg is not { } exRegVal || exArg.Number != exRegVal.Number)
+                        return false;
+                    // Proven non-returning MissingMethodException(expectedNameVa) raise with no other side effects.
+                    return true;
+                }
+                if (ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                    return false;
+            }
+
+            if (current.Successors.Count != 1) return false;
+            current = current.Successors[0];
+        }
+
+        return false;
+    }
+
+    private static bool TryMatchStoreBlock(
+        Block storeBlock,
+        out long cacheAddr,
+        out Register ptrReg,
+        out Block callBlock)
+    {
+        cacheAddr = 0;
+        ptrReg = new Register(null, "rax");
+        callBlock = null!;
+
+        if (storeBlock.Predecessors.Count != 1 || storeBlock.Successors.Count != 1)
+            return false;
+
+        callBlock = storeBlock.Successors[0];
+        var foundStore = false;
+        foreach (var ins in storeBlock.Instructions)
+        {
+            if (ins.OpCode is OpCode.Nop or OpCode.Jump)
+                continue;
+            if (!foundStore && ins is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem, Register { Name: "rax" }]
+                })
+            {
+                cacheAddr = mem.Addend;
+                foundStore = true;
+                continue;
+            }
+            // Allow copying rax to another register (e.g. mov rbx, rax) before joining callBlock.
+            if (ins is { OpCode: OpCode.Move, Operands: [Register dst, Register { Name: "rax" }] })
+            {
+                ptrReg = dst;
+                continue;
+            }
+            return false;
+        }
+
+        return foundStore;
+    }
+
+    private static bool TryMatchCheckBlock(
+        ISILControlFlowGraph graph,
+        Block checkBlock,
+        Block slowBlock,
+        Block callBlock,
+        long cacheAddr,
+        Register expectedPtrReg,
+        out Register ptrReg,
+        out int loadIdx,
+        out int testStartIdx)
+    {
+        ptrReg = default;
+        loadIdx = -1;
+        testStartIdx = -1;
+
+        var insns = checkBlock.Instructions;
+        // Find the last load from [cacheAddr] in checkBlock.
+        for (var i = insns.Count - 1; i >= 0; i--)
+        {
+            if (insns[i] is
+                {
+                    OpCode: OpCode.Move,
+                    Operands: [Register dst, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem]
+                } && mem.Addend == cacheAddr)
+            {
+                loadIdx = i;
+                ptrReg = dst;
+                break;
+            }
+        }
+        if (loadIdx < 0 || ptrReg.Number != expectedPtrReg.Number)
+            return false;
+
+        if (!TryMatchZeroBranch(graph, checkBlock, ptrReg, loadIdx + 1, out var zeroBlock, out var nonZeroBlock, out testStartIdx))
+            return false;
+
+        if (zeroBlock != slowBlock || nonZeroBlock != callBlock)
+            return false;
+
+        // Any instructions between loadIdx and testStartIdx must NOT read or write ptrReg and must not call/branch.
+        var foundPtrReg = ptrReg;
+        for (var i = loadIdx + 1; i < testStartIdx; i++)
+        {
+            var ins = insns[i];
+            if (ins.OpCode == OpCode.Nop) continue;
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+            if (ins.Operands.Any(o => ReferencesRegister(o, foundPtrReg)))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryMatchZeroBranch(
+        ISILControlFlowGraph graph,
+        Block block,
+        Register testedReg,
+        int minIndex,
+        out Block zeroBlock,
+        out Block nonZeroBlock,
+        out int testStartIdx)
+    {
+        zeroBlock = null!;
+        nonZeroBlock = null!;
+        testStartIdx = -1;
+
+        var insns = block.Instructions;
+        if (insns.Count == 0 || block.Successors.Count != 2) return false;
+        if (insns[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [var targetOp, Register condReg] })
+            return false;
+
+        var branchTarget = targetOp switch
+        {
+            Block b => b,
+            Instruction ti => graph.FindBlockByInstruction(ti),
+            _ => null,
+        };
+        if (branchTarget == null) return false;
+        var fallthrough = block.Successors.FirstOrDefault(s => s != branchTarget);
+        if (fallthrough == null) return false;
+
+        var idx = insns.Count - 2;
+        bool branchOnZero;
+        if (condReg.Name == "ZF")
+        {
+            branchOnZero = true;
+        }
+        else if (idx >= minIndex && insns[idx] is { OpCode: OpCode.Move, Operands: [Register mvDst, Register { Name: "ZF" }] }
+            && mvDst.Number == condReg.Number)
+        {
+            branchOnZero = true;
+            idx--;
+        }
+        else if (idx >= minIndex && (
+            insns[idx] is { OpCode: OpCode.Not, Operands: [Register notDst, Register { Name: "ZF" }] } && notDst.Number == condReg.Number
+            || insns[idx] is { OpCode: OpCode.CheckEqual, Operands: [Register eqDst, Register { Name: "ZF" }, Immediate { Value: 0 }] } && eqDst.Number == condReg.Number))
+        {
+            branchOnZero = false;
+            idx--;
+        }
+        else
+        {
+            return false;
+        }
+
+        // Walk back over flag-setting instructions (IntegerTestFlag / IntegerCompareFlag) emitted by `test reg, reg` or `cmp reg, 0`.
+        var matchedZf = false;
+        while (idx >= minIndex)
+        {
+            var ins = insns[idx];
+            if (ins is { OpCode: OpCode.IntegerTestFlag, Operands: [Register flagReg, Register left, Register right, Immediate { Value: 64 }, Immediate flagKind] }
+                && IsFlagRegister(flagReg.Name) && left.Number == testedReg.Number && right.Number == testedReg.Number)
+            {
+                if (flagReg.Name == "ZF" && flagKind.Value == (int)IntegerFlag.Zero)
+                    matchedZf = true;
+                idx--;
+                continue;
+            }
+            if (ins is { OpCode: OpCode.IntegerCompareFlag, Operands: [Register cmpFlag, Register cmpLeft, Immediate { Value: 0 }, Immediate { Value: 64 }, Immediate cmpKind] }
+                && IsFlagRegister(cmpFlag.Name) && cmpLeft.Number == testedReg.Number)
+            {
+                if (cmpFlag.Name == "ZF" && cmpKind.Value == (int)IntegerFlag.Zero)
+                    matchedZf = true;
+                idx--;
+                continue;
+            }
+            break;
+        }
+
+        if (!matchedZf) return false;
+        testStartIdx = idx + 1;
+        zeroBlock = branchOnZero ? branchTarget : fallthrough;
+        nonZeroBlock = branchOnZero ? fallthrough : branchTarget;
+        return true;
+    }
+
+    private static bool TryFindIndirectDispatch(
+        Block callBlock,
+        Register ptrReg,
+        out int callIdx,
+        out Instruction dispatchIns,
+        out bool isTailCall)
+    {
+        callIdx = -1;
+        dispatchIns = null!;
+        isTailCall = false;
+
+        var currentPtr = ptrReg;
+        var insns = callBlock.Instructions;
+        for (var i = 0; i < insns.Count; i++)
+        {
+            var ins = insns[i];
+            if (ins.OpCode is OpCode.Nop or OpCode.ShiftStack)
+                continue;
+
+            if (ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump
+                && ins.Operands.Count >= 2
+                && ins.Operands[0] is Register targetReg && targetReg.Number == currentPtr.Number)
+            {
+                callIdx = i;
+                dispatchIns = ins;
+                isTailCall = ins.OpCode == OpCode.IndirectJump;
+                return !isTailCall || i == insns.Count - 1;
+            }
+
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+
+            // Track simple register-to-register copy of ptrReg if nothing else reads ptrReg.
+            if (ins is { OpCode: OpCode.Move, Operands: [Register dst, Register src] } && src.Number == currentPtr.Number)
+            {
+                currentPtr = dst;
+                continue;
+            }
+
+            if (ins.Operands.Any(o => ReferencesRegister(o, currentPtr)))
+                return false;
+        }
+
+        return false;
+    }
+
+    private static bool IsRegisterDeadAfterCall(Block callBlock, int callIdx, Register ptrReg, Register? retReg)
+    {
+        // If the call returns into ptrReg (e.g., rax = call rax), ptrReg is immediately overwritten.
+        if (retReg is { } retRegVal && retRegVal.Number == ptrReg.Number)
+            return true;
+
+        // Walk forward in callBlock; if overwritten before read, definitely dead.
+        for (var i = callIdx + 1; i < callBlock.Instructions.Count; i++)
+        {
+            var ins = callBlock.Instructions[i];
+            if (ins.OpCode == OpCode.Nop) continue;
+            if (ReadsRegister(ins, ptrReg)) return false;
+            if (ins.Destination is Register dst && dst.Number == ptrReg.Number) return true;
+        }
+
+        // For volatile rax after a void or float-returning call, Win64 ABI clobbers rax.
+        // Verify no immediately reachable block reads rax before writing it.
+        var visited = new HashSet<Block>();
+        var stack = new Stack<Block>();
+        foreach (var succ in callBlock.Successors) stack.Push(succ);
+        while (stack.Count > 0)
+        {
+            var block = stack.Pop();
+            if (!visited.Add(block)) continue;
+            var overwritten = false;
+            foreach (var ins in block.Instructions)
+            {
+                if (ins.OpCode == OpCode.Nop) continue;
+                if (ReadsRegister(ins, ptrReg)) return false;
+                if (ins.Destination is Register dst && dst.Number == ptrReg.Number)
+                {
+                    overwritten = true;
+                    break;
+                }
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
+                {
+                    if (ptrReg.Name == "rax") { overwritten = true; break; }
+                }
+            }
+            if (!overwritten)
+                foreach (var succ in block.Successors) stack.Push(succ);
+        }
+
+        return true;
+    }
+
+    private static bool IsFlagRegister(string name) => name is "ZF" or "CF" or "OF" or "SF" or "PF";
+
+    private static bool ReadsRegister(Instruction ins, Register target)
+    {
+        // A 32-bit or 64-bit IntegerInsert at bit offset 0 completely overwrites the full 64-bit register
+        // (x86-64 32-bit writes zero-extend to 64 bits), so Operands[1] is NOT read!
+        if (ins is { OpCode: OpCode.IntegerInsert, Operands: [Register, _, var insertVal, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+            return ReferencesRegister(insertVal, target);
+
+        var start = ins.Destination is Register && ins.OpCode is OpCode.Move or OpCode.Call or OpCode.IntegerExtract
+            or OpCode.Not or OpCode.Negate or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide
+            or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+            or OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag or OpCode.FloatCompareFlag
+            ? 1 : 0;
+        if (ins.OpCode == OpCode.Call) start = 2;
+        if (ins.OpCode == OpCode.CallVoid) start = 1;
+        for (var i = start; i < ins.Operands.Count; i++)
+            if (ReferencesRegister(ins.Operands[i], target))
+                return true;
+        return false;
+    }
+
+    private static bool ReferencesRegister(IOperand op, Register target) => op switch
+    {
+        Register r => r.Number == target.Number,
+        MemoryOperand m => (m.Base != null && ReferencesRegister(m.Base, target))
+            || (m.Index != null && ReferencesRegister(m.Index, target)),
+        AddressOf a => ReferencesRegister(a.Target, target),
+        _ => false,
+    };
+}
