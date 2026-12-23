@@ -205,6 +205,147 @@ public unsafe class NativeInterfaceCallRecoveryTests
         }
     }
 
+    [Test]
+    public void SymbolicInterfaceInvokerVerifiesMultiArgConstantFoldedAndSharedEpilogueVariants()
+    {
+        const ulong slowLookup = 0x1804703E0;
+        const ulong ifaceGlobal = 0x187001000;
+
+        // 1. 1-arg constant-folded interface + slot=0 + r9d->edx + shared epilogue
+        var a1 = new Iced.Intel.Assembler(64);
+        var slow1 = a1.CreateLabel(); var loop1 = a1.CreateLabel(); var fast1 = a1.CreateLabel(); var epi1 = a1.CreateLabel();
+        a1.mov(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 8], Iced.Intel.AssemblerRegisters.rbx);
+        a1.mov(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x10], Iced.Intel.AssemblerRegisters.rsi);
+        a1.push(Iced.Intel.AssemblerRegisters.rdi);
+        a1.sub(Iced.Intel.AssemblerRegisters.rsp, 0x20);
+        a1.mov(Iced.Intel.AssemblerRegisters.rbx, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.r8]);
+        a1.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax);
+        a1.AddInstruction(Iced.Intel.Instruction.Create(Iced.Intel.Code.Mov_r64_rm64, Iced.Intel.Register.R10,
+            new Iced.Intel.MemoryOperand(Iced.Intel.Register.RIP, (long)ifaceGlobal, 8)));
+        a1.mov(Iced.Intel.AssemblerRegisters.esi, Iced.Intel.AssemblerRegisters.r9d);
+        a1.mov(Iced.Intel.AssemblerRegisters.rdi, Iced.Intel.AssemblerRegisters.r8);
+        a1.movzx(Iced.Intel.AssemblerRegisters.r11d, Iced.Intel.AssemblerRegisters.__word_ptr[Iced.Intel.AssemblerRegisters.rbx + 0x12A]);
+        a1.cmp(Iced.Intel.AssemblerRegisters.ax, Iced.Intel.AssemblerRegisters.r11w);
+        a1.jae(slow1);
+        a1.mov(Iced.Intel.AssemblerRegisters.rdx, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rbx + 0xB0]);
+        a1.Label(ref loop1);
+        a1.movzx(Iced.Intel.AssemblerRegisters.ecx, Iced.Intel.AssemblerRegisters.ax);
+        a1.add(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rcx);
+        a1.cmp(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 8], Iced.Intel.AssemblerRegisters.r10);
+        a1.je(fast1);
+        a1.inc(Iced.Intel.AssemblerRegisters.ax);
+        a1.cmp(Iced.Intel.AssemblerRegisters.ax, Iced.Intel.AssemblerRegisters.r11w);
+        a1.jb(loop1);
+        a1.Label(ref slow1);
+        a1.xor(Iced.Intel.AssemblerRegisters.r8d, Iced.Intel.AssemblerRegisters.r8d);
+        a1.mov(Iced.Intel.AssemblerRegisters.rdx, Iced.Intel.AssemblerRegisters.r10);
+        a1.mov(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rdi);
+        a1.call(slowLookup);
+        a1.Label(ref epi1);
+        a1.mov(Iced.Intel.AssemblerRegisters.r9, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rax]);
+        a1.mov(Iced.Intel.AssemblerRegisters.edx, Iced.Intel.AssemblerRegisters.esi);
+        a1.mov(Iced.Intel.AssemblerRegisters.r8, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rax + 8]);
+        a1.mov(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rdi);
+        a1.mov(Iced.Intel.AssemblerRegisters.rbx, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x30]);
+        a1.mov(Iced.Intel.AssemblerRegisters.rsi, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x38]);
+        a1.add(Iced.Intel.AssemblerRegisters.rsp, 0x20);
+        a1.pop(Iced.Intel.AssemblerRegisters.rdi);
+        a1.jmp(Iced.Intel.AssemblerRegisters.r9);
+        a1.Label(ref fast1);
+        a1.movzx(Iced.Intel.AssemblerRegisters.ecx, Iced.Intel.AssemblerRegisters.ax);
+        a1.add(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rcx);
+        a1.movsxd(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.rdx + Iced.Intel.AssemblerRegisters.rcx * 8 + 8]);
+        a1.shl(Iced.Intel.AssemblerRegisters.rax, 4);
+        a1.add(Iced.Intel.AssemblerRegisters.rax, 0x138);
+        a1.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.rbx);
+        a1.jmp(epi1);
+
+        var body1 = Assemble(a1, 0x1800114B0);
+        var desc1 = X86InterfaceInvoker.VerifyNormalTailCallInvoker(body1, slowLookup);
+        Assert.That(desc1, Is.Not.Null);
+        Assert.That(desc1!.ConstantSlot, Is.EqualTo((ushort)0));
+        Assert.That(desc1.ConstantInterfaceGlobal, Is.EqualTo(ifaceGlobal));
+        Assert.That(desc1.Arguments, Has.Count.EqualTo(1));
+        Assert.That(desc1.Arguments[0], Is.EqualTo(new X86InterfaceInvoker.ForwardedArg(
+            X86InterfaceInvoker.ArgSourceKind.IncomingR9, 0, 32, false, false, 0)));
+
+        // 2. 2-arg dynamic slot + dynamic interface + stack arg [rsp+50h] + jmp qword ptr [rax]
+        var a2 = new Iced.Intel.Assembler(64);
+        var slow2 = a2.CreateLabel(); var loop2 = a2.CreateLabel(); var fast2 = a2.CreateLabel(); var epi2 = a2.CreateLabel();
+        a2.mov(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 8], Iced.Intel.AssemblerRegisters.rbx);
+        a2.mov(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x10], Iced.Intel.AssemblerRegisters.rsi);
+        a2.push(Iced.Intel.AssemblerRegisters.rdi);
+        a2.sub(Iced.Intel.AssemblerRegisters.rsp, 0x20);
+        a2.mov(Iced.Intel.AssemblerRegisters.rbx, Iced.Intel.AssemblerRegisters.r8);
+        a2.movzx(Iced.Intel.AssemblerRegisters.edi, Iced.Intel.AssemblerRegisters.cx);
+        a2.mov(Iced.Intel.AssemblerRegisters.r8, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.r8]);
+        a2.xor(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.eax);
+        a2.mov(Iced.Intel.AssemblerRegisters.rsi, Iced.Intel.AssemblerRegisters.r9);
+        a2.movzx(Iced.Intel.AssemblerRegisters.r11d, Iced.Intel.AssemblerRegisters.__word_ptr[Iced.Intel.AssemblerRegisters.r8 + 0x12A]);
+        a2.cmp(Iced.Intel.AssemblerRegisters.ax, Iced.Intel.AssemblerRegisters.r11w);
+        a2.jae(slow2);
+        a2.mov(Iced.Intel.AssemblerRegisters.r10, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.r8 + 0xB0]);
+        a2.Label(ref loop2);
+        a2.movzx(Iced.Intel.AssemblerRegisters.ecx, Iced.Intel.AssemblerRegisters.ax);
+        a2.add(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rcx);
+        a2.cmp(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.r10 + Iced.Intel.AssemblerRegisters.rcx * 8], Iced.Intel.AssemblerRegisters.rdx);
+        a2.je(fast2);
+        a2.inc(Iced.Intel.AssemblerRegisters.ax);
+        a2.cmp(Iced.Intel.AssemblerRegisters.ax, Iced.Intel.AssemblerRegisters.r11w);
+        a2.jb(loop2);
+        a2.Label(ref slow2);
+        a2.movzx(Iced.Intel.AssemblerRegisters.r8d, Iced.Intel.AssemblerRegisters.di);
+        a2.mov(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rbx);
+        a2.call(slowLookup);
+        a2.Label(ref epi2);
+        a2.mov(Iced.Intel.AssemblerRegisters.r9, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rax + 8]);
+        a2.mov(Iced.Intel.AssemblerRegisters.rdx, Iced.Intel.AssemblerRegisters.rsi);
+        a2.mov(Iced.Intel.AssemblerRegisters.r8, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x50]);
+        a2.mov(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rbx);
+        a2.mov(Iced.Intel.AssemblerRegisters.rbx, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x30]);
+        a2.mov(Iced.Intel.AssemblerRegisters.rsi, Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rsp + 0x38]);
+        a2.add(Iced.Intel.AssemblerRegisters.rsp, 0x20);
+        a2.pop(Iced.Intel.AssemblerRegisters.rdi);
+        a2.jmp(Iced.Intel.AssemblerRegisters.__qword_ptr[Iced.Intel.AssemblerRegisters.rax]);
+        a2.Label(ref fast2);
+        a2.movzx(Iced.Intel.AssemblerRegisters.ecx, Iced.Intel.AssemblerRegisters.ax);
+        a2.add(Iced.Intel.AssemblerRegisters.rcx, Iced.Intel.AssemblerRegisters.rcx);
+        a2.mov(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.__dword_ptr[Iced.Intel.AssemblerRegisters.r10 + Iced.Intel.AssemblerRegisters.rcx * 8 + 8]);
+        a2.add(Iced.Intel.AssemblerRegisters.eax, Iced.Intel.AssemblerRegisters.edi);
+        a2.cdqe();
+        a2.shl(Iced.Intel.AssemblerRegisters.rax, 4);
+        a2.add(Iced.Intel.AssemblerRegisters.rax, 0x138);
+        a2.add(Iced.Intel.AssemblerRegisters.rax, Iced.Intel.AssemblerRegisters.r8);
+        a2.jmp(epi2);
+
+        var body2 = Assemble(a2, 0x180003540);
+        var desc2 = X86InterfaceInvoker.VerifyNormalTailCallInvoker(body2, slowLookup);
+        Assert.That(desc2, Is.Not.Null);
+        Assert.That(desc2!.ConstantSlot, Is.Null);
+        Assert.That(desc2.ConstantInterfaceGlobal, Is.EqualTo(0UL));
+        Assert.That(desc2.Arguments, Has.Count.EqualTo(2));
+        Assert.That(desc2.Arguments[0], Is.EqualTo(new X86InterfaceInvoker.ForwardedArg(
+            X86InterfaceInvoker.ArgSourceKind.IncomingR9, 0, 64, false, false, 0)));
+        Assert.That(desc2.Arguments[1], Is.EqualTo(new X86InterfaceInvoker.ForwardedArg(
+            X86InterfaceInvoker.ArgSourceKind.IncomingStack, 0x20, 64, false, false, 0)));
+
+        // Negative: corrupting fast-path slot (inc eax when slow path passed 0) must be rejected.
+        var badFast = body1.ToList();
+        badFast[badFast.Count - 4] = Iced.Intel.Instruction.Create(Iced.Intel.Code.Inc_rm32, Iced.Intel.Register.EAX);
+        Assert.That(X86InterfaceInvoker.VerifyNormalTailCallInvoker(badFast, slowLookup), Is.Null);
+
+        static List<Iced.Intel.Instruction> Assemble(Iced.Intel.Assembler asm, ulong rip)
+        {
+            using var ms = new MemoryStream();
+            asm.Assemble(new Iced.Intel.StreamCodeWriter(ms), rip);
+            var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(ms.ToArray()));
+            decoder.IP = rip;
+            var list = new List<Iced.Intel.Instruction>();
+            while (decoder.IP < rip + (ulong)ms.Length) list.Add(decoder.Decode());
+            return list;
+        }
+    }
+
     private static byte[][] Emit(MethodAnalysisContext caller, TypeAnalysisContext type, MethodAnalysisContext target)
     {
         var assembly = new AssemblyDefinition("Interfaces" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));

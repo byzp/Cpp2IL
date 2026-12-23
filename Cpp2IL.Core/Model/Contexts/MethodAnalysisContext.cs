@@ -464,6 +464,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeMethodInfoDispatchRecovery.Run(this);
         NativeGenericMethodCallRecovery.Run(this);
         NativeOrdinarySharedCallRecovery.Run(this);
+        if (NativeInterfaceCallRecovery.Run(this))
+            LocalVariables.ResolveTypesAndFields(this);
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
         ObjectAllocationRecovery.ResolveKnownTypes(this);

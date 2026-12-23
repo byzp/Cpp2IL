@@ -5,51 +5,243 @@ using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using LibCpp2IL;
 using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.Analysis;
 
 internal static class NativeInterfaceCallRecovery
 {
+    private static readonly X86InterfaceInvoker.Descriptor ZeroArgDynamic = new(null, 0, []);
+
     internal static bool Run(MethodAnalysisContext method, Func<ulong, bool>? isInvoker = null)
     {
-        if (method.AppContext.Binary is not PE { is32Bit: false } || method.AppContext.InstructionSet is not X86InstructionSet
+        if (method.AppContext.Binary is not PE { is32Bit: false } pe || method.AppContext.InstructionSet is not X86InstructionSet
             || method.AppContext.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention) return false;
         var cfg = method.ControlFlowGraph!;
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var invoker = isInvoker == null ? X86InterfaceInvoker.ForApplication(method.AppContext) : null;
         var changed = false;
+
         foreach (var call in cfg.Instructions)
         {
             if (call.OpCode != OpCode.Call || call.IsVirtualCall || call.IsNonReturning || call.HasNativeReturnBuffer
                 || call.Operands is not [Immediate { UnsignedValue: not 0 } address, LocalVariable result, ..]
                 || !convention.HasRawArgumentLayout(call, method.AppContext)
                 || call.Operands.Skip(2).Any(DeadCodeEliminator.MayFault)) continue;
-            // Complete raw identities select incoming CX, RDX and R8. Their
-            // copied local names cannot identify the original physical slots.
-            var slot = LowWord(call.Operands[2], definitions, new HashSet<LocalVariable>());
-            var type = MetadataValueProof.ExactType(call.Operands[3], definitions);
+
+            var descriptor = isInvoker != null
+                ? (isInvoker(address.UnsignedValue) ? ZeroArgDynamic : null)
+                : invoker!.Describe(address.UnsignedValue);
+            if (descriptor == null) continue;
+
+            // Complete raw identities:
+            //   Operands[2]=rcx (slot), Operands[3]=rdx (iface), Operands[4]=r8 (receiver), Operands[5]=r9 (arg0),
+            //   Operands[6..9]=xmm0..xmm3 (xmm3 = float arg0), Operands[10..]=captured stack slots (0x20, 0x28, ...).
+            var slot = descriptor.ConstantSlot.HasValue
+                ? (int?)descriptor.ConstantSlot.Value
+                : LowWord(call.Operands[2], definitions, new HashSet<LocalVariable>());
+            if (slot == null) continue;
+
+            var type = descriptor.ConstantInterfaceGlobal != 0
+                ? ResolveConstantInterface(method.AppContext, pe, descriptor.ConstantInterfaceGlobal)
+                : MetadataValueProof.ExactType(call.Operands[3], definitions);
+            if (type == null || !(type.IsInterface || type is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true })) continue;
+
             var receiver = call.Operands[4];
-            if (slot == null || type == null || !(type.IsInterface || type is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true })
-                || !NativeMethodInfoDispatchRecovery.Compatible(receiver, type)) continue;
+            if (!NativeMethodInfoDispatchRecovery.Compatible(receiver, type)) continue;
+
+            // Assert unique slot match on interface definition BEFORE checking parameter count.
             var owner = type is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : type;
             var targets = owner.Methods.Where(candidate => candidate.Definition?.slot == slot.Value).ToArray();
-            if (targets is not [{ } target] || target.IsStatic || target.Parameters.Count != 0 || target.GenericParameters.Count != 0) continue;
+            if (targets is not [{ } target] || target.IsStatic || target.GenericParameters.Count != 0
+                || target.Parameters.Count != descriptor.Arguments.Count) continue;
+
             if (type is GenericInstanceTypeAnalysisContext closed)
                 target = new ConcreteGenericMethodAnalysisContext(target, closed.GenericArguments, []);
-            if (!target.IsVoid && target.ReturnType.IsValueType && !target.ReturnType.IsEnumType && NativeScalarValueLayout.Width(target.ReturnType) == null
-                || convention.ReturnsViaHiddenBuffer(target) || convention.ReturnRegister(target).Name != result.Register.Name
-                || (isInvoker ?? X86InterfaceInvoker.ForApplication(method.AppContext).IsInvoker)(address.UnsignedValue) != true) continue;
-            // CLR interface dispatch supplies the actual implementation's
-            // hidden MethodInfo. No native lookup argument or initializer is
-            // replaced with a default. CallResultRecovery handles void RAX.
-            call.SetOperands(target, result, receiver);
+
+            if (!target.IsVoid && target.ReturnType.IsValueType && !target.ReturnType.IsEnumType
+                    && NativeScalarValueLayout.Width(target.ReturnType) == null
+                || convention.ReturnsViaHiddenBuffer(target)
+                || !target.IsVoid && convention.ReturnRegister(target).Name != result.Register.Name
+                || target.IsVoid && result.Register.Name != "rax") continue;
+
+            // Extract and validate every forwarded parameter operand against the resolved target parameter type.
+            var mappedArgs = new List<IOperand>(descriptor.Arguments.Count);
+            var argsValid = true;
+            for (var i = 0; i < descriptor.Arguments.Count; i++)
+            {
+                var fwd = descriptor.Arguments[i];
+                var paramType = target.Parameters[i].ParameterType;
+                if (!TryBindForwardedArgument(method, call, fwd, paramType, definitions, out var operand))
+                {
+                    argsValid = false;
+                    break;
+                }
+                mappedArgs.Add(operand);
+            }
+            if (!argsValid) continue;
+
+            var newOperands = new List<IOperand>(3 + mappedArgs.Count) { target, result, receiver };
+            newOperands.AddRange(mappedArgs);
+            call.SetOperands(newOperands);
             call.NativeArgumentRegisters = null;
             call.NativeStackArgumentOffsets = null;
             call.IsVirtualCall = true;
             changed = true;
         }
-        if (changed) CallResultRecovery.Run(method);
+
+        if (changed)
+        {
+            CallResultRecovery.Run(method);
+            IntegerCallArgumentRecovery.Run(method);
+        }
         return changed;
+    }
+
+    private static TypeAnalysisContext? ResolveConstantInterface(ApplicationAnalysisContext app, PE pe, ulong va)
+    {
+        if (va == 0 || va % 8 != 0 || NativeEmptyStringInitializationRecovery.IsSlot(app, va)) return null;
+        if (!pe.TryReadUnrelocatedWritableImageBytes(va, 8, out var raw)) return null;
+        var encoded = BitConverter.ToUInt64(raw, 0);
+        if (encoded > uint.MaxValue || (encoded & 1) == 0) return null;
+        var usage = MetadataUsage.DecodeMetadataUsage(encoded, va, app.LibCpp2IlContext);
+        if (usage is not { Type: MetadataUsageType.TypeInfo, IsValid: true }) return null;
+        var type = app.ResolveIl2CppType(usage.AsType());
+        return type != null && MetadataValueProof.IsClosedClassToken(type) ? type : null;
+    }
+
+    private static bool TryBindForwardedArgument(MethodAnalysisContext method, Instruction call,
+        X86InterfaceInvoker.ForwardedArg fwd, TypeAnalysisContext paramType,
+        Dictionary<LocalVariable, Instruction> definitions, out IOperand operand)
+    {
+        operand = null!;
+        if (paramType is PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext) return false;
+
+        var isSingle = paramType.FullName == "System.Single";
+        var isDouble = paramType.FullName == "System.Double";
+        var isFloat = isSingle || isDouble;
+
+        if (fwd.SourceKind == X86InterfaceInvoker.ArgSourceKind.Constant)
+        {
+            if (isSingle)
+            {
+                if (fwd.WidthBits < 32) return false;
+                operand = new FloatLiteral(BitConverter.ToSingle(BitConverter.GetBytes(unchecked((int)fwd.ConstantValue)), 0));
+                return true;
+            }
+            if (isDouble)
+            {
+                if (fwd.WidthBits < 64) return false;
+                operand = new DoubleLiteral(BitConverter.Int64BitsToDouble(fwd.ConstantValue));
+                return true;
+            }
+            if (!paramType.IsValueType)
+            {
+                if (fwd.WidthBits < 64 || fwd.ConstantValue != 0) return false;
+                operand = new Immediate(0);
+                return true;
+            }
+            if (paramType.FullName == "System.Boolean")
+            {
+                if (fwd.ConstantValue is not (0 or 1)) return false;
+                operand = new Immediate(fwd.ConstantValue);
+                return true;
+            }
+            if (NativeScalarValueLayout.Width(paramType) is not { } scalarBytes || fwd.WidthBits < scalarBytes * 8)
+                return false;
+            if (paramType.FullName is "System.IntPtr" or "System.UIntPtr" && fwd.WidthBits < 64) return false;
+            operand = new Immediate(fwd.ConstantValue);
+            return true;
+        }
+
+        // Enforce Windows x64 shadowed slot typing: float params must use XMM/float loads, non-float must use GPR.
+        if (isFloat != fwd.IsFloatingPoint) return false;
+        if (isSingle && fwd.SourceKind == X86InterfaceInvoker.ArgSourceKind.IncomingStack && fwd.WidthBits != 32) return false;
+        if (isDouble && fwd.SourceKind == X86InterfaceInvoker.ArgSourceKind.IncomingStack && fwd.WidthBits != 64) return false;
+
+        IOperand rawOperand;
+        switch (fwd.SourceKind)
+        {
+            case X86InterfaceInvoker.ArgSourceKind.IncomingR9:
+                rawOperand = call.Operands[5];
+                break;
+            case X86InterfaceInvoker.ArgSourceKind.IncomingXmm3:
+                rawOperand = call.Operands[9];
+                break;
+            case X86InterfaceInvoker.ArgSourceKind.IncomingStack:
+                if (call.NativeStackArgumentOffsets is not { } stackOffsets) return false;
+                var idx = stackOffsets.IndexOf(fwd.StackOffset);
+                if (idx < 0 || 10 + idx >= call.Operands.Count) return false;
+                rawOperand = call.Operands[10 + idx];
+                break;
+            default:
+                return false;
+        }
+
+        // Verify forwarding width is wide enough for the parameter's exact ABI width (never truncate 64-bit/ref/ByRef/struct).
+        if (!paramType.IsValueType || paramType is ByRefTypeAnalysisContext)
+        {
+            if (fwd.WidthBits != 64) return false;
+            if (!NativeMethodInfoDispatchRecovery.Compatible(rawOperand, paramType)) return false;
+            operand = rawOperand;
+            return true;
+        }
+
+        if (isFloat)
+        {
+            if (NativeMethodInfoDispatchRecovery.Compatible(rawOperand, paramType)
+                || rawOperand is VectorZeroLiteral)
+            {
+                operand = rawOperand is VectorZeroLiteral ? (isSingle ? new FloatLiteral(0f) : new DoubleLiteral(0d)) : rawOperand;
+                return true;
+            }
+            return false;
+        }
+
+        // Scalar integer/enum/boolean value types (reject unproven arbitrary structs).
+        if (NativeScalarValueLayout.Width(paramType) is not { } widthBytes) return false;
+        var paramBits = widthBytes * 8;
+        if (fwd.WidthBits < paramBits) return false;
+
+        if (NativeMethodInfoDispatchRecovery.Compatible(rawOperand, paramType))
+        {
+            operand = rawOperand;
+            return true;
+        }
+
+        // Allow proven 32-bit/16-bit/8-bit integer projections stored in Int64/UInt64 scratch locals.
+        if (paramBits == 32 && NativeSharedCallRecovery.DwordInput(method, call, rawOperand))
+        {
+            operand = rawOperand;
+            return true;
+        }
+        if (paramBits == 8 && IsNarrowIntInput(rawOperand, 8, definitions))
+        {
+            operand = rawOperand;
+            return true;
+        }
+        if (paramBits == 16 && IsNarrowIntInput(rawOperand, 16, definitions))
+        {
+            operand = rawOperand;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsNarrowIntInput(IOperand operand, int bits, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        if (operand is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } local) return false;
+        if (!definitions.TryGetValue(local, out var def)) return false;
+        // Handle `movzx r9d, dil` lowering: IntegerInsert(_, IntegerExtract(_, bits, 0, 0), 32, 0)
+        if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, LocalVariable inner, Immediate { Value: 32 }, Immediate { Value: 0 }] })
+        {
+            if (!definitions.TryGetValue(inner, out def)) return false;
+        }
+        return def is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+                && width.Value == bits
+            || def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate insWidth, Immediate { Value: 0 }] }
+                && insWidth.Value == bits;
     }
 
     private static int? LowWord(IOperand operand, Dictionary<LocalVariable, Instruction> definitions, HashSet<LocalVariable> seen)
