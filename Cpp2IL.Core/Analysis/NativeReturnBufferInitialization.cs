@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using NativeRegister = Iced.Intel.Register;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -20,6 +22,7 @@ internal static class NativeReturnBufferInitialization
         var graph = method.ControlFlowGraph!;
         var sizes = storageTypes.ToDictionary(pair => pair.Key, pair => checked((int)TypeSizes.UnboxedSize(pair.Value, method.AppContext.Binary.PointerSizeBytes)));
         var valueArguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
+        var escapedBuffers = FindEscapedBuffers(graph, sizes.Keys);
         var universe = new HashSet<(string, int)>(sizes.SelectMany(pair => Enumerable.Range(0, pair.Value).Select(offset => (pair.Key, offset))));
         var outputs = graph.Blocks.ToDictionary(block => block, block => block == graph.EntryBlock ? new HashSet<(string, int)>() : new HashSet<(string, int)>(universe));
         var inputs = new Dictionary<Block, HashSet<(string, int)>>();
@@ -99,11 +102,87 @@ internal static class NativeReturnBufferInitialization
             if (target == null && instruction.Operands[0] is Immediate address
                 && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var candidates)
                 && candidates.Count == 1) target = candidates[0];
-            var summary = target != null && !instruction.IsVirtualCall ? GetSummary(target, size) : Unknown(size);
+            var summary = target != null && !instruction.IsVirtualCall
+                ? GetSummary(target, size, allowEntryOverwrite: !escapedBuffers.Contains(buffer.Name) && !BufferAliasesOtherCallOperand(instruction, buffer))
+                : Unknown(size);
             if (validate && summary.Required.Any(offset => !initialized.Contains((buffer.Name, offset))))
                 throw new DecompilerException("Native callee may read an uninitialized return-buffer byte");
             foreach (var offset in summary.Written) initialized.Add((buffer.Name, offset));
         }
+    }
+
+    private static HashSet<string> FindEscapedBuffers(ISILControlFlowGraph graph, IEnumerable<string> bufferNames)
+    {
+        var known = new HashSet<string>(bufferNames);
+        var escaped = new HashSet<string>();
+        // Track registers that may ever hold an AddressOf a known return buffer.
+        var aliasRegs = new Dictionary<int, HashSet<string>>();
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var instruction in graph.Instructions)
+            {
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [Register dst, AddressOf { Target: Register { IsStorage: true } reg }]
+                    && known.Contains(reg.Name))
+                {
+                    if (!aliasRegs.TryGetValue(dst.Number, out var set)) aliasRegs[dst.Number] = set = [];
+                    changed |= set.Add(reg.Name);
+                }
+                else if (instruction.OpCode == OpCode.Move && instruction.Operands is [Register dst2, Register src]
+                    && aliasRegs.TryGetValue(src.Number, out var srcSet))
+                {
+                    if (!aliasRegs.TryGetValue(dst2.Number, out var dstSet)) aliasRegs[dst2.Number] = dstSet = [];
+                    foreach (var name in srcSet) changed |= dstSet.Add(name);
+                }
+            }
+        }
+        foreach (var instruction in graph.Instructions)
+        {
+            for (var index = 0; index < instruction.Operands.Count; index++)
+            {
+                var operand = instruction.Operands[index];
+                if (operand is AddressOf { Target: Register { IsStorage: true } reg } && known.Contains(reg.Name))
+                {
+                    if (!(instruction.HasNativeReturnBuffer && index == instruction.Operands.Count - 1)
+                        && !(instruction.OpCode == OpCode.Move && index == 1 && instruction.Destination is Register))
+                        escaped.Add(reg.Name);
+                    continue;
+                }
+                if (operand is Register maybeAlias && aliasRegs.TryGetValue(maybeAlias.Number, out var names))
+                {
+                    // Writing to the register itself, copying it to another register, or
+                    // passing it in the dedicated return-buffer slot does not escape it.
+                    if (index == 0 && instruction.Destination is Register) continue;
+                    if (instruction.OpCode == OpCode.Move && index == 1 && instruction.Destination is Register) continue;
+                    if (instruction.HasNativeReturnBuffer && index == instruction.Operands.Count - 1) continue;
+                    // Using the alias as an indirect call or ordinary call argument or storing it to memory escapes it.
+                    foreach (var name in names) escaped.Add(name);
+                }
+                else if (operand is MemoryOperand { Base: Register memBase } && aliasRegs.TryGetValue(memBase.Number, out var memNames))
+                {
+                    foreach (var name in memNames) escaped.Add(name);
+                }
+                else if (operand is MemoryOperand { Index: Register memIdx } && aliasRegs.TryGetValue(memIdx.Number, out var idxNames))
+                {
+                    foreach (var name in idxNames) escaped.Add(name);
+                }
+            }
+        }
+        return escaped;
+    }
+
+    private static bool BufferAliasesOtherCallOperand(Instruction call, Register buffer)
+    {
+        var last = call.Operands.Count - 1;
+        for (var i = 0; i < last; i++)
+        {
+            if (call.Operands[i] is AddressOf { Target: Register r } && r.Name == buffer.Name)
+                return true;
+            if (call.Operands[i] is Register r2 && r2.Name == buffer.Name)
+                return true;
+        }
+        return false;
     }
 
     private static Summary Unknown(int size) => new(new HashSet<int>(Enumerable.Range(0, size)), []);
@@ -112,15 +191,18 @@ internal static class NativeReturnBufferInitialization
     {
         var size = checked((int)TypeSizes.UnboxedSize(method.ReturnType, method.AppContext.Binary.PointerSizeBytes));
         if (size <= 0) return false;
-        var summary = GetSummary(method, size);
+        var summary = GetSummary(method, size, allowEntryOverwrite: true);
         return summary.Required.Count == 0 && summary.Written.Count == size;
     }
 
-    private static Summary GetSummary(MethodAnalysisContext method, int size)
+    private static Summary GetSummary(MethodAnalysisContext method, int size, bool allowEntryOverwrite = false)
     {
         if (method.GetExtraData<Summary>(Key) is { } existing) return existing;
         if (method.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(method) is not { } buffer)
             return Unknown(size);
+        if (allowEntryOverwrite && NativeRegisterOf(buffer) is { } nativeBuffer
+            && X86ReturnBufferEntryOverwrite.OverwritesAllBytes(method, nativeBuffer, size))
+            return new Summary([], new HashSet<int>(Enumerable.Range(0, size)));
         IEnumerable<Instruction> instructions;
         if (method.ControlFlowGraph is { } graph)
         {
@@ -243,6 +325,15 @@ internal static class NativeReturnBufferInitialization
         return register.IsStorage && register.LocalStorageSizeBytes > 0 && memory.Addend >= 0
             && memory.Addend <= register.LocalStorageSizeBytes - memory.WidthBits / 8;
     }
+
+    private static NativeRegister? NativeRegisterOf(Register register) => register.Name switch
+    {
+        "rcx" => NativeRegister.RCX,
+        "rdx" => NativeRegister.RDX,
+        "r8" => NativeRegister.R8,
+        "r9" => NativeRegister.R9,
+        _ => null,
+    };
 
     private static int FieldSize(FieldReference field) => field.Field.FieldType.FullName switch
     {
