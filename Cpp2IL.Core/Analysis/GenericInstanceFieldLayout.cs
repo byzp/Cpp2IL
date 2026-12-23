@@ -33,7 +33,7 @@ public static class GenericInstanceFieldLayout
                 return null;
             offset = (offset + alignment - 1) & ~(alignment - 1);
             if (offset == targetOffset)
-                return field;
+                return instance == null ? declaredField : new ConcreteGenericFieldAnalysisContext(declaredField, instance, (int)offset);
             offset += size;
         }
         return null;
@@ -83,7 +83,7 @@ public static class GenericInstanceFieldLayout
             }
 
             if (offset == targetOffset)
-                return field;
+                return instance == null ? declaredField : new ConcreteGenericFieldAnalysisContext(declaredField, instance, (int)offset);
 
             offset += size;
         }

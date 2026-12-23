@@ -424,7 +424,7 @@ public static class InterfaceDispatchRecovery
                 var harmless = instruction.OpCode switch
                 {
                     OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump or OpCode.Phi => true,
-                    OpCode.Move or OpCode.IntegerInsert or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
+                    OpCode.Move or OpCode.IntegerInsert or OpCode.IntegerExtract or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.And or OpCode.Or or OpCode.Xor
                         or OpCode.Not or OpCode.Negate
                         or (>= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
@@ -510,30 +510,8 @@ public static class InterfaceDispatchRecovery
     }
 
     private static bool Uses(Instruction instruction, HashSet<LocalVariable> candidates)
-        => UsedLocals(instruction).Any(candidates.Contains);
+        => DeadCodeEliminator.UsedLocals(instruction).Any(candidates.Contains);
 
     private static IEnumerable<LocalVariable> UsedLocals(Instruction instruction)
-    {
-        for (var i = 0; i < instruction.Operands.Count; i++)
-        {
-            if (ReferenceEquals(instruction.Operands[i], instruction.Destination))
-                continue;
-
-            switch (instruction.Operands[i])
-            {
-                case LocalVariable local:
-                    yield return local;
-                    break;
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable baseLocal)
-                        yield return baseLocal;
-                    if (memory.Index is LocalVariable indexLocal)
-                        yield return indexLocal;
-                    break;
-            }
-        }
-    }
+        => DeadCodeEliminator.UsedLocals(instruction);
 }

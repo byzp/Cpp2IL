@@ -276,10 +276,10 @@ public static class IntegerSliceRecovery
         return false;
     }
 
-    // Returns true iff a strictly dominating single-predecessor branch edge proves all 64 bits
-    // of `local` (an SSA single-definition local) are zero throughout `atBlock`.
+    // Returns true iff a strictly dominating single-predecessor branch edge proves at least
+    // `requiredWidthBits` low bits of `local` (an SSA single-definition local) are zero throughout `atBlock`.
     internal static bool IsProvenZeroAtBlock(ISILControlFlowGraph cfg, DominatorInfo dominators,
-        Dictionary<LocalVariable, Instruction> definitions, LocalVariable local, Block atBlock)
+        Dictionary<LocalVariable, Instruction> definitions, LocalVariable local, Block atBlock, int requiredWidthBits = 64)
     {
         var canonical = MetadataValueProof.Origin(local, definitions) as LocalVariable ?? local;
         // Walk up the dominator tree from `atBlock` checking every single-predecessor edge `(pred -> cur)`.
@@ -297,7 +297,7 @@ public static class IntegerSliceRecovery
                     _ => null,
                 };
                 if (target != null && pred.Successors.Contains(target)
-                    && ZeroBranchPredicate(condOp, definitions, new HashSet<LocalVariable>()) is { } predInfo)
+                    && ZeroBranchPredicate(condOp, definitions, requiredWidthBits, new HashSet<LocalVariable>()) is { } predInfo)
                 {
                     var testedCanon = MetadataValueProof.Origin(predInfo.Tested, definitions) as LocalVariable ?? predInfo.Tested;
                     if (ReferenceEquals(testedCanon, canonical))
@@ -314,16 +314,18 @@ public static class IntegerSliceRecovery
     }
 
     private static (LocalVariable Tested, bool IsZeroWhenTrue)? ZeroBranchPredicate(IOperand operand,
-        Dictionary<LocalVariable, Instruction> definitions, HashSet<LocalVariable> seen)
+        Dictionary<LocalVariable, Instruction> definitions, int requiredWidthBits, HashSet<LocalVariable> seen)
     {
         if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
-        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ZeroBranchPredicate(src, definitions, seen);
-        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ZeroBranchPredicate(inner, definitions, seen) is { } inv)
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ZeroBranchPredicate(src, definitions, requiredWidthBits, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ZeroBranchPredicate(inner, definitions, requiredWidthBits, seen) is { } inv)
             return (inv.Tested, !inv.IsZeroWhenTrue);
-        if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, LocalVariable left, LocalVariable right, Immediate { Value: 64 }, Immediate { Value: (int)IntegerFlag.Zero }] }
+        if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, LocalVariable left, LocalVariable right, Immediate width, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && width.Value is 8 or 16 or 32 or 64 && width.Value >= requiredWidthBits
             && ReferenceEquals(left, right))
             return (left, true);
-        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate { Value: 64 }, Immediate { Value: (int)IntegerFlag.Zero }] })
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate cmpWidth, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && cmpWidth.Value is 8 or 16 or 32 or 64 && cmpWidth.Value >= requiredWidthBits)
         {
             if (a is LocalVariable la && b is Immediate { Value: 0 }) return (la, true);
             if (b is LocalVariable lb && a is Immediate { Value: 0 }) return (lb, true);

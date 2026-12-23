@@ -63,13 +63,15 @@ internal static class UnboxRecovery
                 continue;
 
             var valueType = pred.TargetType;
-            // Restrict to closed, non-Nullable scalar value types (1/2/4/8B primitives & enums)
-            // where [obj+0x10] is a single exact-width load and `unbox.any V` matches IL2CPP's
-            // element_class check + NullReferenceException on null!
+            // Restrict to closed, non-Nullable scalar/small-struct value types (1/2/4/8B primitives, enums,
+            // and proved scalar/AutoLayout structs) where [obj+0x10] is a single exact-width load and
+            // `unbox.any V` matches IL2CPP's element_class check + NullReferenceException on null!
             if (!IsSupportedScalarValueType(valueType)) continue;
-            var expectedWidthBytes = NativeScalarValueLayout.Width(valueType);
-            if (expectedWidthBytes is not (1 or 2 or 4 or 8)) continue;
-            var expectedWidthBits = expectedWidthBytes.Value * 8;
+            var expectedWidthBitsOpt = NativeScalarValueLayout.Width(valueType) is { } scalarB
+                ? scalarB * 8
+                : NativeScalarValueLayout.AbiRegisterWidth(valueType);
+            if (expectedWidthBitsOpt is not (8 or 16 or 32 or 64)) continue;
+            var expectedWidthBits = expectedWidthBitsOpt.Value;
 
             var obj = pred.Object;
             var target = JumpTarget(cfg, checkJump);
@@ -84,69 +86,81 @@ internal static class UnboxRecovery
             if (!IsMatchingThrowBlock(throwBlock, obj, valueType, definitions, isInvalidCastRaiser))
                 continue;
 
-            // Find the single payload load `[obj + 0x10]` in `okBlock` before any call or store.
-            // Handles:
-            //   1. `Move dst, [obj+0x10]` (or `[addr]` where `addr = Add obj, 0x10`)
-            //   2. 32-bit `IntegerInsert dst, _, [obj+0x10], 32, 0` (from `mov r32, [rax+10h]`, which overwrites all 64 bits)
-            //   3. 8/16-bit `IntegerExtract dst, [obj+0x10], 8/16, 0, sign` (optionally followed by `IntegerInsert`)
-            Instruction? payloadLoad = null;
-            Instruction? payloadAddrAdd = null;
-            foreach (var ins in okBlock.Instructions)
+            // Find the payload load `[obj + 0x10]` in `okBlock` first (direct fast path), OR across blocks
+            // dominated by `okBlock` (when MSVC scheduled e.g. a field load + null-check guard between the
+            // element_class check and the payload load).
+            if (TryFindPayloadLoadInBlock(okBlock, obj, expectedWidthBits, definitions, out var payloadLoad, out var payloadAddrAdd))
             {
-                MemoryOperand? loadMem = null;
-                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable,
-                        Index: null, Scale: 0, IsLocalStorage: false } moveMem] }
-                    && moveMem.WidthBits == expectedWidthBits)
+                if (payloadLoad!.Destination is not LocalVariable unboxedDest) continue;
+                payloadLoad.OpCode = OpCode.UnboxAny;
+                payloadLoad.SetOperands(unboxedDest, valueType, obj);
+                unboxedDest.Type = valueType;
+                if (payloadAddrAdd != null && payloadAddrAdd.Destination is LocalVariable addrLocal
+                    && !cfg.Instructions.Any(i => !ReferenceEquals(i, payloadAddrAdd) && DeadCodeEliminator.UsedLocals(i).Contains(addrLocal)))
                 {
-                    loadMem = moveMem;
+                    payloadAddrAdd.OpCode = OpCode.Nop;
+                    payloadAddrAdd.SetOperands();
                 }
-                else if (expectedWidthBits == 32
-                    && ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, MemoryOperand { Base: LocalVariable,
-                        Index: null, Scale: 0, IsLocalStorage: false } insMem, Immediate { Value: 32 }, Immediate { Value: 0 }] }
-                    && insMem.WidthBits == 32)
-                {
-                    loadMem = insMem;
-                }
-                else if (expectedWidthBits is 8 or 16
-                    && ins is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable,
-                        Index: null, Scale: 0, IsLocalStorage: false } extMem, Immediate extW, Immediate { Value: 0 }, Immediate] }
-                    && extW.Value == expectedWidthBits && extMem.WidthBits == expectedWidthBits)
-                {
-                    loadMem = extMem;
-                }
-
-                if (loadMem is { Base: LocalVariable baseLocal } foundMem)
-                {
-                    if (foundMem.Addend == BoxedPayloadOffset64 && MetadataValueProof.SameValue(baseLocal, obj, definitions))
-                    {
-                        payloadLoad = ins;
-                        break;
-                    }
-                    if (foundMem.Addend == 0 && definitions.TryGetValue(baseLocal, out var addDef)
-                        && addDef is { OpCode: OpCode.Add, Operands: [_, var addBase, Immediate { Value: BoxedPayloadOffset64 }] }
-                        && MetadataValueProof.SameValue(addBase, obj, definitions))
-                    {
-                        payloadLoad = ins;
-                        payloadAddrAdd = addDef;
-                        break;
-                    }
-                }
-                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump)
-                    break;
             }
-            if (payloadLoad == null || payloadLoad.Destination is not LocalVariable unboxedDest)
-                continue;
-
-            // Rewrite:
-            // 1. Replace `payloadLoad` with `OpCode.UnboxAny unboxedDest, valueType, obj`.
-            payloadLoad.OpCode = OpCode.UnboxAny;
-            payloadLoad.SetOperands(unboxedDest, valueType, obj);
-            unboxedDest.Type = valueType;
-            if (payloadAddrAdd != null && payloadAddrAdd.Destination is LocalVariable addrLocal
-                && !cfg.Instructions.Any(i => !ReferenceEquals(i, payloadAddrAdd) && DeadCodeEliminator.UsedLocals(i).Contains(addrLocal)))
+            else
             {
-                payloadAddrAdd.OpCode = OpCode.Nop;
-                payloadAddrAdd.SetOperands();
+                // Search blocks strictly dominated by `okBlock` for matching `[obj + 0x10]` payload loads,
+                // ensuring `obj` is never written through or escaped to a call before any such load.
+                var dominators = new DominatorInfo(cfg);
+                var dominatedLoads = new List<(Instruction Load, Instruction? AddrAdd)>();
+                var objMutatedOrEscaped = false;
+                foreach (var domBlock in cfg.Blocks)
+                {
+                    if (!dominators.Dominates(okBlock, domBlock)) continue;
+                    foreach (var ins in domBlock.Instructions)
+                    {
+                        if (TryMatchPayloadLoad(ins, obj, expectedWidthBits, definitions, out var addrAdd))
+                        {
+                            dominatedLoads.Add((ins, addrAdd));
+                            continue;
+                        }
+                        if (ins.Destination is MemoryOperand { Base: LocalVariable wb } && MetadataValueProof.SameValue(wb, obj, definitions))
+                        { objMutatedOrEscaped = true; break; }
+                        if (ins.IsCall && ins.Operands.Any(o => o is LocalVariable lv && MetadataValueProof.SameValue(lv, obj, definitions)))
+                        { objMutatedOrEscaped = true; break; }
+                    }
+                    if (objMutatedOrEscaped) break;
+                }
+                if (objMutatedOrEscaped || dominatedLoads.Count == 0) continue;
+
+                // Place `UnboxAny unboxedTmp, valueType, obj` at the start of `okBlock` (preserving exact
+                // exception ordering: InvalidCastException fires before any intervening null check!).
+                var unboxedTmp = new LocalVariable("unboxed_" + okBlock.ID,
+                    new Register(null, "UNBOX_TMP_" + okBlock.ID), valueType);
+                method.Locals.Add(unboxedTmp);
+                var insertPos = 0;
+                while (insertPos < okBlock.Instructions.Count && okBlock.Instructions[insertPos].OpCode == OpCode.Phi)
+                    insertPos++;
+                okBlock.Instructions.Insert(insertPos, new Instruction(checkJump.Index, OpCode.UnboxAny, unboxedTmp, valueType, obj));
+
+                foreach (var (domLoad, addrAdd) in dominatedLoads)
+                {
+                    if (domLoad.Destination is not LocalVariable loadDest) continue;
+                    if (domLoad.OpCode == OpCode.Move)
+                    {
+                        domLoad.SetOperand(1, unboxedTmp);
+                        if (loadDest.Type == null) loadDest.Type = valueType;
+                    }
+                    else if (domLoad.OpCode == OpCode.IntegerInsert)
+                    {
+                        domLoad.SetOperand(2, unboxedTmp);
+                    }
+                    else if (domLoad.OpCode == OpCode.IntegerExtract)
+                    {
+                        domLoad.SetOperand(1, unboxedTmp);
+                    }
+                    if (addrAdd != null && addrAdd.Destination is LocalVariable addrLocal
+                        && !cfg.Instructions.Any(i => !ReferenceEquals(i, addrAdd) && DeadCodeEliminator.UsedLocals(i).Contains(addrLocal)))
+                    {
+                        addrAdd.OpCode = OpCode.Nop;
+                        addrAdd.SetOperands();
+                    }
+                }
             }
 
             // 2. Replace `checkBlock`'s conditional jump to `throwBlock` with unconditional `Jump okBlock`.
@@ -182,6 +196,65 @@ internal static class UnboxRecovery
                 DeadCodeEliminator.Run(method);
             }
             return true;
+        }
+        return false;
+    }
+
+    private static bool TryFindPayloadLoadInBlock(Block block, LocalVariable obj, int expectedWidthBits,
+        Dictionary<LocalVariable, Instruction> definitions, out Instruction? payloadLoad, out Instruction? payloadAddrAdd)
+    {
+        payloadLoad = null;
+        payloadAddrAdd = null;
+        foreach (var ins in block.Instructions)
+        {
+            if (TryMatchPayloadLoad(ins, obj, expectedWidthBits, definitions, out payloadAddrAdd))
+            {
+                payloadLoad = ins;
+                return true;
+            }
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump)
+                break;
+        }
+        return false;
+    }
+
+    private static bool TryMatchPayloadLoad(Instruction ins, LocalVariable obj, int expectedWidthBits,
+        Dictionary<LocalVariable, Instruction> definitions, out Instruction? payloadAddrAdd)
+    {
+        payloadAddrAdd = null;
+        MemoryOperand? loadMem = null;
+        if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable,
+                Index: null, Scale: 0, IsLocalStorage: false } moveMem] }
+            && moveMem.WidthBits == expectedWidthBits)
+        {
+            loadMem = moveMem;
+        }
+        else if (expectedWidthBits == 32
+            && ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, MemoryOperand { Base: LocalVariable,
+                Index: null, Scale: 0, IsLocalStorage: false } insMem, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+            && insMem.WidthBits == 32)
+        {
+            loadMem = insMem;
+        }
+        else if (expectedWidthBits is 8 or 16
+            && ins is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable,
+                Index: null, Scale: 0, IsLocalStorage: false } extMem, Immediate extW, Immediate { Value: 0 }, Immediate] }
+            && extW.Value == expectedWidthBits && extMem.WidthBits == expectedWidthBits)
+        {
+            loadMem = extMem;
+        }
+
+        if (loadMem is { Base: LocalVariable baseLocal } foundMem)
+        {
+            if (foundMem.Addend == BoxedPayloadOffset64 && MetadataValueProof.SameValue(baseLocal, obj, definitions))
+                return true;
+            if (foundMem.Addend == 0 && definitions.TryGetValue(baseLocal, out var addDef)
+                && addDef is { OpCode: OpCode.Add, Operands: [_, var addBase, Immediate { Value: BoxedPayloadOffset64 }] }
+                && MetadataValueProof.SameValue(addBase, obj, definitions))
+            {
+                payloadAddrAdd = addDef;
+                return true;
+            }
         }
         return false;
     }

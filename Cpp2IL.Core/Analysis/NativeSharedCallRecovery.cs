@@ -296,6 +296,9 @@ internal static class NativeSharedCallRecovery
     }
 
     internal static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly)
+        => NarrowIntInput(caller, call, argument, bits, booleanOnly, new HashSet<LocalVariable>());
+
+    private static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly, HashSet<LocalVariable> seen)
     {
         if (argument is Immediate imm)
             return !booleanOnly || imm.Value is 0 or 1;
@@ -306,11 +309,27 @@ internal static class NativeSharedCallRecovery
             return true;
 
         if (argument is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } local) return false;
+        if (!seen.Add(local)) return true;
         var graph = caller.ControlFlowGraph!;
         var defs = graph.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).Take(2).ToArray();
         if (defs.Length != 1) return false;
         var def = defs[0];
-        if (!Dominates(graph, def, call)) return false;
+        if (call.OpCode != OpCode.Phi && !Dominates(graph, def, call)) return false;
+
+        if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
+            return NarrowIntInput(caller, def, moved, bits, booleanOnly, seen);
+        if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+        {
+            var hasLeaf = false;
+            for (var i = 1; i < def.Operands.Count; i++)
+            {
+                var inc = def.Operands[i];
+                if (inc is LocalVariable incL && seen.Contains(incL)) continue;
+                hasLeaf = true;
+                if (!NarrowIntInput(caller, def, inc, bits, booleanOnly, new HashSet<LocalVariable>(seen))) return false;
+            }
+            return hasLeaf;
+        }
 
         // Handle `movzx r8d, dil` / `movzx r8d, di` lifting:
         //   temp = IntegerExtract(src, 8/16, 0, 0)
@@ -346,16 +365,39 @@ internal static class NativeSharedCallRecovery
     }
 
     internal static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument)
+        => DwordInput(caller, call, argument, new HashSet<LocalVariable>());
+
+    private static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument, HashSet<LocalVariable> seen)
     {
         if (argument is Immediate || Dword(TypeOf(argument, caller.AppContext))) return true;
         // EAX-style writes and explicit bit extracts have Int64 temporaries in
         // ISIL. Their unique definition still proves the actual dword bits;
         // an arbitrary wide, pointer or unknown value supplies no such proof.
         if (argument is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } local) return false;
-        var definitions = caller.ControlFlowGraph!.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).Take(2).ToArray();
-        if (definitions is not ([{ OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }]
-            or [{ OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }])) return false;
-        return Dominates(caller.ControlFlowGraph, definitions[0], call);
+        if (!seen.Add(local)) return true;
+        var graph = caller.ControlFlowGraph!;
+        var definitions = graph.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).Take(2).ToArray();
+        if (definitions.Length != 1) return false;
+        var def = definitions[0];
+        if (call.OpCode != OpCode.Phi && !Dominates(graph, def, call)) return false;
+        if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+            or { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+            return true;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
+            return DwordInput(caller, def, moved, seen);
+        if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+        {
+            var hasLeaf = false;
+            for (var i = 1; i < def.Operands.Count; i++)
+            {
+                var inc = def.Operands[i];
+                if (inc is LocalVariable incL && seen.Contains(incL)) continue;
+                hasLeaf = true;
+                if (!DwordInput(caller, def, inc, new HashSet<LocalVariable>(seen))) return false;
+            }
+            return hasLeaf;
+        }
+        return false;
     }
 
     private static bool Dominates(ISILControlFlowGraph graph, Instruction producer, Instruction consumer)

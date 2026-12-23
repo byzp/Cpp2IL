@@ -1,0 +1,208 @@
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+
+namespace Cpp2IL.Core.Analysis;
+
+// Recovers direct struct-element field loads and stores off SZ arrays in SSA form:
+//   [arr + 0x20 + index * elemSize + fieldOffset]  (e.g. `mov rdi, [rcx + rax*8]` where rax = (i + 2) * 2)
+// into managed:
+//   Move elemRef (ByRef<T>), AddressOf(ArrayAccess(arr, index))   -> CIL `ldelema T`
+//   FieldReference(F, elemRef, fieldOffset)                        -> CIL `ldfld`/`stfld T::F`
+// This runs inside LocalVariables.ResolveTypesAndFields so the loaded field immediately gets
+// its exact managed type (e.g. System.String for VariableCanvasGroup.Name) rather than being
+// mistyped as the containing struct.
+internal static class StructArrayFieldRecovery
+{
+    private readonly record struct Affine(LocalVariable? Var, long Scale, long Offset);
+
+    internal static bool Run(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph;
+        if (cfg == null) return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var elementsOffset = 4L * ptrSize;
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var multiDefs = new HashSet<LocalVariable>();
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ins.Destination is not LocalVariable dst) continue;
+            if (definitions.ContainsKey(dst))
+                multiDefs.Add(dst);
+            else
+                definitions[dst] = ins;
+        }
+        foreach (var m in multiDefs) definitions.Remove(m);
+
+        var changed = false;
+        var counter = 0;
+
+        foreach (var block in cfg.Blocks)
+        {
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var ins = block.Instructions[i];
+                if (ins.OpCode != OpCode.Move || ins.Operands.Count != 2) continue;
+
+                for (var opIdx = 0; opIdx < 2; opIdx++)
+                {
+                    if (ins.Operands[opIdx] is not MemoryOperand { IsLocalStorage: false, WidthBits: > 0 } mem)
+                        continue;
+                    if (mem.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } elemType } } arrayLocal)
+                        continue;
+                    if (NativeScalarValueLayout.Width(elemType) != null)
+                        continue;
+
+                    var elemSize = TypeSizes.UnboxedSize(elemType, ptrSize);
+                    if (elemSize <= 0) continue;
+
+                    // Evaluate total byte offset from `arrayLocal`: mem.Addend + (mem.Index != null ? mem.Scale * affine(mem.Index) : 0).
+                    Affine total;
+                    if (mem.Index == null)
+                    {
+                        if (mem.Scale != 0) continue;
+                        total = new Affine(null, 0, mem.Addend);
+                    }
+                    else
+                    {
+                        if (mem.Index is not LocalVariable idxLocal || mem.Scale <= 0) continue;
+                        if (EvalAffine(idxLocal, definitions, 0) is not { } idxAffine) continue;
+                        total = new Affine(idxAffine.Var, checked(idxAffine.Scale * mem.Scale), checked(idxAffine.Offset * mem.Scale + mem.Addend));
+                    }
+
+                    // Solve total - elementsOffset == elemSize * index + fieldOffset
+                    var relOffset = total.Offset - elementsOffset;
+                    if (relOffset < 0) continue;
+
+                    IOperand indexOp;
+                    long fieldOffset;
+                    if (total.Var == null)
+                    {
+                        var elemIndex = relOffset / elemSize;
+                        fieldOffset = relOffset % elemSize;
+                        indexOp = new Immediate(elemIndex);
+                    }
+                    else
+                    {
+                        if (total.Scale != elemSize) continue;
+                        var extraElems = relOffset / elemSize;
+                        fieldOffset = relOffset % elemSize;
+                        if (extraElems != 0) continue;
+                        indexOp = total.Var;
+                    }
+
+                    var widthBytes = mem.WidthBits / 8;
+                    if (fieldOffset < 0 || fieldOffset + widthBytes > elemSize) continue;
+
+                    var field = FindExactStructField(elemType, fieldOffset, widthBytes, mem.IsFloatingPoint, ptrSize);
+                    if (field == null) continue;
+
+                    // Rewrite: insert `Move elemRef (ByRef<T>), AddressOf(ArrayAccess(arr, index))` right before `ins`,
+                    // and replace `mem` with `FieldReference(field, elemRef, (int)fieldOffset)`.
+                    var elemRef = new LocalVariable("arrElemRef_" + ++counter,
+                        new Register(null, "TEMP_ARR_ELEM_REF_" + block.ID + "_" + counter),
+                        new ByRefTypeAnalysisContext(elemType));
+                    method.Locals.Add(elemRef);
+
+                    var addrIns = new Instruction(ins.Index, OpCode.Move, elemRef, new AddressOf(new ArrayAccess(arrayLocal, indexOp)));
+                    block.Instructions.Insert(i, addrIns);
+                    i++;
+
+                    ins.SetOperand(opIdx, new FieldReference(field, elemRef, (int)fieldOffset));
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    private static FieldAnalysisContext? FindExactStructField(TypeAnalysisContext structType, long fieldOffset, int widthBytes, bool isFloating, int ptrSize)
+    {
+        if (structType is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext || structType.GenericParameters.Count != 0)
+            return null;
+
+        var candidates = structType.Fields.Where(f => !f.IsStatic
+            && (f.Attributes & FieldAttributes.Literal) == 0
+            && f.Offset == fieldOffset).ToArray();
+        if (candidates.Length != 1) return null;
+
+        var field = candidates[0];
+        var ft = field.FieldType;
+        if (!ft.IsValueType && ft is not PointerTypeAnalysisContext)
+            return widthBytes == ptrSize && !isFloating ? field : null;
+
+        if (NativeScalarValueLayout.Width(ft) is { } scalarWidth)
+        {
+            if (scalarWidth != widthBytes) return null;
+            var fieldIsFloat = ft.FullName is "System.Single" or "System.Double";
+            if (isFloating != fieldIsFloat) return null;
+            return field;
+        }
+        return null;
+    }
+
+    private static Affine? EvalAffine(LocalVariable local, Dictionary<LocalVariable, Instruction> definitions, int depth)
+    {
+        if (depth > 12 || !definitions.TryGetValue(local, out var def))
+            return new Affine(local, 1, 0);
+
+        switch (def.OpCode)
+        {
+            case OpCode.Move when def.Operands is [_, LocalVariable src]:
+                return EvalAffine(src, definitions, depth + 1);
+            case OpCode.Move when def.Operands is [_, Immediate imm]:
+                return new Affine(null, 0, imm.Value);
+            case OpCode.IntegerInsert when def.Operands is [_, _, LocalVariable insSrc, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }]:
+                return EvalAffine(insSrc, definitions, depth + 1);
+            case OpCode.IntegerInsert when def.Operands is [_, _, Immediate insImm, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }]:
+                return new Affine(null, 0, insImm.Value);
+            case OpCode.IntegerExtract when def.Operands is [_, LocalVariable extSrc, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }]:
+                return EvalAffine(extSrc, definitions, depth + 1);
+            case OpCode.Add when def.Operands is [_, var a, var b]:
+            {
+                var la = EvalOperand(a, definitions, depth + 1);
+                var lb = EvalOperand(b, definitions, depth + 1);
+                if (la == null || lb == null) return new Affine(local, 1, 0);
+                if (la.Value.Var == null) return new Affine(lb.Value.Var, lb.Value.Scale, checked(la.Value.Offset + lb.Value.Offset));
+                if (lb.Value.Var == null) return new Affine(la.Value.Var, la.Value.Scale, checked(la.Value.Offset + lb.Value.Offset));
+                if (ReferenceEquals(la.Value.Var, lb.Value.Var))
+                    return new Affine(la.Value.Var, checked(la.Value.Scale + lb.Value.Scale), checked(la.Value.Offset + lb.Value.Offset));
+                return new Affine(local, 1, 0);
+            }
+            case OpCode.Subtract when def.Operands is [_, var a, Immediate imm]:
+            {
+                var la = EvalOperand(a, definitions, depth + 1);
+                if (la == null) return new Affine(local, 1, 0);
+                return new Affine(la.Value.Var, la.Value.Scale, checked(la.Value.Offset - imm.Value));
+            }
+            case OpCode.Multiply when def.Operands is [_, var a, Immediate imm]:
+            {
+                var la = EvalOperand(a, definitions, depth + 1);
+                if (la == null) return new Affine(local, 1, 0);
+                return new Affine(la.Value.Var, checked(la.Value.Scale * imm.Value), checked(la.Value.Offset * imm.Value));
+            }
+            case OpCode.ShiftLeft when def.Operands is [_, var a, Immediate { Value: >= 0 and <= 10 } sh]:
+            {
+                var la = EvalOperand(a, definitions, depth + 1);
+                if (la == null) return new Affine(local, 1, 0);
+                var mult = 1L << (int)sh.Value;
+                return new Affine(la.Value.Var, checked(la.Value.Scale * mult), checked(la.Value.Offset * mult));
+            }
+            default:
+                return new Affine(local, 1, 0);
+        }
+    }
+
+    private static Affine? EvalOperand(IOperand op, Dictionary<LocalVariable, Instruction> definitions, int depth) => op switch
+    {
+        Immediate imm => new Affine(null, 0, imm.Value),
+        LocalVariable lv => EvalAffine(lv, definitions, depth),
+        _ => null,
+    };
+}

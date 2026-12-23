@@ -338,6 +338,7 @@ public static class LocalVariables
             changed |= MetadataResolver.ResolveVirtualCalls(method);
             changed |= NativeInterfaceCallRecovery.Run(method);
             changed |= NativeReferenceValueCopies.Run(method);
+            changed |= StructArrayFieldRecovery.Run(method);
             changed |= MetadataResolver.ResolveFieldOffsets(method);
             changed |= CompareExchangeRecovery.ResolveResultTypes(method);
             changed |= RgctxResolver.Run(method);
@@ -719,10 +720,14 @@ public static class LocalVariables
             && length.Addend == 3L * pointerSize)
             return SetTypeIfUnknown(lengthDest, array.AppContext.SystemTypes.SystemInt32Type);
 
-        // An element of T[] is a T, whether we loaded it (reference arrays) or only computed its address
+        // An element of T[] is a T, unless T is a composite struct whose unboxed size exceeds the memory load width
+        // (in which case the load is reading an individual struct field, handled by StructArrayFieldRecovery).
         if (destination is LocalVariable elementDest
             && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } } elementAccess
-            && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize))
+            && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize)
+            && !(elementAccess.WidthBits > 0 && elementType.IsValueType && !elementType.IsEnumType
+                && NativeScalarValueLayout.Width(elementType) == null
+                && TypeSizes.UnboxedSize(elementType, pointerSize) is var elemBytes && elemBytes > elementAccess.WidthBits / 8))
             return SetProducerType(elementDest, elementType, singleDefLocals);
 
         // A scalar or reference read through a managed pointer yields its referent.

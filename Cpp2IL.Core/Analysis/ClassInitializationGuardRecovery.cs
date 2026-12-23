@@ -329,7 +329,7 @@ internal static class ClassInitializationGuardRecovery
             var chased = MetadataValueProof.Origin(local, definitions);
             if (chased is Immediate { Value: 0 }) return true;
             if (chased is not LocalVariable zeroCand) return false;
-            return IntegerSliceRecovery.IsProvenZeroAtBlock(cfg, dominators, definitions, zeroCand, atBlock);
+            return IntegerSliceRecovery.IsProvenZeroAtBlock(cfg, dominators, definitions, zeroCand, atBlock, requiredWidthBits: 32);
         }
 
         (TypeAnalysisContext Type, HashSet<Instruction> Reads)? Flag(IOperand operand)

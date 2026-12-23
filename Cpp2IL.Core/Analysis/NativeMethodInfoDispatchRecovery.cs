@@ -116,9 +116,31 @@ internal static class NativeMethodInfoDispatchRecovery
         RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer, HashSet<LocalVariable> seen)
         {
             if (value is RuntimeMethodInfoAnalysisContext direct) return direct;
-            if (value is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var definition)
-                || !Dominates(definition, consumer) || definition is not { OpCode: OpCode.Move, Operands: [_, var source] }) return null;
-            return Origin(source, definition, seen);
+            if (value is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var definition))
+                return null;
+            if (consumer.OpCode != OpCode.Phi && !Dominates(definition, consumer))
+                return null;
+            if (definition is { OpCode: OpCode.Move, Operands: [_, var source] })
+                return Origin(source, definition, seen);
+            if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            {
+                var phiBlock = homes[definition];
+                RuntimeMethodInfoAnalysisContext? unified = null;
+                for (var edge = 1; edge < definition.Operands.Count; edge++)
+                {
+                    var incoming = definition.Operands[edge];
+                    if (incoming is LocalVariable incLocal && seen.Contains(incLocal)) continue;
+                    if (incoming is LocalVariable incCheck && definitions.TryGetValue(incCheck, out var incDef)
+                        && edge - 1 < phiBlock.Predecessors.Count && !dominators.Dominates(homes[incDef], phiBlock.Predecessors[edge - 1]))
+                        return null;
+                    var resolved = Origin(incoming, definition, new HashSet<LocalVariable>(seen));
+                    if (resolved == null) return null;
+                    if (unified == null) unified = resolved;
+                    else if (!ReferenceEquals(unified.RepresentedMethod, resolved.RepresentedMethod)) return null;
+                }
+                return unified;
+            }
+            return null;
         }
     }
 
