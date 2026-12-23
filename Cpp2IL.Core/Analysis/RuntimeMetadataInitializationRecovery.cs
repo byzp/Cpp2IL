@@ -67,8 +67,8 @@ internal static class RuntimeMetadataInitializationRecovery
                 if (call.Operands.Count <= firstArg) continue;
                 if (call.NativeArgumentRegisters is { } registers && (registers.Count == 0 || registers[0] != "rcx")) continue;
 
-                // Only pure register/immediate extra arguments may be present on the raw call.
-                if (call.Operands.Skip(firstArg + 1).Any(op => op is not (LocalVariable or Immediate or FloatLiteral or DoubleLiteral)))
+                // Only non-faulting extra arguments may be present on the raw call.
+                if (call.Operands.Skip(firstArg + 1).Any(DeadCodeEliminator.MayFault))
                     continue;
 
                 var slotAddr = ResolveSlotAddress(call.Operands[firstArg], definitions);
@@ -85,14 +85,14 @@ internal static class RuntimeMetadataInitializationRecovery
                 var usage = MetadataUsage.DecodeMetadataUsage(encoded, slotAddr.Value, app.LibCpp2IlContext);
                 if (usage is not { IsValid: true } || !protocol.ProvenKinds.Contains(usage.Type)) continue;
 
-                if (!TryResolveUsageOperand(app, usage, out var resolvedOperand, out var resultType)) continue;
-
                 var resultLocal = call.OpCode == OpCode.Call ? call.Operands[1] as LocalVariable : null;
                 var hasUses = resultLocal != null && usersByLocal.TryGetValue(resultLocal, out var directUsers) && directUsers.Count > 0;
 
                 if (!hasUses)
                 {
-                    // Dead result: preserve the exact lock xadd [rcx], 0 full memory barrier.
+                    // Dead result: any valid metadata decode in protocol.ProvenKinds performs only
+                    // idempotent slot publication + full memory barrier, including array/open-generic types.
+                    if (!IsDecodableUsage(app, usage)) continue;
                     call.OpCode = OpCode.MemoryBarrier;
                     call.SetOperands();
                     call.NativeArgumentRegisters = null;
@@ -100,6 +100,8 @@ internal static class RuntimeMetadataInitializationRecovery
                     changed = true;
                     continue;
                 }
+
+                if (!TryResolveUsageOperand(app, usage, out var resolvedOperand, out var resultType)) continue;
 
                 // Live result:
                 // - StringLiteral produces a managed System.String directly (preserving the barrier).
@@ -153,6 +155,22 @@ internal static class RuntimeMetadataInitializationRecovery
         return null;
     }
 
+    private static bool IsDecodableUsage(ApplicationAnalysisContext app, MetadataUsage usage) => usage.Type switch
+    {
+        MetadataUsageType.TypeInfo or MetadataUsageType.Type => app.ResolveIl2CppType(usage.AsType()) != null,
+        MetadataUsageType.MethodDef or MetadataUsageType.MethodRef => app.ResolveContextForMethod(usage) != null,
+        MetadataUsageType.FieldInfo => usage.AsField() is { } fieldDef && app.ResolveContextForField(fieldDef) != null,
+        MetadataUsageType.StringLiteral => true,
+        _ => false,
+    };
+
+    private static bool IsClosedRuntimeMetadataType(TypeAnalysisContext type) => type switch
+    {
+        SzArrayTypeAnalysisContext sz => IsClosedRuntimeMetadataType(sz.ElementType),
+        ArrayTypeAnalysisContext arr => arr.Rank > 0 && IsClosedRuntimeMetadataType(arr.ElementType),
+        _ => MetadataValueProof.IsClosedClassToken(type),
+    };
+
     private static bool TryResolveUsageOperand(ApplicationAnalysisContext app, MetadataUsage usage,
         out IOperand? operand, out TypeAnalysisContext? resultType)
     {
@@ -163,7 +181,7 @@ internal static class RuntimeMetadataInitializationRecovery
             case MetadataUsageType.TypeInfo:
             {
                 var represented = app.ResolveIl2CppType(usage.AsType());
-                if (represented == null || !MetadataValueProof.IsClosedClassToken(represented)) return false;
+                if (represented == null || !IsClosedRuntimeMetadataType(represented)) return false;
                 operand = represented;
                 resultType = new RuntimeClassTypeAnalysisContext(represented, represented.DeclaringAssembly);
                 return true;
@@ -171,7 +189,7 @@ internal static class RuntimeMetadataInitializationRecovery
             case MetadataUsageType.Type:
             {
                 var represented = app.ResolveIl2CppType(usage.AsType());
-                if (represented == null || !MetadataValueProof.IsClosedClassToken(represented)) return false;
+                if (represented == null || !IsClosedRuntimeMetadataType(represented)) return false;
                 var typeMeta = new RuntimeTypeMetadataAnalysisContext(represented, represented.DeclaringAssembly);
                 operand = typeMeta;
                 resultType = typeMeta;

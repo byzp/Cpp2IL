@@ -11,53 +11,112 @@ public static class DelegateInvokeRecovery
 {
     public static void Run(MethodAnalysisContext method)
     {
-        var instructions = method.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions).ToList();
+        var cfg = method.ControlFlowGraph!;
+        var instructions = cfg.Blocks.SelectMany(block => block.Instructions).ToList();
+        var definitions = instructions.Where(i => i.Destination is LocalVariable)
+            .GroupBy(i => (LocalVariable)i.Destination!)
+            .Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => g.Single());
 
         // Il2CppObject is two pointers (klass, monitor), then method_ptr, then invoke_impl.
-        var invokeImplOffset = (method.AppContext.Binary.is32Bit ? 4 : 8) * 3;
+        var ptrSize = method.AppContext.Binary.is32Bit ? 4 : 8;
+        var invokeImplOffset = ptrSize * 3;
+        var mTargetOffset = ptrSize * 4;
+        var methodCodeOffset = ptrSize * 8;
 
-        foreach (var instruction in instructions)
+        foreach (var block in cfg.Blocks)
         {
-            if (instruction.OpCode != OpCode.IndirectCall)
-                continue;
+            for (var idx = 0; idx < block.Instructions.Count; idx++)
+            {
+                var instruction = block.Instructions[idx];
+                if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
+                    continue;
 
-            if (GetInvokeImplLoad(instruction, instructions) is not { } memory)
-                continue;
+                if (GetInvokeImplOwner(instruction, definitions, invokeImplOffset) is not { } delegateLocal
+                    || delegateLocal.Type is not { IsDelegate: true } delegateType)
+                    continue;
 
-            if (memory.Addend != invokeImplOffset || memory.Index != null || memory.Scale != 0)
-                continue;
+                var invoke = ResolveInvokeMethod(delegateType);
+                if (invoke == null)
+                    continue;
 
-            if (memory.Base is not LocalVariable delegateLocal || delegateLocal.Type is not { IsDelegate: true } delegateType)
-                continue;
-
-            if (delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke") is not { } invoke)
-                continue;
-
-            RewriteAsInvoke(instruction, delegateLocal, invoke);
+                if (instruction.OpCode == OpCode.IndirectCall)
+                    RewriteAsInvoke(instruction, delegateLocal, invoke, definitions, mTargetOffset, methodCodeOffset);
+                else
+                    RewriteTailJumpAsInvoke(method, block, idx, instruction, delegateLocal, invoke, definitions, mTargetOffset, methodCodeOffset);
+            }
         }
     }
 
-    // The address being called, whether it is still a separate load or has been inlined
-    private static MemoryOperand? GetInvokeImplLoad(Instruction call, List<Instruction> instructions)
+    private static MethodAnalysisContext? ResolveInvokeMethod(TypeAnalysisContext delegateType)
+    {
+        if (delegateType is GenericInstanceTypeAnalysisContext genericInstance)
+        {
+            var baseInvoke = genericInstance.GenericType.Methods.FirstOrDefault(m => m.Name == "Invoke");
+            return baseInvoke == null ? null : new ConcreteGenericMethodAnalysisContext(baseInvoke, genericInstance.GenericArguments, []);
+        }
+        return delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke");
+    }
+
+    // The address being called, whether it is a raw MemoryOperand or already resolved to FieldReference(invoke_impl),
+    // either folded into call.Operands[0] or moved into a single-def LocalVariable.
+    private static LocalVariable? GetInvokeImplOwner(Instruction call, Dictionary<LocalVariable, Instruction> definitions, int invokeImplOffset)
     {
         if (call.Operands.Count == 0)
             return null;
 
-        if (call.Operands[0] is MemoryOperand folded)
-            return folded;
+        var target = call.Operands[0];
+        if (target is LocalVariable local && definitions.TryGetValue(local, out var def)
+            && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+            target = src;
 
-        if (call.Operands[0] is not LocalVariable target)
-            return null;
+        if (target is MemoryOperand { Base: LocalVariable memOwner, Index: null, Scale: 0 } mem && mem.Addend == invokeImplOffset)
+            return memOwner;
 
-        var definition = instructions.FirstOrDefault(i => ReferenceEquals(i.Destination, target));
+        if (target is FieldReference { Field.IsStatic: false, Local: LocalVariable fieldOwner } fr
+            && (fr.Offset == invokeImplOffset || fr.Field.Name == "invoke_impl"))
+            return fieldOwner;
 
-        return definition is { OpCode: OpCode.Move, Operands: [_, MemoryOperand loaded] } ? loaded : null;
+        return null;
     }
 
-    private static void RewriteAsInvoke(Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke)
+    private static bool IsDelegateReceiverOperand(IOperand op, LocalVariable delegateLocal,
+        Dictionary<LocalVariable, Instruction> definitions, int mTargetOffset, int methodCodeOffset)
+    {
+        var seen = new HashSet<LocalVariable>();
+        var current = op;
+        while (current is LocalVariable local && seen.Add(local))
+        {
+            if (ReferenceEquals(local, delegateLocal)) return true;
+            if (!definitions.TryGetValue(local, out var def) || def is not { OpCode: OpCode.Move, Operands: [_, var src] })
+                break;
+            current = src;
+        }
+        if (current is MemoryOperand { Base: LocalVariable memBase, Index: null, Scale: 0 } mem
+            && ReferenceEquals(memBase, delegateLocal)
+            && (mem.Addend == methodCodeOffset || mem.Addend == mTargetOffset))
+            return true;
+        if (current is FieldReference { Field.IsStatic: false, Local: LocalVariable fieldBase } fr
+            && ReferenceEquals(fieldBase, delegateLocal)
+            && (fr.Offset == methodCodeOffset || fr.Offset == mTargetOffset || fr.Field.Name is "method_code" or "m_target" or "invoke_impl_this"))
+            return true;
+        return false;
+    }
+
+    private static void RewriteAsInvoke(Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke,
+        Dictionary<LocalVariable, Instruction> definitions, int mTargetOffset, int methodCodeOffset)
     {
         if (invoke.AppContext.InstructionSet.CallingConventionResolver is not { } callingConventions
             || !callingConventions.HasRawArgumentLayout(call, invoke.AppContext))
+            return;
+
+        var returnsViaBuffer = callingConventions.ReturnsViaHiddenBuffer(invoke);
+        var thisSlotOffset = returnsViaBuffer && callingConventions.HiddenReturnBufferRegister(invoke) != null ? 1 : 0;
+        var rawReceiverIdx = 2 + thisSlotOffset;
+        if (rawReceiverIdx >= call.Operands.Count)
+            return;
+
+        if (call.Operands[0] is FieldReference && !IsDelegateReceiverOperand(call.Operands[rawReceiverIdx], delegateLocal, definitions, mTargetOffset, methodCodeOffset))
             return;
 
         if (invoke.IsVoid)
@@ -68,8 +127,73 @@ public static class DelegateInvokeRecovery
         call.SetOperand(0, invoke);
 
         // the receiver register holds invoke_impl_this rather than the delegate itself
-        call.SetOperand(invoke.IsVoid ? 1 : 2, delegateLocal);
+        var argBase = invoke.IsVoid ? 1 : 2;
+        call.SetOperand(argBase + thisSlotOffset, delegateLocal);
 
         callingConventions.RemapRawArguments(call, invoke);
+        if (returnsViaBuffer)
+            callingConventions.AddNativeReturnBuffer(call, invoke);
+    }
+
+    private static void RewriteTailJumpAsInvoke(MethodAnalysisContext method, Graphs.Block block, int idx,
+        Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke,
+        Dictionary<LocalVariable, Instruction> definitions, int mTargetOffset, int methodCodeOffset)
+    {
+        if (idx != block.Instructions.Count - 1)
+            return;
+        if (invoke.AppContext.InstructionSet.CallingConventionResolver is not { } callingConventions
+            || callingConventions.ReturnsViaHiddenBuffer(invoke)
+            || !callingConventions.HasRawArgumentLayout(call, invoke.AppContext))
+            return;
+
+        if (!method.IsVoid)
+        {
+            if (invoke.IsVoid || !NativeMethodInfoDispatchRecovery.SameType(invoke.ReturnType, method.ReturnType))
+                return;
+        }
+
+        if (call.Operands.Count <= 2)
+            return;
+        if (!IsDelegateReceiverOperand(call.Operands[2], delegateLocal, definitions, mTargetOffset, methodCodeOffset))
+            return;
+
+        // Build a probe instruction with the raw arguments so we can verify complete raw argument layout before mutating.
+        var rawArgs = call.Operands.Skip(2).ToList();
+        rawArgs[0] = delegateLocal;
+
+        LocalVariable? tailResult = null;
+        var ops = new List<IOperand>();
+        ops.Add(invoke);
+        if (!invoke.IsVoid)
+        {
+            var retReg = callingConventions.ReturnRegister(invoke);
+            tailResult = new LocalVariable("delegateTailResult_" + call.Index, new Register(null, retReg.Name + "_del_" + call.Index), invoke.ReturnType);
+            ops.Add(tailResult);
+        }
+        ops.AddRange(rawArgs);
+
+        var probe = new Instruction(call.Index, invoke.IsVoid ? OpCode.CallVoid : OpCode.Call, ops)
+        {
+            NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(),
+            NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList(),
+        };
+        if (!callingConventions.HasCompleteRawArguments(probe, invoke))
+            return;
+        callingConventions.RemapRawArguments(probe, invoke);
+
+        if (tailResult != null)
+            method.Locals.Add(tailResult);
+
+        call.OpCode = probe.OpCode;
+        call.IsVirtualCall = true;
+        call.SetOperands(probe.Operands.ToList());
+        call.NativeArgumentRegisters = probe.NativeArgumentRegisters;
+        call.NativeStackArgumentOffsets = probe.NativeStackArgumentOffsets;
+
+        var retIns = method.IsVoid
+            ? new Instruction(call.Index, OpCode.Return)
+            : new Instruction(call.Index, OpCode.Return, tailResult!);
+        block.Instructions.Add(retIns);
+        block.CalculateBlockType();
     }
 }

@@ -90,7 +90,7 @@ internal static class DynamicArrayTypeTestRecovery
         return changed;
     }
 
-    private static bool IsObject(IOperand value) => value is Immediate { Value: 0 }
+    private static bool IsObject(IOperand value) => value is Immediate { Value: 0 } or StringLiteral
         || value is LocalVariable { Type: { } type } && !type.IsValueType
             && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
                 or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext

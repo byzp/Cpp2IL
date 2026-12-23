@@ -50,7 +50,7 @@ internal static class NativeInternalCallRecovery
                 var ins = block.Instructions[i];
                 if (ins.OpCode != OpCode.Call || ins.IsVirtualCall || ins.HasNativeReturnBuffer || ins.IsNonReturning
                     || ins.Operands.Count == 0 || ins.Operands[0] is not Immediate { UnsignedValue: var va } || va == 0
-                    || method.AppContext.MethodsByAddress.ContainsKey(va))
+                    || method.AppContext.MethodsByAddress.TryGetValue(va, out var existing) && existing.Count == 1)
                     continue;
                 var target = NativeOutlinedHelperRecovery.GetOutlinedInternalCall(method.AppContext, va);
                 if (target == null || ReferenceEquals(target, method) || target.IsAbstract)
@@ -128,8 +128,17 @@ internal static class NativeInternalCallRecovery
         if (!IsCanonicalMissingMethodThrowBlock(method, graph, keys, throwBlock, nameVa))
             return false;
 
-        // 3. Verify storeBlock: stores rax to [cacheAddr], optionally copies rax -> ptrReg, jumps/falls through to callBlock.
-        if (!TryMatchStoreBlock(storeBlock, out var cacheAddr, out var storePtrReg, out var callBlock))
+        // 3. Step through any pure Nop/Jump-only bridge blocks from storeBlock's entry to the actual cache store block.
+        var bridgeBlocks = new List<Block>();
+        while (storeBlock.Predecessors.Count == 1 && storeBlock.Successors.Count == 1
+            && IsPureJumpBridge(storeBlock))
+        {
+            bridgeBlocks.Add(storeBlock);
+            storeBlock = storeBlock.Successors[0];
+        }
+
+        // Verify storeBlock: stores rax to [cacheAddr], optionally copies rax -> ptrReg, jumps/falls through to callBlock.
+        if (!TryMatchStoreBlock(storeBlock, out var cacheAddr, out var storePtrReg, out var callBlock, allowSharedStore: true))
             return false;
 
         // 4. Verify checkBlock: loads ptrReg = [cacheAddr], tests ptrReg == 0 -> slowBlock / callBlock.
@@ -137,11 +146,28 @@ internal static class NativeInternalCallRecovery
                 out var ptrReg, out var loadIdx, out var testStartIdx))
             return false;
 
-        // 5. Verify callBlock: predecessors are strictly {checkBlock, storeBlock}, and dispatches via IndirectCall or IndirectJump on ptrReg.
-        if (callBlock.Predecessors.Count != 2
-            || !callBlock.Predecessors.Contains(checkBlock)
-            || !callBlock.Predecessors.Contains(storeBlock))
-            return false;
+        // 5. Verify callBlock: either a single 2-pred diamond OR a closed multi-arm tail-merged fan-in
+        //    where EVERY predecessor of callBlock is either a checkBlock or a storeBlock for the EXACT SAME
+        //    (cacheAddr, ptrReg, resolvedMethod).
+        var matchedChecks = new List<(Block Check, Block Slow, int LoadIdx, int TestStartIdx)>
+        {
+            (checkBlock, slowBlock, loadIdx, testStartIdx)
+        };
+        var matchedStores = new List<Block> { storeBlock };
+
+        if (callBlock.Predecessors.Count == 2
+            && callBlock.Predecessors.Contains(checkBlock)
+            && callBlock.Predecessors.Contains(storeBlock)
+            && storeBlock.Predecessors.Count == 1)
+        {
+            // Fast canonical 1-arm diamond.
+        }
+        else
+        {
+            if (!TryVerifyClosedFanIn(method, graph, keys, callBlock, cacheAddr, ptrReg, resolvedMethod,
+                    out matchedChecks, out matchedStores))
+                return false;
+        }
 
         if (!TryFindIndirectDispatch(callBlock, ptrReg, out var callIdx, out var dispatchIns, out var isTailCall))
             return false;
@@ -225,30 +251,36 @@ internal static class NativeInternalCallRecovery
             callBlock.CalculateBlockType();
         }
 
-        // 9. Remove cache load + null-test + branch in checkBlock, rewiring directly to callBlock.
-        checkBlock.Instructions[loadIdx].OpCode = OpCode.Nop;
-        checkBlock.Instructions[loadIdx].SetOperands();
-        for (var i = testStartIdx; i < checkBlock.Instructions.Count - 1; i++)
+        // 9. Remove cache load + null-test + branch in every matched checkBlock, rewiring directly to callBlock.
+        foreach (var (chk, slw, lIdx, tIdx) in matchedChecks)
         {
-            checkBlock.Instructions[i].OpCode = OpCode.Nop;
-            checkBlock.Instructions[i].SetOperands();
+            chk.Instructions[lIdx].OpCode = OpCode.Nop;
+            chk.Instructions[lIdx].SetOperands();
+            for (var i = tIdx; i < chk.Instructions.Count - 1; i++)
+            {
+                chk.Instructions[i].OpCode = OpCode.Nop;
+                chk.Instructions[i].SetOperands();
+            }
+
+            var terminator = chk.Instructions[^1];
+            terminator.OpCode = OpCode.Jump;
+            terminator.SetOperands(callBlock);
+
+            chk.Successors.Remove(slw);
+            slw.Predecessors.Remove(chk);
+            if (!chk.Successors.Contains(callBlock))
+                chk.Successors.Add(callBlock);
+            if (!callBlock.Predecessors.Contains(chk))
+                callBlock.Predecessors.Add(chk);
+            chk.CalculateBlockType();
         }
 
-        var terminator = checkBlock.Instructions[^1];
-        terminator.OpCode = OpCode.Jump;
-        terminator.SetOperands(callBlock);
-
-        checkBlock.Successors.Remove(slowBlock);
-        slowBlock.Predecessors.Remove(checkBlock);
-        if (!checkBlock.Successors.Contains(callBlock))
-            checkBlock.Successors.Add(callBlock);
-        if (!callBlock.Predecessors.Contains(checkBlock))
-            callBlock.Predecessors.Add(checkBlock);
-        checkBlock.CalculateBlockType();
-
-        // Detach storeBlock from callBlock so callBlock has only checkBlock (and slowBlock/storeBlock become unreachable).
-        storeBlock.Successors.Remove(callBlock);
-        callBlock.Predecessors.Remove(storeBlock);
+        // Detach all matched storeBlocks from callBlock so the merged slow-path subgraph becomes unreachable.
+        foreach (var st in matchedStores)
+        {
+            st.Successors.Remove(callBlock);
+            callBlock.Predecessors.Remove(st);
+        }
 
         return true;
     }
@@ -445,17 +477,98 @@ internal static class NativeInternalCallRecovery
         return false;
     }
 
+    private static bool IsPureJumpBridge(Block block) =>
+        block.Instructions.All(ins => ins.OpCode is OpCode.Nop or OpCode.Jump);
+
+    private static bool TryVerifyClosedFanIn(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        BaseKeyFunctionAddresses keys,
+        Block callBlock,
+        long cacheAddr,
+        Register ptrReg,
+        MethodAnalysisContext resolvedMethod,
+        out List<(Block Check, Block Slow, int LoadIdx, int TestStartIdx)> checks,
+        out List<Block> stores)
+    {
+        checks = [];
+        stores = [];
+        var checkMap = new Dictionary<Block, (Block Slow, int LoadIdx, int TestStartIdx)>();
+        var storeSet = new HashSet<Block>();
+
+        foreach (var pred in callBlock.Predecessors)
+        {
+            if (TryMatchStoreBlock(pred, out var stCache, out var stPtr, out var stCall, allowSharedStore: true)
+                && stCache == cacheAddr && stPtr.Number == ptrReg.Number && stCall == callBlock)
+            {
+                storeSet.Add(pred);
+                continue;
+            }
+            if (pred.Successors.Count == 2)
+            {
+                var otherSucc = pred.Successors.FirstOrDefault(s => s != callBlock);
+                if (otherSucc != null
+                    && TryMatchCheckBlock(graph, pred, otherSucc, callBlock, cacheAddr, ptrReg, out var chkPtr, out var lIdx, out var tIdx)
+                    && chkPtr.Number == ptrReg.Number)
+                {
+                    checkMap[pred] = (otherSucc, lIdx, tIdx);
+                    continue;
+                }
+            }
+            return false;
+        }
+
+        if (checkMap.Count == 0 || storeSet.Count == 0) return false;
+
+        // Every checkBlock's slowBlock must resolve to the exact same resolvedMethod, have a valid MissingMethodException throwBlock,
+        // and reach one of storeSet (possibly through pure Jump bridges).
+        var slowToStoreSource = new HashSet<Block>();
+        foreach (var kv in checkMap)
+        {
+            var chk = kv.Key;
+            var (slw, lIdx, tIdx) = kv.Value;
+            if (slw.Predecessors.Count != 1 || slw.Predecessors[0] != chk) return false;
+            if (!TryMatchSlowBlock(method, graph, keys, slw, out var armNameVa, out var armMethod, out var armStore, out var armThrow))
+                return false;
+            if (!ReferenceEquals(armMethod, resolvedMethod)) return false;
+            if (!IsCanonicalMissingMethodThrowBlock(method, graph, keys, armThrow, armNameVa)) return false;
+
+            var lastBeforeStore = slw.Successors.Count == 1 ? slw.Successors[0] : slw;
+            var cur = armStore;
+            while (!storeSet.Contains(cur))
+            {
+                if (cur.Predecessors.Count != 1 || cur.Successors.Count != 1 || !IsPureJumpBridge(cur))
+                    return false;
+                lastBeforeStore = cur;
+                cur = cur.Successors[0];
+            }
+            slowToStoreSource.Add(lastBeforeStore);
+            checks.Add((chk, slw, lIdx, tIdx));
+        }
+
+        // Every predecessor of every storeBlock in storeSet must come exclusively from one of the verified slow arms.
+        foreach (var st in storeSet)
+        {
+            if (st.Predecessors.Count == 0 || st.Predecessors.Any(p => !slowToStoreSource.Contains(p)))
+                return false;
+            stores.Add(st);
+        }
+
+        return true;
+    }
+
     private static bool TryMatchStoreBlock(
         Block storeBlock,
         out long cacheAddr,
         out Register ptrReg,
-        out Block callBlock)
+        out Block callBlock,
+        bool allowSharedStore = false)
     {
         cacheAddr = 0;
         ptrReg = new Register(null, "rax");
         callBlock = null!;
 
-        if (storeBlock.Predecessors.Count != 1 || storeBlock.Successors.Count != 1)
+        if ((!allowSharedStore && storeBlock.Predecessors.Count != 1) || storeBlock.Predecessors.Count == 0 || storeBlock.Successors.Count != 1)
             return false;
 
         callBlock = storeBlock.Successors[0];
@@ -675,13 +788,16 @@ internal static class NativeInternalCallRecovery
         if (retReg is { } retRegVal && retRegVal.Number == ptrReg.Number)
             return true;
 
-        // Walk forward in callBlock; if overwritten before read, definitely dead.
+        // Walk forward in callBlock; if overwritten or clobbered by a call before read, definitely dead.
         for (var i = callIdx + 1; i < callBlock.Instructions.Count; i++)
         {
             var ins = callBlock.Instructions[i];
             if (ins.OpCode == OpCode.Nop) continue;
             if (ReadsRegister(ins, ptrReg)) return false;
             if (ins.Destination is Register dst && dst.Number == ptrReg.Number) return true;
+            if ((ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
+                && ptrReg.Name is "rax" or "rcx" or "rdx" or "r8" or "r9" or "r10" or "r11")
+                return true;
         }
 
         // For volatile rax after a void or float-returning call, Win64 ABI clobbers rax.
@@ -719,6 +835,9 @@ internal static class NativeInternalCallRecovery
 
     private static bool ReadsRegister(Instruction ins, Register target)
     {
+        if (ins.OpCode == OpCode.UnknownValue)
+            return false;
+
         // A 32-bit or 64-bit IntegerInsert at bit offset 0 completely overwrites the full 64-bit register
         // (x86-64 32-bit writes zero-extend to 64 bits), so Operands[1] is NOT read!
         if (ins is { OpCode: OpCode.IntegerInsert, Operands: [Register, _, var insertVal, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })

@@ -495,6 +495,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         {
             LocalVariables.ResolveTypesAndFields(this);
             SsaSimplifier.Run(this);
+            DelegateInvokeRecovery.Run(this);
             NativeInterfaceCallRecovery.Run(this);
             WriteBarrierRecovery.Run(this);
             ClassInitializationGuardRecovery.Run(this);

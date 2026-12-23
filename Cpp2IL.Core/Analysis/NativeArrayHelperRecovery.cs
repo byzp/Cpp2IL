@@ -123,7 +123,7 @@ public static class NativeArrayHelperRecovery
             // an ArrayTypeMismatchException.
             if (helper.References && value is not Immediate { Value: 0 }
                 && !((IsSealedReferenceElement(arrayType.ElementType) || IsExactAllocation(method, array))
-                    && AssignableValue(arrayType.ElementType, value))
+                    && AssignableValue(method, arrayType.ElementType, value))
                 && !ArrayStoreTypeGuard.IsProven(method, instruction, array, value))
                 return false;
             instruction.OpCode = OpCode.Move;
@@ -225,11 +225,11 @@ public static class NativeArrayHelperRecovery
         return false;
     }
 
-    private static bool AssignableValue(TypeAnalysisContext element, IOperand value)
+    private static bool AssignableValue(MethodAnalysisContext method, TypeAnalysisContext element, IOperand value)
     {
         var type = value switch
         {
-            LocalVariable local => local.Type,
+            LocalVariable local => local.Type ?? InferStringLocalType(method, local),
             FieldReference field => field.Field.FieldType,
             StringLiteral => element.AppContext.SystemTypes.SystemStringType,
             _ => null,
@@ -242,6 +242,16 @@ public static class NativeArrayHelperRecovery
             if (ReferenceEquals(type, element) || type.FullName == element.FullName)
                 return true;
         return false;
+    }
+
+    private static TypeAnalysisContext? InferStringLocalType(MethodAnalysisContext method, LocalVariable local)
+    {
+        var defs = method.ControlFlowGraph!.Instructions.Where(i => ReferenceEquals(i.Destination, local)).ToList();
+        if (defs.Count == 0) return null;
+        if (defs.All(d => d is { OpCode: OpCode.Move, Operands: [_, StringLiteral or Immediate { Value: 0 }] }
+            || d is { OpCode: OpCode.Move, Operands: [_, LocalVariable { Type.FullName: "System.String" }] }))
+            return method.AppContext.SystemTypes.SystemStringType;
+        return null;
     }
 
     private static bool IsRead(MethodAnalysisContext method, LocalVariable local) =>

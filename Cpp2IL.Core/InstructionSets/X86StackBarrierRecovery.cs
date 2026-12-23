@@ -423,11 +423,29 @@ internal static class X86StackBarrierRecovery
                 }
                 continue;
             }
-            if (instruction.FlowControl is FlowControl.Return
-                or FlowControl.IndirectBranch or FlowControl.Interrupt or FlowControl.Exception) return false;
+            if (instruction.FlowControl == FlowControl.Return)
+            {
+                // Under the Windows x64 ABI (when flagInputs is provided), arithmetic status flags
+                // (CF/PF/AF/ZF/SF/OF) are volatile across function returns and cannot be observed by
+                // ABI-conforming callers. Raw Find(body) passes flagInputs == null and stays strict.
+                if (windowsAbi && flagInputs != null && (flags & ~ArithmeticStatusFlags) == 0) continue;
+                return false;
+            }
+            if (instruction.FlowControl == FlowControl.IndirectBranch)
+            {
+                if (windowsAbi && flagInputs != null && (flags & ~ArithmeticStatusFlags) == 0) continue;
+                return false;
+            }
+            if (instruction.FlowControl is FlowControl.Interrupt or FlowControl.Exception) return false;
             if (instruction.FlowControl is FlowControl.UnconditionalBranch or FlowControl.ConditionalBranch)
             {
-                if (!byAddress.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
+                if (!byAddress.TryGetValue(instruction.NearBranchTarget, out var target))
+                {
+                    if (instruction.FlowControl == FlowControl.UnconditionalBranch && windowsAbi && flagInputs != null
+                        && instruction.Op0Kind == OpKind.NearBranch64 && flagInputs.DoesNotRead(instruction.NearBranchTarget, flags))
+                        continue;
+                    return false;
+                }
                 pending.Push((target, flags));
                 if (instruction.FlowControl == FlowControl.UnconditionalBranch) continue;
             }

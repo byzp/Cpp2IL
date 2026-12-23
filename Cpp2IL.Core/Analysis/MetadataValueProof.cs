@@ -67,7 +67,7 @@ internal static class MetadataValueProof
             || method is OpenGenericSharedMethodAnalysisContext open && ReferenceEquals(gp.Owner, open.OpenDefinition),
         GenericInstanceTypeAnalysisContext generic => generic.GenericArguments.All(arg => OnlyOwnedGenericVariables(arg, method)),
         WrappedTypeAnalysisContext wrapped => OnlyOwnedGenericVariables(wrapped.ElementType, method),
-        _ => type.GenericParameters.Count == 0,
+        _ => type.GenericParameters.Count == 0 || ReferenceEquals(type, method.DeclaringType),
     };
 
     private static bool HasGenericVariable(TypeAnalysisContext type) => type switch
