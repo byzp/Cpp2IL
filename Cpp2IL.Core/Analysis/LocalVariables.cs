@@ -340,6 +340,7 @@ public static class LocalVariables
             changed |= NativeReferenceValueCopies.Run(method);
             changed |= StructArrayFieldRecovery.Run(method);
             changed |= MetadataResolver.ResolveFieldOffsets(method);
+            changed |= NativeListEnumeratorRecovery.Run(method);
             changed |= CompareExchangeRecovery.ResolveResultTypes(method);
             changed |= RgctxResolver.Run(method);
             changed |= PropagateStaticFieldStorage(method);

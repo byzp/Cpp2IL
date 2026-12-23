@@ -171,7 +171,8 @@ public static class MetadataResolver
                 var instruction = block.Instructions[instIdx];
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable storeBase, Index: null, Scale: 0, IsLocalStorage: false } storeMem, var storeSrc]
                     && storeMem.WidthBits is 16 or 32 or 64 or 128 && storeMem.RequiredAlignment == 0
-                    && TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method))
+                    && (TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
+                        || TryNarrowConstantZeroOverTrailingPadding(instruction, storeBase, storeMem, storeSrc, definitions, method)))
                 {
                     changed = true;
                     continue;
@@ -392,6 +393,69 @@ public static class MetadataResolver
             cursor += leaf.WidthBytes;
         }
         return cursor == end;
+    }
+
+    // When MSVC zeroes a scalar struct field plus adjacent trailing alignment padding in one
+    // wider constant-zero store (e.g. `mov qword ptr [valueTuple+8], 0` covering 4B `Item2` + 4B padding),
+    // narrow the zero store to the exact field so managed field resolution succeeds without fabricating a span.
+    private static bool TryNarrowConstantZeroOverTrailingPadding(Instruction instruction, LocalVariable storeBase,
+        MemoryOperand storeMem, IOperand rawSource, Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (storeBase.Type == null || storeMem.WidthBits is not (16 or 32 or 64)) return false;
+        if (!TryResolveConstantBits(rawSource, storeMem.WidthBits, definitions, out var low, out var high) || low != 0 || high != 0)
+            return false;
+
+        var owner = storeBase.Type is ByRefTypeAnalysisContext br ? br.ElementType : storeBase.Type;
+        if (!owner.IsValueType || owner.IsEnumType) return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var ownerSize = TypeSizes.UnboxedSize(owner, ptrSize);
+        var widthBytes = storeMem.WidthBits / 8;
+        if (ownerSize <= 0 || storeMem.Addend < 0 || storeMem.Addend + widthBytes > ownerSize) return false;
+
+        var start = storeMem.Addend;
+        var end = start + widthBytes;
+        var fieldRef = FindFieldReference(storeBase, start, allowInterior: false);
+        if (fieldRef == null) return false;
+        var fieldWidth = NativeScalarValueLayout.Width(fieldRef.Field.FieldType);
+        if (fieldWidth is null || fieldWidth.Value >= widthBytes) return false;
+
+        // Verify NO other instance field of `owner` overlaps `(start + fieldWidth .. end)`.
+        var checkStart = start + fieldWidth.Value;
+        if (owner is GenericInstanceTypeAnalysisContext git)
+        {
+            var packing = git.GenericType.Definition is { PackingSizeIsDefault: false } rawDef ? rawDef.PackingSize : 0;
+            var off = 0L;
+            foreach (var f in git.GenericType.Fields)
+            {
+                if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0) continue;
+                var instType = GenericInstantiation.Instantiate(f.FieldType, git.GenericArguments, []);
+                long fSz, fAl;
+                if (NativeScalarValueLayout.Width(instType) is { } sw) { fSz = sw; fAl = sw; }
+                else if (!instType.IsValueType) { fSz = ptrSize; fAl = ptrSize; }
+                else if (GenericInstanceFieldLayout.ComputeUnboxedLayout(instType, ptrSize) is { } sub) { fSz = sub.Size; fAl = sub.Alignment; }
+                else return false;
+                var effAl = packing == 0 ? fAl : System.Math.Min(fAl, packing);
+                off = (off + System.Math.Max(1, effAl) - 1) & ~(System.Math.Max(1, effAl) - 1);
+                if (off < end && off + fSz > checkStart) return false;
+                off += fSz;
+            }
+        }
+        else
+        {
+            foreach (var f in owner.Fields)
+            {
+                if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+                var fSz = NativeScalarValueLayout.Width(f.FieldType)
+                    ?? (f.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(f.FieldType, ptrSize) : ptrSize);
+                if (fSz is null or <= 0) return false;
+                if (f.Offset < end && f.Offset + fSz.Value > checkStart) return false;
+            }
+        }
+
+        // All trailing bytes in [start + fieldWidth .. end) are pure unobserved padding: narrow the zero store!
+        instruction.SetOperand(0, fieldRef);
+        instruction.SetOperand(1, new Immediate(0));
+        return true;
     }
 
     private static bool TrySplitCoalescedConstantFieldStore(Block block, int instIdx, Instruction instruction,

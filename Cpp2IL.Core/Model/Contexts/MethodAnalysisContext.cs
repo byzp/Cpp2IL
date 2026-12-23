@@ -512,6 +512,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ThrowHelperRecovery.RecoverLateMessageFactories(this);
         ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
         NativeListClearRecovery.Run(this);
+        NativeListEnumeratorRecovery.Run(this);
         NativeEmptyStringInitializationRecovery.Run(this);
         ExactTypeIdentityRecovery.Run(this);
         IntegerSliceRecovery.Run(this);

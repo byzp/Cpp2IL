@@ -28,12 +28,31 @@ internal static class NativeStackByRefLocals
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
 
         var calls = new List<(Instruction Call, MethodAnalysisContext Target, bool IsRawGeneric)>();
+        var boxCalls = new List<(Instruction Call, TypeAnalysisContext BoxedType)>();
         Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>>? methodInfoStates = null;
+        Dictionary<Instruction, Dictionary<int, TypeAnalysisContext>>? typeStates = null;
+        var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
         foreach (var ins in graph.Instructions)
         {
             if (!ins.IsCall || ins.Operands.Count == 0)
                 continue;
+
+            // Composite/non-scalar boxing (`il2cpp_value_box(TypeInfo(T), &stackSlot)`):
+            // scalar types (1/2/4/8B primitives/enums) stay with NativeBoxedStackStorage.
+            if (ins.OpCode == OpCode.Call && ins.Operands.Count >= 4 && !ins.IsVirtualCall && !ins.HasNativeReturnBuffer && !ins.IsNonReturning
+                && (ins.Operands[0] is StringLiteral { Value: "il2cpp_value_box" or "il2cpp_vm_object_box" }
+                    || ins.Operands[0] is Immediate boxAddr && boxAddr.UnsignedValue != 0
+                        && (boxAddr.UnsignedValue == keys.il2cpp_value_box || boxAddr.UnsignedValue == keys.il2cpp_vm_object_box))
+                && (ins.NativeArgumentRegisters == null || (ins.NativeArgumentRegisters.Count >= 2 && ins.NativeArgumentRegisters[0] == "rcx" && ins.NativeArgumentRegisters[1] == "rdx")))
+            {
+                typeStates ??= BoxTypeStates(method);
+                var boxedType = ResolveBoxType(ins.Operands[2], typeStates.TryGetValue(ins, out var ts) ? ts : null, method);
+                if (boxedType is { IsValueType: true, IsEnumType: false } && NativeScalarValueLayout.Width(boxedType) == null)
+                    boxCalls.Add((ins, boxedType));
+                continue;
+            }
+
             if (ins.NativeArgumentRegisters == null)
             {
                 var target = ins.Operands[0] as MethodAnalysisContext;
@@ -70,11 +89,15 @@ internal static class NativeStackByRefLocals
                     calls.Add((ins, concreteTarget, true));
             }
         }
-        if (calls.Count == 0) return;
+        if (calls.Count == 0 && boxCalls.Count == 0) return;
 
         var states = NativeStackReturnBuffers.StackAddresses(graph, true);
         var regions = new List<Region>();
         var rawTargetMap = calls.Where(c => c.IsRawGeneric).ToDictionary(c => c.Call, c => c.Target);
+        var boxCallMap = boxCalls.ToDictionary(b => b.Call, b => b.BoxedType);
+
+        foreach (var (boxCall, boxedType) in boxCalls)
+            TryAddCandidate(boxCall.Operands[3], boxedType, states[boxCall]);
 
         foreach (var (call, target, isRawGeneric) in calls)
         {
@@ -102,9 +125,23 @@ internal static class NativeStackByRefLocals
 
         if (regions.Count == 0) return;
 
+        // Also bind any private stack source range completely copied into a 16-byte candidate region via
+        // same-block 128-bit `movaps/movups/movdqa` (e.g. ValueTuple<Ref, int> built at [rsp+20h] and copied
+        // into [rsp+30h] before `il2cpp_value_box(..., &[rsp+30h])`).
+        var reverseCopies = FindReverse16ByteCopies(graph, regions, TryAddOffsetCandidate);
+
         // Validate all candidate regions in a single pass over graph.Instructions (O(N * log R) / O(N) instead of O(R * N)).
-        var validRegions = FilterValidRegions(method, graph, states, rawTargetMap, regions);
+        var validRegions = FilterValidRegions(method, graph, states, rawTargetMap, boxCallMap, regions);
         if (validRegions.Count == 0) return;
+
+        // Replace verified reverse 16-byte stack copies with whole-struct `Move destStorage, srcStorage` before rewriting accesses.
+        var validSet = new HashSet<Region>(validRegions);
+        foreach (var (loadIns, storeIns, srcRegion, dstRegion) in reverseCopies)
+        {
+            if (!validSet.Contains(srcRegion) || !validSet.Contains(dstRegion)) continue;
+            loadIns.OpCode = OpCode.Nop; loadIns.SetOperands();
+            storeIns.OpCode = OpCode.Move; storeIns.SetOperands(dstRegion.Storage, srcRegion.Storage);
+        }
 
         var storageTypes = new Dictionary<string, TypeAnalysisContext>(
             method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey) ?? []);
@@ -159,24 +196,152 @@ internal static class NativeStackByRefLocals
             if (size is < 8 or > 4096) return;
             var start = NativeStackReturnBuffers.Address(op, state);
             if (start == null || start.Value >= 0 || (long)start.Value + size > 0) return;
+            TryAddOffsetCandidate(start.Value, elemType);
+        }
+
+        Region? TryAddOffsetCandidate(int startOff, TypeAnalysisContext elemType)
+        {
+            var size = TypeSizes.UnboxedSize(elemType, ptrSize);
+            if (size is < 8 or > 4096 || startOff >= 0 || (long)startOff + size > 0) return null;
 
             if (!NativeStackValueArguments.IsManagedWholeValueLayout(elemType))
             {
                 try { NativeStackValueArguments.RequireStorageLayout(elemType, emitted: false, allowReferences: true); }
-                catch (DecompilerException) { return; }
+                catch (DecompilerException) { return null; }
             }
 
-            var existing = regions.FirstOrDefault(r => r.Start < (long)start.Value + size && start.Value < r.End);
+            var existing = regions.FirstOrDefault(r => r.Start < (long)startOff + size && startOff < r.End);
             if (existing != null)
             {
-                // If an overlapping candidate has a different layout, reject both conservatively.
-                if (existing.Start != start.Value || existing.Size != size || existing.Type.FullName != elemType.FullName)
+                if (existing.Start != startOff || existing.Size != size || existing.Type.FullName != elemType.FullName)
+                {
                     regions.Remove(existing);
-                return;
+                    return null;
+                }
+                return existing;
             }
 
-            regions.Add(new Region(start.Value, checked((int)size), elemType,
-                new Register(null, "native_stack_byref_" + (-start.Value).ToString("X")) { IsStorage = true }));
+            var created = new Region(startOff, checked((int)size), elemType,
+                new Register(null, "native_stack_byref_" + (-startOff).ToString("X")) { IsStorage = true });
+            regions.Add(created);
+            return created;
+        }
+    }
+
+    private static List<(Instruction Load, Instruction Store, Region Src, Region Dst)> FindReverse16ByteCopies(
+        ISILControlFlowGraph graph, List<Region> regions, System.Func<int, TypeAnalysisContext, Region?> addAtOffset)
+    {
+        var copies = new List<(Instruction, Instruction, Region, Region)>();
+        var initial = regions.Where(r => r.Size == 16).ToArray();
+        if (initial.Length == 0) return copies;
+        foreach (var block in graph.Blocks)
+        {
+            var insns = block.Instructions;
+            for (var i = 1; i < insns.Count; i++)
+            {
+                if (insns[i] is not { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 128 } dstSlot, Register vecReg] })
+                    continue;
+                var dstRegion = initial.FirstOrDefault(r => r.Start == dstSlot.Offset && r.Size == 16);
+                if (dstRegion == null) continue;
+                // Find the preceding 128-bit load into vecReg in the same block with no intervening calls or writes to vecReg.
+                for (var k = i - 1; k >= 0; k--)
+                {
+                    var prev = insns[k];
+                    if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
+                    if (prev.Destination is Register dr && dr.Number == vecReg.Number)
+                    {
+                        if (prev is { OpCode: OpCode.Move, Operands: [_, StackOffset { WidthBits: 128 } srcSlot] }
+                            && srcSlot.Offset != dstSlot.Offset)
+                        {
+                            // Ensure vecReg is not read after insns[i] in this block before being overwritten.
+                            var usedAfter = false;
+                            for (var j = i + 1; j < insns.Count; j++)
+                            {
+                                var aft = insns[j];
+                                if (aft.Operands.Any(o => o is Register r && r.Number == vecReg.Number && !ReferenceEquals(o, aft.Destination)))
+                                { usedAfter = true; break; }
+                                if (aft.Destination is Register ad && ad.Number == vecReg.Number) break;
+                            }
+                            if (!usedAfter && addAtOffset(srcSlot.Offset, dstRegion.Type) is { } srcRegion)
+                                copies.Add((prev, insns[i], srcRegion, dstRegion));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        return copies;
+    }
+
+    private static TypeAnalysisContext? ResolveBoxType(IOperand operand, Dictionary<int, TypeAnalysisContext>? state, MethodAnalysisContext method)
+    {
+        if (operand is TypeAnalysisContext t) return t;
+        if (operand is Register r && state != null && state.TryGetValue(r.Number, out var rt)) return rt;
+        if (operand is MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem)
+        {
+            var usage = method.AppContext.LibCpp2IlContext.GetRawTypeGlobalByAddress(unchecked((ulong)mem.Addend));
+            if (usage is { Type: LibCpp2IL.MetadataUsageType.TypeInfo, IsValid: true })
+                return method.AppContext.ResolveIl2CppType(usage.AsType());
+        }
+        return null;
+    }
+
+    private static Dictionary<Instruction, Dictionary<int, TypeAnalysisContext>> BoxTypeStates(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var outputs = cfg.Blocks.ToDictionary(b => b, _ => new Dictionary<int, TypeAnalysisContext>());
+        var queue = new Queue<Block>(cfg.Blocks);
+        var queued = new HashSet<Block>(cfg.Blocks);
+        var visits = 0;
+        while (queue.Count != 0)
+        {
+            if (++visits > 50000) break;
+            var block = queue.Dequeue(); queued.Remove(block);
+            var state = Entry(cfg, block, outputs);
+            foreach (var ins in block.Instructions) Step(method, ins, state);
+            if (state.Count == outputs[block].Count && state.All(p => outputs[block].TryGetValue(p.Key, out var v) && ReferenceEquals(v, p.Value)))
+                continue;
+            outputs[block] = state;
+            foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+        var states = new Dictionary<Instruction, Dictionary<int, TypeAnalysisContext>>();
+        foreach (var block in cfg.Blocks)
+        {
+            var state = Entry(cfg, block, outputs);
+            foreach (var ins in block.Instructions)
+            {
+                if (ins.IsCall) states[ins] = new Dictionary<int, TypeAnalysisContext>(state);
+                Step(method, ins, state);
+            }
+        }
+        return states;
+
+        static Dictionary<int, TypeAnalysisContext> Entry(ISILControlFlowGraph g, Block b, Dictionary<Block, Dictionary<int, TypeAnalysisContext>> outs)
+        {
+            if (b == g.EntryBlock || b.Predecessors.Count == 0) return new Dictionary<int, TypeAnalysisContext>();
+            var first = outs[b.Predecessors[0]];
+            if (first.Count == 0) return new Dictionary<int, TypeAnalysisContext>();
+            var s = new Dictionary<int, TypeAnalysisContext>(first);
+            for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
+            {
+                var po = outs[b.Predecessors[p]];
+                foreach (var pair in s.ToArray())
+                    if (!po.TryGetValue(pair.Key, out var v) || !ReferenceEquals(v, pair.Value)) s.Remove(pair.Key);
+            }
+            return s;
+        }
+
+        static void Step(MethodAnalysisContext m, Instruction ins, Dictionary<int, TypeAnalysisContext> state)
+        {
+            var type = ins is { OpCode: OpCode.Move, Operands: [Register, var src] } ? ResolveBoxType(src, state, m) : null;
+            if (ins.Destination is Register dst)
+            {
+                state.Remove(dst.Number);
+                if (type != null) state[dst.Number] = type;
+            }
+            if (ins.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                foreach (var name in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
+                    state.Remove(new Register(null, name).Number);
         }
     }
 
@@ -286,12 +451,26 @@ internal static class NativeStackByRefLocals
         ISILControlFlowGraph graph,
         Dictionary<Instruction, Dictionary<int, int>> states,
         Dictionary<Instruction, MethodAnalysisContext> rawTargetMap,
+        Dictionary<Instruction, TypeAnalysisContext> boxCallMap,
         List<Region> regions)
     {
         var invalid = new HashSet<Region>();
         foreach (var instruction in graph.Instructions)
         {
             if (invalid.Count == regions.Count) break;
+            if (boxCallMap.TryGetValue(instruction, out var boxedType))
+            {
+                var passedAddr = NativeStackReturnBuffers.Address(instruction.Operands[3], states[instruction]);
+                if (passedAddr != null)
+                {
+                    var pOff = passedAddr.Value;
+                    foreach (var region in regions)
+                        if (!invalid.Contains(region) && pOff >= region.Start && pOff < region.End
+                            && (pOff != region.Start || region.Type.FullName != boxedType.FullName))
+                            invalid.Add(region);
+                }
+                continue;
+            }
             if (instruction.IsCall && instruction.Operands.Count > 0)
             {
                 var callee = instruction.Operands[0] as MethodAnalysisContext;
