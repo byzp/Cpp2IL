@@ -23,6 +23,7 @@ internal static class NativeMethodInfoDispatchRecovery
         var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
             .ToDictionary(pair => pair.instruction, pair => pair.block);
         var dominators = new DominatorInfo(cfg);
+        var originMemo = new Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext?>();
         var changed = false;
         foreach (var call in cfg.Instructions)
         {
@@ -113,34 +114,40 @@ internal static class NativeMethodInfoDispatchRecovery
             ? homes[producer].Instructions.IndexOf(producer) < homes[consumer].Instructions.IndexOf(consumer)
             : dominators.Dominates(homes[producer], homes[consumer]);
 
-        RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer, HashSet<LocalVariable> seen)
+        RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer, HashSet<LocalVariable> active)
         {
             if (value is RuntimeMethodInfoAnalysisContext direct) return direct;
-            if (value is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var definition))
-                return null;
+            if (value is not LocalVariable local) return null;
+            if (!definitions.TryGetValue(local, out var definition)) return null;
             if (consumer.OpCode != OpCode.Phi && !Dominates(definition, consumer))
                 return null;
-            if (definition is { OpCode: OpCode.Move, Operands: [_, var source] })
-                return Origin(source, definition, seen);
-            if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            if (originMemo.TryGetValue(local, out var cached)) return cached;
+            if (!active.Add(local)) return null;
+            try
             {
-                var phiBlock = homes[definition];
-                RuntimeMethodInfoAnalysisContext? unified = null;
-                for (var edge = 1; edge < definition.Operands.Count; edge++)
+                if (definition is { OpCode: OpCode.Move, Operands: [_, var source] })
+                    return originMemo[local] = Origin(source, definition, active);
+                if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
                 {
-                    var incoming = definition.Operands[edge];
-                    if (incoming is LocalVariable incLocal && seen.Contains(incLocal)) continue;
-                    if (incoming is LocalVariable incCheck && definitions.TryGetValue(incCheck, out var incDef)
-                        && edge - 1 < phiBlock.Predecessors.Count && !dominators.Dominates(homes[incDef], phiBlock.Predecessors[edge - 1]))
-                        return null;
-                    var resolved = Origin(incoming, definition, new HashSet<LocalVariable>(seen));
-                    if (resolved == null) return null;
-                    if (unified == null) unified = resolved;
-                    else if (!ReferenceEquals(unified.RepresentedMethod, resolved.RepresentedMethod)) return null;
+                    var phiBlock = homes[definition];
+                    RuntimeMethodInfoAnalysisContext? unified = null;
+                    for (var edge = 1; edge < definition.Operands.Count; edge++)
+                    {
+                        var incoming = definition.Operands[edge];
+                        if (incoming is LocalVariable incLocal && active.Contains(incLocal)) continue;
+                        if (incoming is LocalVariable incCheck && definitions.TryGetValue(incCheck, out var incDef)
+                            && edge - 1 < phiBlock.Predecessors.Count && !dominators.Dominates(homes[incDef], phiBlock.Predecessors[edge - 1]))
+                            return originMemo[local] = null;
+                        var resolved = Origin(incoming, definition, active);
+                        if (resolved == null) return originMemo[local] = null;
+                        if (unified == null) unified = resolved;
+                        else if (!ReferenceEquals(unified.RepresentedMethod, resolved.RepresentedMethod)) return originMemo[local] = null;
+                    }
+                    return originMemo[local] = unified;
                 }
-                return unified;
+                return originMemo[local] = null;
             }
-            return null;
+            finally { active.Remove(local); }
         }
     }
 

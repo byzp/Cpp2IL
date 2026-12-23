@@ -296,9 +296,17 @@ internal static class NativeSharedCallRecovery
     }
 
     internal static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly)
-        => NarrowIntInput(caller, call, argument, bits, booleanOnly, new HashSet<LocalVariable>());
+    {
+        var graph = caller.ControlFlowGraph!;
+        var singleDefs = BuildSingleDefs(graph);
+        var dominators = new DominatorInfo(graph);
+        var homes = BuildHomes(graph);
+        return NarrowIntInput(caller, call, argument, bits, booleanOnly, singleDefs, homes, dominators, new HashSet<LocalVariable>(), new Dictionary<LocalVariable, bool>());
+    }
 
-    private static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly, HashSet<LocalVariable> seen)
+    private static bool NarrowIntInput(MethodAnalysisContext caller, Instruction call, IOperand argument, int bits, bool booleanOnly,
+        Dictionary<LocalVariable, Instruction> singleDefs, Dictionary<Instruction, Block> homes, DominatorInfo dominators,
+        HashSet<LocalVariable> active, Dictionary<LocalVariable, bool> memo)
     {
         if (argument is Immediate imm)
             return !booleanOnly || imm.Value is 0 or 1;
@@ -309,95 +317,142 @@ internal static class NativeSharedCallRecovery
             return true;
 
         if (argument is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } local) return false;
-        if (!seen.Add(local)) return true;
-        var graph = caller.ControlFlowGraph!;
-        var defs = graph.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).Take(2).ToArray();
-        if (defs.Length != 1) return false;
-        var def = defs[0];
-        if (call.OpCode != OpCode.Phi && !Dominates(graph, def, call)) return false;
-
-        if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
-            return NarrowIntInput(caller, def, moved, bits, booleanOnly, seen);
-        if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+        if (memo.TryGetValue(local, out var cached)) return cached;
+        if (!active.Add(local)) return true;
+        try
         {
-            var hasLeaf = false;
-            for (var i = 1; i < def.Operands.Count; i++)
-            {
-                var inc = def.Operands[i];
-                if (inc is LocalVariable incL && seen.Contains(incL)) continue;
-                hasLeaf = true;
-                if (!NarrowIntInput(caller, def, inc, bits, booleanOnly, new HashSet<LocalVariable>(seen))) return false;
-            }
-            return hasLeaf;
-        }
+            if (!singleDefs.TryGetValue(local, out var def)) return memo[local] = false;
+            if (call.OpCode != OpCode.Phi && !DominatesFast(homes, dominators, def, call)) return false;
 
-        // Handle `movzx r8d, dil` / `movzx r8d, di` lifting:
-        //   temp = IntegerExtract(src, 8/16, 0, 0)
-        //   local = IntegerInsert(prev, temp, 32, 0)
-        if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 32 }, Immediate { Value: 0 }] })
-        {
-            if (inserted is LocalVariable innerLocal)
+            if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
+                return memo[local] = NarrowIntInput(caller, def, moved, bits, booleanOnly, singleDefs, homes, dominators, active, memo);
+            if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
             {
-                if (booleanOnly && innerLocal.Type?.FullName == "System.Boolean") return true;
-                if (!booleanOnly && innerLocal.Type != null && NativeScalarValueLayout.Width(innerLocal.Type) == bits / 8) return true;
-                var innerDefs = graph.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, innerLocal)).Take(2).ToArray();
-                if (innerDefs.Length != 1 || !Dominates(graph, innerDefs[0], def)) return false;
-                def = innerDefs[0];
+                var hasLeaf = false;
+                for (var i = 1; i < def.Operands.Count; i++)
+                {
+                    var inc = def.Operands[i];
+                    if (inc is LocalVariable incL && active.Contains(incL)) continue;
+                    hasLeaf = true;
+                    if (!NarrowIntInput(caller, def, inc, bits, booleanOnly, singleDefs, homes, dominators, active, memo))
+                        return memo[local] = false;
+                }
+                return memo[local] = hasLeaf;
             }
-            else if (inserted is Immediate insImm)
-            {
-                return !booleanOnly || insImm.Value is 0 or 1;
-            }
-            else return false;
-        }
 
-        if (def is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
-            && width.Value == bits)
-            return true;
-        if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var narrowVal, Immediate insWidth, Immediate { Value: 0 }] }
-            && insWidth.Value == bits)
-        {
-            if (!booleanOnly) return true;
-            return narrowVal is Immediate { Value: 0 or 1 }
-                || narrowVal is LocalVariable { Type.FullName: "System.Boolean" };
+            // Handle `movzx r8d, dil` / `movzx r8d, di` lifting:
+            //   temp = IntegerExtract(src, 8/16, 0, 0)
+            //   local = IntegerInsert(prev, temp, 32, 0)
+            if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var inserted, Immediate { Value: 32 }, Immediate { Value: 0 }] })
+            {
+                if (inserted is LocalVariable innerLocal)
+                {
+                    if (booleanOnly && innerLocal.Type?.FullName == "System.Boolean") return memo[local] = true;
+                    if (!booleanOnly && innerLocal.Type != null && NativeScalarValueLayout.Width(innerLocal.Type) == bits / 8) return memo[local] = true;
+                    if (!singleDefs.TryGetValue(innerLocal, out var innerDef) || !DominatesFast(homes, dominators, innerDef, def))
+                        return memo[local] = false;
+                    def = innerDef;
+                }
+                else if (inserted is Immediate insImm)
+                {
+                    return memo[local] = !booleanOnly || insImm.Value is 0 or 1;
+                }
+                else return memo[local] = false;
+            }
+
+            if (def is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate width, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+                && width.Value == bits)
+                return memo[local] = true;
+            if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var narrowVal, Immediate insWidth, Immediate { Value: 0 }] }
+                && insWidth.Value == bits)
+            {
+                if (!booleanOnly) return memo[local] = true;
+                return memo[local] = narrowVal is Immediate { Value: 0 or 1 }
+                    || narrowVal is LocalVariable { Type.FullName: "System.Boolean" };
+            }
+            return memo[local] = false;
         }
-        return false;
+        finally { active.Remove(local); }
     }
 
     internal static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument)
-        => DwordInput(caller, call, argument, new HashSet<LocalVariable>());
+    {
+        if (argument is Immediate || Dword(TypeOf(argument, caller.AppContext))) return true;
+        if (argument is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" }) return false;
+        var graph = caller.ControlFlowGraph!;
+        var singleDefs = BuildSingleDefs(graph);
+        var dominators = new DominatorInfo(graph);
+        var homes = BuildHomes(graph);
+        return DwordInput(caller, call, argument, singleDefs, homes, dominators, new HashSet<LocalVariable>(), new Dictionary<LocalVariable, bool>());
+    }
 
-    private static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument, HashSet<LocalVariable> seen)
+    private static bool DwordInput(MethodAnalysisContext caller, Instruction call, IOperand argument,
+        Dictionary<LocalVariable, Instruction> singleDefs, Dictionary<Instruction, Block> homes, DominatorInfo dominators,
+        HashSet<LocalVariable> active, Dictionary<LocalVariable, bool> memo)
     {
         if (argument is Immediate || Dword(TypeOf(argument, caller.AppContext))) return true;
         // EAX-style writes and explicit bit extracts have Int64 temporaries in
         // ISIL. Their unique definition still proves the actual dword bits;
         // an arbitrary wide, pointer or unknown value supplies no such proof.
         if (argument is not LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" } local) return false;
-        if (!seen.Add(local)) return true;
-        var graph = caller.ControlFlowGraph!;
-        var definitions = graph.Instructions.Where(instruction => ReferenceEquals(instruction.Destination, local)).Take(2).ToArray();
-        if (definitions.Length != 1) return false;
-        var def = definitions[0];
-        if (call.OpCode != OpCode.Phi && !Dominates(graph, def, call)) return false;
-        if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }
-            or { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
-            return true;
-        if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
-            return DwordInput(caller, def, moved, seen);
-        if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+        if (memo.TryGetValue(local, out var cached)) return cached;
+        if (!active.Add(local)) return true;
+        try
         {
-            var hasLeaf = false;
-            for (var i = 1; i < def.Operands.Count; i++)
+            if (!singleDefs.TryGetValue(local, out var def)) return memo[local] = false;
+            if (call.OpCode != OpCode.Phi && !DominatesFast(homes, dominators, def, call)) return false;
+            if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+                or { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+                return memo[local] = true;
+            if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
+                return memo[local] = DwordInput(caller, def, moved, singleDefs, homes, dominators, active, memo);
+            if (def is { OpCode: OpCode.Phi, Operands.Count: > 1 })
             {
-                var inc = def.Operands[i];
-                if (inc is LocalVariable incL && seen.Contains(incL)) continue;
-                hasLeaf = true;
-                if (!DwordInput(caller, def, inc, new HashSet<LocalVariable>(seen))) return false;
+                var hasLeaf = false;
+                for (var i = 1; i < def.Operands.Count; i++)
+                {
+                    var inc = def.Operands[i];
+                    if (inc is LocalVariable incL && active.Contains(incL)) continue;
+                    hasLeaf = true;
+                    if (!DwordInput(caller, def, inc, singleDefs, homes, dominators, active, memo))
+                        return memo[local] = false;
+                }
+                return memo[local] = hasLeaf;
             }
-            return hasLeaf;
+            return memo[local] = false;
         }
-        return false;
+        finally { active.Remove(local); }
+    }
+
+    private static Dictionary<LocalVariable, Instruction> BuildSingleDefs(ISILControlFlowGraph graph)
+    {
+        var defs = new Dictionary<LocalVariable, Instruction>();
+        var multi = new HashSet<LocalVariable>();
+        foreach (var ins in graph.Instructions)
+        {
+            if (ins.Destination is not LocalVariable lv) continue;
+            if (defs.ContainsKey(lv)) multi.Add(lv);
+            else defs[lv] = ins;
+        }
+        foreach (var m in multi) defs.Remove(m);
+        return defs;
+    }
+
+    private static Dictionary<Instruction, Block> BuildHomes(ISILControlFlowGraph graph)
+    {
+        var homes = new Dictionary<Instruction, Block>();
+        foreach (var block in graph.Blocks)
+            foreach (var ins in block.Instructions)
+                homes[ins] = block;
+        return homes;
+    }
+
+    private static bool DominatesFast(Dictionary<Instruction, Block> homes, DominatorInfo dominators, Instruction producer, Instruction consumer)
+    {
+        if (!homes.TryGetValue(producer, out var defBlock) || !homes.TryGetValue(consumer, out var callBlock)) return false;
+        return defBlock == callBlock
+            ? defBlock.Instructions.IndexOf(producer) < callBlock.Instructions.IndexOf(consumer)
+            : dominators.Dominates(defBlock, callBlock);
     }
 
     private static bool Dominates(ISILControlFlowGraph graph, Instruction producer, Instruction consumer)
