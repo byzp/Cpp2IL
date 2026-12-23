@@ -215,7 +215,7 @@ public static class ThrowHelperRecovery
             if (!DeadCodeEliminator.UsedLocals(instruction).Any(copies.Contains)) continue;
             if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
                 && copies.Contains(source) && copies.Contains(destination)) continue;
-            if (instruction is { OpCode: OpCode.NullCheck, Operands: [LocalVariable checkedLocal] } && copies.Contains(checkedLocal)) continue;
+            if (instruction is { OpCode: OpCode.NullCheck, Operands: [LocalVariable checkedLocal, ..] } && copies.Contains(checkedLocal)) continue;
             if (instruction is { OpCode: OpCode.IntegerTestFlag, Operands: [_, LocalVariable left, LocalVariable right, Immediate { Value: 64 }, Immediate { Value: 0 }] }
                 && copies.Contains(left) && copies.Contains(right)) continue;
             if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable cmpLocal, Immediate { Value: 0 }] }

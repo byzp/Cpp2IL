@@ -59,6 +59,7 @@ internal static class ObjectAllocationRecovery
             var definition = current is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : current;
             if (definition.Methods.Any(m => m.Name == ".cctor")
                 && !(allocation.NativeAllocatorInitializesClass && SameType(current, type))
+                && !(!SameType(current, type) && (definition.Attributes & TypeAttributes.BeforeFieldInit) != 0)
                 && !IsExecutingOwnInitializer(context, current)
                 && !InitializedOnEveryPath(block, block.Instructions.IndexOf(allocation), current))
                 throw new DecompilerException("Object allocation class initialization order is not proven");
@@ -136,6 +137,8 @@ internal static class ObjectAllocationRecovery
                     return candidate;
                 }
                 if (candidate.OpCode == OpCode.Nop) continue;
+                if (candidate.OpCode == OpCode.NullCheck && candidate.Operands.Count >= 1
+                    && ReferenceEquals(candidate.Operands[0], allocation.Operands[0])) continue;
                 if (candidate.OpCode == OpCode.Jump && index == block.Instructions.Count - 1 && block.Successors.Count == 1) continue;
                 // Recognize an injected null-test guard immediately on the freshly allocated object:
                 //   IntegerTestFlag zf, obj, obj, 64, 0  (or CheckEqual zf, obj, 0)

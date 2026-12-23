@@ -80,6 +80,30 @@ internal static class NativeEmptyStringInitializationRecovery
             foreach (var successor in block.Successors) pending.Push(successor);
         }
         var initializedBy = slots.ToDictionary(pair => pair.Value.Initializer, pair => pair.Key);
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        // If a proven metadata initialization flag guard branches to `bypass` on `Flag != 0`,
+        // every empty-string slot proven to be initialized before `Flag = 1` is guaranteed
+        // initialized on that bypass edge (never on arbitrary unproven branch conditions).
+        var bypassEdgeSlots = new Dictionary<(Block Guard, Block Bypass), HashSet<ulong>>();
+        foreach (var guard in cfg.Blocks.Where(reachable.Contains))
+        {
+            if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump) continue;
+            if (FlagGuardPredicate(jump.Operands[1], definitions, new HashSet<LocalVariable>()) is not { } pred) continue;
+            if (MetadataInitializationFlagRecovery.GetProvenSlotsForFlag(method.AppContext, pred.FlagField) is not { Count: > 0 } provenForFlag) continue;
+            var matchedSlots = new HashSet<ulong>(provenForFlag.Where(slots.ContainsKey));
+            if (matchedSlots.Count == 0) continue;
+            var target = jump.Operands[0] switch
+            {
+                Block b => b,
+                Instruction ins => cfg.FindBlockByInstruction(ins),
+                _ => null,
+            };
+            if (target == null || !guard.Successors.Contains(target)) continue;
+            var other = guard.Successors.Single(s => s != target);
+            var bypass = pred.IsZero ? other : target;
+            bypassEdgeSlots[(guard, bypass)] = matchedSlots;
+        }
+
         var incoming = reachable.ToDictionary(block => block, block => block == cfg.EntryBlock ? new HashSet<ulong>() : new HashSet<ulong>(slots.Keys));
         var outgoing = reachable.ToDictionary(block => block, _ => new HashSet<ulong>(slots.Keys));
         var changed = true;
@@ -94,8 +118,15 @@ internal static class NativeEmptyStringInitializationRecovery
                     var predecessors = block.Predecessors.Where(reachable.Contains).ToArray();
                     if (predecessors.Length != 0)
                     {
-                        state.UnionWith(outgoing[predecessors[0]]);
-                        foreach (var predecessor in predecessors.Skip(1)) state.IntersectWith(outgoing[predecessor]);
+                        var firstEdge = new HashSet<ulong>(outgoing[predecessors[0]]);
+                        if (bypassEdgeSlots.TryGetValue((predecessors[0], block), out var extra0)) firstEdge.UnionWith(extra0);
+                        state.UnionWith(firstEdge);
+                        foreach (var predecessor in predecessors.Skip(1))
+                        {
+                            var edge = new HashSet<ulong>(outgoing[predecessor]);
+                            if (bypassEdgeSlots.TryGetValue((predecessor, block), out var extra)) edge.UnionWith(extra);
+                            state.IntersectWith(edge);
+                        }
                     }
                 }
                 if (!incoming[block].SetEquals(state)) { incoming[block] = new HashSet<ulong>(state); changed = true; }
@@ -124,7 +155,12 @@ internal static class NativeEmptyStringInitializationRecovery
         {
             if (instruction.IsCall)
             {
-                if (instruction.Operands[0] is MethodAnalysisContext target && initializedBy.TryGetValue(target, out var address)) state.Add(address);
+                if (instruction.Operands[0] is MethodAnalysisContext target)
+                {
+                    if (initializedBy.TryGetValue(target, out var address)) state.Add(address);
+                    // A resolved managed method cannot write an uninitialized native encoded token
+                    // back into a registered empty-string slot; keep proven slot initialization facts.
+                }
                 else state.Clear();
             }
             else if (instruction.OpCode is OpCode.IndirectCall or OpCode.Newobj or OpCode.NewException
@@ -141,6 +177,42 @@ internal static class NativeEmptyStringInitializationRecovery
             else if (instruction.OpCode is OpCode.AtomicOr or OpCode.CompareExchange) state.Clear();
         }
     }
+
+    private static (FieldAnalysisContext FlagField, bool IsZero)? FlagGuardPredicate(IOperand operand,
+        Dictionary<LocalVariable, Instruction> definitions, HashSet<LocalVariable> seen)
+    {
+        if (operand is FieldReference direct && IsFlagField(direct.Field)) return (direct.Field, false);
+        if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return FlagGuardPredicate(src, definitions, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && FlagGuardPredicate(inner, definitions, seen) is { } inv)
+            return (inv.FlagField, !inv.IsZero);
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var lhs, Immediate { Value: 0 }, Immediate { Value: 8 }, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && ResolveFlagField(lhs, definitions) is { } cmpFlag)
+            return (cmpFlag, true);
+        if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, var tLeft, var tRight, Immediate { Value: 8 }, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && ReferenceEquals(tLeft, tRight) && ResolveFlagField(tLeft, definitions) is { } testFlag)
+            return (testFlag, true);
+        if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] })
+        {
+            var isZero = def.OpCode == OpCode.CheckEqual;
+            if (b is Immediate { Value: 0 } && ResolveFlagField(a, definitions) is { } f1) return (f1, isZero);
+            if (a is Immediate { Value: 0 } && ResolveFlagField(b, definitions) is { } f2) return (f2, isZero);
+        }
+        return null;
+    }
+
+    private static FieldAnalysisContext? ResolveFlagField(IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def)
+            && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+            operand = src;
+        return operand is FieldReference f && IsFlagField(f.Field) ? f.Field : null;
+    }
+
+    private static bool IsFlagField(FieldAnalysisContext field) =>
+        field.IsStatic && field.DeclaringType.DeclaringAssembly.Name == MetadataInitializationFlagRecovery.AssemblyName
+        && field.Name.StartsWith("Flag_", System.StringComparison.Ordinal);
 
     internal static bool IsSlot(ApplicationAnalysisContext app, ulong address) =>
         app.GetExtraData<Dictionary<ulong, Storage>>(StateKey)?.ContainsKey(address) == true;

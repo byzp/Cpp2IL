@@ -440,6 +440,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
             SsaSimplifier.Run(this);
 
+        if (RuntimeMetadataInitializationRecovery.Run(this, latePass: false))
+            SsaSimplifier.Run(this);
+
         KeyFunctionRecovery.Run(this);
         if (SealedIsInstRecovery.Run(this))
         {
@@ -495,6 +498,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Types and dead native return slots are now known. Preserve the exact
         // exception constructor of proven null-check wrappers before trimming.
         NativeNullCheckRecovery.Run(this);
+        ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
 
         // Every call that was going to resolve now has. Any argument registers it ended up
         // not using are just keeping their definitions alive, so drop them.
@@ -508,6 +512,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaticStorageReadRecovery.Run(this);
         ExactTypeIdentityRecovery.Run(this);
         DeadCodeEliminator.Run(this);
+        if (RuntimeMetadataInitializationRecovery.Run(this, latePass: true))
+            DeadCodeEliminator.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 
         LocalVariables.RemoveUnused(this);
