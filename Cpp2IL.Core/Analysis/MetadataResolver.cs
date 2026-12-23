@@ -162,63 +162,287 @@ public static class MetadataResolver
             } while (copied);
         }
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        var definitions = MetadataValueProof.Definitions(method.ControlFlowGraph!.Instructions);
+
+        foreach (var block in method.ControlFlowGraph!.Blocks)
         {
-            for (var i = 0; i < instruction.Operands.Count; i++)
+            for (var instIdx = 0; instIdx < block.Instructions.Count; instIdx++)
             {
-                var operand = instruction.Operands[i];
-
-                if (operand is not MemoryOperand memory || memory.IsLocalStorage)
-                    continue;
-
-                // Has to be [base (local) + addend (field offset)]
-                if (memory.Index != null || memory.Scale != 0)
-                    continue;
-
-                if (memory.Base is not LocalVariable local || local?.Type == null)
-                    continue;
-
-                if (memory.WidthBits == 128 && memory.RequiredAlignment != 0)
-                    throw new DecompilerException("Cannot prove the native alignment of a vector memory access");
-
-                if (memory.WidthBits == 128 && memory.Addend == 0 && local.Type is PointerTypeAnalysisContext { ElementType.IsValueType: true } aggregatePointer
-                    && TypeSizes.UnboxedSize(aggregatePointer.ElementType, local.Type.AppContext.Binary.PointerSizeBytes) == 16)
+                var instruction = block.Instructions[instIdx];
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable storeBase, Index: null, Scale: 0, IsLocalStorage: false } storeMem, var storeSrc]
+                    && storeMem.WidthBits is 16 or 32 or 64 or 128 && storeMem.RequiredAlignment == 0
+                    && TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method))
                 {
-                    instruction.SetOperand(i, new FieldReference(NativeAggregateFieldAnalysisContext.Create(aggregatePointer.ElementType), local, 0));
                     changed = true;
                     continue;
                 }
-
-                if (memory.WidthBits == 128 && memory.Addend == 0 && local.Type is PointerTypeAnalysisContext pointer
-                    && pointer.ElementType.FullName is "System.Byte" or "System.SByte" or "System.Void" && instruction.OpCode == OpCode.Move
-                    && instruction.Operands[1 - i] is LocalVariable { Type: { IsValueType: true } } value)
+                for (var i = 0; i < instruction.Operands.Count; i++)
                 {
-                    instruction.SetOperand(i, new FieldReference(NativeAggregateFieldAnalysisContext.Create(value.Type), local, 0));
-                    changed = true;
-                    continue;
-                }
+                    var operand = instruction.Operands[i];
 
-                if (addresses.TryGetValue(local, out var addressedField))
-                {
-                    var storage = addressedField.Field is NativeScalarFieldAccessAnalysisContext access ? access.Storage : addressedField.Field;
-                    var offset = checked((int)(addressedField.Offset + memory.Addend));
-                    if (offset != storage.Offset && NativeScalarValueLayout.Width(storage.FieldType) != null)
-                        throw new DecompilerException("Cannot recover an interior native address as a complete scalar field");
-                    instruction.SetOperand(i, ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
-                        memory, i == 0 && instruction.OpCode == OpCode.Move));
-                    changed = true;
-                    continue;
-                }
+                    if (operand is not MemoryOperand memory || memory.IsLocalStorage)
+                        continue;
 
-                if (FindFieldReference(local, memory.Addend, memory.WidthBits is 8 or 16 or 32 or 64) is { } resolved)
-                {
-                    instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
-                    changed = true;
+                    // Has to be [base (local) + addend (field offset)]
+                    if (memory.Index != null || memory.Scale != 0)
+                        continue;
+
+                    if (memory.Base is not LocalVariable local || local?.Type == null)
+                        continue;
+
+                    if (memory.WidthBits == 128 && memory.RequiredAlignment != 0)
+                        throw new DecompilerException("Cannot prove the native alignment of a vector memory access");
+
+                    if (memory.WidthBits == 128 && memory.Addend == 0 && local.Type is PointerTypeAnalysisContext { ElementType.IsValueType: true } aggregatePointer
+                        && TypeSizes.UnboxedSize(aggregatePointer.ElementType, local.Type.AppContext.Binary.PointerSizeBytes) == 16)
+                    {
+                        instruction.SetOperand(i, new FieldReference(NativeAggregateFieldAnalysisContext.Create(aggregatePointer.ElementType), local, 0));
+                        changed = true;
+                        continue;
+                    }
+
+                    if (memory.WidthBits == 128 && memory.Addend == 0 && local.Type is PointerTypeAnalysisContext pointer
+                        && pointer.ElementType.FullName is "System.Byte" or "System.SByte" or "System.Void" && instruction.OpCode == OpCode.Move
+                        && instruction.Operands[1 - i] is LocalVariable { Type: { IsValueType: true } } value)
+                    {
+                        instruction.SetOperand(i, new FieldReference(NativeAggregateFieldAnalysisContext.Create(value.Type), local, 0));
+                        changed = true;
+                        continue;
+                    }
+
+                    if (addresses.TryGetValue(local, out var addressedField))
+                    {
+                        var storage = addressedField.Field is NativeScalarFieldAccessAnalysisContext access ? access.Storage : addressedField.Field;
+                        var offset = checked((int)(addressedField.Offset + memory.Addend));
+                        if (offset != storage.Offset && NativeScalarValueLayout.Width(storage.FieldType) != null)
+                            throw new DecompilerException("Cannot recover an interior native address as a complete scalar field");
+                        instruction.SetOperand(i, ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
+                            memory, i == 0 && instruction.OpCode == OpCode.Move));
+                        changed = true;
+                        continue;
+                    }
+
+                    if (FindFieldReference(local, memory.Addend, memory.WidthBits is 8 or 16 or 32 or 64) is { } resolved)
+                    {
+                        instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
+                        changed = true;
+                    }
                 }
             }
         }
 
         return changed;
+    }
+
+    private sealed record ConstantLeafField(FieldAnalysisContext RootField, int ByteOffsetInRoot, long AbsoluteOffset,
+        int WidthBytes, TypeAnalysisContext LeafType);
+
+    private static bool TrySplitCoalescedConstantFieldStore(Block block, int instIdx, Instruction instruction,
+        LocalVariable storeBase, MemoryOperand memory, IOperand rawSource,
+        Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (storeBase.Type == null) return false;
+        var staticOwner = (storeBase.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
+        var owner = staticOwner ?? storeBase.Type;
+        if (owner is ByRefTypeAnalysisContext byRef)
+        {
+            if (!byRef.ElementType.IsValueType) return false;
+            owner = byRef.ElementType;
+        }
+        if (owner is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext) return false;
+        if (owner.GenericParameters.Count != 0) return false;
+        if (staticOwner == null && (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
+            || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8))
+            return false;
+
+        if (!TryResolveConstantBits(rawSource, memory.WidthBits, definitions, out var lowBits, out var highBits))
+            return false;
+
+        var start = memory.Addend;
+        var widthBytes = memory.WidthBits / 8;
+        var end = start + widthBytes;
+
+        var directField = FindFieldReference(storeBase, start, allowInterior: true);
+        if (directField != null)
+        {
+            var directWidth = NativeFieldSpanAnalysisContext.Width(directField.Field.FieldType)
+                ?? (directField.Field.FieldType.IsValueType
+                    ? (int?)TypeSizes.UnboxedSize(directField.Field.FieldType, method.AppContext.Binary.PointerSizeBytes)
+                    : null);
+            if (directWidth != null && directField.Offset == directField.Field.Offset && directWidth >= widthBytes)
+                return false;
+            if (owner.IsValueType && staticOwner == null && widthBytes == 8
+                && NativeFieldSpanAnalysisContext.Width(directField.Field.FieldType) == 4)
+                return false;
+        }
+
+        var leaves = new List<ConstantLeafField>();
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        for (var current = owner; current != null; current = current.BaseType)
+        {
+            foreach (var field in current.Fields)
+            {
+                if (field.IsStatic != (staticOwner != null) || (field.Attributes & FieldAttributes.Literal) != 0 || field.Offset < 0)
+                    continue;
+                var fieldSize = NativeFieldSpanAnalysisContext.Width(field.FieldType)
+                    ?? (field.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(field.FieldType, ptrSize) : ptrSize);
+                if (fieldSize is null or <= 0)
+                {
+                    if (field.Offset >= start && field.Offset < end) return false;
+                    continue;
+                }
+                if (field.Offset >= end || field.Offset + fieldSize.Value <= start) continue;
+                if (!CollectConstantLeaves(field, field.FieldType, 0, field.Offset, start, end, ptrSize, leaves))
+                    return false;
+            }
+            if (staticOwner != null) break;
+        }
+
+        if (leaves.Count < 2) return false;
+        leaves.Sort((a, b) => a.AbsoluteOffset.CompareTo(b.AbsoluteOffset));
+
+        if (leaves[0].AbsoluteOffset != start || leaves[^1].AbsoluteOffset + leaves[^1].WidthBytes != end)
+            return false;
+
+        var replacements = new List<Instruction>(leaves.Count);
+        long prevEnd = start;
+        foreach (var leaf in leaves)
+        {
+            if (leaf.AbsoluteOffset < prevEnd || leaf.AbsoluteOffset + leaf.WidthBytes > end) return false;
+            if ((leaf.RootField.Attributes & FieldAttributes.InitOnly) != 0
+                && !((method.Name is ".ctor" or ".cctor") && ReferenceEquals(method.DeclaringType, leaf.RootField.DeclaringType)))
+                return false;
+
+            var relByte = (int)(leaf.AbsoluteOffset - start);
+            var leafBits = ExtractConstantBits(lowBits, highBits, relByte, leaf.WidthBytes);
+
+            if (!leaf.LeafType.IsValueType && leaf.LeafType is not PointerTypeAnalysisContext)
+            {
+                if (leafBits != 0) return false;
+            }
+            else if (leaf.LeafType.FullName == "System.Boolean" && leafBits is not (0 or 1))
+            {
+                return false;
+            }
+
+            IOperand valueOperand;
+            if (leaf.LeafType.FullName == "System.Single")
+                valueOperand = new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes(unchecked((int)leafBits)), 0));
+            else if (leaf.LeafType.FullName == "System.Double")
+                valueOperand = new DoubleLiteral(System.BitConverter.Int64BitsToDouble(unchecked((long)leafBits)));
+            else
+                valueOperand = new Immediate(unchecked((long)leafBits));
+
+            FieldReference fieldRef;
+            if (leaf.ByteOffsetInRoot == 0 && ReferenceEquals(leaf.LeafType, leaf.RootField.FieldType))
+            {
+                fieldRef = new FieldReference(leaf.RootField, storeBase, leaf.RootField.Offset);
+            }
+            else
+            {
+                var sliceMem = new MemoryOperand
+                {
+                    WidthBits = leaf.WidthBytes * 8,
+                    IsFloatingPoint = leaf.LeafType.FullName is "System.Single" or "System.Double",
+                };
+                fieldRef = new FieldReference(
+                    NativeScalarFieldAccessAnalysisContext.CreateSlice(leaf.RootField, sliceMem, leaf.ByteOffsetInRoot),
+                    storeBase, (int)leaf.AbsoluteOffset);
+            }
+            replacements.Add(new Instruction(instruction.Index, OpCode.Move, fieldRef, valueOperand));
+            prevEnd = leaf.AbsoluteOffset + leaf.WidthBytes;
+        }
+
+        instruction.OpCode = OpCode.Move;
+        instruction.SetOperands(replacements[0].Operands.ToList());
+        for (var r = 1; r < replacements.Count; r++)
+            block.Instructions.Insert(instIdx + r, replacements[r]);
+        return true;
+    }
+
+    private static bool CollectConstantLeaves(FieldAnalysisContext rootField, TypeAnalysisContext currentType,
+        int offsetInRoot, long absOffset, long start, long end, int ptrSize, List<ConstantLeafField> leaves)
+    {
+        if (NativeFieldSpanAnalysisContext.Width(currentType) is { } scalarWidth)
+        {
+            if (absOffset < start || absOffset + scalarWidth > end) return false;
+            leaves.Add(new ConstantLeafField(rootField, offsetInRoot, absOffset, scalarWidth, currentType));
+            return true;
+        }
+        if (!currentType.IsValueType || currentType is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext
+            || currentType.GenericParameters.Count != 0)
+            return false;
+
+        var subFields = currentType.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0 && f.Offset >= 0).ToArray();
+        if (subFields.Length == 0) return false;
+        foreach (var sub in subFields)
+        {
+            var subSize = NativeFieldSpanAnalysisContext.Width(sub.FieldType)
+                ?? (sub.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(sub.FieldType, ptrSize) : ptrSize);
+            if (subSize is null or <= 0) return false;
+            var subAbs = absOffset + sub.Offset;
+            if (subAbs >= end || subAbs + subSize.Value <= start) continue;
+            if (!CollectConstantLeaves(rootField, sub.FieldType, offsetInRoot + sub.Offset, subAbs, start, end, ptrSize, leaves))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool TryResolveConstantBits(IOperand operand, int widthBits, Dictionary<LocalVariable, Instruction> definitions,
+        out ulong lowBits, out ulong highBits)
+    {
+        lowBits = 0; highBits = 0;
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def))
+        {
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { operand = src; continue; }
+            if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var insSrc, Immediate { Value: 32 or 64 } insW, Immediate { Value: 0 }] })
+            {
+                // On x64, 32-bit IntegerInsert (e.g. `xor eax, eax` -> `IntegerInsert rax, old, 0, 32, 0`)
+                // ZERO-EXTENDS into the full 64-bit register! So if `insSrc` resolves to a 32-bit constant
+                // (especially 0), the full 64-bit value is `(uint)insSrc`.
+                if (insW.Value == 64 || widthBits <= 64)
+                {
+                    if (insW.Value == 32)
+                    {
+                        if (TryResolveConstantBits(insSrc, 32, definitions, out var subLow, out _))
+                        {
+                            lowBits = subLow & 0xFFFFFFFFUL;
+                            highBits = 0;
+                            return true;
+                        }
+                        return false;
+                    }
+                    operand = insSrc;
+                    continue;
+                }
+                return false;
+            }
+            if (def is { OpCode: OpCode.Xor, Operands: [_, var xLeft, var xRight] } && ReferenceEquals(xLeft, xRight))
+            {
+                lowBits = 0; highBits = 0; return true;
+            }
+            return false;
+        }
+        switch (operand)
+        {
+            case VectorZeroLiteral:
+                lowBits = 0; highBits = 0; return true;
+            case Immediate imm when widthBits <= 64:
+                lowBits = unchecked((ulong)imm.Value); highBits = 0; return true;
+            case DoubleLiteral dbl when widthBits == 64:
+                lowBits = unchecked((ulong)System.BitConverter.DoubleToInt64Bits(dbl.Value)); highBits = 0; return true;
+            case FloatLiteral flt when widthBits == 32:
+                lowBits = unchecked((uint)System.BitConverter.ToInt32(System.BitConverter.GetBytes(flt.Value), 0)); highBits = 0; return true;
+            default:
+                return false;
+        }
+    }
+
+    private static ulong ExtractConstantBits(ulong lowBits, ulong highBits, int byteOffset, int widthBytes)
+    {
+        var raw = byteOffset >= 8 ? (highBits >> ((byteOffset - 8) * 8)) : (lowBits >> (byteOffset * 8));
+        return widthBytes >= 8 ? raw : raw & ((1UL << (widthBytes * 8)) - 1UL);
     }
 
     private static FieldReference ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)

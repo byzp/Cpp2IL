@@ -6,6 +6,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
@@ -34,9 +35,19 @@ internal static class NativePropertyFieldReads
 
     internal static MethodAnalysisContext? FindGetter(FieldAnalysisContext field, MethodDefinition caller)
     {
-        var candidates = field.DeclaringType.Properties.Where(property => field.Name == "<" + property.Name + ">k__BackingField"
+        var autoCandidates = field.DeclaringType.Properties.Where(property => field.Name == "<" + property.Name + ">k__BackingField"
             && property.Getter is { } getter && IsAccessible(getter, caller) && Prove(field, getter)).Select(property => property.Getter!).ToArray();
-        return candidates.Length == 1 ? candidates[0] : null;
+        if (autoCandidates.Length == 1) return autoCandidates[0];
+        if (autoCandidates.Length > 1) return null;
+
+        // Also match proven pure property getters for non-auto-property private backing fields
+        // (e.g. UnityEngine.Vector2.zeroVector -> Vector2.get_zero, Vector3.zeroVector -> Vector3.get_zero).
+        var proven = field.DeclaringType.Properties
+            .Where(property => property.Getter is { } getter && getter.IsStatic == field.IsStatic
+                && IsAccessible(getter, caller) && Prove(field, getter))
+            .Select(property => property.Getter!)
+            .ToArray();
+        return proven.Length == 1 ? proven[0] : null;
     }
 
     internal static MethodAnalysisContext? FindSetter(FieldAnalysisContext field, MethodDefinition caller)
@@ -165,9 +176,11 @@ internal static class NativePropertyFieldReads
     {
         var app = field.AppContext;
         if (app.Binary is not PE { is32Bit: false } pe || app.InstructionSet is not X86InstructionSet
-            || field.IsStatic || field.Visibility != FieldAttributes.Private || getter.IsStatic || getter.IsVirtual || getter.IsAbstract
+            || field.Visibility != FieldAttributes.Private || field.IsStatic != getter.IsStatic
+            || (setter && field.IsStatic)
+            || getter.IsVirtual || getter.IsAbstract
             || getter.Parameters.Count != (setter ? 1 : 0) || getter.GenericParameters.Count != 0 || field.DeclaringType.GenericParameters.Count != 0
-            || field.DeclaringType.IsValueType && (field.DeclaringType.Definition?.HasCctor == true || field.DeclaringType.Methods.Any(method => method.Name == ".cctor"))
+            || !field.IsStatic && field.DeclaringType.IsValueType && (field.DeclaringType.Definition?.HasCctor == true || field.DeclaringType.Methods.Any(method => method.Name == ".cctor"))
             || !(setter ? getter.ReturnType.FullName == "System.Void" && getter.Parameters[0].ParameterType.FullName == field.FieldType.FullName
                     && field.FieldType.IsValueType && (field.Attributes & FieldAttributes.InitOnly) == 0
                 : getter.ReturnType.FullName == field.FieldType.FullName) || getter.DeclaringType != field.DeclaringType
@@ -177,13 +190,14 @@ internal static class NativePropertyFieldReads
         if (bytes.Length is < 2 or > 4096 || !pe.TryReadReadOnlyExecutableBytes(getter.UnderlyingPointer, bytes.Length, out var immutable)
             || !bytes.SequenceEqual(immutable) || !pe.TryReadReadOnlyUnrelocatedBytes(getter.UnderlyingPointer, bytes.Length, out _)) return false;
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        decoder.IP = getter.UnderlyingPointer;
         var body = new List<Instruction>();
-        while (decoder.IP < (ulong)bytes.Length)
+        while (decoder.IP < getter.UnderlyingPointer + (ulong)bytes.Length)
         {
             var instruction = decoder.Decode(); body.Add(instruction);
             if (instruction.FlowControl == FlowControl.Return) break;
         }
-        return MatchBody(field, body, setter);
+        return field.IsStatic ? MatchStaticGetter(field, body, app, pe) : MatchBody(field, body, setter);
     }
 
     internal static bool MatchBody(FieldAnalysisContext field, IReadOnlyList<Instruction> body, bool setter = false)
@@ -193,12 +207,20 @@ internal static class NativePropertyFieldReads
         var width = NativeScalarValueLayout.Width(field.FieldType)
             ?? NativeScalarValueLayout.RegisterWidth(field.FieldType) / 8
             ?? (NativeReferenceValueCopies.IsReference(field.FieldType) ? field.AppContext.Binary.PointerSizeBytes : 0);
-        if (width == 0 || field.Offset < 0 || body.Count != 2 || body[1].Mnemonic != Mnemonic.Ret || body[1].OpCount != 0) return false;
-        var load = body[0];
+        if (width == 0 || field.Offset < 0 || body.Count < 2 || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0) return false;
+        if (!setter && width == 8 && field.FieldType.IsValueType && NativeScalarValueLayout.RegisterWidth(field.FieldType) == 64
+            && body.Count == 5 && MatchFloatPairLoad(field.Offset, body.Take(4).ToArray(), Register.RCX))
+            return true;
+        if (body.Count != 2) return false;
+        return MatchSingleScalarLoadOrStore(field, width, body[0], Register.RCX, setter);
+    }
+
+    private static bool MatchSingleScalarLoadOrStore(FieldAnalysisContext field, int width, Instruction load, Register baseReg, bool setter)
+    {
         if (load.IsInvalid || load.HasLockPrefix || load.HasXacquirePrefix || load.HasXreleasePrefix || load.SegmentPrefix != Register.None
             || load.OpCount != 2 || (setter ? load.Op0Kind != OpKind.Memory || load.Op1Kind != OpKind.Register
                 : load.Op0Kind != OpKind.Register || load.Op1Kind != OpKind.Memory)
-            || load.MemoryBase != Register.RCX || load.MemoryIndex != Register.None || load.MemoryDisplacement64 != (ulong)field.Offset
+            || load.MemoryBase != baseReg || load.MemoryIndex != Register.None || load.MemoryDisplacement64 != (ulong)field.Offset
             || load.MemorySize.GetSize() != width) return false;
         if (field.FieldType.FullName is "System.Single" or "System.Double")
             return (setter ? load.Op1Register == Register.XMM1 : load.Op0Register == Register.XMM0)
@@ -206,6 +228,192 @@ internal static class NativePropertyFieldReads
         if (setter) return load.Mnemonic == Mnemonic.Mov && (width, load.Op1Register) is (1, Register.DL) or (2, Register.DX) or (4, Register.EDX) or (8, Register.RDX);
         return load.Mnemonic == Mnemonic.Mov && (width, load.Op0Register) is (1, Register.AL) or (2, Register.AX) or (4, Register.EAX) or (8, Register.RAX)
             || width is 1 or 2 && load.Mnemonic is Mnemonic.Movsx or Mnemonic.Movzx && load.Op0Register == Register.EAX;
+    }
+
+    private static bool MatchFloatPairLoad(int fieldOffset, IReadOnlyList<Instruction> insns, Register baseReg)
+    {
+        if (insns.Count != 4) return false;
+        foreach (var ins in insns)
+            if (ins.IsInvalid || ins.HasLockPrefix || ins.HasXacquirePrefix || ins.HasXreleasePrefix || ins.SegmentPrefix != Register.None)
+                return false;
+        if (insns[0].Mnemonic != Mnemonic.Movss || insns[0].Op0Kind != OpKind.Register || !insns[0].Op0Register.IsXMM()
+            || insns[0].Op1Kind != OpKind.Memory || insns[0].MemoryBase != baseReg || insns[0].MemoryIndex != Register.None
+            || insns[0].MemorySize.GetSize() != 4) return false;
+        if (insns[1].Mnemonic != Mnemonic.Movss || insns[1].Op0Kind != OpKind.Register || !insns[1].Op0Register.IsXMM()
+            || insns[1].Op1Kind != OpKind.Memory || insns[1].MemoryBase != baseReg || insns[1].MemoryIndex != Register.None
+            || insns[1].MemorySize.GetSize() != 4) return false;
+        var off0 = unchecked((long)insns[0].MemoryDisplacement64);
+        var off1 = unchecked((long)insns[1].MemoryDisplacement64);
+        Register lowXmm, highXmm;
+        if (off0 == fieldOffset && off1 == fieldOffset + 4) { lowXmm = insns[0].Op0Register; highXmm = insns[1].Op0Register; }
+        else if (off1 == fieldOffset && off0 == fieldOffset + 4) { lowXmm = insns[1].Op0Register; highXmm = insns[0].Op0Register; }
+        else return false;
+        if (lowXmm == highXmm) return false;
+        if (insns[2].Mnemonic != Mnemonic.Unpcklps || insns[2].Op0Kind != OpKind.Register || insns[2].Op1Kind != OpKind.Register
+            || insns[2].Op0Register != lowXmm || insns[2].Op1Register != highXmm) return false;
+        return insns[3].Mnemonic == Mnemonic.Movq && insns[3].Op0Kind == OpKind.Register && insns[3].Op0Register == Register.RAX
+            && insns[3].Op1Kind == OpKind.Register && insns[3].Op1Register == lowXmm;
+    }
+
+    private static bool MatchStaticGetter(FieldAnalysisContext field, IReadOnlyList<Instruction> body, ApplicationAnalysisContext app, PE pe)
+    {
+        if (body.Count < 4 || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0 || field.Offset < 0) return false;
+        var idx = 0;
+        var pushedRbx = false;
+        long subRsp = 0;
+        var destReg = Register.RCX;
+
+        if (idx < body.Count && body[idx].Mnemonic == Mnemonic.Push && body[idx].Op0Kind == OpKind.Register && body[idx].Op0Register == Register.RBX)
+        { pushedRbx = true; idx++; }
+        if (idx < body.Count && body[idx].Mnemonic == Mnemonic.Sub && body[idx].Op0Kind == OpKind.Register && body[idx].Op0Register == Register.RSP
+            && body[idx].Op1Kind.IsImmediate())
+        { subRsp = (long)body[idx].GetImmediate(1); idx++; }
+
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        var initAddr = keys.il2cpp_codegen_initialize_runtime_metadata;
+
+        // Optional metadata-init guard: cmp [flag], 0; [mov rbx, rcx]; jne after; lea rcx,[slot]; call init; lock or [rsp],0; mov [flag],1
+        if (idx < body.Count && body[idx].Mnemonic == Mnemonic.Cmp && body[idx].Op0Kind == OpKind.Memory
+            && body[idx].IsIPRelativeMemoryOperand && body[idx].MemorySize.GetSize() == 1
+            && body[idx].Op1Kind.IsImmediate() && body[idx].GetImmediate(1) == 0
+            && pe.IsUnwrittenWritableZeroFilledByte(body[idx].IPRelativeMemoryAddress))
+        {
+            var flagAddr = body[idx].IPRelativeMemoryAddress;
+            idx++;
+            if (pushedRbx && idx < body.Count && body[idx].Mnemonic == Mnemonic.Mov && body[idx].Op0Kind == OpKind.Register
+                && body[idx].Op0Register == Register.RBX && body[idx].Op1Kind == OpKind.Register && body[idx].Op1Register == Register.RCX)
+            { destReg = Register.RBX; idx++; }
+            if (idx >= body.Count || body[idx].Mnemonic != Mnemonic.Jne || body[idx].Op0Kind != OpKind.NearBranch64) return false;
+            var mergeIp = body[idx].NearBranchTarget;
+            idx++;
+            if (idx + 3 >= body.Count || body[idx].Mnemonic != Mnemonic.Lea || body[idx].Op0Register != Register.RCX
+                || !body[idx].IsIPRelativeMemoryOperand || !IsTypeInfoSlotFor(app, body[idx].IPRelativeMemoryAddress, field.DeclaringType)) return false;
+            idx++;
+            if (body[idx].Mnemonic != Mnemonic.Call || body[idx].Op0Kind != OpKind.NearBranch64 || body[idx].NearBranchTarget != initAddr) return false;
+            idx++;
+            if (body[idx].Mnemonic != Mnemonic.Or || !body[idx].HasLockPrefix || body[idx].MemoryBase != Register.RSP
+                || body[idx].MemoryIndex != Register.None || !body[idx].Op1Kind.IsImmediate() || body[idx].GetImmediate(1) != 0) return false;
+            idx++;
+            if (body[idx].Mnemonic != Mnemonic.Mov || body[idx].Op0Kind != OpKind.Memory || !body[idx].IsIPRelativeMemoryOperand
+                || body[idx].IPRelativeMemoryAddress != flagAddr || !body[idx].Op1Kind.IsImmediate() || body[idx].GetImmediate(1) != 1) return false;
+            if (body[idx].NextIP != mergeIp) return false;
+            idx++;
+        }
+
+        // Optional class-init guard: mov reg, [slot]; cmp dword ptr [reg+0xE0], 0; jne after; call il2cpp_runtime_class_init_actual
+        Register classReg = Register.None;
+        if (idx < body.Count && body[idx].Mnemonic == Mnemonic.Mov && body[idx].Op0Kind == OpKind.Register && body[idx].Op0Register.GetSize() == 8
+            && body[idx].Op1Kind == OpKind.Memory && body[idx].IsIPRelativeMemoryOperand && body[idx].MemorySize.GetSize() == 8
+            && IsTypeInfoSlotFor(app, body[idx].IPRelativeMemoryAddress, field.DeclaringType))
+        {
+            classReg = body[idx].Op0Register;
+            idx++;
+        }
+        else return false;
+
+        if (idx + 2 < body.Count && body[idx].Mnemonic == Mnemonic.Cmp && body[idx].Op0Kind == OpKind.Memory
+            && body[idx].MemoryBase == classReg && body[idx].MemoryIndex == Register.None && body[idx].MemoryDisplacement64 == 0xE0
+            && body[idx].MemorySize.GetSize() == 4 && body[idx].Op1Kind.IsImmediate() && body[idx].GetImmediate(1) == 0
+            && body[idx + 1].Mnemonic == Mnemonic.Jne && body[idx + 1].Op0Kind == OpKind.NearBranch64
+            && body[idx + 2].Mnemonic == Mnemonic.Call && body[idx + 2].Op0Kind == OpKind.NearBranch64
+            && X86ClassInitHelpers.IsClassInitializer(app, body[idx + 2].NearBranchTarget)
+            && body[idx + 2].NextIP == body[idx + 1].NearBranchTarget)
+        {
+            idx += 3;
+            // After call, classReg (if volatile) is reloaded from [slot].
+            if (idx < body.Count && body[idx].Mnemonic == Mnemonic.Mov && body[idx].Op0Kind == OpKind.Register && body[idx].Op0Register.GetSize() == 8
+                && body[idx].Op1Kind == OpKind.Memory && body[idx].IsIPRelativeMemoryOperand && body[idx].MemorySize.GetSize() == 8
+                && IsTypeInfoSlotFor(app, body[idx].IPRelativeMemoryAddress, field.DeclaringType))
+            {
+                classReg = body[idx].Op0Register;
+                idx++;
+            }
+        }
+
+        // Load static_fields: mov sfReg, [classReg + 0xB8]
+        if (idx >= body.Count || body[idx].Mnemonic != Mnemonic.Mov || body[idx].Op0Kind != OpKind.Register || body[idx].Op0Register.GetSize() != 8
+            || body[idx].Op1Kind != OpKind.Memory || body[idx].MemoryBase != classReg || body[idx].MemoryIndex != Register.None
+            || body[idx].MemoryDisplacement64 != 0xB8 || body[idx].MemorySize.GetSize() != 8) return false;
+        var staticFieldsReg = body[idx].Op0Register;
+        idx++;
+
+        // Match epilogue from the back: [add rsp, subRsp]; [pop rbx]; ret
+        var endIdx = body.Count - 1; // points to ret
+        if (pushedRbx)
+        {
+            endIdx--;
+            if (endIdx < idx || body[endIdx].Mnemonic != Mnemonic.Pop || body[endIdx].Op0Kind != OpKind.Register || body[endIdx].Op0Register != Register.RBX)
+                return false;
+        }
+        if (subRsp != 0)
+        {
+            endIdx--;
+            if (endIdx < idx || body[endIdx].Mnemonic != Mnemonic.Add || body[endIdx].Op0Kind != OpKind.Register || body[endIdx].Op0Register != Register.RSP
+                || !body[endIdx].Op1Kind.IsImmediate() || (long)body[endIdx].GetImmediate(1) != subRsp)
+                return false;
+        }
+
+        var payload = body.Skip(idx).Take(endIdx - idx).ToArray();
+        var size = field.FieldType.IsValueType ? TypeSizes.UnboxedSize(field.FieldType, app.Binary.PointerSizeBytes) : app.Binary.PointerSizeBytes;
+        if (field.FieldType.IsValueType && size > 8)
+            return MatchValueCopySequence(field, payload, staticFieldsReg, destReg, (int)size);
+        var width = NativeScalarValueLayout.Width(field.FieldType)
+            ?? NativeScalarValueLayout.RegisterWidth(field.FieldType) / 8
+            ?? (NativeReferenceValueCopies.IsReference(field.FieldType) ? app.Binary.PointerSizeBytes : 0);
+        if (width == 0) return false;
+        if (width == 8 && field.FieldType.IsValueType && NativeScalarValueLayout.RegisterWidth(field.FieldType) == 64
+            && payload.Length == 4 && MatchFloatPairLoad(field.Offset, payload, staticFieldsReg))
+            return true;
+        return payload.Length == 1 && MatchSingleScalarLoadOrStore(field, width, payload[0], staticFieldsReg, setter: false);
+    }
+
+    private static bool IsTypeInfoSlotFor(ApplicationAnalysisContext app, ulong va, TypeAnalysisContext expectedType)
+    {
+        var global = app.LibCpp2IlContext.GetRawTypeGlobalByAddress(va);
+        if (global is not { Type: LibCpp2IL.MetadataUsageType.TypeInfo }) return false;
+        var resolved = app.ResolveIl2CppType(global.AsType());
+        return ReferenceEquals(resolved, expectedType);
+    }
+
+    private static bool MatchValueCopySequence(FieldAnalysisContext field, IReadOnlyList<Instruction> payload,
+        Register sourceReg, Register destReg, int size)
+    {
+        try { if (NativeReferenceValueCopies.RequireCompleteLayout(field.FieldType) != size) return false; }
+        catch (DecompilerException) { return false; }
+        var words = new Dictionary<Register, (long Offset, int Width)>();
+        var covered = new bool[size];
+        var returned = false;
+        foreach (var instruction in payload)
+        {
+            if (instruction.IsInvalid || instruction.FlowControl != FlowControl.Next || instruction.HasLockPrefix
+                || instruction.HasXacquirePrefix || instruction.HasXreleasePrefix || instruction.SegmentPrefix != Register.None
+                || instruction.OpCount != 2) return false;
+            if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register == Register.RAX && instruction.Op1Register == destReg)
+            { if (words.ContainsKey(Register.RAX)) return false; returned = true; continue; }
+            if (instruction.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movups or Mnemonic.Movdqu or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movq)) return false;
+            var width = instruction.MemorySize.GetSize();
+            if (width is not (4 or 8 or 16) || instruction.MemoryIndex != Register.None) return false;
+            if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == sourceReg)
+            {
+                var offset = (long)instruction.MemoryDisplacement64 - field.Offset;
+                var register = instruction.Op0Register.GetFullRegister();
+                if (offset < 0 || offset + width > size || words.ContainsKey(register)
+                    || register == destReg || register == sourceReg) return false;
+                if (register == Register.RAX) returned = false;
+                words[register] = (offset, width);
+            }
+            else if (instruction.Op0Kind == OpKind.Memory && instruction.Op1Kind == OpKind.Register && instruction.MemoryBase == destReg
+                && words.TryGetValue(instruction.Op1Register.GetFullRegister(), out var source))
+            {
+                if (instruction.MemoryDisplacement64 != (ulong)source.Offset || width != source.Width) return false;
+                for (var offset = (int)source.Offset; offset < source.Offset + width; offset++)
+                { if (covered[offset]) return false; covered[offset] = true; }
+                words.Remove(instruction.Op1Register.GetFullRegister());
+            }
+            else return false;
+        }
+        return returned && words.Count == 0 && covered.All(value => value);
     }
 
     private static bool MatchValueGetter(FieldAnalysisContext field, IReadOnlyList<Instruction> body)

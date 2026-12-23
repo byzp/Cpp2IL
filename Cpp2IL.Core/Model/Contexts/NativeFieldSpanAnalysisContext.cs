@@ -57,7 +57,8 @@ internal sealed class NativeFieldSpanAnalysisContext : InjectedFieldAnalysisCont
     }
 
     internal static int? Width(TypeAnalysisContext type) => type is PointerTypeAnalysisContext
-        || type.FullName is "System.IntPtr" or "System.UIntPtr" ? type.AppContext.Binary.PointerSizeBytes : type.FullName switch
+        || type.FullName is "System.IntPtr" or "System.UIntPtr" ? type.AppContext.Binary.PointerSizeBytes
+        : type.IsEnumType && type.EnumUnderlyingType is { } underlying ? Width(underlying) : type.FullName switch
     {
         "System.Boolean" or "System.Byte" or "System.SByte" => 1,
         "System.Char" or "System.Int16" or "System.UInt16" => 2,

@@ -91,23 +91,29 @@ internal static class NativeScalarValueLayout
         var definition = generic?.GenericType ?? value;
         var layoutKind = definition.Attributes & Reflection.TypeAttributes.LayoutMask;
         var explicitLayout = layoutKind == Reflection.TypeAttributes.ExplicitLayout;
+        var autoLayout = layoutKind == Reflection.TypeAttributes.AutoLayout;
         if (!value.IsValueType || value.IsEnumType
             || generic == null && definition.GenericParameters.Count != 0
-            || layoutKind is not (Reflection.TypeAttributes.SequentialLayout or Reflection.TypeAttributes.ExplicitLayout)
-            || explicitLayout && generic != null)
+            || layoutKind is not (Reflection.TypeAttributes.SequentialLayout or Reflection.TypeAttributes.ExplicitLayout or Reflection.TypeAttributes.AutoLayout)
+            || (explicitLayout || autoLayout) && generic != null)
             throw new DecompilerException("Cannot prove a native scalar value layout");
         var managed = definition.GetExtraData<TypeDefinition>("AsmResolverType");
-        if (requireEmitted && (managed == null || (explicitLayout ? !managed.IsExplicitLayout : !managed.IsSequentialLayout)
+        if (requireEmitted && (managed == null
+            || (explicitLayout ? !managed.IsExplicitLayout : autoLayout ? !managed.IsAutoLayout : !managed.IsSequentialLayout)
             || managed.BaseType?.FullName != "System.ValueType"))
             throw new DecompilerException("Cannot prove the emitted scalar value layout");
         var fields = definition.Fields.Where(field => !field.IsStatic && (field.Attributes & Reflection.FieldAttributes.Literal) == 0).ToArray();
         var emitted = managed?.Fields.Where(field => !field.IsStatic).ToArray() ?? [];
+        if (autoLayout && fields.Length != 1)
+            throw new DecompilerException("Cannot prove a native scalar value layout");
         if (fields.Length == 0 || requireEmitted && fields.Length != emitted.Length)
             throw new DecompilerException("Native scalar fields differ from emitted fields");
         // The packing bits are unused when metadata selects the default. Match
         // the same effective packing that the assembly builder emits.
         var nativePacking = definition.Definition is { PackingSizeIsDefault: false } native ? native.PackingSize : 0;
         var managedPacking = managed?.ClassLayout?.PackingSize ?? 0;
+        if (autoLayout && (nativePacking != 0 || requireEmitted && managedPacking != 0))
+            throw new DecompilerException("Cannot prove a native scalar value layout");
         if (requireEmitted && nativePacking != managedPacking || nativePacking is not (0 or 1 or 2 or 4 or 8 or 16 or 32 or 64 or 128))
             throw new DecompilerException("Native scalar packing differs from emitted packing");
         var bytes = new bool[maximumSize]; var offset = 0; var extent = 0; var alignment = 1;

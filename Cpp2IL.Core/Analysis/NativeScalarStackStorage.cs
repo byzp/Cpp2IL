@@ -85,6 +85,7 @@ internal static class NativeScalarStackStorage
             }
             if (end - start is <= 0 or > 4096) throw new DecompilerException("Cannot bound overlapping native scalar stack storage");
             var size = (int)(end - start);
+            if (!RequiresByteStorage(graph, method, start, end, boxes, addresses)) continue;
             var name = "native_scalar_stack_" + (start < 0 ? "m" + (-(long)start).ToString("X") : start.ToString("X"));
             regions.Add(new Region(start, size, new Register(null, name) { IsStorage = true, LocalStorageSizeBytes = size }));
         }
@@ -137,6 +138,135 @@ internal static class NativeScalarStackStorage
             seeds.Add(new Instruction(-1, OpCode.Move, Access(region, slot), new Register(null, name)));
         }
         graph.EntryBlock.Instructions.InsertRange(0, seeds);
+    }
+
+    private readonly record struct DefShape(int Offset, int WidthBits, bool IsFloatingPoint, bool IsUninitialized)
+    {
+        internal static readonly DefShape Uninit = new(0, 0, false, true);
+    }
+
+    // Returns false when every read in [start, end) strictly observes a single reaching
+    // write of the exact same (Offset, WidthBits, IsFloatingPoint) shape with no AddressOf,
+    // boxing, or pointer alias — proving that distinct lifetimes (e.g. reused outgoing call
+    // stack slots across IFix branches) do NOT require byte-punned Int64 storage!
+    private static bool RequiresByteStorage(ISILControlFlowGraph graph, MethodAnalysisContext method,
+        int start, long end, Dictionary<Instruction, StackOffset> boxes, Dictionary<Instruction, Dictionary<int, int>> addresses)
+    {
+        var size = (int)(end - start);
+        if (boxes.Values.Any(slot => slot.Offset < end && (long)slot.Offset + slot.WidthBits / 8 > start))
+            return true;
+
+        foreach (var instruction in graph.Instructions)
+        {
+            foreach (var operand in instruction.Operands)
+            {
+                if (operand is AddressOf { Target: StackOffset addrSlot } && addrSlot.Offset >= start && addrSlot.Offset < end)
+                    return true;
+                if (operand is MemoryOperand mem && StackAccess(mem, addresses[instruction]) is { } alias
+                    && alias.Offset < end && (long)alias.Offset + System.Math.Max(1, alias.WidthBits / 8) > start)
+                    return true;
+                if (operand is StackOffset s && s.Offset < end && (long)s.Offset + System.Math.Max(1, s.WidthBits / 8) > start
+                    && s.WidthBits is not (8 or 16 or 32 or 64))
+                    return true;
+            }
+        }
+
+        // Seed entry bytes from incoming stack parameters if any overlap [start, end).
+        var entryState = new HashSet<DefShape>[size];
+        for (var i = 0; i < size; i++) entryState[i] = [DefShape.Uninit];
+        var displacement = method.IsStatic ? 0 : 1;
+        for (var p = 0; p < method.Parameters.Count; p++)
+        {
+            if (p + displacement >= method.ParameterOperands.Count
+                || method.ParameterOperands[p + displacement] is not StackOffset paramSlot) continue;
+            if (paramSlot.Offset >= end || paramSlot.Offset < start) continue;
+            var type = method.Parameters[p].ParameterType;
+            var w = NativeFieldSpanAnalysisContext.Width(type) ?? TypeSizes.UnboxedSize(type, method.AppContext.Binary.PointerSizeBytes);
+            if (w is not (1 or 2 or 4 or 8)) return true;
+            var shape = new DefShape(paramSlot.Offset, (int)w * 8, type.FullName is "System.Single" or "System.Double", false);
+            for (var b = paramSlot.Offset - start; b < paramSlot.Offset - start + (int)w && b < size; b++)
+                if (b >= 0) entryState[b] = [shape];
+        }
+
+        HashSet<DefShape>[] EmptyState()
+        {
+            var arr = new HashSet<DefShape>[size];
+            for (var i = 0; i < size; i++) arr[i] = [];
+            return arr;
+        }
+
+        HashSet<DefShape>[] CloneState(HashSet<DefShape>[] src)
+        {
+            var arr = new HashSet<DefShape>[size];
+            for (var i = 0; i < size; i++) arr[i] = new HashSet<DefShape>(src[i]);
+            return arr;
+        }
+
+        var blockOuts = graph.Blocks.ToDictionary(b => b, _ => EmptyState());
+        var queue = new Queue<Block>(graph.Blocks);
+        var queued = new HashSet<Block>(graph.Blocks);
+        var visits = 0;
+
+        while (queue.Count > 0)
+        {
+            if (++visits > 500000) return true;
+            var block = queue.Dequeue();
+            queued.Remove(block);
+
+            HashSet<DefShape>[] state;
+            if (block == graph.EntryBlock || block.Predecessors.Count == 0)
+            {
+                state = CloneState(entryState);
+            }
+            else
+            {
+                state = EmptyState();
+                foreach (var pred in block.Predecessors)
+                    for (var b = 0; b < size; b++)
+                        state[b].UnionWith(blockOuts[pred][b]);
+            }
+
+            foreach (var ins in block.Instructions)
+            {
+                // Check reads overlapping [start, end)
+                for (var idx = 0; idx < ins.Operands.Count; idx++)
+                {
+                    if (ins.Operands[idx] is not StackOffset readSlot) continue;
+                    var isWriteOnly = idx == 0 && ins.OpCode == OpCode.Move;
+                    if (isWriteOnly) continue;
+                    var readBytes = readSlot.WidthBits / 8;
+                    if (readSlot.Offset >= end || (long)readSlot.Offset + readBytes <= start) continue;
+                    if (readSlot.Offset < start || (long)readSlot.Offset + readBytes > end) return true;
+                    var expected = new DefShape(readSlot.Offset, readSlot.WidthBits, readSlot.IsFloatingPoint, false);
+                    for (var b = readSlot.Offset - start; b < readSlot.Offset - start + readBytes; b++)
+                        if (state[b].Count != 1 || !state[b].Contains(expected))
+                            return true;
+                }
+
+                // Apply strong write overwrite
+                if (ins.Destination is StackOffset writeSlot)
+                {
+                    var writeBytes = writeSlot.WidthBits / 8;
+                    if (writeSlot.Offset < end && (long)writeSlot.Offset + writeBytes > start)
+                    {
+                        if (writeSlot.Offset < start || (long)writeSlot.Offset + writeBytes > end) return true;
+                        var shape = new DefShape(writeSlot.Offset, writeSlot.WidthBits, writeSlot.IsFloatingPoint, false);
+                        for (var b = writeSlot.Offset - start; b < writeSlot.Offset - start + writeBytes; b++)
+                            state[b] = [shape];
+                    }
+                }
+            }
+
+            var same = true;
+            for (var b = 0; b < size; b++)
+                if (!blockOuts[block][b].SetEquals(state[b])) { same = false; break; }
+            if (same) continue;
+            blockOuts[block] = state;
+            foreach (var succ in block.Successors)
+                if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+
+        return false;
     }
 
     private static MemoryOperand Access(Region region, StackOffset slot)
