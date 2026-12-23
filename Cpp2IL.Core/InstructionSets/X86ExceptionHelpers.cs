@@ -22,6 +22,7 @@ internal static class X86ExceptionHelpers
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Functions> Cache = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, string?>> DefaultFactories = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, MessageFactory?>> MessageFactories = new();
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, bool>> InvalidCastRaisers = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, bool>> NonNullAllocations = new();
 
     internal static string? GetThrownType(ApplicationAnalysisContext app, ulong address)
@@ -98,6 +99,57 @@ internal static class X86ExceptionHelpers
             return null;
         }
         return null;
+    }
+
+    internal static bool IsInvalidCastRaiser(ApplicationAnalysisContext app, ulong address) => Supported(app) && address != 0
+        && InvalidCastRaisers.GetValue(app, _ => new()).GetOrAdd(address, target =>
+            FindInvalidCastRaiser(target, Cache.GetValue(app, FindFunctions), entry => ReadBody(app, entry), entry => ReadString(app, entry)));
+
+    internal static bool FindInvalidCastRaiser(ulong address, Functions functions,
+        Func<ulong, IReadOnlyList<Instruction>?> readBody, Func<ulong, string?> readString)
+    {
+        var visited = new HashSet<ulong>();
+        while (address != 0 && visited.Count < 6 && visited.Add(address))
+        {
+            var body = readBody(address);
+            if (body is { Count: 1 } && Direct(body[0], Mnemonic.Jmp)) { address = body[0].NearBranchTarget; continue; }
+            if (body is { Count: 3 } && Stack(body[0], Mnemonic.Sub, 0x28)
+                && Direct(body[1], Mnemonic.Call) && body[2].Code == Code.Int3)
+            { address = body[1].NearBranchTarget; continue; }
+            // sub rsp, 48h; mov r8, rdx; mov rdx, [rcx]; mov rdx, [rdx+40h]; lea rcx, [rsp+20h];
+            // call FormatInvalidCast; nop; lea rcx, [rsp+20h]; call c_str; mov rcx, rax;
+            // call GetInvalidCastException; xor edx, edx; mov rcx, rax; call Raise/StackReset; int3
+            if (body is not { Count: 15 } || !Stack(body[0], Mnemonic.Sub, 0x48)
+                || !Move(body[1], Register.R8, Register.RDX)
+                || body[2].Code != Code.Mov_r64_rm64 || body[2].Op0Register != Register.RDX || !PlainMemory(body[2], Register.RCX, 0)
+                || body[3].Code != Code.Mov_r64_rm64 || body[3].Op0Register != Register.RDX || !PlainMemory(body[3], Register.RDX, 0x40)
+                || body[4].Code != Code.Lea_r64_m || body[4].Op0Register != Register.RCX || !PlainMemory(body[4], Register.RSP, 0x20)
+                || !Direct(body[5], Mnemonic.Call)
+                || body[6].Mnemonic != Mnemonic.Nop
+                || body[7].Code != Code.Lea_r64_m || body[7].Op0Register != Register.RCX || !PlainMemory(body[7], Register.RSP, 0x20)
+                || !Direct(body[8], Mnemonic.Call) || !IsStdStringCStr(readBody(body[8].NearBranchTarget))
+                || !Move(body[9], Register.RCX, Register.RAX)
+                || !Direct(body[10], Mnemonic.Call)
+                || FindMessageFactory(body[10].NearBranchTarget, functions, readBody, readString) is not
+                    { FullTypeName: "System.InvalidCastException", Kind: MessageFactoryKind.ExceptionMessage }
+                || !ZeroEdx(body[11])
+                || !Move(body[12], Register.RCX, Register.RAX)
+                || !Direct(body[13], Mnemonic.Call)
+                || !(ProvePureRaiser(body[13].NearBranchTarget, functions.Raise, readBody)
+                    || FindStackResetRaiser(body[13].NearBranchTarget, functions.Raise, readBody) != null)
+                || body[14].Code != Code.Int3)
+                return false;
+            return true;
+        }
+        return false;
+
+        static bool IsStdStringCStr(IReadOnlyList<Instruction>? body)
+        {
+            if (body is not { Count: 2 } || body[0].Code != Code.Cmp_rm64_imm8 || body[0].Op0Kind != OpKind.Memory
+                || !PlainMemory(body[0], Register.RCX, 0x18) || body[0].Immediate8to64 != 0x10
+                || !Direct(body[1], Mnemonic.Jb)) return false;
+            return true;
+        }
     }
 
     internal static bool ReturnsNonNullAllocation(ApplicationAnalysisContext app, ulong address) => Supported(app) && address != 0

@@ -251,7 +251,7 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.GetType or OpCode.GetElementType, Destination: LocalVariable reflected })
                 reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction is { OpCode: OpCode.IsInst, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
+            if (instruction is { OpCode: OpCode.IsInst or OpCode.CastClass, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
                 result.Type = KeyFunctionRecovery.IsInstResultType(target, method.AppContext);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.DynamicIsInst, Destination: LocalVariable dynamicResult })

@@ -1,0 +1,505 @@
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.InstructionSets;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+
+namespace Cpp2IL.Core.Analysis;
+
+// Folds IL2CPP's proven checked-cast diamonds ending in il2cpp_codegen_raise_invalid_cast_exception
+// into `OpCode.CastClass dest, T, obj` (CIL `castclass T`):
+//   1. Non-sealed/interface: if (obj != null) { tmp = IsInst(obj, T); if (tmp == null) RaiseInvalidCast(obj, T); }
+//   2. Sealed class:         if (obj != null) { tmp = (obj->klass == T) ? obj : null; if (tmp == null) RaiseInvalidCast(obj, T); }
+// Never replaces a standalone RaiseInvalidCast(obj, T) call without the full cast diamond.
+internal static class CastClassRecovery
+{
+    internal static bool Run(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        if (!cfg.Instructions.Any(i => i.IsCall && i.Operands.Count >= 3 && i.Operands[0] is Immediate target
+                && X86ExceptionHelpers.IsInvalidCastRaiser(method.AppContext, target.UnsignedValue)))
+            return false;
+
+        var bits = method.AppContext.Binary.PointerSizeBytes * 8;
+        var changed = false;
+        while (TryRecoverOne(method, cfg, bits))
+            changed = true;
+
+        if (changed)
+        {
+            DeadCodeEliminator.Run(method);
+            cfg.RemoveUnreachableBlocks();
+            method.DominatorInfo = new DominatorInfo(cfg);
+        }
+        return changed;
+    }
+
+    private static bool TryRecoverOne(MethodAnalysisContext method, ISILControlFlowGraph cfg, int bits)
+    {
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+
+        foreach (var guard in cfg.Blocks.ToList())
+        {
+            if (guard.Successors.Count != 2
+                || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } guardJump
+                || NullPredicate(guardJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } nullPred)
+                continue;
+
+            var obj = nullPred.Object;
+            if (!IsManagedReference(obj.Type)) continue;
+
+            var guardTarget = JumpTarget(cfg, guardJump);
+            if (guardTarget == null || !guard.Successors.Contains(guardTarget)) continue;
+            var guardOther = guard.Successors.Single(s => s != guardTarget);
+
+            var nullEdge = nullPred.IsNull ? guardTarget : guardOther;
+            var check = nullPred.IsNull ? guardOther : guardTarget;
+
+            if (check == guard || check == cfg.EntryBlock || check == cfg.ExitBlock
+                || check.Predecessors is not [var checkPred] || checkPred != guard
+                || check.Successors.Count != 2
+                || check.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } checkJump)
+                continue;
+
+            // Try Shape 1: Non-sealed / Interface IsInst + RaiseInvalidCast
+            if (TryMatchIsInstCast(method, cfg, guard, guardJump, obj, nullEdge, check, checkJump, definitions, bits))
+                return true;
+
+            // Try Shape 2: Sealed exact-class-equality + RaiseInvalidCast (both 2-step cmove and direct branch)
+            if (TryMatchSealedCast(method, cfg, guard, guardJump, obj, nullEdge, check, checkJump, definitions, bits))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool TryMatchIsInstCast(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block guard, Instruction guardJump,
+        LocalVariable obj, Block nullEdge, Block check, Instruction checkJump,
+        Dictionary<LocalVariable, Instruction> definitions, int bits)
+    {
+        if (NullPredicate(checkJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } resNullPred)
+            return false;
+        if (!definitions.TryGetValue(resNullPred.Object, out var isInstDef)
+            || isInstDef is not { OpCode: OpCode.IsInst, Operands: [LocalVariable tmp, TypeAnalysisContext castType, var testedObj] }
+            || !ReferenceEquals(tmp, resNullPred.Object)
+            || !MetadataValueProof.SameValue(testedObj, obj, definitions)
+            || !IsCastReferenceTarget(castType)
+            || !check.Instructions.Contains(isInstDef))
+            return false;
+
+        // Check block must only contain IsInst + pure instructions.
+        foreach (var ins in check.Instructions)
+        {
+            if (ReferenceEquals(ins, isInstDef)) continue;
+            if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
+                or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] }) continue;
+            return false;
+        }
+
+        var checkTarget = JumpTarget(cfg, checkJump);
+        if (checkTarget == null || !check.Successors.Contains(checkTarget)) return false;
+        var checkOther = check.Successors.Single(s => s != checkTarget);
+        var throwBlock = resNullPred.IsNull ? checkTarget : checkOther;
+        var okEdge = resNullPred.IsNull ? checkOther : checkTarget;
+
+        if (!IsMatchingThrowBlock(method, throwBlock, obj, castType, definitions)) return false;
+
+        var region = new HashSet<Block> { check };
+        return RewriteToCastClass(method, cfg, guard, guardJump, obj, castType, tmp, nullEdge, okEdge, check, throwBlock, region, definitions);
+    }
+
+    private static bool TryMatchSealedCast(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block guard, Instruction guardJump,
+        LocalVariable obj, Block nullEdge, Block check, Instruction checkJump,
+        Dictionary<LocalVariable, Instruction> definitions, int bits)
+    {
+        if (ClassEqualityPredicate(checkJump.Operands[1], obj, definitions, bits, new HashSet<LocalVariable>()) is not { } classPred)
+            return false;
+        var castType = classPred.TargetType;
+        if (!IsSealedReferenceClass(castType)) return false;
+        if (!IsPureCheckBlock(check, obj, bits, definitions)) return false;
+
+        var checkTarget = JumpTarget(cfg, checkJump);
+        if (checkTarget == null || !check.Successors.Contains(checkTarget)) return false;
+        var checkOther = check.Successors.Single(s => s != checkTarget);
+        var matchBranch = classPred.IsEqual ? checkTarget : checkOther;
+        var failBranch = classPred.IsEqual ? checkOther : checkTarget;
+
+        // Sub-shape B2 (direct): matchBranch -> merge, failBranch -> throwBlock
+        if (IsMatchingThrowBlock(method, failBranch, obj, castType, definitions))
+        {
+            var region = new HashSet<Block> { check };
+            return RewriteToCastClass(method, cfg, guard, guardJump, obj, castType, obj, nullEdge, matchBranch, check, failBranch, region, definitions);
+        }
+
+        // Sub-shape B1 (cmove): matchBranch -> testBlock (passing obj), failBranch -> testBlock (passing 0)
+        // testBlock: phi tmp = (obj, 0); if (tmp == 0) goto throwBlock else goto okEdge
+        Block? testBlock = null;
+        Block? matchPass = null;
+        Block? failPass = null;
+        if (matchBranch.Successors is [var mNext] && failBranch == mNext)
+        { testBlock = mNext; matchPass = matchBranch; }
+        else if (failBranch.Successors is [var fNext] && matchBranch == fNext)
+        { testBlock = fNext; failPass = failBranch; }
+        else if (matchBranch.Successors is [var mNext2] && failBranch.Successors is [var fNext2] && mNext2 == fNext2)
+        { testBlock = mNext2; matchPass = matchBranch; failPass = failBranch; }
+
+        if (testBlock == null || testBlock == guard || testBlock == check || testBlock == cfg.EntryBlock || testBlock == cfg.ExitBlock)
+            return false;
+        if (matchPass != null && (matchPass.Predecessors is not [var mp] || mp != check || !IsPurePassThrough(matchPass))) return false;
+        if (failPass != null && (failPass.Predecessors is not [var fp] || fp != check || !IsPurePassThrough(failPass))) return false;
+
+        var matchPred = matchPass ?? check;
+        var failPred = failPass ?? check;
+        if (matchPred == failPred || testBlock.Predecessors.Count != 2
+            || !testBlock.Predecessors.Contains(matchPred) || !testBlock.Predecessors.Contains(failPred))
+            return false;
+
+        if (testBlock.Successors.Count != 2
+            || testBlock.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } testJump
+            || NullPredicate(testJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } tmpNullPred)
+            return false;
+
+        // Verify testBlock has a Phi defining tmpNullPred.Object as (obj on matchPred, 0 on failPred) and no side effects.
+        var tmp = tmpNullPred.Object;
+        Instruction? tmpPhi = null;
+        foreach (var ins in testBlock.Instructions)
+        {
+            if (ins.OpCode == OpCode.Phi)
+            {
+                if (ins.Operands.Count != 3 || ins.Destination is not LocalVariable dest) return false;
+                var mIdx = testBlock.Predecessors.IndexOf(matchPred);
+                var fIdx = testBlock.Predecessors.IndexOf(failPred);
+                if (ReferenceEquals(dest, tmp)
+                    && MetadataValueProof.SameValue(ins.Operands[mIdx + 1], obj, definitions)
+                    && IsZeroValue(ins.Operands[fIdx + 1], definitions))
+                {
+                    tmpPhi = ins;
+                    continue;
+                }
+                if (MetadataValueProof.SameValue(ins.Operands[mIdx + 1], ins.Operands[fIdx + 1], definitions))
+                    continue;
+                return false;
+            }
+            if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
+                or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }) continue;
+            return false;
+        }
+        if (tmpPhi == null) return false;
+
+        var testTarget = JumpTarget(cfg, testJump);
+        if (testTarget == null || !testBlock.Successors.Contains(testTarget)) return false;
+        var testOther = testBlock.Successors.Single(s => s != testTarget);
+        var throwBlock = tmpNullPred.IsNull ? testTarget : testOther;
+        var okEdge = tmpNullPred.IsNull ? testOther : testTarget;
+
+        if (!IsMatchingThrowBlock(method, throwBlock, obj, castType, definitions)) return false;
+
+        var cmoveRegion = new HashSet<Block> { check, testBlock };
+        if (matchPass != null) cmoveRegion.Add(matchPass);
+        if (failPass != null) cmoveRegion.Add(failPass);
+
+        return RewriteToCastClass(method, cfg, guard, guardJump, obj, castType, tmp, nullEdge, okEdge, testBlock, throwBlock, cmoveRegion, definitions);
+    }
+
+    private static bool RewriteToCastClass(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block guard, Instruction guardJump,
+        LocalVariable obj, TypeAnalysisContext castType, LocalVariable okValue,
+        Block nullEdge, Block okEdge, Block okSource, Block throwBlock, HashSet<Block> region,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        // Resolve common merge block (with optional single-predecessor pure pass-through blocks on nullEdge and/or okEdge).
+        Block? merge = null;
+        Block? nullPass = null;
+        Block? okPass = null;
+
+        if (nullEdge == okEdge)
+        { merge = nullEdge; }
+        else if (nullEdge.Successors is [var nNext] && nNext == okEdge)
+        { merge = okEdge; nullPass = nullEdge; }
+        else if (okEdge.Successors is [var oNext] && oNext == nullEdge)
+        { merge = nullEdge; okPass = okEdge; }
+        else if (nullEdge.Successors is [var nNext2] && okEdge.Successors is [var oNext2] && nNext2 == oNext2)
+        { merge = nNext2; nullPass = nullEdge; okPass = okEdge; }
+
+        if (merge == null || merge == guard || merge == cfg.EntryBlock || merge == cfg.ExitBlock || region.Contains(merge))
+            return false;
+
+        if (nullPass != null)
+        {
+            if (nullPass == guard || region.Contains(nullPass) || nullPass.Predecessors is not [var np] || np != guard || !IsPurePassThrough(nullPass))
+                return false;
+            region.Add(nullPass);
+        }
+        if (okPass != null)
+        {
+            if (okPass == guard || region.Contains(okPass) || okPass.Predecessors is not [var op] || op != okSource || !IsPurePassThrough(okPass))
+                return false;
+            region.Add(okPass);
+        }
+
+        var nullPredBlock = nullPass ?? guard;
+        var okPredBlock = okPass ?? okSource;
+        if (nullPredBlock == okPredBlock) return false;
+        if (!merge.Predecessors.Contains(nullPredBlock) || !merge.Predecessors.Contains(okPredBlock)) return false;
+
+        var diamondPreds = new HashSet<Block> { nullPredBlock, okPredBlock };
+
+        // Validate phis in merge: find cast result phi (0 on nullPredBlock, okValue/obj on okPredBlock).
+        Instruction? castPhi = null;
+        foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi))
+        {
+            if (phi.Operands.Count != merge.Predecessors.Count + 1 || phi.Destination is not LocalVariable) return false;
+            var nullIdx = merge.Predecessors.IndexOf(nullPredBlock);
+            var okIdx = merge.Predecessors.IndexOf(okPredBlock);
+            var nullVal = phi.Operands[nullIdx + 1];
+            var okVal = phi.Operands[okIdx + 1];
+
+            if (castPhi == null
+                && IsZeroValue(nullVal, definitions)
+                && (MetadataValueProof.SameValue(okVal, okValue, definitions) || MetadataValueProof.SameValue(okVal, obj, definitions)))
+            {
+                castPhi = phi;
+            }
+            else if (!MetadataValueProof.SameValue(nullVal, okVal, definitions))
+            {
+                return false;
+            }
+        }
+
+        // Verify no local defined inside `region` (including throwBlock if exclusively owned) escapes outside `region`.
+        var exclusiveThrow = throwBlock.Predecessors.All(p => region.Contains(p));
+        var checkedRegion = new HashSet<Block>(region);
+        if (exclusiveThrow) checkedRegion.Add(throwBlock);
+
+        var regionOutputs = new HashSet<LocalVariable>(checkedRegion.SelectMany(b => b.Instructions)
+            .Select(i => i.Destination).OfType<LocalVariable>());
+        foreach (var block in cfg.Blocks)
+        {
+            if (checkedRegion.Contains(block)) continue;
+            foreach (var ins in block.Instructions)
+            {
+                if (block == merge && ins.OpCode == OpCode.Phi)
+                {
+                    for (var p = 0; p < merge.Predecessors.Count; p++)
+                        if (!diamondPreds.Contains(merge.Predecessors[p]) && p + 1 < ins.Operands.Count
+                            && ins.Operands[p + 1] is LocalVariable l && regionOutputs.Contains(l))
+                            return false;
+                    continue;
+                }
+                if (DeadCodeEliminator.UsedLocals(ins).Any(regionOutputs.Contains))
+                    return false;
+            }
+        }
+
+        // Perform the rewrite into `OpCode.CastClass` at the end of `guard`.
+        var externalPreds = merge.Predecessors.Where(p => !diamondPreds.Contains(p)).ToList();
+        LocalVariable castDest;
+        if (castPhi != null && externalPreds.Count == 0)
+        {
+            castDest = (LocalVariable)castPhi.Destination!;
+            castDest.Type = castType;
+            merge.Instructions.Remove(castPhi);
+        }
+        else
+        {
+            castDest = new LocalVariable("cast", new Register(null, "cast_" + guardJump.Index), castType);
+            method.Locals.Add(castDest);
+        }
+
+        var keepIndices = new List<int>();
+        var repIdx = merge.Predecessors.IndexOf(okPredBlock);
+        for (var p = 0; p < merge.Predecessors.Count; p++)
+            if (!diamondPreds.Contains(merge.Predecessors[p]))
+                keepIndices.Add(p);
+
+        foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi).ToList())
+        {
+            var newOps = new List<IOperand> { phi.Operands[0] };
+            foreach (var k in keepIndices) newOps.Add(phi.Operands[k + 1]);
+            newOps.Add(ReferenceEquals(phi, castPhi) ? castDest : phi.Operands[repIdx + 1]);
+            if (newOps.Count == 2)
+            {
+                phi.OpCode = OpCode.Move;
+                phi.SetOperands(newOps[0], newOps[1]);
+            }
+            else
+            {
+                phi.SetOperands(newOps);
+            }
+        }
+
+        foreach (var removed in checkedRegion)
+        {
+            foreach (var s in removed.Successors) s.Predecessors.Remove(removed);
+            foreach (var p in removed.Predecessors) p.Successors.Remove(removed);
+            cfg.Blocks.Remove(removed);
+        }
+
+        guard.Instructions.RemoveAt(guard.Instructions.Count - 1);
+        guard.Instructions.Add(new Instruction(guardJump.Index, OpCode.CastClass, castDest, castType, obj));
+        guard.Instructions.Add(new Instruction(guardJump.Index, OpCode.Jump, merge));
+
+        guard.Successors.Clear();
+        guard.Successors.Add(merge);
+
+        merge.Predecessors.Clear();
+        foreach (var p in externalPreds) merge.Predecessors.Add(p);
+        merge.Predecessors.Add(guard);
+
+        guard.CalculateBlockType();
+        merge.CalculateBlockType();
+        return true;
+    }
+
+    private static bool IsMatchingThrowBlock(MethodAnalysisContext method, Block block, LocalVariable obj,
+        TypeAnalysisContext targetType, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        Instruction? raiseCall = null;
+        foreach (var ins in block.Instructions)
+        {
+            if (ins.OpCode is OpCode.Nop or OpCode.Interrupt or OpCode.Return) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] })
+                continue;
+            if (raiseCall == null && ins.IsCall && ins.Operands.Count >= 3 && ins.Operands[0] is Immediate target
+                && X86ExceptionHelpers.IsInvalidCastRaiser(method.AppContext, target.UnsignedValue))
+            {
+                var firstArg = ins.OpCode == OpCode.Call ? 2 : 1;
+                if (ins.Operands.Count <= firstArg + 1) return false;
+                if (ins.NativeArgumentRegisters is { } regs && (regs.Count < 2 || regs[0] != "rcx" || regs[1] != "rdx"))
+                    return false;
+                var argObj = ins.Operands[firstArg];
+                var argType = ins.Operands[firstArg + 1];
+                if (!MetadataValueProof.SameValue(argObj, obj, definitions)) return false;
+                var resolvedArgType = MetadataValueProof.ExactType(argType, definitions);
+                if (resolvedArgType == null || !ReferenceEquals(resolvedArgType, targetType)) return false;
+                raiseCall = ins;
+                continue;
+            }
+            return false;
+        }
+        return raiseCall != null;
+    }
+
+    private static bool IsPureCheckBlock(Block check, LocalVariable obj, int bits, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        foreach (var ins in check.Instructions)
+        {
+            if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
+                or OpCode.IntegerCompareFlag) continue;
+            if (ins is { OpCode: OpCode.GetType, Operands: [LocalVariable, LocalVariable recv] }
+                && MetadataValueProof.SameValue(recv, obj, definitions)) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable baseLocal, Index: null, Scale: 0, Addend: 0,
+                    IsFloatingPoint: false, SignExtend: false, IsLocalStorage: false } mem] }
+                && mem.WidthBits == bits && (bits == 32 || !mem.ClearUpper32)
+                && MetadataValueProof.SameValue(baseLocal, obj, definitions)) continue;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsPurePassThrough(Block block)
+    {
+        foreach (var ins in block.Instructions)
+        {
+            if (ins.OpCode is OpCode.Nop or OpCode.Jump) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }) continue;
+            return false;
+        }
+        return true;
+    }
+
+    private static (LocalVariable Object, bool IsNull)? NullPredicate(IOperand operand, Dictionary<LocalVariable, Instruction> definitions, int bits, HashSet<LocalVariable> seen)
+    {
+        if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return NullPredicate(src, definitions, bits, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && NullPredicate(inner, definitions, bits, seen) is { } inv)
+            return (inv.Object, !inv.IsNull);
+        if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, LocalVariable left, LocalVariable right, Immediate width, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && width.Value == bits && ReferenceEquals(left, right))
+            return (left, true);
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate cmpWidth, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && cmpWidth.Value == bits)
+        {
+            if (a is LocalVariable la && IsZeroValue(b, definitions)) return (la, true);
+            if (b is LocalVariable lb && IsZeroValue(a, definitions)) return (lb, true);
+        }
+        if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var x, var y] })
+        {
+            var isNull = def.OpCode == OpCode.CheckEqual;
+            if (x is LocalVariable lx && IsZeroValue(y, definitions)) return (lx, isNull);
+            if (y is LocalVariable ly && IsZeroValue(x, definitions)) return (ly, isNull);
+        }
+        return null;
+    }
+
+    private static (TypeAnalysisContext TargetType, bool IsEqual)? ClassEqualityPredicate(IOperand operand, LocalVariable obj,
+        Dictionary<LocalVariable, Instruction> definitions, int bits, HashSet<LocalVariable> seen)
+    {
+        if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ClassEqualityPredicate(src, obj, definitions, bits, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ClassEqualityPredicate(inner, obj, definitions, bits, seen) is { } inv)
+            return (inv.TargetType, !inv.IsEqual);
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var left, var right, Immediate width, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && width.Value == bits)
+        {
+            if (IsHeaderOf(left, obj, bits, definitions) && MetadataValueProof.ExactType(right, definitions) is { } rt) return (rt, true);
+            if (IsHeaderOf(right, obj, bits, definitions) && MetadataValueProof.ExactType(left, definitions) is { } lt) return (lt, true);
+        }
+        if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] })
+        {
+            var isEq = def.OpCode == OpCode.CheckEqual;
+            if (IsHeaderOf(a, obj, bits, definitions) && MetadataValueProof.ExactType(b, definitions) is { } bt) return (bt, isEq);
+            if (IsHeaderOf(b, obj, bits, definitions) && MetadataValueProof.ExactType(a, definitions) is { } at) return (at, isEq);
+        }
+        return null;
+    }
+
+    private static bool IsHeaderOf(IOperand operand, LocalVariable obj, int bits, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def))
+        {
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { operand = src; continue; }
+            if (def is { OpCode: OpCode.GetType, Operands: [_, LocalVariable recv] })
+                return MetadataValueProof.SameValue(recv, obj, definitions);
+            return false;
+        }
+        return operand is MemoryOperand { Base: LocalVariable baseLocal, Index: null, Scale: 0, Addend: 0,
+            IsFloatingPoint: false, SignExtend: false, IsLocalStorage: false } mem
+            && mem.WidthBits == bits && (bits == 32 || !mem.ClearUpper32)
+            && MetadataValueProof.SameValue(baseLocal, obj, definitions);
+    }
+
+    private static bool IsZeroValue(IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def)
+            && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+            operand = src;
+        return operand is Immediate { Value: 0 };
+    }
+
+    private static Block? JumpTarget(ISILControlFlowGraph cfg, Instruction jump) => jump.Operands[0] switch
+    {
+        Block b => b,
+        Instruction ins => cfg.FindBlockByInstruction(ins),
+        _ => null,
+    };
+
+    private static bool IsCastReferenceTarget(TypeAnalysisContext type) =>
+        MetadataValueProof.IsClosedClassToken(type) && !type.IsValueType && KeyFunctionRecovery.IsInstTarget(type);
+
+    private static bool IsSealedReferenceClass(TypeAnalysisContext type) =>
+        IsCastReferenceTarget(type)
+        && (type.Attributes & TypeAttributes.Sealed) != 0
+        && !type.IsInterface
+        && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext);
+
+    private static bool IsManagedReference(TypeAnalysisContext? type) => type is { IsValueType: false }
+        && type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext
+            or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext);
+}

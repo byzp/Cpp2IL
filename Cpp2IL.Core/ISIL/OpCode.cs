@@ -215,4 +215,7 @@ public enum OpCode
 
     /// <summary>Constructs an exception with the proven parameterless constructor in op 2, into op 1.</summary>
     NewException,
+
+    /// <summary>Casts the reference at op 3 to the managed type at op 2 into op 1, throwing InvalidCastException on mismatch.</summary>
+    CastClass,
 }

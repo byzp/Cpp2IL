@@ -444,7 +444,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SsaSimplifier.Run(this);
 
         KeyFunctionRecovery.Run(this);
-        if (SealedIsInstRecovery.Run(this))
+        var castRecovered = SealedIsInstRecovery.Run(this);
+        castRecovered |= CastClassRecovery.Run(this);
+        if (castRecovered)
         {
             LocalVariables.ResolveTypesAndFields(this);
             SsaSimplifier.Run(this);

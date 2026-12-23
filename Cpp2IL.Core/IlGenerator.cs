@@ -517,6 +517,14 @@ public static class IlGenerator
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
+            case OpCode.CastClass:
+                if (instruction.Operands is not [_, TypeAnalysisContext castType, var castObject] || !KeyFunctionRecovery.IsInstTarget(castType) || castType.IsValueType)
+                    throw new DecompilerException("Cannot recover type cast without a valid managed reference type token");
+                LoadOperand(castObject, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
+                instructions.Add(CilOpCodes.Castclass, castType.ToTypeSignature().ToTypeDefOrRef());
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.GetElementType:
                 if (instruction.Operands[1] is not LocalVariable { Type.FullName: "System.Type" })
                     throw new DecompilerException("Cannot recover an array element type without its managed runtime type");

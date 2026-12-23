@@ -167,6 +167,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || X86ExceptionHelpers.GetDefaultFactoryType(app, address) != null
                 || X86ExceptionHelpers.GetMessageFactory(app, address) != null
                 || X86ExceptionHelpers.GetStackResetRaiser(app, address) != null
+                || X86ExceptionHelpers.IsInvalidCastRaiser(app, address)
                 || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address)) return true;
         }
         if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) != null

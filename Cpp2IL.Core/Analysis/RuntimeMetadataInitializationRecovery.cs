@@ -235,7 +235,7 @@ internal static class RuntimeMetadataInitializationRecovery
     {
         if (kind == MetadataUsageType.TypeInfo)
         {
-            if (ins.OpCode is OpCode.Newobj or OpCode.IsInst or OpCode.Box or OpCode.NewArr
+            if (ins.OpCode is OpCode.Newobj or OpCode.IsInst or OpCode.CastClass or OpCode.Box or OpCode.NewArr
                 && ins.Operands.Count >= 2 && ReferenceEquals(ins.Operands[1], local))
                 return true;
             if (ins.OpCode == OpCode.RunClassConstructor && ins.Operands.Count == 1 && ReferenceEquals(ins.Operands[0], local))
