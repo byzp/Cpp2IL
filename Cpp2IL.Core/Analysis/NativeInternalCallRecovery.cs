@@ -41,6 +41,44 @@ internal static class NativeInternalCallRecovery
         if (convention == null) return;
 
         var anyChanged = false;
+        // First rewrite calls to outlined internal-call thunks (e.g. `sub rsp, 28h; mov rax,[cache]; ...; jmp rax`)
+        // pre-SSA so float/double return registers (`xmm0`) and `ByRef` stack arguments bind cleanly.
+        foreach (var block in graph.Blocks)
+        {
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var ins = block.Instructions[i];
+                if (ins.OpCode != OpCode.Call || ins.IsVirtualCall || ins.HasNativeReturnBuffer || ins.IsNonReturning
+                    || ins.Operands.Count == 0 || ins.Operands[0] is not Immediate { UnsignedValue: var va } || va == 0
+                    || method.AppContext.MethodsByAddress.ContainsKey(va))
+                    continue;
+                var target = NativeOutlinedHelperRecovery.GetOutlinedInternalCall(method.AppContext, va);
+                if (target == null || ReferenceEquals(target, method) || target.IsAbstract)
+                    continue;
+
+                var managedArgs = convention.ResolveForManaged(target);
+                if (managedArgs.Length == 0) continue;
+                var icallArgs = managedArgs.Take(managedArgs.Length - 1).ToArray();
+                ins.NativeArgumentRegisters = null;
+                ins.NativeStackArgumentOffsets = null;
+                if (target.IsVoid)
+                {
+                    ins.OpCode = OpCode.CallVoid;
+                    var ops = new List<IOperand>(1 + icallArgs.Length) { target };
+                    ops.AddRange(icallArgs);
+                    ins.SetOperands(ops);
+                }
+                else
+                {
+                    var ops = new List<IOperand>(2 + icallArgs.Length) { target, convention.ReturnRegister(target) };
+                    ops.AddRange(icallArgs);
+                    ins.SetOperands(ops);
+                }
+                convention.AddNativeReturnBuffer(ins, target);
+                anyChanged = true;
+            }
+        }
+
         while (true)
         {
             var matched = false;
