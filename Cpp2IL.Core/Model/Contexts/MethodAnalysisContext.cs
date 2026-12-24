@@ -489,7 +489,21 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         WriteBarrierRecovery.Run(this);
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);
-        InterfaceDispatchRecovery.Run(this);
+        if (InterfaceDispatchRecovery.Run(this))
+        {
+            LocalVariables.ResolveTypesAndFields(this);
+            SsaSimplifier.Run(this);
+            var postIfCast = HierarchyIsInstRecovery.Run(this);
+            postIfCast |= SealedIsInstRecovery.Run(this);
+            postIfCast |= InlinedIsInstRecovery.Run(this);
+            postIfCast |= CastClassRecovery.Run(this);
+            postIfCast |= UnboxRecovery.Run(this);
+            if (postIfCast)
+            {
+                LocalVariables.ResolveTypesAndFields(this);
+                SsaSimplifier.Run(this);
+            }
+        }
 
         // Ensure newly recovered Newobj allocations carry their exact type BEFORE ResolveAmbiguousCalls
         // so COMDAT-folded exception constructors (e.g. ArgumentException/InvalidOperationException) disambiguate.

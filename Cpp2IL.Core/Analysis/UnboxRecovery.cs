@@ -105,7 +105,7 @@ internal static class UnboxRecovery
             {
                 // Handled by single-width dominated scalar path.
             }
-            else if (TryRecoverWholeStructPayloadLoads(method, cfg, okBlock, checkJump, obj, valueType, definitions))
+            else if (TryRecoverWholeStructPayloadLoads(method, cfg, okBlock, throwBlock, checkJump, obj, valueType, definitions))
             {
                 // Handled by 128-bit single-load or contiguous multi-chunk struct copy unbox path.
             }
@@ -222,7 +222,7 @@ internal static class UnboxRecovery
     //  (2) >8B closed non-Nullable value types copied chunk-by-chunk from `[obj+0x10 .. +0x10+size)`
     //      into a storage destination local (e.g. 24-byte `KeyValuePair<string, ES3Data>` in ES3Writer::Merge).
     private static bool TryRecoverWholeStructPayloadLoads(MethodAnalysisContext method, ISILControlFlowGraph cfg,
-        Block okBlock, Instruction checkJump, LocalVariable obj, TypeAnalysisContext valueType,
+        Block okBlock, Block throwBlock, Instruction checkJump, LocalVariable obj, TypeAnalysisContext valueType,
         Dictionary<LocalVariable, Instruction> definitions)
     {
         if (valueType.IsEnumType) return false;
@@ -296,14 +296,60 @@ internal static class UnboxRecovery
         if (copyDst == null || loads.Count < 2 || stores.Count != loads.Count || !covered.All(x => x))
             return false;
 
-        // Verify none of the chunk registers are read outside `stores`, and all accesses on `copyDst` stay within [0..size).
+        // Verify none of the chunk registers escape outside `stores` except into `throwBlock` (when being deleted)
+        // or callee-unused speculative native argument slots (reached directly or transitively through Move/Phi).
         var storeSet = new HashSet<Instruction>(stores.Select(s => s.Ins));
         var loadSet = new HashSet<Instruction>(loads.Select(l => l.Ins));
+        var throwSet = throwBlock.Predecessors.Count == 1 ? new HashSet<Instruction>(throwBlock.Instructions) : null;
+        var benignSpeculativeClears = new List<(Instruction Call, int OpIdx, bool IsXmm)>();
         foreach (var l in loads)
         {
-            if (cfg.Instructions.Any(other => !storeSet.Contains(other) && !loadSet.Contains(other)
-                && DeadCodeEliminator.UsedLocals(other).Contains(l.Reg)))
-                return false;
+            var reached = new HashSet<LocalVariable> { l.Reg };
+            var queue = new Queue<LocalVariable>();
+            queue.Enqueue(l.Reg);
+            while (queue.Count > 0)
+            {
+                var cur = queue.Dequeue();
+                foreach (var other in cfg.Instructions)
+                {
+                    if (storeSet.Contains(other) || loadSet.Contains(other)) continue;
+                    if (throwSet != null && throwSet.Contains(other)) continue;
+                    if (!DeadCodeEliminator.UsedLocals(other).Contains(cur)) continue;
+                    if (other is { OpCode: OpCode.Move or OpCode.Phi, Destination: LocalVariable nextLocal }
+                        && other.Operands.Skip(1).All(o => !ReferenceEquals(o, cur) || o is LocalVariable))
+                    {
+                        if (reached.Add(nextLocal)) queue.Enqueue(nextLocal);
+                        continue;
+                    }
+                    if (other.IsCall)
+                    {
+                        var argStart = other.OpCode == OpCode.Call ? 2 : 1;
+                        var allBenign = true;
+                        for (var oi = 0; oi < other.Operands.Count; oi++)
+                        {
+                            if (other.OpCode == OpCode.Call && oi == 1) continue;
+                            var op = other.Operands[oi];
+                            if (ReferenceEquals(op, cur))
+                            {
+                                if (oi >= argStart && NativeReferenceValueCopies.CalleeDoesNotReadRegArg(method.AppContext, other, oi))
+                                {
+                                    benignSpeculativeClears.Add((other, oi, cur.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)));
+                                    continue;
+                                }
+                                allBenign = false;
+                                break;
+                            }
+                            if (oi != 0 && KeyFunctionRecovery.ReadLocals(op).Contains(cur))
+                            {
+                                allBenign = false;
+                                break;
+                            }
+                        }
+                        if (allBenign) continue;
+                    }
+                    return false;
+                }
+            }
         }
         foreach (var other in cfg.Instructions)
         {
@@ -317,6 +363,10 @@ internal static class UnboxRecovery
                 }
             }
         }
+
+        // Neutralize any surviving callee-unused speculative slots so dead Move/Phi chains collapse cleanly.
+        foreach (var (specCall, opIdx, isXmm) in benignSpeculativeClears)
+            specCall.SetOperand(opIdx, isXmm ? NativeReferenceValueCopies.DefaultClobberedArg(specCall, opIdx) : new Immediate(0));
 
         // Rewrite into `UnboxAny copyDst, valueType, obj`!
         copyDst.Type = valueType;

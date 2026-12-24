@@ -286,9 +286,8 @@ internal static class NativeReferenceValueCopies
                             var atRead = System.Array.IndexOf(body, load);
                             if (atRead < 0 || atRead >= end)
                             {
-                                // Check whether `load` is a hoisted dominating read from the exact same `owner`
-                                // with no intervening calls or potentially aliasing writes along any path to `block`
-                                // and with `owner` already proven non-null/safe at `load`.
+                                // Load happened in an earlier block — still eligible as a hoisted dominating read
+                                // when `owner` is safe and source-stable along all paths to `block`.
                                 if (atRead < 0 && !zero)
                                 {
                                     var lb = graph.FindBlockByInstruction(load);
@@ -296,7 +295,7 @@ internal static class NativeReferenceValueCopies
                                     {
                                         domInfo ??= new Graphs.DominatorInfo(graph);
                                         if (domInfo.Dominates(lb, block)
-                                            && IsHoistedLoadSafeAndStable(lb, load, block, System.Math.Min(firstRead, position), owner, destination, isReturnBufferAlias, reads))
+                                            && IsHoistedLoadSafeAndStable(lb, load, block, System.Math.Min(firstRead, position), owner, destination, isReturnBufferAlias, reads, definitions))
                                         {
                                             if (isUntypedWide) untypedWideSource = true;
                                             else owner.Type ??= rawSourceType;
@@ -713,7 +712,8 @@ internal static class NativeReferenceValueCopies
     }
 
     private static bool IsHoistedLoadSafeAndStable(Graphs.Block loadBlock, Instruction load, Graphs.Block useBlock, int useStopIdx,
-        LocalVariable owner, LocalVariable destination, bool isReturnBufferAlias, List<(Instruction Load, Graphs.Block LoadBlock)> recordedReads)
+        LocalVariable owner, LocalVariable destination, bool isReturnBufferAlias, List<(Instruction Load, Graphs.Block LoadBlock)> recordedReads,
+        Dictionary<LocalVariable, Instruction?> definitions)
     {
         var loadIdx = loadBlock.Instructions.IndexOf(load);
         if (loadIdx < 0) return false;
@@ -823,11 +823,17 @@ internal static class NativeReferenceValueCopies
         if (matchingOpIndices.Count == 0) return false;
 
         // If `use` itself provably does NOT read the Win64 XMM slot(s) holding `vector`
-        // (e.g. `il2cpp_value_box`, `il2cpp_array_new_specific`, or a resolved managed callee
-        // whose ABI signature does not use that XMM register), then `vector` is provably unread
-        // even without an intervening call!
-        if (app != null && use.IsCall && use.Operands.Count > 0 && use.NativeArgumentRegisters is { } nativeRegs)
+        // (e.g. `il2cpp_value_box`, `il2cpp_array_new_specific`, a resolved managed callee,
+        // or a `RuntimeMethodInfoAnalysisContext` indirect call whose ABI signature does not
+        // use that XMM register), then `vector` is provably unread even without an intervening call!
+        if (app != null && (use.IsCall || use.OpCode == OpCode.IndirectCall) && use.Operands.Count > 0 && use.NativeArgumentRegisters is { } nativeRegs)
         {
+            MethodAnalysisContext? resolvedTargetMethod = use.Operands[0] as MethodAnalysisContext;
+            if (resolvedTargetMethod == null && use.OpCode == OpCode.IndirectCall
+                && use.Operands[0] is MemoryOperand { Base: LocalVariable indBase, Index: null, Scale: 0, Addend: 0 or 8 }
+                && indBase.Type is RuntimeMethodInfoAnalysisContext rmi && !rmi.RepresentedMethod.IsAbstract)
+                resolvedTargetMethod = rmi.RepresentedMethod;
+
             var allUnusedAtCallee = true;
             foreach (var opIdx in matchingOpIndices)
             {
@@ -844,21 +850,21 @@ internal static class NativeReferenceValueCopies
                     _ => Iced.Intel.Register.None,
                 };
                 if (xmmReg == Iced.Intel.Register.None) { allUnusedAtCallee = false; break; }
-                if (use.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+                if (use.IsCall && use.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
                 {
                     if (InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, xmmReg) != true
                         && !InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, xmmReg))
                     { allUnusedAtCallee = false; break; }
                 }
-                else if (use.Operands[0] is MethodAnalysisContext resolvedCallee)
+                else if (resolvedTargetMethod != null)
                 {
                     var conv = app.InstructionSet.CallingConventionResolver;
                     var regName = nativeRegs[regSlotIdx];
-                    var unusedBySig = conv != null && !conv.ResolveForManaged(resolvedCallee)
-                        .Take((resolvedCallee.IsStatic ? 0 : 1) + resolvedCallee.Parameters.Count)
+                    var unusedBySig = conv != null && !conv.ResolveForManaged(resolvedTargetMethod)
+                        .Take((resolvedTargetMethod.IsStatic ? 0 : 1) + resolvedTargetMethod.Parameters.Count)
                         .Any(a => a is Register r && r.Name == regName);
-                    if (!unusedBySig && (resolvedCallee.UnderlyingPointer == 0
-                        || InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedCallee.UnderlyingPointer, xmmReg) != true))
+                    if (!unusedBySig && (resolvedTargetMethod.UnderlyingPointer == 0
+                        || InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedTargetMethod.UnderlyingPointer, xmmReg) != true))
                     { allUnusedAtCallee = false; break; }
                 }
                 else
@@ -949,10 +955,15 @@ internal static class NativeReferenceValueCopies
             return true;
         if (instruction.Operands.Skip(1).OfType<LocalVariable>().Any(read => read == destination)) return false;
         // Keep pure register/literal/address calculations (including format StringLiterals loaded
-        // while copying a ParamsArray argument). Neither a storage address nor a copied literal
-        // reads or modifies the byte contents of the private value.
+        // while copying a ParamsArray argument, or read-only runtime-metadata pointer dereferences
+        // such as `MethodInfo->klass->rgctx_data` interleaved during a struct copy).
         return instruction.Operands.Skip(1).All(operand => operand is LocalVariable or Immediate or VectorZeroLiteral
             or StringLiteral or FloatLiteral or DoubleLiteral or TypeAnalysisContext
-            || operand is AddressOf { Target: LocalVariable { Register.IsStorage: true } });
+            || operand is AddressOf { Target: LocalVariable { Register.IsStorage: true } }
+            || operand is MemoryOperand
+            {
+                Base: LocalVariable { Type: RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext },
+                Index: null, Scale: 0
+            });
     }
 }

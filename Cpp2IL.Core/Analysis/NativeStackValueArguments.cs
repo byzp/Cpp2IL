@@ -616,16 +616,24 @@ internal static class NativeStackValueArguments
         var rgctxOffset = ptrSize == 8 ? 0xC0 : 0x60;
 
         // Track register -> object (MethodAnalysisContext | TypeAnalysisContext | RgctxTable | FuncPtr(MethodAnalysisContext))
-        var outputs = graph.Blocks.ToDictionary(b => b, _ => new Dictionary<int, object>());
-        var queue = new Queue<Graphs.Block>(graph.Blocks);
-        var queued = new HashSet<Graphs.Block>(graph.Blocks);
+        // Use optimistic lattice-top for unvisited blocks so loop-invariant MethodInfo*/Il2CppClass* survive back-edges.
+        var outputs = new Dictionary<Graphs.Block, Dictionary<int, object>>();
+        var visited = new HashSet<Graphs.Block>();
+        var queue = new Queue<Graphs.Block>();
+        var queued = new HashSet<Graphs.Block>();
+        queue.Enqueue(graph.EntryBlock);
+        queued.Add(graph.EntryBlock);
+        foreach (var b in graph.Blocks)
+            if (b != graph.EntryBlock && b.Predecessors.Count == 0 && queued.Add(b))
+                queue.Enqueue(b);
         var visits = 0;
         while (queue.Count > 0 && ++visits <= 50000)
         {
             var block = queue.Dequeue(); queued.Remove(block);
-            var state = EntryState(block);
+            if (!TryEntryState(block, out var state)) continue;
             foreach (var ins in block.Instructions) Step(ins, state);
-            if (state.Count == outputs[block].Count && state.All(kv => outputs[block].TryGetValue(kv.Key, out var v) && ReferenceEquals(v, kv.Value)))
+            var firstVisit = visited.Add(block);
+            if (!firstVisit && outputs.TryGetValue(block, out var prev) && StatesEqual(state, prev))
                 continue;
             outputs[block] = state;
             foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
@@ -633,7 +641,7 @@ internal static class NativeStackValueArguments
 
         foreach (var block in graph.Blocks)
         {
-            var state = EntryState(block);
+            if (!TryEntryState(block, out var state)) continue;
             foreach (var ins in block.Instructions)
             {
                 if (ins.OpCode == OpCode.IndirectCall && ins.Operands.Count >= 2)
@@ -655,29 +663,60 @@ internal static class NativeStackValueArguments
         }
         return result;
 
-        Dictionary<int, object> EntryState(Graphs.Block b)
+        bool TryEntryState(Graphs.Block b, out Dictionary<int, object> s)
         {
             if (b == graph.EntryBlock || b.Predecessors.Count == 0)
             {
-                var seed = new Dictionary<int, object>();
+                s = new Dictionary<int, object>();
                 if (b == graph.EntryBlock && method.AppContext.InstructionSet.CallingConventionResolver is { } conv
                     && conv.ResolveForManagedAtEntry(method).LastOrDefault() is Register miReg)
                 {
-                    seed[miReg.Number] = method;
+                    s[miReg.Number] = method;
                 }
-                return seed;
+                return true;
             }
-            var first = outputs[b.Predecessors[0]];
-            if (first.Count == 0) return new Dictionary<int, object>();
-            var s = new Dictionary<int, object>(first);
-            for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
+            Dictionary<int, object>? acc = null;
+            foreach (var pred in b.Predecessors)
             {
-                var po = outputs[b.Predecessors[p]];
-                foreach (var kv in s.ToArray())
-                    if (!po.TryGetValue(kv.Key, out var v) || !ReferenceEquals(v, kv.Value))
-                        s.Remove(kv.Key);
+                if (!visited.Contains(pred)) continue;
+                var po = outputs[pred];
+                if (acc == null)
+                {
+                    acc = new Dictionary<int, object>(po);
+                }
+                else
+                {
+                    foreach (var kv in acc.ToArray())
+                        if (!po.TryGetValue(kv.Key, out var v) || !SameAbstractValue(v, kv.Value))
+                            acc.Remove(kv.Key);
+                }
             }
-            return s;
+            if (acc == null) { s = []; return false; }
+            s = acc;
+            return true;
+        }
+
+        static bool StatesEqual(Dictionary<int, object> a, Dictionary<int, object> b)
+        {
+            if (a.Count != b.Count) return false;
+            foreach (var kv in a)
+                if (!b.TryGetValue(kv.Key, out var bv) || !SameAbstractValue(kv.Value, bv))
+                    return false;
+            return true;
+        }
+
+        static bool SameAbstractValue(object a, object b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            return (a, b) switch
+            {
+                (FuncPtr fa, FuncPtr fb) => NativeMethodInfoDispatchRecovery.SameMethod(fa.Method, fb.Method),
+                (MethodRgctxBox ma, MethodRgctxBox mb) => NativeMethodInfoDispatchRecovery.SameMethod(ma.Owner, mb.Owner),
+                (RgctxBox ra, RgctxBox rb) => NativeMethodInfoDispatchRecovery.SameType(ra.Owner, rb.Owner),
+                (MethodAnalysisContext ma, MethodAnalysisContext mb) => NativeMethodInfoDispatchRecovery.SameMethod(ma, mb),
+                (TypeAnalysisContext ta, TypeAnalysisContext tb) => NativeMethodInfoDispatchRecovery.SameType(ta, tb),
+                _ => false,
+            };
         }
 
         static bool IsAllowedIndirectTarget(MethodAnalysisContext caller, MethodAnalysisContext mi)

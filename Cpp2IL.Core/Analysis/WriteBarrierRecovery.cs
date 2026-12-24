@@ -64,6 +64,7 @@ public static class WriteBarrierRecovery
         var storedAddresses = ProvenStoredFieldAddresses(cfg);
         if (storedAddresses.Count != 0)
         {
+            RemoveDeadProvenAddresses(cfg, storedAddresses);
             if (metadataReads != null) storedAddresses.UnionWith(metadataReads);
             metadataReads = storedAddresses;
         }
@@ -131,6 +132,27 @@ public static class WriteBarrierRecovery
         Excise(cfg, candidates);
         DeadCodeEliminator.Run(cfg);
         RemoveDeadRuntimeReads(cfg, definitions, barrier);
+        if (storedAddresses.Count != 0)
+            RemoveDeadProvenAddresses(cfg, storedAddresses);
+    }
+
+    // Removes 0-use AddressOf(FieldReference) instructions proven redundant with a matching field store
+    // (e.g. a pre-store `lea r8, [obj+off]` left behind after its write-barrier branch was excised).
+    private static void RemoveDeadProvenAddresses(ISILControlFlowGraph cfg, HashSet<ISIL.Instruction> storedAddresses)
+    {
+        var used = new HashSet<LocalVariable>();
+        foreach (var ins in cfg.Instructions)
+            if (ins.OpCode != OpCode.Nop)
+                foreach (var lv in DeadCodeEliminator.UsedLocals(ins))
+                    used.Add(lv);
+        foreach (var addr in storedAddresses)
+        {
+            if (addr.OpCode != OpCode.Nop && addr.Destination is LocalVariable dst && !used.Contains(dst))
+            {
+                addr.OpCode = OpCode.Nop;
+                addr.SetOperands();
+            }
+        }
     }
 
     private static HashSet<ISIL.Instruction> ProvenStoredFieldAddresses(ISILControlFlowGraph cfg)

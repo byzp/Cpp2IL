@@ -12,11 +12,11 @@ namespace Cpp2IL.Core.Analysis;
 // helper when the scan fails.
 public static class InterfaceDispatchRecovery
 {
-    public static void Run(MethodAnalysisContext method)
+    public static bool Run(MethodAnalysisContext method)
     {
         // offsets below are the 64-bit Il2CppClass layout
         if (method.AppContext.Binary.PointerSizeBytes != 8)
-            return;
+            return false;
 
         var cfg = method.ControlFlowGraph!;
 
@@ -53,6 +53,7 @@ public static class InterfaceDispatchRecovery
 
         if (changed)
             DeadCodeEliminator.Run(method);
+        return changed;
     }
 
     private const long VTableOffset = 0x138;

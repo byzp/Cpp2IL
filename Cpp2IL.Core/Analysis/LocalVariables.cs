@@ -660,9 +660,24 @@ public static class LocalVariables
     private static HashSet<LocalVariable> FindZeroConstantLocals(Graphs.ISILControlFlowGraph cfg)
     {
         var defCounts = new Dictionary<LocalVariable, int>();
+        var addressTakenOrMutated = new HashSet<LocalVariable>();
         foreach (var ins in cfg.Instructions)
+        {
             if (ins.Destination is LocalVariable dst)
                 defCounts[dst] = defCounts.TryGetValue(dst, out var c) ? c + 1 : 1;
+            if (ins.OpCode == OpCode.Move && ins.Operands.Count > 0
+                && ins.Operands[0] is MemoryOperand { IsLocalStorage: true, Base: LocalVariable storageDst })
+                addressTakenOrMutated.Add(storageDst);
+            foreach (var op in ins.Operands)
+            {
+                if (op is AddressOf { Target: LocalVariable addrLv })
+                    addressTakenOrMutated.Add(addrLv);
+                else if (op is AddressOf { Target: FieldReference { Local: LocalVariable fieldLv } })
+                    addressTakenOrMutated.Add(fieldLv);
+                else if (op is AddressOf { Target: MemoryOperand { Base: LocalVariable memLv } })
+                    addressTakenOrMutated.Add(memLv);
+            }
+        }
 
         var zeros = new HashSet<LocalVariable>();
         var more = true;
@@ -671,7 +686,9 @@ public static class LocalVariables
             more = false;
             foreach (var ins in cfg.Instructions)
             {
-                if (ins.Destination is not LocalVariable zLocal || defCounts[zLocal] != 1 || zeros.Contains(zLocal))
+                if (ins.Destination is not LocalVariable zLocal || defCounts[zLocal] != 1 || zeros.Contains(zLocal)
+                    || zLocal.IsThis || zLocal.ParameterIndex != null || zLocal.Register.IsStorage
+                    || addressTakenOrMutated.Contains(zLocal))
                     continue;
                 if (ins is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or VectorZeroLiteral] }
                     || (ins is { OpCode: OpCode.Move, Operands: [_, LocalVariable zMove] } && zeros.Contains(zMove))
