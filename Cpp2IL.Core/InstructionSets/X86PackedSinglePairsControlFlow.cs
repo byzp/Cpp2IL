@@ -69,6 +69,7 @@ internal static class X86PackedSinglePairsControlFlow
                 && instruction.Op1Register.GetSize() == 16) candidates.Add(index);
         }
         var info = new InstructionInfoFactory();
+        var isWin64 = pe is { is32Bit: false };
         // Every incoming path of a shared qword consumer must have the same
         // packed bit view. Remove unsafe producers and repeat that proof.
         for (var iteration = 0; iteration < 64 && candidates.Count != 0; iteration++)
@@ -100,11 +101,21 @@ internal static class X86PackedSinglePairsControlFlow
                 inputs[index] = new HashSet<Register>(state);
                 var instruction = body[index];
                 var copy = WholeCopy(instruction) && state.Contains(instruction.Op1Register.GetFullRegister());
-                if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall) state.Clear();
+                var lowQwordLoad = (instruction.Mnemonic == Mnemonic.Movsd && instruction.Op0Kind == OpKind.Register
+                        && instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() == 8)
+                    || (instruction.Mnemonic == Mnemonic.Movq && instruction.Op0Kind == OpKind.Register
+                        && instruction.Op0Register.GetSize() == 16);
+                if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    if (isWin64)
+                        state.RemoveWhere(IsWin64VolatileXmm);
+                    else
+                        state.Clear();
+                }
                 foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
                     if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
                         state.Remove(used.Register.GetFullRegister());
-                if (pairs.Contains(index) || copy) state.Add(instruction.Op0Register.GetFullRegister());
+                if (pairs.Contains(index) || copy || lowQwordLoad) state.Add(instruction.Op0Register.GetFullRegister());
                 if (outputs[index] is { } existing && state.SetEquals(existing)) continue;
                 outputs[index] = state;
                 foreach (var successor in successors[index]) if (queued.Add(successor)) pending.Enqueue(successor);
@@ -140,7 +151,13 @@ internal static class X86PackedSinglePairsControlFlow
                             && !inputs[index]!.Contains(Register.XMM0.GetFullRegister()))) return false;
                     continue;
                 }
-                if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall) return false;
+                if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+                {
+                    if (!isWin64 || aliases.Any(IsWin64VolatileXmm)) return false;
+                    // Win64 callees neither read nor clobber callee-saved xmm6..xmm15.
+                    foreach (var successor in successors[index]) Push(successor, aliases);
+                    continue;
+                }
                 var destination = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetFullRegister() : Register.None;
                 if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
                     && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
@@ -185,6 +202,10 @@ internal static class X86PackedSinglePairsControlFlow
             }
         }
     }
+
+    private static bool IsWin64VolatileXmm(Register register) =>
+        register.GetFullRegister() is Register.ZMM0 or Register.ZMM1 or Register.ZMM2
+            or Register.ZMM3 or Register.ZMM4 or Register.ZMM5;
 
     private static bool WholeCopy(Instruction instruction) => instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
         && instruction.Op0Register.GetSize() == 16 && instruction.Op1Register.GetSize() == 16

@@ -45,9 +45,15 @@ internal static class NativeGenericMethodCallRecovery
                 var target = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
                     original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
                     allowValueTypeReceiver: isValueTypeInstance);
-                if (target is not ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
-                    || (!isValueTypeInstance && regEntry.AdjustorThunkPtr != 0)
-                    || target.UnderlyingPointer != address.UnsignedValue || convention.ReturnsViaHiddenBuffer(target)) continue;
+                var matchesDirect = target is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
+                    && (isValueTypeInstance || regEntry.AdjustorThunkPtr == 0)
+                    && target.UnderlyingPointer == address.UnsignedValue;
+                var matchesComdat = !matchesDirect && target is ConcreteGenericMethodAnalysisContext
+                    && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var atAddress)
+                    && atAddress.Count > 0
+                    && atAddress.All(c => c is ConcreteGenericMethodAnalysisContext cc
+                        && ReferenceEquals(cc.BaseMethodContext, original.BaseMethodContext));
+                if ((!matchesDirect && !matchesComdat) || target == null || convention.ReturnsViaHiddenBuffer(target)) continue;
                 if (target.IsVoid ? !(call.OpCode == OpCode.CallVoid
                         || call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable unusedRet
                             && !cfg.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(unusedRet)))
@@ -77,8 +83,15 @@ internal static class NativeGenericMethodCallRecovery
                 var expectedReceiver = isValueTypeInstance
                     ? (TypeAnalysisContext)new ByRefTypeAnalysisContext(target.DeclaringType!)
                     : target.DeclaringType!;
-                if (!target.IsStatic && !NativeMethodInfoDispatchRecovery.Compatible(rebound.Operands[firstArg], expectedReceiver)) continue;
                 var addressedToType = new List<(LocalVariable Local, TypeAnalysisContext ElementType, LocalVariable? ByRefAlias)>();
+                if (!target.IsStatic && !NativeMethodInfoDispatchRecovery.Compatible(rebound.Operands[firstArg], expectedReceiver))
+                {
+                    if (!(isValueTypeInstance && target.Name == ".ctor"
+                        && UnwrapAddressOf(rebound.Operands[firstArg], call) is var (recvLocal, recvAlias)
+                        && recvLocal.Type == null && OnlyZeroInitialized(recvLocal)))
+                        continue;
+                    addressedToType.Add((recvLocal, target.DeclaringType!, recvAlias));
+                }
                 if (target.Parameters.Where((parameter, index) => !Compatible(
                     rebound.Operands[firstArg + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType, addressedToType)).Any()) continue;
                 foreach (var (local, elementType, byRefAlias) in addressedToType)

@@ -2142,8 +2142,16 @@ public static class IlGenerator
                 break;
             case ArrayLength arrayLength:
                 LoadLocal(arrayLength.Array, method, locals);
-                instructions.Add(CilOpCodes.Ldlen);
-                instructions.Add(CilOpCodes.Conv_I4);
+                if (arrayLength.Array.Type?.FullName == "System.Array"
+                    && arrayLength.Array.Type.Methods.FirstOrDefault(m => !m.IsStatic && m.Name == "get_Length" && m.Parameters.Count == 0) is { } getLen)
+                {
+                    instructions.Add(CilOpCodes.Callvirt, getLen.ToMethodDescriptor());
+                }
+                else
+                {
+                    instructions.Add(CilOpCodes.Ldlen);
+                    instructions.Add(CilOpCodes.Conv_I4);
+                }
                 break;
             case AddressOf { Target: LocalVariable addressed }:
                 LoadLocalAddress(addressed, method, locals);

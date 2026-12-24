@@ -32,6 +32,7 @@ public static class ArrayRecovery
     private static void RecoverAccesses(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var definitions = SingleDefinitions(method.ControlFlowGraph!);
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -39,17 +40,47 @@ public static class ArrayRecovery
 
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
-                if (instruction.Operands[i] is not MemoryOperand memory
-                    || memory.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array)
+                if (instruction.Operands[i] is not MemoryOperand memory)
                     continue;
 
-                if (memory.Index == null && memory.Scale == 0 && memory.Addend == LengthOffset(pointerSize))
+                // System.Array (non-SZ base class) `+LengthOffset`: emit ArrayLength (IlGenerator emits get_Length()).
+                if (memory.Base is LocalVariable { Type.FullName: "System.Array" } baseSysArray
+                    && memory.Index == null && memory.Scale == 0 && memory.Addend == LengthOffset(pointerSize))
+                {
+                    instruction.SetOperand(i, new ArrayLength(baseSysArray));
+                    continue;
+                }
+
+                // Recognize both `[array + offset]` and swapped SIB `[offset + array*1]`.
+                LocalVariable? array = null;
+                SzArrayTypeAnalysisContext? arrayType = null;
+                IOperand? indexOp = null;
+                int scale = 0;
+                if (memory.Base is LocalVariable { Type: SzArrayTypeAnalysisContext bArr } bLocal)
+                {
+                    array = bLocal;
+                    arrayType = bArr;
+                    indexOp = memory.Index;
+                    scale = memory.Scale;
+                }
+                else if (memory.Index is LocalVariable { Type: SzArrayTypeAnalysisContext iArr } iLocal
+                    && memory.Scale is 0 or 1 && memory.Base != null)
+                {
+                    array = iLocal;
+                    arrayType = iArr;
+                    indexOp = memory.Base;
+                    scale = 1;
+                }
+                if (array == null || arrayType == null)
+                    continue;
+
+                if (indexOp == null && scale == 0 && memory.Addend == LengthOffset(pointerSize))
                 {
                     instruction.SetOperand(i, new ArrayLength(array));
                     continue;
                 }
 
-                if (ElementIndex(memory, arrayType, pointerSize) is { } index)
+                if (ElementIndex(indexOp, scale, memory.Addend, arrayType, pointerSize, definitions) is { } index)
                     instruction.SetOperand(i, new ArrayAccess(array, index));
             }
         }
@@ -71,24 +102,48 @@ public static class ArrayRecovery
             result.Type = type;
     }
 
-    private static IOperand? ElementIndex(MemoryOperand memory, SzArrayTypeAnalysisContext arrayType, int pointerSize)
+    private static IOperand? ElementIndex(IOperand? indexOp, int scale, long addend, SzArrayTypeAnalysisContext arrayType,
+        int pointerSize, Dictionary<LocalVariable, Instruction?> definitions)
     {
         var elementSize = ElementSize(arrayType.ElementType, pointerSize);
-        var offset = memory.Addend - ElementsOffset(pointerSize);
-
-        if (offset < 0 || elementSize == 0 || offset % elementSize != 0)
+        if (elementSize == 0)
             return null;
 
-        if (memory.Index == null)
-            return memory.Scale == 0 ? new Immediate(offset / elementSize) : null;
+        var offset = addend - ElementsOffset(pointerSize);
+        if (indexOp == null)
+            return scale == 0 && offset >= 0 && offset % elementSize == 0 ? new Immediate(offset / elementSize) : null;
 
-        return memory.Scale == elementSize && offset == 0 ? memory.Index : null;
+        if (scale == elementSize && offset == 0)
+            return indexOp;
+
+        // Hoisted affine index expressions (e.g. `v260 = idx * 8 + 32` in `[v260 + arr]`):
+        // solve `Evaluate(indexOp) * max(scale, 1) + addend - ElementsOffset == elementSize * root`.
+        if (Evaluate(indexOp, definitions, 0) is { } evaluated)
+        {
+            var scaled = ScaleBy(evaluated, Math.Max(scale, 1));
+            if (scaled is { } aff)
+            {
+                var relOffset = aff.Offset + addend - ElementsOffset(pointerSize);
+                if (aff.Root == null)
+                    return relOffset >= 0 && relOffset % elementSize == 0 ? new Immediate(relOffset / elementSize) : null;
+                if (aff.Multiplier == elementSize && relOffset == 0)
+                    return aff.Root;
+            }
+        }
+
+        return null;
     }
 
     private static long ElementSize(TypeAnalysisContext elementType, int pointerSize)
     {
+        if (elementType is PointerTypeAnalysisContext)
+            return pointerSize;
+
         if (!elementType.IsValueType)
             return pointerSize;
+
+        if (elementType.IsEnumType && elementType.EnumUnderlyingType is { } underlying)
+            elementType = underlying;
 
         return elementType.FullName switch
         {

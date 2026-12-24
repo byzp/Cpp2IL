@@ -20,7 +20,7 @@ internal static class SealedIsInstRecovery
         var bits = method.AppContext.Binary.PointerSizeBytes * 8;
         var changed = false;
 
-        while (TryRecoverOne(method, cfg, bits))
+        while (TryRecoverOne(method, cfg, bits) || TryRecoverDominatedOne(method, cfg, bits))
             changed = true;
 
         if (changed)
@@ -220,6 +220,197 @@ internal static class SealedIsInstRecovery
             return true;
         }
         return false;
+    }
+
+    // 2-way non-null-dominated sealed `isinst`: when an earlier guard already branched away on `obj == null`
+    // (e.g. Protobuf `Equals(object other)`: `if (other == null) return false; var o = other as MyMsg;`),
+    // `check` tests `obj->klass == SealedT` with `match -> obj`, `fail -> 0` merging into a 2-pred `merge` Phi.
+    private static bool TryRecoverDominatedOne(MethodAnalysisContext method, ISILControlFlowGraph cfg, int bits)
+    {
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+
+        foreach (var check in cfg.Blocks.ToList())
+        {
+            if (check == cfg.EntryBlock || check == cfg.ExitBlock || check.Successors.Count != 2
+                || check.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } checkJump)
+                continue;
+
+            if (AnySealedClassEqualityPredicate(checkJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is not { } pred)
+                continue;
+            var obj = pred.Object;
+            var sealedType = pred.TargetType;
+            if (!IsManagedReference(obj.Type) || !IsSealedReferenceClass(sealedType)) continue;
+            if (!IsPureCheckBlock(check, obj, bits, definitions)) continue;
+            if (!CastClassRecovery.IsDominatedByNonNullCheck(cfg, definitions, obj, check)) continue;
+
+            var checkTarget = JumpTarget(cfg, checkJump);
+            if (checkTarget == null || !check.Successors.Contains(checkTarget)) continue;
+            var checkOther = check.Successors.Single(s => s != checkTarget);
+            var matchBranch = pred.IsEqual ? checkTarget : checkOther;
+            var failBranch = pred.IsEqual ? checkOther : checkTarget;
+
+            Block? merge = null;
+            Block? matchBlock = null;
+            Block? failBlock = null;
+            if (matchBranch.Successors.Count == 1 && failBranch.Successors.Count == 1
+                && matchBranch.Successors[0] == failBranch.Successors[0])
+            {
+                merge = matchBranch.Successors[0];
+                matchBlock = matchBranch;
+                failBlock = failBranch;
+            }
+            else if (matchBranch.Successors.Count == 1 && matchBranch.Successors[0] == failBranch)
+            {
+                merge = failBranch;
+                matchBlock = matchBranch;
+            }
+            else if (failBranch.Successors.Count == 1 && failBranch.Successors[0] == matchBranch)
+            {
+                merge = matchBranch;
+                failBlock = failBranch;
+            }
+            if (merge == null || merge == check || merge == cfg.EntryBlock || merge == cfg.ExitBlock) continue;
+
+            if (matchBlock != null && (matchBlock.Predecessors is not [var mp] || mp != check || !IsPurePassThrough(matchBlock))) continue;
+            if (failBlock != null && (failBlock.Predecessors is not [var fp] || fp != check || !IsPurePassThrough(failBlock))) continue;
+
+            var matchPred = matchBlock ?? check;
+            var failPred = failBlock ?? check;
+            if (matchPred == failPred) continue;
+
+            var diamondPreds = new HashSet<Block> { matchPred, failPred };
+            if (!diamondPreds.All(p => merge.Predecessors.Contains(p))) continue;
+
+            Instruction? castPhi = null;
+            var phisValid = true;
+            foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi))
+            {
+                if (phi.Operands.Count != merge.Predecessors.Count + 1 || phi.Destination is not LocalVariable)
+                { phisValid = false; break; }
+                var matchVal = phi.Operands[merge.Predecessors.IndexOf(matchPred) + 1];
+                var failVal = phi.Operands[merge.Predecessors.IndexOf(failPred) + 1];
+                if (castPhi == null && MetadataValueProof.SameValue(matchVal, obj, definitions) && IsZeroValue(failVal, definitions))
+                    castPhi = phi;
+                else if (!MetadataValueProof.SameValue(matchVal, failVal, definitions))
+                { phisValid = false; break; }
+            }
+            if (!phisValid || castPhi == null) continue;
+
+            var region = new HashSet<Block>();
+            if (matchBlock != null) region.Add(matchBlock);
+            if (failBlock != null) region.Add(failBlock);
+            var regionOutputs = new HashSet<LocalVariable>(region.SelectMany(b => b.Instructions)
+                .Select(i => i.Destination).OfType<LocalVariable>());
+            var escaped = false;
+            foreach (var b in cfg.Blocks)
+            {
+                if (region.Contains(b)) continue;
+                foreach (var ins in b.Instructions)
+                {
+                    if (b == merge && ins.OpCode == OpCode.Phi)
+                    {
+                        for (var p = 0; p < merge.Predecessors.Count; p++)
+                            if (!diamondPreds.Contains(merge.Predecessors[p]) && p + 1 < ins.Operands.Count
+                                && ins.Operands[p + 1] is LocalVariable l && regionOutputs.Contains(l))
+                            { escaped = true; break; }
+                        if (escaped) break;
+                        continue;
+                    }
+                    if (DeadCodeEliminator.UsedLocals(ins).Any(regionOutputs.Contains)) { escaped = true; break; }
+                }
+                if (escaped) break;
+            }
+            if (escaped) continue;
+
+            var externalPreds = merge.Predecessors.Where(p => !diamondPreds.Contains(p)).ToList();
+            LocalVariable isInstDest;
+            if (externalPreds.Count == 0)
+            {
+                isInstDest = (LocalVariable)castPhi.Destination!;
+                isInstDest.Type = sealedType;
+                merge.Instructions.Remove(castPhi);
+            }
+            else
+            {
+                isInstDest = new LocalVariable("isinst", new Register(null, "isinst_dom_" + checkJump.Index), sealedType);
+                method.Locals.Add(isInstDest);
+            }
+
+            var keepIndices = new List<int>();
+            var representativeIdx = merge.Predecessors.IndexOf(matchPred);
+            for (var p = 0; p < merge.Predecessors.Count; p++)
+                if (!diamondPreds.Contains(merge.Predecessors[p]))
+                    keepIndices.Add(p);
+
+            foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi).ToList())
+            {
+                var newOps = new List<IOperand> { phi.Operands[0] };
+                foreach (var k in keepIndices) newOps.Add(phi.Operands[k + 1]);
+                newOps.Add(ReferenceEquals(phi, castPhi) ? isInstDest : phi.Operands[representativeIdx + 1]);
+                if (newOps.Count == 2) { phi.OpCode = OpCode.Move; phi.SetOperands(newOps[0], newOps[1]); }
+                else phi.SetOperands(newOps);
+            }
+
+            foreach (var removed in region)
+            {
+                foreach (var s in removed.Successors) s.Predecessors.Remove(removed);
+                foreach (var p in removed.Predecessors) p.Successors.Remove(removed);
+                cfg.Blocks.Remove(removed);
+            }
+
+            check.Instructions.RemoveAt(check.Instructions.Count - 1);
+            check.Instructions.Add(new Instruction(checkJump.Index, OpCode.IsInst, isInstDest, sealedType, obj));
+            check.Instructions.Add(new Instruction(checkJump.Index, OpCode.Jump, merge));
+
+            check.Successors.Clear();
+            check.Successors.Add(merge);
+
+            merge.Predecessors.Clear();
+            foreach (var ext in externalPreds) merge.Predecessors.Add(ext);
+            merge.Predecessors.Add(check);
+
+            check.CalculateBlockType();
+            merge.CalculateBlockType();
+            return true;
+        }
+        return false;
+    }
+
+    private static (LocalVariable Object, TypeAnalysisContext TargetType, bool IsEqual)? AnySealedClassEqualityPredicate(
+        IOperand operand, Dictionary<LocalVariable, Instruction> definitions, int bits, HashSet<LocalVariable> seen)
+    {
+        if (operand is not LocalVariable local || !seen.Add(local) || !definitions.TryGetValue(local, out var def)) return null;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return AnySealedClassEqualityPredicate(src, definitions, bits, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && AnySealedClassEqualityPredicate(inner, definitions, bits, seen) is { } inv)
+            return (inv.Object, inv.TargetType, !inv.IsEqual);
+        if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var left, var right, Immediate width, Immediate { Value: (int)IntegerFlag.Zero }] }
+            && width.Value == bits)
+        {
+            if (HeaderOwner(left, bits, definitions) is { } lo && MetadataValueProof.ExactType(right, definitions) is { } rt) return (lo, rt, true);
+            if (HeaderOwner(right, bits, definitions) is { } ro && MetadataValueProof.ExactType(left, definitions) is { } lt) return (ro, lt, true);
+        }
+        if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a, var b] })
+        {
+            var isEq = def.OpCode == OpCode.CheckEqual;
+            if (HeaderOwner(a, bits, definitions) is { } ao && MetadataValueProof.ExactType(b, definitions) is { } bt) return (ao, bt, isEq);
+            if (HeaderOwner(b, bits, definitions) is { } bo && MetadataValueProof.ExactType(a, definitions) is { } at) return (bo, at, isEq);
+        }
+        return null;
+    }
+
+    private static LocalVariable? HeaderOwner(IOperand operand, int bits, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var seen = new HashSet<LocalVariable>();
+        while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def))
+        {
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { operand = src; continue; }
+            if (def is { OpCode: OpCode.GetType, Operands: [_, LocalVariable recv] }) return recv;
+            return null;
+        }
+        return operand is MemoryOperand { Base: LocalVariable baseLocal, Index: null, Scale: 0, Addend: 0,
+            IsFloatingPoint: false, SignExtend: false, IsLocalStorage: false } mem
+            && mem.WidthBits == bits && (bits == 32 || !mem.ClearUpper32)
+            ? baseLocal : null;
     }
 
     private static (Block? Merge, Block? MatchBlock, Block? NullBlock, Block? FailBlock) ResolveMerge(

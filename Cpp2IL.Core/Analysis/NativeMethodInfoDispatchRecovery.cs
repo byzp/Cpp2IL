@@ -18,16 +18,18 @@ internal static class NativeMethodInfoDispatchRecovery
     {
         if (method.AppContext.Binary is not PE { is32Bit: false } || method.AppContext.InstructionSet is not X86InstructionSet) return false;
         var cfg = method.ControlFlowGraph!;
-        if (!cfg.Instructions.Any(instruction => instruction.OpCode == OpCode.IndirectCall)) return false;
+        if (!cfg.Instructions.Any(instruction => instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)) return false;
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
         var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
             .ToDictionary(pair => pair.instruction, pair => pair.block);
         var dominators = new DominatorInfo(cfg);
         var originMemo = new Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext?>();
         var changed = false;
-        foreach (var call in cfg.Instructions)
+        foreach (var call in cfg.Instructions.ToList())
         {
-            if (call.OpCode != OpCode.IndirectCall || call.IsVirtualCall || call.HasNativeReturnBuffer || call.IsNonReturning) continue;
+            if (call.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump) || call.IsVirtualCall || call.HasNativeReturnBuffer || call.IsNonReturning) continue;
+            var isTail = call.OpCode == OpCode.IndirectJump;
+            if (isTail && (!homes.TryGetValue(call, out var tailBlock) || tailBlock.Instructions.Count == 0 || !ReferenceEquals(tailBlock.Instructions[^1], call))) continue;
             if (call.Operands.Count < 2) continue;
             var pointer = call.Operands[0];
             var consumer = call;
@@ -58,17 +60,31 @@ internal static class NativeMethodInfoDispatchRecovery
 
             var convention = method.AppContext.InstructionSet.CallingConventionResolver;
             if (convention == null || convention.ReturnsViaHiddenBuffer(target)) continue;
-            // The lifter guesses RAX for an indirect call. It cannot stand in
-            // for an XMM return or a different physical result register.
-            if (!target.IsVoid && (call.Operands[1] is not LocalVariable result
-                || result.Register.Name != convention.ReturnRegister(target).Name)) continue;
+            if (isTail)
+            {
+                if (!method.IsVoid && (target.IsVoid || !SameType(target.ReturnType, method.ReturnType))) continue;
+            }
+            else
+            {
+                // The lifter guesses RAX for an indirect call. It cannot stand in
+                // for an XMM return or a different physical result register.
+                if (!target.IsVoid && (call.Operands[1] is not LocalVariable result
+                    || result.Register.Name != convention.ReturnRegister(target).Name)) continue;
+            }
             var expected = convention.ResolveForManaged(target);
             // A local typed as MethodInfo is not sufficient evidence, and an
             // observed write to its entry fields invalidates the binding.
             if (cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand storage, _] }
                 && Origin(storage.Base, instruction, new HashSet<LocalVariable>()) is { } written
                 && ReferenceEquals(written.RepresentedMethod, target))) continue;
-            var rebound = new Instruction(call.Index, OpCode.Call, call.Operands.ToList())
+            LocalVariable? tailResult = null;
+            var probeOperands = call.Operands.ToList();
+            if (isTail)
+            {
+                tailResult = target.IsVoid ? null : new LocalVariable("methodInfoTailResult", convention.ReturnRegister(target), target.ReturnType);
+                probeOperands[1] = tailResult ?? (IOperand)new Immediate(0);
+            }
+            var rebound = new Instruction(call.Index, OpCode.Call, probeOperands)
             { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(), NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList() };
             if (convention.HasRawArgumentLayout(rebound, method.AppContext))
             {
@@ -101,10 +117,25 @@ internal static class NativeMethodInfoDispatchRecovery
             else if (Origin(supplied, call, new HashSet<LocalVariable>()) is not { } suppliedInfo
                 || !ReferenceEquals(suppliedInfo.RepresentedMethod, target)) continue;
             rebound.SetOperand(0, target);
-            call.OpCode = OpCode.Call;
+            if (isTail && target.IsVoid)
+            {
+                rebound.RemoveOperandAt(1);
+                call.OpCode = OpCode.CallVoid;
+            }
+            else
+            {
+                if (tailResult != null) method.Locals.Add(tailResult);
+                call.OpCode = OpCode.Call;
+            }
             call.SetOperands(rebound.Operands.ToList());
             call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
             call.NativeStackArgumentOffsets = rebound.NativeStackArgumentOffsets;
+            if (isTail)
+            {
+                var blk = homes[call];
+                blk.Instructions.Add(new Instruction(call.Index, OpCode.Return, method.IsVoid ? [] : [tailResult!]));
+                blk.CalculateBlockType();
+            }
             if (load != null) load.IsRuntimeDispatchLookup = true;
             changed = true;
         }

@@ -30,11 +30,13 @@ internal static class X86JumpTableRecovery
                 || jump.Mnemonic != Mnemonic.Jmp || jump.Op0Kind != OpKind.Register || jump.Op0Register != add.Op0Register
                 || load.MemoryBase == add.Op0Register || load.MemoryBase == load.MemoryIndex)
                 continue;
-            // Accept `lea base, [image]` and `cdqe` (when index == RAX) in either order immediately before `lookup`.
-            // Note: line 31 already guarantees MemoryBase != MemoryIndex, so `cdqe` cannot clobber MemoryBase.
+            // Accept `lea base, [image]` and `cdqe` (when index == RAX) or `movsxd idx, src32`
+            // in either order immediately before `lookup`.
+            // Note: line 31 already guarantees MemoryBase != MemoryIndex, so extending index cannot clobber MemoryBase.
             var cursor = lookup - 1;
             Instruction? foundImage = null;
             var extendedAfterGuard = false;
+            var expectedCompareReg = load.MemoryIndex;
             for (var step = 0; step < 2 && cursor >= 0; step++)
             {
                 if (foundImage == null && Image(body[cursor], load.MemoryBase))
@@ -47,6 +49,14 @@ internal static class X86JumpTableRecovery
                     extendedAfterGuard = true;
                     cursor--;
                 }
+                else if (!extendedAfterGuard && body[cursor].Mnemonic == Mnemonic.Movsxd
+                    && body[cursor].Op0Kind == OpKind.Register && body[cursor].Op0Register == load.MemoryIndex
+                    && body[cursor].Op1Kind == OpKind.Register && body[cursor].Op1Register.GetSize() == 4)
+                {
+                    extendedAfterGuard = true;
+                    expectedCompareReg = body[cursor].Op1Register.GetFullRegister();
+                    cursor--;
+                }
                 else break;
             }
             var adjacentImage = foundImage != null;
@@ -55,7 +65,7 @@ internal static class X86JumpTableRecovery
             if (branch < 1 || body[branch].Mnemonic != Mnemonic.Ja || body[branch].Op0Kind != OpKind.NearBranch64) continue;
             var compare = body[branch - 1];
             if (compare.Mnemonic != Mnemonic.Cmp || compare.Op0Kind != OpKind.Register || compare.Op0Register.GetSize() != 4
-                || compare.Op0Register.GetFullRegister() != load.MemoryIndex || !compare.Op1Kind.IsImmediate()
+                || compare.Op0Register.GetFullRegister() != expectedCompareReg || !compare.Op1Kind.IsImmediate()
                 || compare.GetImmediate(1) >= int.MaxValue / 4 || !boundaries.Contains(body[branch].NearBranchTarget)) continue;
             var guardStart = branch - 1;
             var needsHoistedIndexProof = false;

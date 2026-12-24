@@ -18,7 +18,8 @@ internal static class NativeStackCallArguments
         var graph = method.ControlFlowGraph!;
         var instructions = graph.Instructions.ToArray();
         if (!instructions.Any(IsCapturableCall)
-            || instructions.Any(instruction => instruction.OpCode is OpCode.NotImplemented or OpCode.Invalid
+            || instructions.Any(instruction => instruction.OpCode == OpCode.Invalid
+                || (instruction.OpCode == OpCode.NotImplemented && NotImplementedMayTouchStack(instruction))
                 || instruction.Operands.Any(EscapesRsp))) return;
 
         // Collect all addressed stack-frame offsets (from AddressOf(StackOffset)).
@@ -85,7 +86,7 @@ internal static class NativeStackCallArguments
                 for (var index = end - 1; index >= 0; index--)
                 {
                     var ins = block.Instructions[index];
-                    if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
+                    if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.NotImplemented)
                     { hitBarrier = true; break; }
                     if (addressedOffsets.Count > 0 && (ins.Destination is MemoryOperand
                         || ins.OpCode is OpCode.CompareExchange or OpCode.AtomicOr))
@@ -123,7 +124,7 @@ internal static class NativeStackCallArguments
                     var instruction = block.Instructions[index];
                     // A previous native callee can overwrite its incoming stack
                     // arguments. A later call needs a fresh proven definition.
-                    if (instruction.IsCall || instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump) return null;
+                    if (instruction.IsCall || instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.NotImplemented) return null;
                     // When stack addresses exist in the method, an intervening indirect memory
                     // store could write through a stack alias, so stop conservatively.
                     if (addressedOffsets.Count > 0 && (instruction.Destination is MemoryOperand
@@ -147,6 +148,18 @@ internal static class NativeStackCallArguments
 
     private static bool IsCapturableCall(Instruction instruction) => instruction.OpCode == OpCode.IndirectCall
         || instruction.OpCode is OpCode.Call or OpCode.CallVoid && instruction.Operands is [Immediate { UnsignedValue: not 0 }, ..];
+
+    private static bool NotImplementedMayTouchStack(Instruction instruction)
+    {
+        if (instruction.Operands.Count == 0 || instruction.Operands[0] is not StringLiteral { Value: { } text })
+            return true;
+        return text.IndexOf("rsp", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("esp", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("push", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("pop", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("leave", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("enter", System.StringComparison.OrdinalIgnoreCase) >= 0;
+    }
 
     private static bool EscapesRsp(IOperand operand) => operand switch
     {

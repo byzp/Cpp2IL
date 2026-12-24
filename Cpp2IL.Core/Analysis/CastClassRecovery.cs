@@ -100,8 +100,19 @@ internal static class CastClassRecovery
         if (!definitions.TryGetValue(resNullPred.Object, out var isInstDef)
             || isInstDef is not { OpCode: OpCode.IsInst, Operands: [LocalVariable tmp, TypeAnalysisContext castType, LocalVariable obj] }
             || !ReferenceEquals(tmp, resNullPred.Object)
-            || !IsCastReferenceTarget(castType)
-            || !block.Instructions.Contains(isInstDef))
+            || !IsCastReferenceTarget(castType))
+            return false;
+
+        // `ISILControlFlowGraph` splits a block after every `Call`, so `IsInst` (rewritten from
+        // `Call il2cpp_vm_object_is_inst`) may sit at the end of `block`'s sole fallthrough predecessor.
+        Block? isInstBlock = null;
+        if (block.Instructions.Contains(isInstDef))
+            isInstBlock = block;
+        else if (block.Predecessors is [var pred] && pred.Successors is [var sole] && sole == block
+            && pred.Instructions.Contains(isInstDef)
+            && IsFallthroughSplitClean(pred, isInstDef, block, jump))
+            isInstBlock = pred;
+        if (isInstBlock == null)
             return false;
 
         var target = JumpTarget(cfg, jump);
@@ -112,12 +123,14 @@ internal static class CastClassRecovery
 
         if (!IsMatchingThrowBlock(method, throwBlock, obj, castType, definitions)) return false;
 
-        // Require either a preceding NullCheck on `obj` in `block` OR a dominating null-check edge proving `obj != null`,
+        // Require either a preceding NullCheck on `obj` in `isInstBlock`/`block` OR a dominating null-check edge proving `obj != null`,
         // because if `obj == null` then `IsInst(null, T) == null` would call `RaiseInvalidCast(null, T)` (NRE),
         // whereas `CastClass(null, T)` succeeds with null unless guarded!
-        var hasLocalNullCheck = block.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
-            && MetadataValueProof.SameValue(i.Operands[0], obj, definitions));
-        if (!hasLocalNullCheck && !IsDominatedByNonNullCheck(cfg, definitions, obj, block))
+        var hasLocalNullCheck = isInstBlock.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
+            && MetadataValueProof.SameValue(i.Operands[0], obj, definitions))
+            || (isInstBlock != block && block.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
+                && MetadataValueProof.SameValue(i.Operands[0], obj, definitions)));
+        if (!hasLocalNullCheck && !IsDominatedByNonNullCheck(cfg, definitions, obj, isInstBlock))
             return false;
 
         // Replace `IsInst tmp, T, obj` with `CastClass tmp, T, obj`, remove the conditional jump to throwBlock,
@@ -270,6 +283,28 @@ internal static class CastClassRecovery
             ? baseLocal : null;
     }
 
+    private static bool IsFallthroughSplitClean(Block pred, Instruction isInstDef, Block block, Instruction jump)
+    {
+        var idx = pred.Instructions.IndexOf(isInstDef);
+        if (idx < 0) return false;
+        for (var i = idx + 1; i < pred.Instructions.Count; i++)
+        {
+            var ins = pred.Instructions[i];
+            if (ins.OpCode is OpCode.Nop or OpCode.Jump) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }) continue;
+            return false;
+        }
+        foreach (var ins in block.Instructions)
+        {
+            if (ReferenceEquals(ins, jump)) break;
+            if (ins.OpCode is OpCode.Nop or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
+                or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }) continue;
+            return false;
+        }
+        return true;
+    }
+
     private static LocalVariable? PeelNonNullIdentity(IOperand op, Dictionary<LocalVariable, Instruction> definitions)
     {
         var seen = new HashSet<LocalVariable>();
@@ -277,16 +312,16 @@ internal static class CastClassRecovery
         {
             if (definitions.TryGetValue(local, out var def))
             {
-                if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { op = src; continue; }
+                if (def is { OpCode: OpCode.Move, Operands: [_, LocalVariable src] }) { op = src; continue; }
                 // `castclass` preserves nullness (null -> null, non-null -> non-null or throws InvalidCastException).
-                if (def is { OpCode: OpCode.CastClass, Operands: [_, _, var castSrc] }) { op = castSrc; continue; }
+                if (def is { OpCode: OpCode.CastClass, Operands: [_, _, LocalVariable castSrc] }) { op = castSrc; continue; }
             }
             return local;
         }
         return op as LocalVariable;
     }
 
-    private static bool IsDominatedByNonNullCheck(ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
+    internal static bool IsDominatedByNonNullCheck(ISILControlFlowGraph cfg, Dictionary<LocalVariable, Instruction> definitions,
         LocalVariable obj, Block atBlock)
     {
         var dominators = new DominatorInfo(cfg);
@@ -297,7 +332,7 @@ internal static class CastClassRecovery
         {
             // A dominating NullCheck on obj proves obj != null at atBlock.
             if (cur != atBlock && cur.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1
-                && ReferenceEquals(PeelNonNullIdentity(i.Operands[0], definitions), canonical)))
+                && ReferenceEquals(PeelNonNullIdentity(i.Operands[0], definitions) ?? i.Operands[0] as LocalVariable, canonical)))
                 return true;
 
             if (cur.Successors.Count == 2
@@ -307,7 +342,7 @@ internal static class CastClassRecovery
                 if (target != null && cur.Successors.Contains(target)
                     && NullPredicate(predJump.Operands[1], definitions, 64, new HashSet<LocalVariable>()) is { } predInfo)
                 {
-                    var testedCanon = PeelNonNullIdentity(predInfo.Object, definitions);
+                    var testedCanon = PeelNonNullIdentity(predInfo.Object, definitions) ?? predInfo.Object;
                     if (ReferenceEquals(testedCanon, canonical))
                     {
                         var nullEdge = predInfo.IsNull ? target : cur.Successors.Single(s => s != target);
@@ -638,7 +673,7 @@ internal static class CastClassRecovery
                 var argType = ins.Operands[firstArg + 1];
                 if (!MetadataValueProof.SameValue(argObj, obj, definitions)) return false;
                 var resolvedArgType = MetadataValueProof.ExactType(argType, definitions);
-                if (resolvedArgType == null || !ReferenceEquals(resolvedArgType, targetType)) return false;
+                if (resolvedArgType == null || !NativeMethodInfoDispatchRecovery.SameType(resolvedArgType, targetType)) return false;
                 raiseCall = ins;
                 continue;
             }
