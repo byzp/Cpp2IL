@@ -151,6 +151,9 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
 
     private static bool IsXmm(Register register) => register >= Register.XMM0 && register <= Register.XMM15;
 
+    [ThreadStatic]
+    private static HashSet<ulong>? _activeSemanticCalls;
+
     // Recovered managed behavior uses its complete signature, including the
     // IL2CPP MethodInfo and structure-return slots. Unspecified extra native
     // registers are not additional managed arguments. Runtime APIs below have
@@ -158,6 +161,20 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     internal static bool SemanticCallDoesNotRead(ApplicationAnalysisContext app, ulong address, Register register)
     {
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
+        var active = _activeSemanticCalls ??= new HashSet<ulong>();
+        if (!active.Add(address)) return false;
+        try
+        {
+            return SemanticCallDoesNotReadCore(app, address, register);
+        }
+        finally
+        {
+            active.Remove(address);
+        }
+    }
+
+    private static bool SemanticCallDoesNotReadCore(ApplicationAnalysisContext app, ulong address, Register register)
+    {
         register = NormalizeRegister(register);
         var isXmm = IsXmm(register);
         if (register is Register.R8 or Register.R9 || isXmm)
