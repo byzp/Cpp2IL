@@ -120,7 +120,9 @@ public class StackAnalyzer
                         curBlk = nextBlk;
                     }
                 }
-                if ((baseZero128 == null ? writes.Count < 2 : writes.Count < 1) || !covered.All(x => x)) continue;
+                var isSingleFpMoveOfInt64 = baseZero128 == null && widthBytes == 8 && packSlot.IsFloatingPoint
+                    && writes.Count == 1 && writes[0].WidthBits == 64 && !writes[0].IsFp;
+                if ((baseZero128 == null ? (writes.Count < 2 && !isSingleFpMoveOfInt64) : writes.Count < 1) || !covered.All(x => x)) continue;
                 if (crossBlockOrSliced && baseZero128 != null) continue;
 
                 // Find the unique consuming store `Move [dstBase + dstOff](W*8), vecReg` OR `Move stack[dstOff](W*8), vecReg` after loadIdx.
@@ -230,7 +232,7 @@ public class StackAnalyzer
                     insns.InsertRange(loadIdx + 1, loadUnpacked);
                     storeIdx += loadUnpacked.Count;
                     insns.InsertRange(storeIdx + 1, storeUnpacked);
-                    loadIdx = storeIdx + storeUnpacked.Count;
+                    loadIdx += loadUnpacked.Count;
                 }
                 else
                 {
@@ -259,7 +261,6 @@ public class StackAnalyzer
                     storeIns.OpCode = OpCode.Nop;
                     storeIns.SetOperands();
                     insns.InsertRange(storeIdx + 1, unpacked);
-                    loadIdx = storeIdx + unpacked.Count;
                 }
             }
         }

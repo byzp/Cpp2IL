@@ -904,17 +904,29 @@ public static class LocalVariables
 
         var changed = false;
 
-        // Forward: an untyped phi result takes the type of any typed input.
+        // Forward: an untyped phi result takes the lowest common ancestor (LCA) of all typed
+        // reference inputs (or the unique value type when all typed inputs agree).
         if (destination.Type == null)
         {
+            TypeAnalysisContext? firstType = null;
+            TypeAnalysisContext? lcaRef = null;
+            var allRefs = true;
             for (var i = 1; i < phi.Operands.Count; i++)
             {
-                if (phi.Operands[i] is LocalVariable { Type: { } inputType })
+                if (phi.Operands[i] is not LocalVariable { Type: { } inputType }) continue;
+                firstType ??= inputType;
+                if (IsSpecificManagedReferenceType(inputType))
                 {
-                    changed = SetTypeIfUnknown(destination, inputType);
-                    break;
+                    lcaRef = lcaRef == null ? inputType : CommonManagedBaseType(lcaRef, inputType);
+                }
+                else
+                {
+                    allRefs = false;
                 }
             }
+            var chosen = allRefs && lcaRef != null ? lcaRef : firstType;
+            if (chosen != null)
+                changed = SetTypeIfUnknown(destination, chosen);
         }
         else if (!destination.IsThis && destination.ParameterIndex == null
             && singleDefLocals.Contains(destination)
@@ -947,6 +959,18 @@ public static class LocalVariables
         }
 
         return changed;
+    }
+
+    internal static TypeAnalysisContext CommonManagedBaseType(TypeAnalysisContext a, TypeAnalysisContext b)
+    {
+        if (NativeMethodInfoDispatchRecovery.SameType(a, b)) return a;
+        var ancestors = new HashSet<string>(System.StringComparer.Ordinal);
+        for (var cur = a; cur != null; cur = cur.BaseType)
+            ancestors.Add(cur.FullName);
+        for (var cur = b; cur != null; cur = cur.BaseType)
+            if (ancestors.Contains(cur.FullName))
+                return cur;
+        return a.AppContext.SystemTypes.SystemObjectType;
     }
 
     private static bool PropagateFromCallParameters(MethodAnalysisContext method)
