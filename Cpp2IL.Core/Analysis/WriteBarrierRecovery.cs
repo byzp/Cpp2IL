@@ -48,11 +48,11 @@ public static class WriteBarrierRecovery
         {
             CallArgumentTrimmer.Run(method);
             DeadCodeEliminator.Run(method);
-        }, metadataReads, X86RegisterInputs.ForApplication(method.AppContext));
+        }, metadataReads, X86RegisterInputs.ForApplication(method.AppContext), method);
     }
 
     internal static void Run(ISILControlFlowGraph cfg, BarrierInfo barrier, Action? prepareLiveValues = null,
-        ISet<ISIL.Instruction>? metadataReads = null, X86RegisterInputs? nativeInputs = null)
+        ISet<ISIL.Instruction>? metadataReads = null, X86RegisterInputs? nativeInputs = null, MethodAnalysisContext? method = null)
     {
         var flagAddress = barrier.FlagAddress;
 
@@ -99,7 +99,7 @@ public static class WriteBarrierRecovery
             var union = new HashSet<Block>(candidates.SelectMany(c => c.Region));
             var guards = new HashSet<Block>(candidates.Select(c => c.Guard));
             var merges = new HashSet<Block>(candidates.Select(c => c.Merge));
-            var escaping = FindEscapingValues(cfg, union, guards, nativeInputs);
+            var escaping = FindEscapingValues(cfg, union, guards, nativeInputs, method, definitions);
 
             for (var i = candidates.Count - 1; i >= 0; i--)
             {
@@ -957,20 +957,27 @@ public static class WriteBarrierRecovery
     }
 
     private static HashSet<LocalVariable> FindEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> union, HashSet<Block> guards,
-        X86RegisterInputs? nativeInputs = null)
+        X86RegisterInputs? nativeInputs = null, MethodAnalysisContext? method = null, Dictionary<LocalVariable, ISIL.Instruction>? definitions = null)
     {
+        var isWin64 = method?.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false };
+        var defBlockMap = new Dictionary<ISIL.Instruction, Block>();
+        if (isWin64 && definitions != null)
+            foreach (var b in cfg.Blocks)
+                foreach (var ins in b.Instructions)
+                    defBlockMap[ins] = b;
         var dependencies = new Dictionary<LocalVariable, List<LocalVariable>>();
         var escaped = new HashSet<LocalVariable>();
         var queue = new Queue<LocalVariable>();
         foreach (var block in cfg.Blocks)
         {
             if (union.Contains(block)) continue;
-            foreach (var instruction in block.Instructions)
+            for (var insIdx = 0; insIdx < block.Instructions.Count; insIdx++)
             {
-                if (guards.Contains(block) && ReferenceEquals(instruction, block.Instructions[^1])) continue;
+                var instruction = block.Instructions[insIdx];
+                if (guards.Contains(block) && insIdx == block.Instructions.Count - 1) continue;
                 var inputs = instruction.OpCode == OpCode.Phi
                     ? instruction.Operands.Skip(1).Where((_, n) => n < block.Predecessors.Count && !union.Contains(block.Predecessors[n])).OfType<LocalVariable>().ToList()
-                    : UsedLocalsExcludingUnreadNativeArgs(instruction, nativeInputs);
+                    : UsedLocalsExcludingUnreadNativeArgs(instruction, nativeInputs, isWin64, method, cfg, block, insIdx, definitions, defBlockMap);
                 if (instruction.Destination is LocalVariable destination && !instruction.Operands.Any(DeadCodeEliminator.MayFault)
                     && instruction.OpCode is OpCode.Move or OpCode.Phi or OpCode.Add or OpCode.Subtract or OpCode.Multiply
                         or OpCode.IntegerInsert or OpCode.IntegerExtract or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
@@ -990,23 +997,59 @@ public static class WriteBarrierRecovery
         return escaped;
     }
 
-    private static List<LocalVariable> UsedLocalsExcludingUnreadNativeArgs(ISIL.Instruction instruction, X86RegisterInputs? nativeInputs)
+    private static List<LocalVariable> UsedLocalsExcludingUnreadNativeArgs(
+        ISIL.Instruction instruction,
+        X86RegisterInputs? nativeInputs,
+        bool isWin64,
+        MethodAnalysisContext? method,
+        ISILControlFlowGraph cfg,
+        Block useBlock,
+        int useIdx,
+        Dictionary<LocalVariable, ISIL.Instruction>? definitions,
+        Dictionary<ISIL.Instruction, Block> defBlockMap)
     {
-        if (nativeInputs != null && instruction.IsCall && instruction.Operands.Count > 0
-            && instruction.Operands[0] is Immediate { UnsignedValue: var target } && target != 0
+        if ((instruction.IsCall || instruction.OpCode == OpCode.IndirectCall)
+            && instruction.Operands.Count > 0
             && instruction.NativeArgumentRegisters is { Count: > 0 } regNames)
         {
-            var argBase = instruction.OpCode == OpCode.Call ? 2 : 1;
+            var argBase = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
             var stackCount = instruction.NativeStackArgumentOffsets?.Count ?? 0;
             if (argBase + regNames.Count + stackCount == instruction.Operands.Count)
             {
                 var used = new List<LocalVariable>();
+                if (instruction.OpCode == OpCode.IndirectCall)
+                    foreach (var local in KeyFunctionRecovery.ReadLocals(instruction.Operands[0]))
+                        used.Add(local);
+                var directTarget = instruction.IsCall && instruction.Operands[0] is Immediate { UnsignedValue: var tv } && tv != 0 ? tv : 0UL;
+                MethodAnalysisContext? indirectMethodTarget = null;
+                if (instruction.OpCode == OpCode.IndirectCall
+                    && instruction.Operands[0] is MemoryOperand { Base: LocalVariable targetBase, Index: null, Scale: 0, Addend: 0 or 8 }
+                    && targetBase.Type is RuntimeMethodInfoAnalysisContext rmi && !rmi.RepresentedMethod.IsAbstract)
+                    indirectMethodTarget = rmi.RepresentedMethod;
+
                 for (var i = argBase; i < instruction.Operands.Count; i++)
                 {
                     var regIdx = i - argBase;
-                    if (regIdx < regNames.Count && TryMapNativeRegister(regNames[regIdx], out var nativeReg)
-                        && nativeInputs.DoesNotRead(target, nativeReg))
-                        continue;
+                    if (regIdx < regNames.Count)
+                    {
+                        var regName = regNames[regIdx];
+                        if (directTarget != 0 && nativeInputs != null && TryMapNativeRegister(regName, out var nativeReg)
+                            && nativeInputs.DoesNotRead(directTarget, nativeReg))
+                            continue;
+                        if (isWin64 && instruction.Operands[i] is LocalVariable argLocal
+                            && regName is "rcx" or "rdx" or "r8" or "r9" or "xmm0" or "xmm1" or "xmm2" or "xmm3" or "xmm4" or "xmm5")
+                        {
+                            if (indirectMethodTarget != null && method?.AppContext.InstructionSet.CallingConventionResolver is { } conv
+                                && !conv.ResolveForManagedInCaller(indirectMethodTarget, method)
+                                    .Take((indirectMethodTarget.IsStatic ? 0 : 1) + indirectMethodTarget.Parameters.Count)
+                                    .Any(a => a is ISIL.Register r && r.Name == regName))
+                                continue;
+                            if (definitions != null && definitions.TryGetValue(argLocal, out var defIns)
+                                && defBlockMap.TryGetValue(defIns, out var defBlock)
+                                && HasInterveningCallOnAllPaths(defBlock, defIns, useBlock, useIdx))
+                                continue;
+                        }
+                    }
                     foreach (var local in KeyFunctionRecovery.ReadLocals(instruction.Operands[i]))
                         used.Add(local);
                 }
@@ -1014,6 +1057,51 @@ public static class WriteBarrierRecovery
             }
         }
         return DeadCodeEliminator.UsedLocals(instruction).ToList();
+    }
+
+    // Returns true iff EVERY path from `defIns` in `defBlock` to `(useBlock, useIdx)` passes through
+    // at least one intervening call (which clobbers Win64 volatile registers).
+    private static bool HasInterveningCallOnAllPaths(Block defBlock, ISIL.Instruction defIns, Block useBlock, int useIdx)
+    {
+        var defIdx = defBlock.Instructions.IndexOf(defIns);
+        if (defIdx < 0) return false;
+        if (defBlock == useBlock && defIdx < useIdx)
+        {
+            for (var k = defIdx + 1; k < useIdx; k++)
+                if (defBlock.Instructions[k].IsCall || defBlock.Instructions[k].OpCode == OpCode.IndirectCall)
+                    return true;
+            return false;
+        }
+        // Check if `defBlock` itself has a call strictly after `defIns`.
+        for (var k = defIdx + 1; k < defBlock.Instructions.Count; k++)
+            if (defBlock.Instructions[k].IsCall || defBlock.Instructions[k].OpCode == OpCode.IndirectCall)
+                return true;
+
+        var visited = new HashSet<Block> { defBlock };
+        var queue = new Queue<Block>();
+        foreach (var succ in defBlock.Successors)
+            if (visited.Add(succ)) queue.Enqueue(succ);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (cur == useBlock)
+            {
+                var hasCallBeforeUse = false;
+                for (var k = 0; k < useIdx; k++)
+                    if (cur.Instructions[k].IsCall || cur.Instructions[k].OpCode == OpCode.IndirectCall)
+                    { hasCallBeforeUse = true; break; }
+                if (!hasCallBeforeUse) return false;
+                continue;
+            }
+            var hasCall = false;
+            foreach (var ins in cur.Instructions)
+                if (ins.IsCall || ins.OpCode == OpCode.IndirectCall) { hasCall = true; break; }
+            if (hasCall) continue;
+            foreach (var succ in cur.Successors)
+                if (visited.Add(succ)) queue.Enqueue(succ);
+        }
+        return true;
     }
 
     private static bool TryMapNativeRegister(string name, out Iced.Intel.Register register)

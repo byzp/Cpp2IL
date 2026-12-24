@@ -90,61 +90,144 @@ internal static class NativeStackReturnBuffers
         var storageTypes = new Dictionary<string, TypeAnalysisContext>(method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(TypesKey) ?? []);
         foreach (var region in regions) storageTypes[region.Storage.Name] = region.Type;
         method.PutExtraData(TypesKey, storageTypes);
-        foreach (var instruction in graph.Instructions)
-        for (var index = 0; index < instruction.Operands.Count; index++)
+
+        foreach (var block in graph.Blocks)
+        for (var insIdx = 0; insIdx < block.Instructions.Count; insIdx++)
         {
-            var operand = instruction.Operands[index];
-            var addressed = operand as AddressOf;
-            var slot = (addressed?.Target ?? operand) as StackOffset?;
-            if (slot is { } stack)
+            var instruction = block.Instructions[insIdx];
+            for (var index = 0; index < instruction.Operands.Count; index++)
             {
-                var region = regions.FirstOrDefault(candidate => stack.Offset >= candidate.Start && stack.Offset < candidate.End);
-                if (region == null)
+                var operand = instruction.Operands[index];
+                var addressed = operand as AddressOf;
+                var slot = (addressed?.Target ?? operand) as StackOffset?;
+                if (slot is { } stack)
                 {
-                    if (regions.Any(candidate => stack.WidthBits > 0 && stack.Offset < candidate.End
-                        && (long)stack.Offset + stack.WidthBits / 8 > candidate.Start))
-                        throw new DecompilerException("Native stack access crosses a return-buffer boundary");
-                    continue;
-                }
-                if (addressed != null)
-                {
-                    if (stack.Offset != region.Start)
-                        throw new DecompilerException("Cannot recover an interior native stack return-buffer address");
-                    instruction.SetOperand(index, new AddressOf(region.Storage));
-                }
-                else
-                {
-                    if (stack.WidthBits <= 0 || (long)stack.Offset + stack.WidthBits / 8 > region.End)
-                        throw new DecompilerException("Cannot prove the width of a native stack return-buffer access");
-                    var clearedAlign = stack.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
-                        && stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0
-                        ? 0 : stack.RequiredAlignment;
-                    instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: stack.Offset - region.Start)
+                    var region = regions.FirstOrDefault(candidate => stack.Offset >= candidate.Start && stack.Offset < candidate.End);
+                    if (region == null)
                     {
-                        WidthBits = stack.WidthBits, RequiredAlignment = clearedAlign,
-                        IsFloatingPoint = stack.IsFloatingPoint, SignExtend = stack.SignExtend, ClearUpper32 = stack.ClearUpper32,
-                    });
+                        if (regions.Any(candidate => stack.WidthBits > 0 && stack.Offset < candidate.End
+                            && (long)stack.Offset + stack.WidthBits / 8 > candidate.Start))
+                            throw new DecompilerException("Native stack access crosses a return-buffer boundary");
+                        continue;
+                    }
+                    if (addressed != null)
+                    {
+                        if (stack.Offset != region.Start)
+                            throw new DecompilerException("Cannot recover an interior native stack return-buffer address");
+                        instruction.SetOperand(index, new AddressOf(region.Storage));
+                    }
+                    else
+                    {
+                        // MSVC stack coloring frequently reuses a dead return-buffer slot after its last read for
+                        // dead EH bookkeeping (e.g. `__last_unhandled_exception = 0` or saved locals only read in
+                        // unreachable catch funclets). Leave provably dead post-lifetime stores unbound so they
+                        // become dead stack locals instead of corrupting the return-buffer struct layout.
+                        if (index == 0 && instruction.OpCode == OpCode.Move
+                            && IsDeadAfterStore(block, insIdx, region, states))
+                            continue;
+                        if (stack.WidthBits <= 0 || (long)stack.Offset + stack.WidthBits / 8 > region.End)
+                            throw new DecompilerException("Cannot prove the width of a native stack return-buffer access");
+                        var clearedAlign = stack.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
+                            && stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0
+                            ? 0 : stack.RequiredAlignment;
+                        instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: stack.Offset - region.Start)
+                        {
+                            WidthBits = stack.WidthBits, RequiredAlignment = clearedAlign,
+                            IsFloatingPoint = stack.IsFloatingPoint, SignExtend = stack.SignExtend, ClearUpper32 = stack.ClearUpper32,
+                        });
+                    }
                 }
-            }
-            else if (operand is MemoryOperand { Base: Register baseRegister, Index: null, Scale: 0 } memory
-                && states[instruction].TryGetValue(baseRegister.Number, out var baseOffset))
-            {
-                var offset = (long)baseOffset + memory.Addend;
-                var region = regions.FirstOrDefault(candidate => offset >= candidate.Start && offset < candidate.End);
-                if (region == null) continue;
-                if (memory.WidthBits <= 0 || offset + memory.WidthBits / 8 > region.End)
-                    throw new DecompilerException("Cannot prove an aliased native stack return-buffer access");
-                if (memory.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
-                    && memory.WidthBits == 128 && memory.RequiredAlignment == 16 && (offset + 8) % 16 == 0)
-                    memory.RequiredAlignment = 0;
-                memory.Base = region.Storage;
-                memory.Addend = offset - region.Start;
-                instruction.SetOperand(index, memory);
+                else if (operand is MemoryOperand { Base: Register baseRegister, Index: null, Scale: 0 } memory
+                    && states[instruction].TryGetValue(baseRegister.Number, out var baseOffset))
+                {
+                    var offset = (long)baseOffset + memory.Addend;
+                    var region = regions.FirstOrDefault(candidate => offset >= candidate.Start && offset < candidate.End);
+                    if (region == null) continue;
+                    if (memory.WidthBits <= 0 || offset + memory.WidthBits / 8 > region.End)
+                        throw new DecompilerException("Cannot prove an aliased native stack return-buffer access");
+                    if (memory.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
+                        && memory.WidthBits == 128 && memory.RequiredAlignment == 16 && (offset + 8) % 16 == 0)
+                        memory.RequiredAlignment = 0;
+                    memory.Base = region.Storage;
+                    memory.Addend = offset - region.Start;
+                    instruction.SetOperand(index, memory);
+                }
             }
         }
         NativeReturnBufferInitialization.Verify(method, storageTypes);
         BindLocalStructCopies(method, graph, storageTypes);
         BindDisjointStructSpills(method, graph, storageTypes);
+    }
+
+    // Returns true iff NO forward CFG path after `(startBlock, storeIdx)` ever reads, dereferences,
+    // or takes the address of any byte overlapping `[region.Start..region.End)`.
+    private static bool IsDeadAfterStore(Block startBlock, int storeIdx, Region region, Dictionary<Instruction, Dictionary<int, int>> states)
+    {
+        if (BlockReadsOrAddressesRegion(startBlock, storeIdx + 1, region, states))
+            return false;
+        var visited = new HashSet<Block>();
+        var queue = new Queue<Block>();
+        foreach (var succ in startBlock.Successors)
+            if (visited.Add(succ)) queue.Enqueue(succ);
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (BlockReadsOrAddressesRegion(cur, 0, region, states))
+                return false;
+            foreach (var succ in cur.Successors)
+                if (visited.Add(succ)) queue.Enqueue(succ);
+        }
+        return true;
+
+        static bool BlockReadsOrAddressesRegion(Block blk, int fromIdx, Region reg, Dictionary<Instruction, Dictionary<int, int>> st)
+        {
+            for (var k = fromIdx; k < blk.Instructions.Count; k++)
+            {
+                var ins = blk.Instructions[k];
+                if (ins.OpCode == OpCode.Nop) continue;
+                var state = st[ins];
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    var op = ins.Operands[oi];
+                    // A pure store to a StackOffset in `[reg.Start..reg.End)` is NOT a read; all other accesses are.
+                    if (oi == 0 && ins.OpCode == OpCode.Move && op is StackOffset)
+                        continue;
+                    if (op is AddressOf { Target: StackOffset addrSlot })
+                    {
+                        if (addrSlot.Offset >= reg.Start && addrSlot.Offset < reg.End)
+                            return true;
+                        continue;
+                    }
+                    if (op is AddressOf { Target: Register addrReg } && ReferenceEquals(addrReg, reg.Storage))
+                        return true;
+                    if (op is StackOffset readSlot)
+                    {
+                        var w = System.Math.Max(1, readSlot.WidthBits / 8);
+                        if (readSlot.Offset < reg.End && (long)readSlot.Offset + w > reg.Start)
+                            return true;
+                        continue;
+                    }
+                    if (op is MemoryOperand { Base: Register br } mem)
+                    {
+                        if (ReferenceEquals(br, reg.Storage)) return true;
+                        if (state.TryGetValue(br.Number, out var baseOff))
+                        {
+                            var abs = (long)baseOff + mem.Addend;
+                            var w = System.Math.Max(1, mem.WidthBits / 8);
+                            if (abs < reg.End && abs + w > reg.Start)
+                                return true;
+                        }
+                        continue;
+                    }
+                    // Passing a register that holds an alias into `[reg.Start..reg.End)` to any call/indirect-call counts as a live use.
+                    if (op is Register r && (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
+                        && state.TryGetValue(r.Number, out var regOff)
+                        && regOff >= reg.Start && regOff < reg.End)
+                        return true;
+                }
+            }
+            return false;
+        }
     }
 
     // Recognizes complete piecewise copies of a bound >8B return buffer into another private

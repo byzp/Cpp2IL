@@ -170,19 +170,19 @@ public static class RgctxResolver
 
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CONSTRAINED:
                 {
+                    if (appContext.LibCpp2IlContext.Metadata.MetadataVersion >= 108)
+                        return null;
                     var constrainedType = GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
-                    var encoded = unchecked((uint)entry.MethodIndex);
-                    var usageKind = (MetadataUsageType)(encoded >> 29);
-                    var rawIndex = (int)(encoded & 0x1FFFFFFFu);
+                    var usage = MetadataUsage.DecodeMetadataUsage(unchecked((uint)entry.MethodIndex), 0, appContext.LibCpp2IlContext);
+                    if (usage is not { IsValid: true }) return null;
                     MethodAnalysisContext? ifaceOrBaseMethod = null;
-                    if (usageKind == MetadataUsageType.MethodDef && rawIndex >= 0 && rawIndex < appContext.LibCpp2IlContext.Metadata.methodDefs.Length)
+                    if (usage.Type == MetadataUsageType.MethodDef)
                     {
-                        var md = appContext.LibCpp2IlContext.Metadata.methodDefs[rawIndex];
-                        ifaceOrBaseMethod = appContext.ResolveContextForMethod(md);
+                        ifaceOrBaseMethod = appContext.ResolveContextForMethod(usage.AsMethod());
                     }
-                    else if (usageKind == MetadataUsageType.MethodRef)
+                    else if (usage.Type == MetadataUsageType.MethodRef)
                     {
-                        var spec = appContext.LibCpp2IlContext.Metadata.GetMethodSpec(rawIndex);
+                        var spec = appContext.LibCpp2IlContext.Metadata.GetMethodSpec((int)usage.RawValue);
                         if (spec.MethodDefinition is { } baseDef && appContext.ResolveContextForMethod(baseDef) is { } bc)
                         {
                             var st = InflateAll(spec.GenericClassParams, typeArguments, methodArguments, appContext);

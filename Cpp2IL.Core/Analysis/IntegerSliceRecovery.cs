@@ -285,6 +285,16 @@ public static class IntegerSliceRecovery
                         if (!inputExact)
                         {
                             var edge = merge.Predecessors[index];
+                            if (input is LocalVariable edgeLocal && inputOffset + width <= 64)
+                            {
+                                dominators ??= new DominatorInfo(cfg);
+                                singleDefs ??= MetadataValueProof.Definitions(cfg.Instructions);
+                                if (IsProvenZeroOnEdge(cfg, dominators, singleDefs, edgeLocal, edge, merge, (int)(inputOffset + width)))
+                                {
+                                    projectedPhi.AddOperands([new Immediate(0)]);
+                                    continue;
+                                }
+                            }
                             var edgeResult = NewLocal();
                             var extract = new Instruction(-1, OpCode.IntegerExtract, edgeResult, input,
                                 new Immediate(width), new Immediate(inputOffset), new Immediate(sign));
@@ -353,6 +363,36 @@ public static class IntegerSliceRecovery
                 return true;
         }
         return false;
+    }
+
+    // Returns true iff `local` is proven zero (low `requiredWidthBits` bits) along the specific
+    // directed edge `(edge -> merge)` — either established directly by `edge`'s conditional branch
+    // or already proven throughout `edge`.
+    internal static bool IsProvenZeroOnEdge(ISILControlFlowGraph cfg, DominatorInfo dominators,
+        Dictionary<LocalVariable, Instruction> definitions, LocalVariable local, Block edge, Block merge, int requiredWidthBits = 64)
+    {
+        var canonical = MetadataValueProof.Origin(local, definitions) as LocalVariable ?? local;
+        if (edge.Successors.Count == 2 && edge.Successors[0] != edge.Successors[1]
+            && edge.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump, Operands: [var targetOp, var condOp] })
+        {
+            var target = targetOp switch
+            {
+                Block b => b,
+                Instruction ins => cfg.FindBlockByInstruction(ins),
+                _ => null,
+            };
+            if (target != null && edge.Successors.Contains(target)
+                && ZeroBranchPredicate(condOp, definitions, requiredWidthBits, new HashSet<LocalVariable>()) is { } predInfo)
+            {
+                var testedCanon = MetadataValueProof.Origin(predInfo.Tested, definitions) as LocalVariable ?? predInfo.Tested;
+                if (ReferenceEquals(testedCanon, canonical))
+                {
+                    var zeroEdgeTarget = predInfo.IsZeroWhenTrue ? target : edge.Successors.Single(s => s != target);
+                    if (merge == zeroEdgeTarget) return true;
+                }
+            }
+        }
+        return IsProvenZeroAtBlock(cfg, dominators, definitions, local, edge, requiredWidthBits);
     }
 
     // Returns true iff a strictly dominating single-predecessor branch edge proves at least

@@ -296,7 +296,7 @@ internal static class NativeReferenceValueCopies
                                     {
                                         domInfo ??= new Graphs.DominatorInfo(graph);
                                         if (domInfo.Dominates(lb, block)
-                                            && IsHoistedLoadSafeAndStable(lb, load, block, owner, destination, isReturnBufferAlias))
+                                            && IsHoistedLoadSafeAndStable(lb, load, block, System.Math.Min(firstRead, position), owner, destination, isReturnBufferAlias, reads))
                                         {
                                             if (isUntypedWide) untypedWideSource = true;
                                             else owner.Type ??= rawSourceType;
@@ -421,7 +421,9 @@ internal static class NativeReferenceValueCopies
                                 ? new VectorZeroLiteral()
                                 : sourceField != null
                                     ? new FieldReference(sourceField, sourceValue!, sourceField.Offset)
-                                    : sourceValue!;
+                                    : sourceValue!.Type is ByRefTypeAnalysisContext
+                                        ? new MemoryOperand(sourceValue!, addend: 0) { WidthBits = 0 }
+                                        : sourceValue!;
                             // If post-copy field overrides were interleaved mid-copy, emit the whole-struct copy
                             // at stores[0] (BEFORE the overrides) so the overrides win in exact native order.
                             var copySlot = postCopyOverrides.Count > 0 ? stores[0] : instruction;
@@ -534,7 +536,7 @@ internal static class NativeReferenceValueCopies
             return true;
         }
 
-        bool SafeSource(LocalVariable value) => IsSafeSource(graph, value);
+        bool SafeSource(LocalVariable value) => IsSafeSource(graph, value, method.AppContext);
     }
 
     internal static FieldAnalysisContext? FindContainingStructField(TypeAnalysisContext ownerType, long offset, int ptrSize)
@@ -576,7 +578,7 @@ internal static class NativeReferenceValueCopies
         return null;
     }
 
-    internal static bool IsSafeSource(Graphs.ISILControlFlowGraph graph, LocalVariable value)
+    internal static bool IsSafeSource(Graphs.ISILControlFlowGraph graph, LocalVariable value, ApplicationAnalysisContext? app = null)
     {
         if (value.Register.IsStorage) return true; // its addresses/reads have already been bound and checked
         var aliases = new HashSet<LocalVariable> { value };
@@ -595,9 +597,68 @@ internal static class NativeReferenceValueCopies
                 && aliases.Contains(owner))) return false;
             // A native value parameter owns writable storage. An opaque
             // callee or an aliased receiver can change it before the copy.
-            if (instruction.IsCall && instruction.Operands.OfType<LocalVariable>().Any(aliases.Contains)) return false;
+            // Exclude the call's own return destination (Operands[1]) and provably unread
+            // speculative native argument registers (e.g. rdx on il2cpp_codegen_initialize_runtime_metadata).
+            if (instruction.IsCall)
+            {
+                var argStart = instruction.OpCode == OpCode.Call ? 2 : 1;
+                for (var oi = 0; oi < instruction.Operands.Count; oi++)
+                {
+                    if (instruction.OpCode == OpCode.Call && oi == 1) continue; // call's own return destination
+                    var op = instruction.Operands[oi];
+                    if (op is LocalVariable lv && aliases.Contains(lv))
+                    {
+                        if (oi >= argStart && app != null && CalleeDoesNotReadAnyRegArg(app, instruction, oi))
+                            continue;
+                        return false;
+                    }
+                    if (oi != 0 && KeyFunctionRecovery.ReadLocals(op).Any(aliases.Contains))
+                        return false;
+                }
+            }
         }
         return true;
+    }
+
+    private static bool CalleeDoesNotReadAnyRegArg(ApplicationAnalysisContext app, Instruction call, int opIdx)
+    {
+        if (!call.IsCall || call.Operands.Count == 0 || call.NativeArgumentRegisters is not { } nativeRegs)
+            return false;
+        var startArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        var regSlotIdx = opIdx - startArg;
+        if (regSlotIdx < 0 || regSlotIdx >= nativeRegs.Count) return false;
+        var regName = nativeRegs[regSlotIdx];
+        if (call.Operands[0] is StringLiteral { Value: "il2cpp_codegen_initialize_runtime_metadata" or "il2cpp_codegen_initialize_runtime_metadata_inline" })
+            return regName != "rcx";
+        var nativeReg = regName switch
+        {
+            "rcx" => Iced.Intel.Register.RCX,
+            "rdx" => Iced.Intel.Register.RDX,
+            "r8" => Iced.Intel.Register.R8,
+            "r9" => Iced.Intel.Register.R9,
+            "xmm0" => Iced.Intel.Register.XMM0,
+            "xmm1" => Iced.Intel.Register.XMM1,
+            "xmm2" => Iced.Intel.Register.XMM2,
+            "xmm3" => Iced.Intel.Register.XMM3,
+            "xmm4" => Iced.Intel.Register.XMM4,
+            "xmm5" => Iced.Intel.Register.XMM5,
+            _ => Iced.Intel.Register.None,
+        };
+        if (nativeReg == Iced.Intel.Register.None) return false;
+        if (call.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+            return InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, nativeReg) == true
+                || InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, nativeReg);
+        if (call.Operands[0] is MethodAnalysisContext resolvedCallee)
+        {
+            var conv = app.InstructionSet.CallingConventionResolver;
+            if (conv != null && !conv.ResolveForManaged(resolvedCallee)
+                .Take((resolvedCallee.IsStatic ? 0 : 1) + resolvedCallee.Parameters.Count)
+                .Any(a => a is Register r && r.Name == regName))
+                return true;
+            return resolvedCallee.UnderlyingPointer != 0
+                && InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedCallee.UnderlyingPointer, nativeReg) == true;
+        }
+        return false;
     }
 
     internal static IOperand DefaultClobberedArg(Instruction call, int opIdx)
@@ -651,7 +712,8 @@ internal static class NativeReferenceValueCopies
         return false;
     }
 
-    private static bool IsHoistedLoadSafeAndStable(Graphs.Block loadBlock, Instruction load, Graphs.Block useBlock, LocalVariable owner, LocalVariable destination, bool isReturnBufferAlias)
+    private static bool IsHoistedLoadSafeAndStable(Graphs.Block loadBlock, Instruction load, Graphs.Block useBlock, int useStopIdx,
+        LocalVariable owner, LocalVariable destination, bool isReturnBufferAlias, List<(Instruction Load, Graphs.Block LoadBlock)> recordedReads)
     {
         var loadIdx = loadBlock.Instructions.IndexOf(load);
         if (loadIdx < 0) return false;
@@ -673,16 +735,25 @@ internal static class NativeReferenceValueCopies
         }
         if (!safeToRemove) return false;
 
-        // Every instruction after `load` in `loadBlock` must be PrivateIndependent (no calls or aliasing stores).
+        // Every instruction after `load` in `loadBlock` must be read-only / source-stable before the copy starts.
         for (var i = loadIdx + 1; i < loadBlock.Instructions.Count; i++)
         {
-            var ins = loadBlock.Instructions[i];
-            if (ins.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) continue;
-            if (!PrivateIndependent(ins, destination, owner, isReturnBufferAlias)) return false;
+            if (!IsSourceStableBeforeCopy(loadBlock.Instructions[i], destination, owner, isReturnBufferAlias))
+                return false;
+        }
+
+        // Prefix of `useBlock` before the copy starts must likewise contain no calls or aliasing writes.
+        var recordedSet = new HashSet<Instruction>(recordedReads.Select(r => r.Load));
+        for (var i = 0; i < useStopIdx && i < useBlock.Instructions.Count; i++)
+        {
+            var ins = useBlock.Instructions[i];
+            if (recordedSet.Contains(ins)) continue;
+            if (!IsSourceStableBeforeCopy(ins, destination, owner, isReturnBufferAlias))
+                return false;
         }
 
         // Backward BFS from `useBlock` stopping at `loadBlock`: every intermediate block on paths
-        // from `loadBlock` to `useBlock` must contain only PrivateIndependent / branch instructions.
+        // from `loadBlock` to `useBlock` must contain only read-only / source-stable instructions.
         var visited = new HashSet<Graphs.Block> { loadBlock, useBlock };
         var queue = new Queue<Graphs.Block>();
         foreach (var pred in useBlock.Predecessors)
@@ -693,14 +764,37 @@ internal static class NativeReferenceValueCopies
             var cur = queue.Dequeue();
             foreach (var ins in cur.Instructions)
             {
-                if (ins.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) continue;
-                if (!PrivateIndependent(ins, destination, owner, isReturnBufferAlias)) return false;
+                if (!IsSourceStableBeforeCopy(ins, destination, owner, isReturnBufferAlias))
+                    return false;
             }
             if (cur.Predecessors.Count == 0) return false;
             foreach (var pred in cur.Predecessors)
                 if (visited.Add(pred)) queue.Enqueue(pred);
         }
         return true;
+
+        static bool IsSourceStableBeforeCopy(Instruction ins, LocalVariable dest, LocalVariable srcOwner, bool isRetBufAlias)
+        {
+            if (ins.OpCode is OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump or OpCode.Phi)
+                return true;
+            if (ins.IsCall || !ins.IsFallThrough
+                || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.AtomicOr or OpCode.CompareExchange or OpCode.MemoryBarrier or OpCode.Invalid or OpCode.NotImplemented)
+                return false;
+            // Must write only to a register/local (rejects ALL memory/field/array stores!).
+            if (ins.Destination is not LocalVariable written || ReferenceEquals(written, dest) || ReferenceEquals(written, srcOwner))
+                return false;
+            // Reject reading or taking the address of `dest` (except pure ByRef pointer copy).
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable copiedRef] }
+                && ReferenceEquals(copiedRef, dest)
+                && (dest.Type is ByRefTypeAnalysisContext || dest.Name == "returnBuffer" || isRetBufAlias))
+                return true;
+            foreach (var op in ins.Operands.Skip(1))
+            {
+                if (KeyFunctionRecovery.ReadLocals(op).Contains(dest))
+                    return false;
+            }
+            return true;
+        }
     }
 
     internal static bool IsSpeculativeClobberedCallUse(Graphs.ISILControlFlowGraph graph, Graphs.Block readBlock,
