@@ -46,9 +46,17 @@ internal static class NativeMethodInfoDispatchRecovery
                     SignExtend: false, ClearUpper32: false, IsLocalStorage: false, RequiredAlignment: 0 } memory
                 || memory.Addend is not (0 or 8) || Origin(memory.Base, consumer, new HashSet<LocalVariable>()) is not { } info) continue;
             var target = info.RepresentedMethod;
-            if (target.UnderlyingPointer == 0 || target.IsAbstract || target.DeclaringType == null
-                || target.GenericParameters.Count != 0 || !MetadataValueProof.IsClosedClassToken(target.DeclaringType)
-                || target is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }) continue;
+            var isOpenGenericCallInShared = method is OpenGenericSharedMethodAnalysisContext
+                && target is ConcreteGenericMethodAnalysisContext openCgm
+                && target.DeclaringType != null
+                && MetadataValueProof.IsValidClassTokenInMethod(target.DeclaringType, method)
+                && openCgm.MethodGenericParameters.All(p => MetadataValueProof.IsValidClassTokenInMethod(p, method));
+            if (target.IsAbstract || target.DeclaringType == null || target.GenericParameters.Count != 0) continue;
+            if (!isOpenGenericCallInShared
+                && (target.UnderlyingPointer == 0
+                    || !MetadataValueProof.IsClosedClassToken(target.DeclaringType)
+                    || target is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }))
+                continue;
             // Ordinary CSharp cannot express a non-virtual call to an
             // overridable method on an arbitrary receiver.
             if (target.IsVirtual && !target.IsFinal) continue;
@@ -301,7 +309,6 @@ internal static class NativeMethodInfoDispatchRecovery
         }
         if (expected is GenericParameterTypeAnalysisContext expectedGp)
         {
-            if (!OpenGenericBodyResolution.IsReferenceConstrained(expectedGp)) return false;
             if (value is Immediate { Value: 0 }) return true;
             var actualGpType = value switch { LocalVariable local => local.Type, FieldReference field => field.Field.FieldType,
                 ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: var elem } } => elem, _ => null };
@@ -330,8 +337,8 @@ internal static class NativeMethodInfoDispatchRecovery
         if (SameType(actual, expected)) return true;
         if (actual is GenericParameterTypeAnalysisContext actualGp)
         {
-            if (!OpenGenericBodyResolution.IsReferenceConstrained(actualGp)) return false;
             if (ReferenceEquals(expected, expected.AppContext.SystemTypes.SystemObjectType)) return true;
+            if (!OpenGenericBodyResolution.IsReferenceConstrained(actualGp)) return false;
             foreach (var constraint in actualGp.ConstraintTypes)
                 for (var c = constraint; c != null; c = c.BaseType)
                     if (SameType(c, expected) || ImplementsInterface(c, expected)) return true;

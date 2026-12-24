@@ -60,15 +60,25 @@ internal static class OpenGenericBodyResolution
         if (typeParamCount + methodParamCount == 0)
             return false;
 
-        if (declaringType.IsValueType)
-            return false;
-
+        // Value-type generic structs can only share the all-System.Object body when EVERY generic
+        // parameter is reference-constrained (guaranteeing identical struct field layout & ABI).
+        // Non-value-type generics allow unconstrained parameters (still rejecting `where T : struct`)
+        // when IL2CPP emitted a single unique all-System.Object shared body with zero conflicting
+        // value-type specializations.
         foreach (var gp in declaringType.GenericParameters)
-            if (!IsReferenceConstrained(gp))
+        {
+            if ((gp.Attributes & GenericParameterAttributes.NotNullableValueTypeConstraint) != 0)
                 return false;
+            if (declaringType.IsValueType && !IsReferenceConstrained(gp))
+                return false;
+        }
         foreach (var gp in method.GenericParameters)
-            if (!IsReferenceConstrained(gp))
+        {
+            if ((gp.Attributes & GenericParameterAttributes.NotNullableValueTypeConstraint) != 0)
                 return false;
+            if (declaringType.IsValueType && !IsReferenceConstrained(gp))
+                return false;
+        }
 
         if (!app.Binary.ConcreteGenericMethods.TryGetValue(def, out var registrations) || registrations.Count == 0)
             return false;
@@ -84,7 +94,7 @@ internal static class OpenGenericBodyResolution
             else if (uniquePtr != reg.GenericVariantPtr)
                 return false; // conflicting specialized bodies exist
 
-            if (reg.AdjustorThunkPtr != 0)
+            if (!declaringType.IsValueType && reg.AdjustorThunkPtr != 0)
                 return false;
 
             if (reg.TypeGenericParams.Length == typeParamCount && reg.MethodGenericParams.Length == methodParamCount
