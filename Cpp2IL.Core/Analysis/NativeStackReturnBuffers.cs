@@ -21,7 +21,21 @@ internal static class NativeStackReturnBuffers
     internal static void Bind(MethodAnalysisContext method)
     {
         var graph = method.ControlFlowGraph!;
-        if (!graph.Instructions.Any(instruction => instruction.HasNativeReturnBuffer)) return;
+        var convention = method.AppContext.InstructionSet.CallingConventionResolver;
+        var indirectTargets = convention != null && method.AppContext.Binary is PE { is32Bit: false }
+            && graph.Instructions.Any(i => i.OpCode == OpCode.IndirectCall)
+            ? NativeStackValueArguments.ResolveIndirectMethodInfoTargets(method, graph)
+            : [];
+        var indirectBufferCalls = new Dictionary<Instruction, MethodAnalysisContext>();
+        if (convention != null)
+        {
+            foreach (var kv in indirectTargets)
+            {
+                if (kv.Key.Operands.Count > 2 && convention.ReturnsViaHiddenBufferInCaller(kv.Value, method))
+                    indirectBufferCalls[kv.Key] = kv.Value;
+            }
+        }
+        if (!graph.Instructions.Any(instruction => instruction.HasNativeReturnBuffer) && indirectBufferCalls.Count == 0) return;
         var states = StackAddresses(graph, method.AppContext.Binary is PE);
         var possibleStackPointers = new HashSet<int>();
         for (var changed = true; changed;)
@@ -35,29 +49,41 @@ internal static class NativeStackReturnBuffers
         var regions = new List<Region>();
         foreach (var instruction in graph.Instructions)
         {
-            if (!instruction.HasNativeReturnBuffer) continue;
-            var target = instruction.Operands[0] as MethodAnalysisContext;
+            MethodAnalysisContext? indirectTarget = null;
+            var isIndirectBuf = !instruction.HasNativeReturnBuffer && indirectBufferCalls.TryGetValue(instruction, out indirectTarget);
+            if (!instruction.HasNativeReturnBuffer && !isIndirectBuf) continue;
+            var target = isIndirectBuf ? indirectTarget! : instruction.Operands[0] as MethodAnalysisContext;
             if (target == null && instruction.Operands[0] is Immediate address
                 && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var candidates)
                 && candidates.Count == 1) target = candidates[0];
             if (target == null) continue; // later resolution must retain the address
-            var offset = Address(instruction.NativeReturnBuffer!, states[instruction]);
+            var bufOperand = isIndirectBuf ? instruction.Operands[2] : instruction.NativeReturnBuffer!;
+            var offset = Address(bufOperand, states[instruction]);
             if (offset == null)
             {
-                if (instruction.NativeReturnBuffer is Register pointer && possibleStackPointers.Contains(pointer.Number))
+                if (!isIndirectBuf && bufOperand is Register pointer && possibleStackPointers.Contains(pointer.Number))
                     throw new DecompilerException("Cannot bind a path-dependent native stack return-buffer address");
                 continue; // caller-owned argument/field/pointer, not private stack
             }
-            var size = TypeSizes.UnboxedSize(target.ReturnType, method.AppContext.Binary.PointerSizeBytes);
+            var size = TypeSizes.UnboxedSizeInCaller(target.ReturnType, method.AppContext.Binary.PointerSizeBytes, method);
             if (size <= 0 || offset.Value >= 0 || (long)offset.Value + size > 0)
+            {
+                if (isIndirectBuf) continue;
                 throw new DecompilerException("Cannot prove a private native stack return-buffer region");
+            }
             var existing = regions.FirstOrDefault(region => region.Start < (long)offset.Value + size && offset.Value < region.End);
             if (existing != null && (existing.Start != offset.Value || existing.Size != size || existing.Type.FullName != target.ReturnType.FullName))
+            {
+                if (isIndirectBuf) continue;
                 throw new DecompilerException("Cannot recover overlapping native stack return buffers with different layouts");
+            }
             if (existing == null)
                 regions.Add(new Region(offset.Value, size, target.ReturnType,
                     new Register(null, "native_stack_buffer_" + (-offset.Value).ToString("X")) { IsStorage = true }));
-            instruction.SetOperand(instruction.Operands.Count - 1, new AddressOf(new StackOffset(offset.Value)));
+            if (isIndirectBuf)
+                instruction.SetOperand(2, new AddressOf(new StackOffset(offset.Value)));
+            else
+                instruction.SetOperand(instruction.Operands.Count - 1, new AddressOf(new StackOffset(offset.Value)));
         }
 
         if (regions.Count == 0) return;

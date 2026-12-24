@@ -34,6 +34,23 @@ internal static class NativeStackByRefLocals
         Dictionary<Instruction, Dictionary<int, TypeAnalysisContext>>? typeStates = null;
         var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
 
+        var indirectTargets = graph.Instructions.Any(i => i.OpCode == OpCode.IndirectCall)
+            ? NativeStackValueArguments.ResolveIndirectMethodInfoTargets(method, graph)
+            : [];
+        foreach (var kv in indirectTargets)
+        {
+            var indCall = kv.Key;
+            var indTarget = kv.Value;
+            if (method.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBufferInCaller(indTarget, method) == true)
+                continue;
+            var hasStructByRef = (!indTarget.IsStatic && indTarget.DeclaringType is { IsValueType: true, IsEnumType: false } dt
+                && NativeScalarValueLayout.Width(dt) == null)
+                || indTarget.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } et }
+                    && NativeScalarValueLayout.Width(et) == null);
+            if (hasStructByRef)
+                calls.Add((indCall, indTarget, true));
+        }
+
         foreach (var ins in graph.Instructions)
         {
             if (!ins.IsCall || ins.Operands.Count == 0)
@@ -98,8 +115,10 @@ internal static class NativeStackByRefLocals
             {
                 if (methodInfoStates == null)
                 {
-                    // Fast check: only run MethodInfoStates if the method actually loads a RIP-relative 64-bit global.
-                    if (!graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [Register, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false }] }))
+                    // Run MethodInfoStates if the method loads a RIP-relative global OR is an open-generic shared body
+                    // (which reads MethodInfo* from its own incoming method/type RGCTX).
+                    if (method is not OpenGenericSharedMethodAnalysisContext
+                        && !graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [Register, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false }] }))
                         continue;
                     methodInfoStates = MethodInfoStates(method);
                 }
@@ -120,7 +139,7 @@ internal static class NativeStackByRefLocals
 
         foreach (var (call, target, isRawGeneric) in calls)
         {
-            var argStart = call.OpCode == OpCode.Call ? 2 : 1;
+            var argStart = call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
 
             if (!target.IsStatic && target.DeclaringType is { IsValueType: true, IsEnumType: false } receiverType
                 && NativeScalarValueLayout.Width(receiverType) == null
@@ -219,7 +238,7 @@ internal static class NativeStackByRefLocals
 
         void TryAddCandidate(IOperand op, TypeAnalysisContext elemType, Dictionary<int, int> state)
         {
-            var size = TypeSizes.UnboxedSize(elemType, ptrSize);
+            var size = TypeSizes.UnboxedSizeInCaller(elemType, ptrSize, method);
             if (size is < 8 or > 4096) return;
             var start = NativeStackReturnBuffers.Address(op, state);
             if (start == null || start.Value >= 0 || (long)start.Value + size > 0) return;
@@ -228,12 +247,17 @@ internal static class NativeStackByRefLocals
 
         Region? TryAddOffsetCandidate(int startOff, TypeAnalysisContext elemType)
         {
-            var size = TypeSizes.UnboxedSize(elemType, ptrSize);
+            var size = TypeSizes.UnboxedSizeInCaller(elemType, ptrSize, method);
             if (size is < 8 or > 4096 || startOff >= 0 || (long)startOff + size > 0) return null;
 
-            if (!NativeStackValueArguments.IsManagedWholeValueLayout(elemType))
+            var layoutType = method is OpenGenericSharedMethodAnalysisContext
+                && elemType is GenericInstanceTypeAnalysisContext
+                && TypeSizes.UnboxedSize(elemType, ptrSize) == 0
+                ? TypeSizes.SubstituteOpenParamsWithObject(elemType, method.AppContext.SystemTypes.SystemObjectType)
+                : elemType;
+            if (!NativeStackValueArguments.IsManagedWholeValueLayout(layoutType))
             {
-                try { NativeStackValueArguments.RequireStorageLayout(elemType, emitted: false, allowReferences: true); }
+                try { NativeStackValueArguments.RequireStorageLayout(layoutType, emitted: false, allowReferences: true); }
                 catch (DecompilerException) { return null; }
             }
 
@@ -570,7 +594,12 @@ internal static class NativeStackByRefLocals
             if (regNames[i] is not ("rdx" or "r8" or "r9")) continue;
             if (call.Operands[argStart + i] is not Register reg || !infoState.TryGetValue(reg.Number, out var original))
                 continue;
-            if (original.DeclaringType == null || original.IsPartialInstantiation || original.IsAbstract)
+            if (original.DeclaringType == null || original.IsAbstract)
+                continue;
+            var isOpenInShared = method is OpenGenericSharedMethodAnalysisContext
+                && MetadataValueProof.IsValidClassTokenInMethod(original.DeclaringType, method)
+                && original.MethodGenericParameters.All(p => MetadataValueProof.IsValidClassTokenInMethod(p, method));
+            if (original.IsPartialInstantiation && !isOpenInShared)
                 continue;
             var isValInst = !original.IsStatic && original.DeclaringType is { IsValueType: true, IsEnumType: false };
             var hasByRefValParam = original.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } });
@@ -578,8 +607,15 @@ internal static class NativeStackByRefLocals
                 continue;
             // Verify parameter count matches the hidden MethodInfo slot position (`this` + params == i).
             if ((original.IsStatic ? 0 : 1) + original.Parameters.Count != i) continue;
+            var objType = method.AppContext.SystemTypes.SystemObjectType;
+            var tArgs = isOpenInShared
+                ? original.TypeGenericParameters.Select(t => TypeSizes.SubstituteOpenParamsWithObject(t, objType)).ToArray()
+                : original.TypeGenericParameters.ToArray();
+            var mArgs = isOpenInShared
+                ? original.MethodGenericParameters.Select(t => TypeSizes.SubstituteOpenParamsWithObject(t, objType)).ToArray()
+                : original.MethodGenericParameters.ToArray();
             var resolved = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
-                original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
+                tArgs, mArgs,
                 allowValueTypeReceiver: isValInst);
             if (resolved != null && resolved.UnderlyingPointer == address)
                 return original;
@@ -601,7 +637,7 @@ internal static class NativeStackByRefLocals
         {
             if (++visits > 50000) break;
             var block = queue.Dequeue(); queued.Remove(block);
-            var state = EntryState(cfg, block, outputs);
+            var state = EntryState(cfg, block, outputs, method);
             foreach (var ins in block.Instructions)
                 Step(method, ins, state);
             if (state.Count == outputs[block].Count && state.All(p => outputs[block].TryGetValue(p.Key, out var v) && SameStateVal(v, p.Value)))
@@ -612,7 +648,7 @@ internal static class NativeStackByRefLocals
         var states = new Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>>();
         foreach (var block in cfg.Blocks)
         {
-            var state = EntryState(cfg, block, outputs);
+            var state = EntryState(cfg, block, outputs, method);
             foreach (var ins in block.Instructions)
             {
                 if (ins.IsCall)
@@ -631,10 +667,19 @@ internal static class NativeStackByRefLocals
             || a is MethodRgctxBox ma && b is MethodRgctxBox mb && ReferenceEquals(ma.Owner, mb.Owner);
 
         static Dictionary<int, object> EntryState(ISILControlFlowGraph g, Block b,
-            Dictionary<Block, Dictionary<int, object>> outs)
+            Dictionary<Block, Dictionary<int, object>> outs, MethodAnalysisContext curMethod)
         {
             if (b == g.EntryBlock || b.Predecessors.Count == 0)
-                return new Dictionary<int, object>();
+            {
+                var seed = new Dictionary<int, object>();
+                if (b == g.EntryBlock && curMethod is OpenGenericSharedMethodAnalysisContext
+                    && curMethod.AppContext.InstructionSet.CallingConventionResolver is { } conv
+                    && conv.ResolveForManagedAtEntry(curMethod).LastOrDefault() is Register miReg)
+                {
+                    seed[miReg.Number] = curMethod;
+                }
+                return seed;
+            }
             var first = outs[b.Predecessors[0]];
             if (first.Count == 0) return new Dictionary<int, object>();
             var s = new Dictionary<int, object>(first);
@@ -650,11 +695,21 @@ internal static class NativeStackByRefLocals
 
         static void Step(MethodAnalysisContext m, Instruction ins, Dictionary<int, object> state)
         {
+            const int stackKeyBias = 0x40000000;
+            if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 64 } dstSlot, Register spillSrc] })
+            {
+                var sk = stackKeyBias + dstSlot.Offset;
+                if (state.TryGetValue(spillSrc.Number, out var sv)) state[sk] = sv;
+                else state.Remove(sk);
+                return;
+            }
             object? resolved = null;
             if (ins is { OpCode: OpCode.Move, Operands: [Register, var src] })
             {
                 if (src is Register srcReg && state.TryGetValue(srcReg.Number, out var copied))
                     resolved = copied;
+                else if (src is StackOffset { WidthBits: 64 } srcSlot && state.TryGetValue(stackKeyBias + srcSlot.Offset, out var reloaded))
+                    resolved = reloaded;
                 else if (src is MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem)
                 {
                     var usage = m.AppContext.LibCpp2IlContext.GetMethodGlobalByAddress(unchecked((ulong)mem.Addend));
@@ -666,7 +721,7 @@ internal static class NativeStackByRefLocals
                 {
                     var ptrSize = m.AppContext.Binary.PointerSizeBytes;
                     var methodRgctxOffset = ptrSize == 8 ? 0x38L : 0x1CL;
-                    if (baseVal is ConcreteGenericMethodAnalysisContext ownerMethod && regMem.Addend == methodRgctxOffset)
+                    if (baseVal is MethodAnalysisContext ownerMethod && regMem.Addend == methodRgctxOffset)
                         resolved = new MethodRgctxBox(ownerMethod);
                     else if (baseVal is MethodRgctxBox rgctxBox && regMem.Addend >= 0 && regMem.Addend % ptrSize == 0)
                     {
@@ -687,9 +742,9 @@ internal static class NativeStackByRefLocals
         }
     }
 
-    private sealed class MethodRgctxBox(ConcreteGenericMethodAnalysisContext owner)
+    private sealed class MethodRgctxBox(MethodAnalysisContext owner)
     {
-        internal readonly ConcreteGenericMethodAnalysisContext Owner = owner;
+        internal readonly MethodAnalysisContext Owner = owner;
     }
 
     private static List<Region> FilterValidRegions(
@@ -725,7 +780,7 @@ internal static class NativeStackByRefLocals
                 }
                 continue;
             }
-            if (instruction.IsCall && instruction.Operands.Count > 0)
+            if ((instruction.IsCall || instruction.OpCode == OpCode.IndirectCall) && instruction.Operands.Count > 0)
             {
                 var callee = instruction.Operands[0] as MethodAnalysisContext;
                 if (callee == null && rawTargetMap.TryGetValue(instruction, out var rawCallee))
@@ -735,7 +790,7 @@ internal static class NativeStackByRefLocals
                     callee = cands[0];
                 if (callee != null && (instruction.NativeArgumentRegisters == null || rawTargetMap.ContainsKey(instruction)))
                 {
-                    var argStart = instruction.OpCode == OpCode.Call ? 2 : 1;
+                    var argStart = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
                     var maxIdx = rawTargetMap.ContainsKey(instruction)
                         ? System.Math.Min(instruction.Operands.Count, argStart + (callee.IsStatic ? 0 : 1) + callee.Parameters.Count)
                         : instruction.Operands.Count;

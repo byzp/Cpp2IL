@@ -27,6 +27,9 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     public override Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx)
         => ReturnsViaHiddenBuffer(ctx) ? new Register(null, ctx.AppContext.Binary is PE ? "rcx" : "rdi") : null;
 
+    public override Register? HiddenReturnBufferRegisterInCaller(MethodAnalysisContext ctx, MethodAnalysisContext caller)
+        => ReturnsViaHiddenBufferInCaller(ctx, caller) ? new Register(null, ctx.AppContext.Binary is PE ? "rcx" : "rdi") : null;
+
     public override bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx)
     {
         if (ctx.IsVoid)
@@ -43,6 +46,15 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
         return ctx.AppContext.Binary is PE ? size is not (1 or 2 or 4 or 8) : size > 16;
     }
 
+    public override bool ReturnsViaHiddenBufferInCaller(MethodAnalysisContext ctx, MethodAnalysisContext caller)
+    {
+        if (ReturnsViaHiddenBuffer(ctx)) return true;
+        if (ctx.IsVoid || !ctx.ReturnType.IsValueType || IsFloatingPoint(ctx.ReturnType)) return false;
+        var size = TypeSizes.UnboxedSizeInCaller(ctx.ReturnType, ptrSize, caller);
+        if (size == 0) return false;
+        return ctx.AppContext.Binary is PE ? size is not (1 or 2 or 4 or 8) : size > 16;
+    }
+
     private static readonly string[] PeIntegerRegisters = ["rcx", "rdx", "r8", "r9"];
     private static readonly string[] PeFloatRegisters = ["xmm0", "xmm1", "xmm2", "xmm3"];
     private static readonly string[] SysVIntegerRegisters = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
@@ -54,12 +66,15 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     protected override bool UsesShadowedArgumentSlots(ApplicationAnalysisContext app) => app.Binary is PE;
 
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
-        => Resolve(ctx, false);
+        => Resolve(ctx, false, ReturnsViaHiddenBuffer(ctx));
+
+    public override IOperand[] ResolveForManagedInCaller(MethodAnalysisContext ctx, MethodAnalysisContext caller)
+        => Resolve(ctx, false, ReturnsViaHiddenBufferInCaller(ctx, caller));
 
     public override IOperand[] ResolveForManagedAtEntry(MethodAnalysisContext ctx)
-        => Resolve(ctx, true);
+        => Resolve(ctx, true, ReturnsViaHiddenBuffer(ctx));
 
-    private IOperand[] Resolve(MethodAnalysisContext ctx, bool atEntry)
+    private IOperand[] Resolve(MethodAnalysisContext ctx, bool atEntry, bool isReturningAnOversizedStructure)
     {
         // if (ctx.AppContext.Binary.is32Bit)
         //    throw new NotSupportedException("Resolution of 64-bit calling conventions in 32-bit binaries is not supported.");
@@ -69,7 +84,6 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
         var addThis = !ctx.IsStatic;
         // the buffer takes the first argument register but deliberately isn't in the list, as
         // everything downstream reads that as [this?, params..., MethodInfo]
-        var isReturningAnOversizedStructure = ReturnsViaHiddenBuffer(ctx);
 
         /*
         GCC:

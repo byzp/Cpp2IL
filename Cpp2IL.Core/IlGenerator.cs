@@ -822,13 +822,17 @@ public static class IlGenerator
                     break;
                 }
 
-                var nativeBufferCall = NativeReturnBufferMethods.UsesBuffer(targetMethod);
+                var nativeBufferCall = NativeReturnBufferMethods.UsesBuffer(targetMethod)
+                    || (context is OpenGenericSharedMethodAnalysisContext
+                        && instruction.HasNativeReturnBuffer
+                        && context.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBufferInCaller(targetMethod, context) == true);
                 if (instruction.HasNativeReturnBuffer && !nativeBufferCall)
                     throw new DecompilerException("Native return-buffer call disagrees with the resolved signature");
                 if (nativeBufferCall && !instruction.HasNativeReturnBuffer)
                     throw new DecompilerException("Cannot recover a native structure return without its hidden buffer");
                 var useDirectManagedStore = nativeBufferCall && (
-                    (targetMethod is ConcreteGenericMethodAnalysisContext cgm && !NativeReturnBufferMethods.UsesBuffer(cgm.BaseMethodContext))
+                    !NativeReturnBufferMethods.UsesBuffer(targetMethod)
+                    || (targetMethod is ConcreteGenericMethodAnalysisContext cgm && !NativeReturnBufferMethods.UsesBuffer(cgm.BaseMethodContext))
                     || targetMethod.GetExtraData<string>("NativeReturnBufferUnavailable") != null);
                 var importedMethod = nativeBufferCall && !useDirectManagedStore
                     ? NativeReturnBufferMethods.GetDescriptor(targetMethod)

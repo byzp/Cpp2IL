@@ -1088,6 +1088,7 @@ internal static class NativeOutlinedHelperRecovery
         if (app.Binary is not PE { is32Bit: false } pe) return null;
         var cfg = DecodeBoundedFunction(pe, address, 40);
         if (cfg == null || cfg.Instructions.Count < 4) return null;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
 
         var sawSignClear = false;
         var sawInfCmp = false;
@@ -1100,7 +1101,10 @@ internal static class NativeOutlinedHelperRecovery
             {
                 if (ins.Op0Kind != OpKind.NearBranch64) return null;
                 var callee = ins.NearBranchTarget;
-                if (!X86ClassInitHelpers.IsMetadataInitializer(app, callee) && !X86ClassInitHelpers.IsClassInitializer(app, callee))
+                if (callee != keys.il2cpp_codegen_initialize_runtime_metadata
+                    && callee != keys.il2cpp_codegen_initialize_runtime_metadata_inline
+                    && !X86ClassInitHelpers.IsMetadataInitializer(app, callee)
+                    && !X86ClassInitHelpers.IsClassInitializer(app, callee))
                     return null;
             }
             if ((ins.Mnemonic == Mnemonic.Btr && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 31)

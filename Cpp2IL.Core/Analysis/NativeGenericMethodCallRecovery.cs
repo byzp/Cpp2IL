@@ -55,24 +55,36 @@ internal static class NativeGenericMethodCallRecovery
             }
             foreach (var original in origins)
             {
-                if (original.IsPartialInstantiation || original.IsAbstract
-                    || original.DeclaringType == null || !MetadataValueProof.IsClosedClassToken(original.DeclaringType)) continue;
+                if (original.IsAbstract || original.DeclaringType == null) continue;
+                var isOpenGenericCallInShared = method is OpenGenericSharedMethodAnalysisContext
+                    && MetadataValueProof.IsValidClassTokenInMethod(original.DeclaringType, method)
+                    && original.MethodGenericParameters.All(p => MetadataValueProof.IsValidClassTokenInMethod(p, method));
+                if (!isOpenGenericCallInShared
+                    && (original.IsPartialInstantiation || !MetadataValueProof.IsClosedClassToken(original.DeclaringType))) continue;
                 var isBaseVirtualCall = original.IsVirtual && !original.IsFinal;
                 if (isBaseVirtualCall && (method.IsStatic || method.DeclaringType == null
                     || !DerivesFrom(method.DeclaringType, original.DeclaringType))) continue;
                 var isValueTypeInstance = !original.IsStatic && original.DeclaringType.IsValueType;
-                var target = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
-                    original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
+                var objType = method.AppContext.SystemTypes.SystemObjectType;
+                var resolveTypeArgs = isOpenGenericCallInShared
+                    ? original.TypeGenericParameters.Select(t => TypeSizes.SubstituteOpenParamsWithObject(t, objType)).ToArray()
+                    : original.TypeGenericParameters.ToArray();
+                var resolveMethodArgs = isOpenGenericCallInShared
+                    ? original.MethodGenericParameters.Select(t => TypeSizes.SubstituteOpenParamsWithObject(t, objType)).ToArray()
+                    : original.MethodGenericParameters.ToArray();
+                var resolvedForNative = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
+                    resolveTypeArgs, resolveMethodArgs,
                     allowValueTypeReceiver: isValueTypeInstance);
-                var matchesDirect = target is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
+                var matchesDirect = resolvedForNative is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
                     && (isValueTypeInstance || regEntry.AdjustorThunkPtr == 0)
-                    && target.UnderlyingPointer == address.UnsignedValue;
-                var matchesComdat = !matchesDirect && target is ConcreteGenericMethodAnalysisContext
+                    && resolvedForNative.UnderlyingPointer == address.UnsignedValue;
+                var matchesComdat = !matchesDirect && resolvedForNative is ConcreteGenericMethodAnalysisContext
                     && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var atAddress)
                     && atAddress.Count > 0
                     && atAddress.All(c => c is ConcreteGenericMethodAnalysisContext cc
                         && ReferenceEquals(cc.BaseMethodContext, original.BaseMethodContext));
-                if ((!matchesDirect && !matchesComdat) || target == null || convention.ReturnsViaHiddenBuffer(target)) continue;
+                var target = isOpenGenericCallInShared ? original : resolvedForNative;
+                if ((!matchesDirect && !matchesComdat) || target == null || convention.ReturnsViaHiddenBufferInCaller(target, method)) continue;
                 if (target.IsVoid ? !(call.OpCode == OpCode.CallVoid
                         || call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable unusedRet
                             && !cfg.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(unusedRet)))

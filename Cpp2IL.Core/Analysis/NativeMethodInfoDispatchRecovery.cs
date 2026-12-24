@@ -69,7 +69,8 @@ internal static class NativeMethodInfoDispatchRecovery
 
             var convention = method.AppContext.InstructionSet.CallingConventionResolver;
             if (convention == null) continue;
-            var returnsViaBuffer = convention.ReturnsViaHiddenBuffer(target) && convention.HiddenReturnBufferRegister(target) != null;
+            var returnsViaBuffer = convention.ReturnsViaHiddenBufferInCaller(target, method)
+                && convention.HiddenReturnBufferRegisterInCaller(target, method) != null;
             if (returnsViaBuffer && isTail) continue;
             Instruction? xmmReturnPlaceholder = null;
             LocalVariable? xmmReturnSlot = null;
@@ -104,7 +105,7 @@ internal static class NativeMethodInfoDispatchRecovery
                     }
                 }
             }
-            var expected = convention.ResolveForManaged(target);
+            var expected = convention.ResolveForManagedInCaller(target, method);
             // A local typed as MethodInfo is not sufficient evidence, and an
             // observed write to its entry fields invalidates the binding.
             if (cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand storage, _] }
@@ -123,8 +124,8 @@ internal static class NativeMethodInfoDispatchRecovery
             { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(), NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList() };
             if (convention.HasRawArgumentLayout(rebound, method.AppContext))
             {
-                if (!convention.HasCompleteRawArguments(rebound, target)) continue;
-                convention.RemapRawArguments(rebound, target);
+                if (!convention.HasCompleteRawArgumentsInCaller(rebound, target, method)) continue;
+                convention.RemapRawArgumentsInCaller(rebound, target, method);
             }
             else
             {
@@ -254,7 +255,13 @@ internal static class NativeMethodInfoDispatchRecovery
                 call.IsVirtualCall = true;
             if (returnsViaBuffer && rawBufferOp != null)
             {
-                convention.AddNativeReturnBuffer(call, target);
+                if (convention.ReturnsViaHiddenBuffer(target))
+                    convention.AddNativeReturnBuffer(call, target);
+                else if (convention.HiddenReturnBufferRegisterInCaller(target, method) is { } openBufReg)
+                {
+                    call.AddOperands([openBufReg]);
+                    call.HasNativeReturnBuffer = true;
+                }
                 call.SetOperand(call.Operands.Count - 1, rawBufferOp);
             }
             if (isTail)

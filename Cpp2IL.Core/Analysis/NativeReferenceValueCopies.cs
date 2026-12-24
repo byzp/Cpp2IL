@@ -98,7 +98,7 @@ internal static class NativeReferenceValueCopies
                     var candidate = destType is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destType;
                     if (candidate.IsValueType && !candidate.IsEnumType)
                     {
-                        var candidateSize = TypeSizes.UnboxedSize(candidate, ptrSize);
+                        var candidateSize = TypeSizes.UnboxedSizeInCaller(candidate, ptrSize, method);
                         if (isStorageLocal && (ContainsReferences(candidate) || candidate is GenericInstanceTypeAnalysisContext || candidateSize > 16)
                             || !isStorageLocal && candidateSize > 8 && candidateSize <= 4096)
                             type = candidate;
@@ -153,11 +153,17 @@ internal static class NativeReferenceValueCopies
                 int size;
                 var isClosedGenericOrAuto = type is GenericInstanceTypeAnalysisContext
                     || (NativeStackValueArguments.HasNestedAutoOrGenericLayout(type)
-                        && (TypeSizes.UnboxedSize(type, ptrSize) > 16 || ContainsReferences(type)));
+                        && (TypeSizes.UnboxedSizeInCaller(type, ptrSize, method) > 16 || ContainsReferences(type)));
                 if (isClosedGenericOrAuto)
                 {
-                    if (!NativeStackValueArguments.IsManagedWholeValueLayout(type)) continue;
-                    size = checked((int)TypeSizes.UnboxedSize(type, ptrSize));
+                    var layoutType = method is OpenGenericSharedMethodAnalysisContext
+                        && type is GenericInstanceTypeAnalysisContext
+                        && TypeSizes.UnboxedSize(type, ptrSize) == 0
+                        ? TypeSizes.SubstituteOpenParamsWithObject(type, method.AppContext.SystemTypes.SystemObjectType)
+                        : type;
+                    if (!NativeStackValueArguments.IsManagedWholeValueLayout(layoutType)) continue;
+                    size = checked((int)TypeSizes.UnboxedSizeInCaller(type, ptrSize, method));
+                    if (size <= 0) continue;
                 }
                 else if (ContainsReferences(type))
                 {

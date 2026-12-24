@@ -314,7 +314,7 @@ public static class MetadataResolver
                         var owner = loc.Type is ByRefTypeAnalysisContext br ? br.ElementType : loc.Type;
                         if (owner.IsValueType && !owner.IsEnumType)
                         {
-                            var ownSz = TypeSizes.UnboxedSize(owner, ptrSz);
+                            var ownSz = TypeSizes.UnboxedSizeInCaller(owner, ptrSz, method);
                             if (ownSz > 16)
                             {
                                 (deferredSpans ??= []).Add((loc, 0, ownSz));
@@ -323,7 +323,7 @@ public static class MetadataResolver
                         }
                         if (!wm.IsLocalStorage && NativeReferenceValueCopies.FindContainingStructField(owner, wm.Addend, ptrSz) is { } cf)
                         {
-                            var cfSz = TypeSizes.UnboxedSize(cf.FieldType, ptrSz);
+                            var cfSz = TypeSizes.UnboxedSizeInCaller(cf.FieldType, ptrSz, method);
                             if (cfSz > 16)
                                 (deferredSpans ??= []).Add((loc, cf.Offset, cf.Offset + cfSz));
                         }
@@ -407,7 +407,7 @@ public static class MetadataResolver
 
                     if (FindFieldReference(local, memory.Addend, memory.WidthBits is 8 or 16 or 32 or 64) is { } resolved)
                     {
-                        if (deferWideStructChunks && ShouldDeferWideStructChunk(local, memory, resolved, deferredSpans))
+                        if (deferWideStructChunks && ShouldDeferWideStructChunk(local, memory, resolved, deferredSpans, method))
                             continue;
                         instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
                         changed = true;
@@ -420,7 +420,7 @@ public static class MetadataResolver
     }
 
     private static bool ShouldDeferWideStructChunk(LocalVariable local, MemoryOperand memory, FieldReference resolved,
-        List<(LocalVariable Base, long Start, long End)>? deferredSpans)
+        List<(LocalVariable Base, long Start, long End)>? deferredSpans, MethodAnalysisContext method)
     {
         if (deferredSpans != null)
         {
@@ -431,9 +431,9 @@ public static class MetadataResolver
         }
         if (memory.WidthBits != 128) return false;
         var ptrSize = resolved.Field.AppContext.Binary.PointerSizeBytes;
-        if (resolved.Field.FieldType.IsValueType && TypeSizes.UnboxedSize(resolved.Field.FieldType, ptrSize) > 16)
+        if (resolved.Field.FieldType.IsValueType && TypeSizes.UnboxedSizeInCaller(resolved.Field.FieldType, ptrSize, method) > 16)
             return true;
-        if (resolved.Field.DeclaringType.IsValueType && TypeSizes.UnboxedSize(resolved.Field.DeclaringType, ptrSize) > 16)
+        if (resolved.Field.DeclaringType.IsValueType && TypeSizes.UnboxedSizeInCaller(resolved.Field.DeclaringType, ptrSize, method) > 16)
             return true;
         return false;
     }

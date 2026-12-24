@@ -581,13 +581,14 @@ internal static class NativeStackValueArguments
         return result;
     }
 
-    private static Dictionary<ISIL.Instruction, MethodAnalysisContext> ResolveIndirectMethodInfoTargets(
+    internal static Dictionary<ISIL.Instruction, MethodAnalysisContext> ResolveIndirectMethodInfoTargets(
         MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph)
     {
         var result = new Dictionary<ISIL.Instruction, MethodAnalysisContext>();
         var app = method.AppContext;
         var ptrSize = app.Binary.PointerSizeBytes;
         var klassOffset = ptrSize == 8 ? 0x20 : 0x10;
+        var methodRgctxOffset = ptrSize == 8 ? 0x38 : 0x1C;
         var rgctxOffset = ptrSize == 8 ? 0xC0 : 0x60;
 
         // Track register -> object (MethodAnalysisContext | TypeAnalysisContext | RgctxTable | FuncPtr(MethodAnalysisContext))
@@ -671,11 +672,21 @@ internal static class NativeStackValueArguments
 
         void Step(ISIL.Instruction ins, Dictionary<int, object> state)
         {
+            const int stackKeyBias = 0x40000000;
+            if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 64 } dstSlot, Register srcRegForSpill] })
+            {
+                var sk = stackKeyBias + dstSlot.Offset;
+                if (state.TryGetValue(srcRegForSpill.Number, out var sv)) state[sk] = sv;
+                else state.Remove(sk);
+                return;
+            }
             object? produced = null;
             if (ins is { OpCode: OpCode.Move, Operands: [Register, var src] })
             {
                 if (src is Register srcReg && state.TryGetValue(srcReg.Number, out var copied))
                     produced = copied;
+                else if (src is StackOffset { WidthBits: 64 } srcSlot && state.TryGetValue(stackKeyBias + srcSlot.Offset, out var reloaded))
+                    produced = reloaded;
                 else if (src is MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } gmem)
                 {
                     var va = unchecked((ulong)gmem.Addend);
@@ -705,6 +716,10 @@ internal static class NativeStackValueArguments
                             ? dt.MakeGenericInstanceType(dt.GenericParameters)
                             : dt;
                     }
+                    else if (baseVal is MethodAnalysisContext mi3 && mem.Addend == methodRgctxOffset)
+                    {
+                        produced = new MethodRgctxBox(mi3);
+                    }
                     else if (baseVal is TypeAnalysisContext ownerType && mem.Addend == rgctxOffset)
                     {
                         produced = new RgctxBox(ownerType);
@@ -714,6 +729,12 @@ internal static class NativeStackValueArguments
                         var slot = (int)(mem.Addend / ptrSize);
                         if (RgctxResolver.ResolveTypeEntry(rgctx.Owner, slot) is RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } rgMethod })
                             produced = rgMethod;
+                    }
+                    else if (baseVal is MethodRgctxBox mrgctx && mem.Addend >= 0 && mem.Addend % ptrSize == 0)
+                    {
+                        var slot = (int)(mem.Addend / ptrSize);
+                        if (RgctxResolver.ResolveMethodEntry(mrgctx.Owner, slot) is RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } mrgMethod })
+                            produced = mrgMethod;
                     }
                 }
             }
@@ -730,6 +751,7 @@ internal static class NativeStackValueArguments
 
     private sealed class FuncPtr(MethodAnalysisContext m) { internal readonly MethodAnalysisContext Method = m; }
     private sealed class RgctxBox(TypeAnalysisContext t) { internal readonly TypeAnalysisContext Owner = t; }
+    private sealed class MethodRgctxBox(MethodAnalysisContext m) { internal readonly MethodAnalysisContext Owner = m; }
 
     internal static void RequireLayout(TypeAnalysisContext type, bool emitted)
         => RequireLayout(type, emitted, false);

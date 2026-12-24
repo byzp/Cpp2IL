@@ -16,9 +16,18 @@ public abstract class BaseCallingConventionResolver
 
     public abstract bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx);
 
+    public virtual bool ReturnsViaHiddenBufferInCaller(MethodAnalysisContext ctx, MethodAnalysisContext caller)
+        => ReturnsViaHiddenBuffer(ctx);
+
     public abstract Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx);
 
+    public virtual Register? HiddenReturnBufferRegisterInCaller(MethodAnalysisContext ctx, MethodAnalysisContext caller)
+        => HiddenReturnBufferRegister(ctx);
+
     public abstract IOperand[] ResolveForManaged(MethodAnalysisContext ctx);
+
+    public virtual IOperand[] ResolveForManagedInCaller(MethodAnalysisContext ctx, MethodAnalysisContext caller)
+        => ResolveForManaged(ctx);
 
     // Most architectures keep the same SP at a call and at callee entry.
     // ABIs with a pushed return address override the incoming stack layout.
@@ -104,13 +113,20 @@ public abstract class BaseCallingConventionResolver
     }
 
     internal bool HasCompleteRawArguments(Instruction call, MethodAnalysisContext resolved)
+        => HasCompleteRawArgumentsInCaller(call, resolved, null);
+
+    internal bool HasCompleteRawArgumentsInCaller(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext? caller)
     {
         if (!HasRawArgumentLayout(call, resolved.AppContext)) return false;
-        return ResolveForManaged(resolved).All(argument => argument is Register
+        var expected = caller != null ? ResolveForManagedInCaller(resolved, caller) : ResolveForManaged(resolved);
+        return expected.All(argument => argument is Register
             || argument is StackOffset slot && call.NativeStackArgumentOffsets?.Contains(slot.Offset) == true);
     }
 
     public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved)
+        => RemapRawArgumentsInCaller(call, resolved, null);
+
+    internal void RemapRawArgumentsInCaller(Instruction call, MethodAnalysisContext resolved, MethodAnalysisContext? caller)
     {
         var app = resolved.AppContext;
 
@@ -119,9 +135,10 @@ public abstract class BaseCallingConventionResolver
 
         var (integerRegisters, floatRegisters) = RawRegisters(app);
         var argBase = ArgBase(call);
+        var returnsViaBuf = caller != null ? ReturnsViaHiddenBufferInCaller(resolved, caller) : ReturnsViaHiddenBuffer(resolved);
 
         var slots = new List<(bool IsFloat, bool Emit)>();
-        if (ReturnsViaHiddenBuffer(resolved) && HiddenBufferConsumesArgumentSlot)
+        if (returnsViaBuf && HiddenBufferConsumesArgumentSlot)
             slots.Add((false, false));
         if (!resolved.IsStatic)
             slots.Add((false, true));
@@ -137,7 +154,7 @@ public abstract class BaseCallingConventionResolver
         {
             // A captured stack layout is all-or-nothing for the signature.
             // Missing inputs must remain native rather than truncate the call.
-            if (call.NativeStackArgumentOffsets != null && !HasCompleteRawArguments(call, resolved)) return;
+            if (call.NativeStackArgumentOffsets != null && !HasCompleteRawArgumentsInCaller(call, resolved, caller)) return;
             for (var slot = 0; slot < slots.Count; slot++)
                 if (slots[slot].Emit)
                 {
@@ -164,7 +181,7 @@ public abstract class BaseCallingConventionResolver
             }
         }
 
-        if (app.Binary.PointerSizeBytes == 8 && HiddenBufferConsumesArgumentSlot && ReturnsViaHiddenBuffer(resolved))
+        if (app.Binary.PointerSizeBytes == 8 && HiddenBufferConsumesArgumentSlot && returnsViaBuf)
         {
             operands.Add(call.Operands[argBase]);
             call.HasNativeReturnBuffer = true;
