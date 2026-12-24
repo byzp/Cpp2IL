@@ -42,9 +42,12 @@ internal static class NativeStackValueArguments
                     && NativeReferenceValueCopies.ContainsReferences(receiver))).ToArray();
         if (calls.Length == 0) return;
         var states = NativeStackReturnBuffers.StackAddresses(graph, true);
+        Dictionary<ISIL.Instruction, Dictionary<int, HashSet<int>>>? multiStates = null;
         var regions = new List<Region>();
         var arguments = new Dictionary<(ISIL.Instruction Call, int Index), Region>();
         var receivers = new HashSet<(ISIL.Instruction Call, int Index)>();
+        var sinkMoves = new Dictionary<ISIL.Instruction, (Graphs.Block Block, Register DestReg, Region Region)>();
+        var multiArgCalls = new HashSet<(ISIL.Instruction Call, int Index)>();
         foreach (var (call, target) in calls)
         {
             var isIndirect = call.OpCode == OpCode.IndirectCall;
@@ -81,8 +84,26 @@ internal static class NativeStackValueArguments
                 var type = target.Parameters[parameter].ParameterType;
                 if (!type.IsValueType || NativeScalarValueLayout.Width(type) != null) continue;
                 var size = TypeSizes.UnboxedSize(type, method.AppContext.Binary.PointerSizeBytes);
-                if (size is <= 8 or > 4096 || NativeStackReturnBuffers.Address(call.Operands[opIndex], states[call]) is not { } start)
+                if (size is <= 8 or > 4096) continue;
+                var singleStart = NativeStackReturnBuffers.Address(call.Operands[opIndex], states[call]);
+                if (singleStart == null)
+                {
+                    // Multi-offset path-merged stack value argument (e.g. switch arms each initializing
+                    // a distinct private stack struct and passing its address in the same register).
+                    if (!isIndirect && call.Operands[opIndex] is Register multiReg)
+                    {
+                        multiStates ??= StackAddressSets(graph, true);
+                        if (multiStates.TryGetValue(call, out var callMulti)
+                            && callMulti.TryGetValue(multiReg.Number, out var offsetSet)
+                            && offsetSet.Count >= 2)
+                        {
+                            TryBindMultiOffsetArgument(graph, call, opIndex, offsetSet, checked((int)size), type,
+                                regions, arguments, sinkMoves, multiArgCalls, RegionAt);
+                        }
+                    }
                     continue;
+                }
+                var start = singleStart.Value;
                 if (start >= 0 || (long)start + size > 0)
                 {
                     if (isIndirect) continue;
@@ -107,6 +128,8 @@ internal static class NativeStackValueArguments
         foreach (var instruction in graph.Instructions)
         for (var index = 0; index < instruction.Operands.Count; index++)
         {
+            if (sinkMoves.ContainsKey(instruction)) break;
+            if (multiArgCalls.Contains((instruction, index))) continue;
             var operand = instruction.Operands[index];
             if (arguments.TryGetValue((instruction, index), out var argument))
             {
@@ -175,6 +198,16 @@ internal static class NativeStackValueArguments
                     Operands: [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }))
                 throw new DecompilerException("Native value argument copy has an observed or escaped address: " + instruction + " operand " + index);
         }
+        foreach (var kv in sinkMoves)
+        {
+            var moveIns = kv.Key;
+            var (sinkBlock, destReg, region) = kv.Value;
+            moveIns.OpCode = OpCode.Nop;
+            moveIns.SetOperands();
+            var insertPos = sinkBlock.Instructions.Count;
+            if (insertPos > 0 && !sinkBlock.Instructions[insertPos - 1].IsFallThrough) insertPos--;
+            sinkBlock.Instructions.Insert(insertPos, new ISIL.Instruction(moveIns.Index, OpCode.Move, destReg, region.Storage));
+        }
         var types = regions.ToDictionary(region => region.Storage.Name, region => region.Type);
         method.PutExtraData(TypesKey, types);
         var storageTypes = new Dictionary<string, TypeAnalysisContext>(method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey) ?? []);
@@ -192,6 +225,180 @@ internal static class NativeStackValueArguments
                 { IsStorage = true, IsNativeValueStorage = true });
             regions.Add(region);
             return region;
+        }
+    }
+
+    private static void TryBindMultiOffsetArgument(
+        Graphs.ISILControlFlowGraph graph,
+        ISIL.Instruction call,
+        int opIndex,
+        HashSet<int> offsetSet,
+        int size,
+        TypeAnalysisContext type,
+        List<Region> regions,
+        Dictionary<(ISIL.Instruction Call, int Index), Region> arguments,
+        Dictionary<ISIL.Instruction, (Graphs.Block Block, Register DestReg, Region Region)> sinkMoves,
+        HashSet<(ISIL.Instruction Call, int Index)> multiArgCalls,
+        Func<int, int, TypeAnalysisContext, Region> regionAt)
+    {
+        var sorted = offsetSet.OrderBy(o => o).ToArray();
+        for (var i = 0; i < sorted.Length; i++)
+        {
+            if (sorted[i] >= 0 || (long)sorted[i] + size > 0) return;
+            if (i + 1 < sorted.Length && (long)sorted[i] + size > sorted[i + 1]) return;
+            if (arguments.Values.Any(r => sorted[i] < r.End && r.Start < (long)sorted[i] + size)) return;
+            var existing = regions.FirstOrDefault(r => sorted[i] < r.End && r.Start < (long)sorted[i] + size);
+            if (existing != null && (existing.Start != sorted[i] || existing.Size != size || existing.Type.FullName != type.FullName))
+                return;
+        }
+        if (type is GenericInstanceTypeAnalysisContext
+            || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+            || HasNestedAutoOrGenericLayout(type))
+        {
+            if (!IsManagedWholeValueLayout(type)) return;
+        }
+        else
+        {
+            try { RequireLayout(type, false, true); }
+            catch (DecompilerException) { return; }
+        }
+
+        // Verify every AddressOf(StackOffset) inside any of these offsets is a clean sinkable `Move r, &stack[off]`
+        // where `r` is never read/overwritten later in the same block (so moving `Move r, region.Storage` to block end
+        // after all [region.Storage + ...] stores preserves exact semantics).
+        var pendingMoves = new List<(Graphs.Block Block, ISIL.Instruction MoveIns, Register DestReg, int Offset)>();
+        var coveredOffsets = new HashSet<int>();
+        foreach (var block in graph.Blocks)
+        {
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var ins = block.Instructions[i];
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    if (ins.Operands[oi] is not AddressOf { Target: StackOffset addrStack }) continue;
+                    var matchedOff = sorted.FirstOrDefault(o => addrStack.Offset >= o && addrStack.Offset < (long)o + size);
+                    if (matchedOff == 0 && !offsetSet.Contains(0)) continue;
+                    if (!offsetSet.Contains(matchedOff)) continue;
+                    if (addrStack.Offset != matchedOff || ins.OpCode != OpCode.Move || oi != 1 || ins.Destination is not Register destReg)
+                        return;
+                    // Ensure destReg is neither read nor overwritten after `i` in `block`.
+                    for (var k = i + 1; k < block.Instructions.Count; k++)
+                    {
+                        var later = block.Instructions[k];
+                        if (later.Destination is Register ld && ld.Number == destReg.Number) return;
+                        if (later.IsCall || later.OpCode == OpCode.IndirectCall) return;
+                        foreach (var lop in later.Operands)
+                        {
+                            if (lop is Register lr && lr.Number == destReg.Number) return;
+                            if (lop is MemoryOperand lm && ((lm.Base is Register mb && mb.Number == destReg.Number) || (lm.Index is Register mi && mi.Number == destReg.Number)))
+                                return;
+                            if (lop is AddressOf { Target: MemoryOperand am } && ((am.Base is Register ab && ab.Number == destReg.Number) || (am.Index is Register ai && ai.Number == destReg.Number)))
+                                return;
+                        }
+                    }
+                    pendingMoves.Add((block, ins, destReg, matchedOff));
+                    coveredOffsets.Add(matchedOff);
+                }
+            }
+        }
+        if (coveredOffsets.Count != offsetSet.Count) return;
+
+        var boundRegions = new Dictionary<int, Region>();
+        foreach (var off in sorted)
+            boundRegions[off] = regionAt(off, size, type);
+        foreach (var (block, moveIns, destReg, off) in pendingMoves)
+            sinkMoves[moveIns] = (block, destReg, boundRegions[off]);
+        multiArgCalls.Add((call, opIndex));
+    }
+
+    private static Dictionary<ISIL.Instruction, Dictionary<int, HashSet<int>>> StackAddressSets(Graphs.ISILControlFlowGraph graph, bool windows)
+    {
+        const int MaxOffsets = 16;
+        var savedRegisters = new HashSet<int>(graph.Instructions.SelectMany(i => i.Operands).OfType<Register>()
+            .Where(r => r.Name is "rbx" or "rbp" or "r12" or "r13" or "r14" or "r15"
+                || windows && r.Name is "rsi" or "rdi").Select(r => r.Number));
+        var outputs = new Dictionary<Graphs.Block, Dictionary<int, HashSet<int>>>();
+        var visited = new HashSet<Graphs.Block>();
+        var queue = new Queue<Graphs.Block>();
+        var queued = new HashSet<Graphs.Block>();
+        queue.Enqueue(graph.EntryBlock);
+        queued.Add(graph.EntryBlock);
+        var visits = 0;
+
+        while (queue.Count > 0 && ++visits <= 200000)
+        {
+            var block = queue.Dequeue(); queued.Remove(block);
+            var state = EntryState(block);
+            foreach (var ins in block.Instructions) Step(ins, state);
+            var firstVisit = visited.Add(block);
+            if (!firstVisit && SameState(outputs[block], state)) continue;
+            outputs[block] = state;
+            foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+
+        var empty = new Dictionary<int, HashSet<int>>();
+        var inputs = new Dictionary<ISIL.Instruction, Dictionary<int, HashSet<int>>>();
+        foreach (var block in graph.Blocks)
+        {
+            var state = visited.Contains(block) ? EntryState(block) : new Dictionary<int, HashSet<int>>();
+            foreach (var ins in block.Instructions)
+            {
+                inputs[ins] = state.Count == 0 ? empty : state.ToDictionary(kv => kv.Key, kv => new HashSet<int>(kv.Value));
+                Step(ins, state);
+            }
+        }
+        return inputs;
+
+        Dictionary<int, HashSet<int>> EntryState(Graphs.Block b)
+        {
+            if (b == graph.EntryBlock || b.Predecessors.Count == 0) return new Dictionary<int, HashSet<int>>();
+            var vPreds = b.Predecessors.Where(p => visited.Contains(p)).ToArray();
+            if (vPreds.Length == 0) return new Dictionary<int, HashSet<int>>();
+            var first = outputs[vPreds[0]];
+            if (first.Count == 0) return new Dictionary<int, HashSet<int>>();
+            var s = new Dictionary<int, HashSet<int>>();
+            foreach (var kv in first)
+            {
+                var regNum = kv.Key;
+                var union = new HashSet<int>(kv.Value);
+                var ok = true;
+                for (var p = 1; p < vPreds.Length; p++)
+                {
+                    if (!outputs[vPreds[p]].TryGetValue(regNum, out var other)) { ok = false; break; }
+                    union.UnionWith(other);
+                    if (union.Count > MaxOffsets) { ok = false; break; }
+                }
+                if (ok) s[regNum] = union;
+            }
+            return s;
+        }
+
+        void Step(ISIL.Instruction ins, Dictionary<int, HashSet<int>> state)
+        {
+            HashSet<int>? produced = null;
+            if (ins is { OpCode: OpCode.Move, Operands: [_, var src] })
+            {
+                if (src is AddressOf { Target: StackOffset stack }) produced = [stack.Offset];
+                else if (src is Register r && state.TryGetValue(r.Number, out var existing)) produced = new HashSet<int>(existing);
+            }
+            if (ins.Destination is Register dest)
+            {
+                state.Remove(dest.Number);
+                if (produced != null) state[dest.Number] = produced;
+            }
+            if (ins.IsCall || ins.OpCode == OpCode.IndirectCall)
+            {
+                foreach (var k in state.Keys.ToArray())
+                    if (!savedRegisters.Contains(k)) state.Remove(k);
+            }
+        }
+
+        static bool SameState(Dictionary<int, HashSet<int>> a, Dictionary<int, HashSet<int>> b)
+        {
+            if (a.Count != b.Count) return false;
+            foreach (var kv in a)
+                if (!b.TryGetValue(kv.Key, out var bv) || !kv.Value.SetEquals(bv)) return false;
+            return true;
         }
     }
 

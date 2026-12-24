@@ -59,50 +59,11 @@ internal static class StructArrayFieldRecovery
                 {
                     if (ins.Operands[opIdx] is not MemoryOperand { IsLocalStorage: false, WidthBits: > 0 } mem)
                         continue;
-                    if (mem.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } elemType } } arrayLocal)
+                    if (!TryMatchArrayElementSlice(mem, definitions, ptrSize, out var arrayLocal, out var indexOp, out var elemType, out var fieldOffset))
                         continue;
-                    if (NativeScalarValueLayout.Width(elemType) != null)
-                        continue;
-
-                    var elemSize = TypeSizes.UnboxedSize(elemType, ptrSize);
-                    if (elemSize <= 0) continue;
-
-                    // Evaluate total byte offset from `arrayLocal`: mem.Addend + (mem.Index != null ? mem.Scale * affine(mem.Index) : 0).
-                    Affine total;
-                    if (mem.Index == null)
-                    {
-                        if (mem.Scale != 0) continue;
-                        total = new Affine(null, 0, mem.Addend);
-                    }
-                    else
-                    {
-                        if (mem.Index is not LocalVariable idxLocal || mem.Scale <= 0) continue;
-                        if (EvalAffine(idxLocal, definitions, 0) is not { } idxAffine) continue;
-                        total = new Affine(idxAffine.Var, checked(idxAffine.Scale * mem.Scale), checked(idxAffine.Offset * mem.Scale + mem.Addend));
-                    }
-
-                    // Solve total - elementsOffset == elemSize * index + fieldOffset
-                    var relOffset = total.Offset - elementsOffset;
-                    if (relOffset < 0) continue;
-
-                    IOperand indexOp;
-                    long fieldOffset;
-                    if (total.Var == null)
-                    {
-                        var elemIndex = relOffset / elemSize;
-                        fieldOffset = relOffset % elemSize;
-                        indexOp = new Immediate(elemIndex);
-                    }
-                    else
-                    {
-                        if (total.Scale != elemSize) continue;
-                        var extraElems = relOffset / elemSize;
-                        fieldOffset = relOffset % elemSize;
-                        if (extraElems != 0) continue;
-                        indexOp = total.Var;
-                    }
 
                     var widthBytes = mem.WidthBits / 8;
+                    var elemSize = TypeSizes.UnboxedSize(elemType, ptrSize);
                     if (fieldOffset < 0 || fieldOffset + widthBytes > elemSize) continue;
 
                     var field = FindExactStructField(elemType, fieldOffset, widthBytes, mem.IsFloatingPoint, ptrSize);
@@ -126,6 +87,109 @@ internal static class StructArrayFieldRecovery
         }
 
         return changed;
+    }
+
+    internal static bool TryMatchArrayElementSlice(
+        MemoryOperand mem,
+        Dictionary<LocalVariable, Instruction> definitions,
+        int ptrSize,
+        out LocalVariable arrayLocal,
+        out IOperand indexOp,
+        out TypeAnalysisContext elemType,
+        out long fieldOffset)
+    {
+        arrayLocal = null!;
+        indexOp = null!;
+        elemType = null!;
+        fieldOffset = 0;
+
+        if (mem.IsLocalStorage || mem.WidthBits <= 0) return false;
+        var elementsOffset = 4L * ptrSize;
+
+        LocalVariable? arr = null;
+        Affine total;
+
+        if (mem.Base is LocalVariable { Type: SzArrayTypeAnalysisContext } baseArr)
+        {
+            arr = baseArr;
+            if (mem.Index == null)
+            {
+                if (mem.Scale != 0) return false;
+                total = new Affine(null, 0, mem.Addend);
+            }
+            else
+            {
+                if (mem.Index is not LocalVariable idxLocal || mem.Scale <= 0) return false;
+                if (EvalAffine(idxLocal, definitions, 0) is not { } idxAffine) return false;
+                total = new Affine(idxAffine.Var, checked(idxAffine.Scale * mem.Scale), checked(idxAffine.Offset * mem.Scale + mem.Addend));
+            }
+        }
+        else if (mem.Index is LocalVariable { Type: SzArrayTypeAnalysisContext } idxArr && mem.Scale <= 1
+            && mem.Base is LocalVariable offBase)
+        {
+            // Swapped SIB: [offsetReg + arrayReg + disp]
+            arr = idxArr;
+            if (EvalAffine(offBase, definitions, 0) is not { } baseAffine) return false;
+            total = new Affine(baseAffine.Var, baseAffine.Scale, checked(baseAffine.Offset + mem.Addend));
+        }
+        else if (mem.Base is LocalVariable ptrBase && mem.Index == null && mem.Scale == 0
+            && definitions.TryGetValue(ptrBase, out var ptrDef)
+            && ptrDef is { OpCode: OpCode.Add, Operands: [_, var opA, var opB] })
+        {
+            // Pointer-addition base: `lea rcx, [arr + idx*elemSize]; movups xmm0, [rcx + 0x20 + fieldOff]`
+            if (opA is LocalVariable { Type: SzArrayTypeAnalysisContext } aArr)
+            {
+                arr = aArr;
+                var off = EvalOperand(opB, definitions, 0);
+                if (off == null) return false;
+                total = new Affine(off.Value.Var, off.Value.Scale, checked(off.Value.Offset + mem.Addend));
+            }
+            else if (opB is LocalVariable { Type: SzArrayTypeAnalysisContext } bArr)
+            {
+                arr = bArr;
+                var off = EvalOperand(opA, definitions, 0);
+                if (off == null) return false;
+                total = new Affine(off.Value.Var, off.Value.Scale, checked(off.Value.Offset + mem.Addend));
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else
+        {
+            return false;
+        }
+
+        if (arr.Type is not SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } et })
+            return false;
+        if (NativeScalarValueLayout.Width(et) != null)
+            return false;
+
+        var elemSize = TypeSizes.UnboxedSize(et, ptrSize);
+        if (elemSize <= 0) return false;
+
+        var relOffset = total.Offset - elementsOffset;
+        if (relOffset < 0) return false;
+
+        if (total.Var == null)
+        {
+            var elemIndex = relOffset / elemSize;
+            fieldOffset = relOffset % elemSize;
+            indexOp = new Immediate(elemIndex);
+        }
+        else
+        {
+            if (total.Scale != elemSize) return false;
+            var extraElems = relOffset / elemSize;
+            fieldOffset = relOffset % elemSize;
+            if (extraElems != 0) return false;
+            indexOp = total.Var;
+        }
+
+        arrayLocal = arr;
+        elemType = et;
+        return true;
     }
 
     private static FieldAnalysisContext? FindExactStructField(TypeAnalysisContext structType, long fieldOffset, int widthBytes, bool isFloating, int ptrSize)

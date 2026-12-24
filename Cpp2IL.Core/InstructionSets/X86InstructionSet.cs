@@ -89,8 +89,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         var scalarShuffleInputs = X86ScalarShuffleInputs.Find(native, context, packedSinglePairs);
+        var scalarLaneShuffles = X86ScalarLaneShuffle.Find(native, context, packedSinglePairs, dispatches, nonReturning);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
-        var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning);
+        var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning, new HashSet<int>(scalarLaneShuffles.Keys), dispatches);
         var scalarVectorLanes = X86ScalarVectorLanes.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
             (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var vectorAfterCalls);
         for (var index = 0; index < native.Count; index++)
@@ -115,6 +116,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             else if (scalarShuffleInputs.TryGetValue(index, out var shuffled))
             {
                 foreach (var instruction in shuffled) Append(instruction, native[index].IP);
+            }
+            else if (scalarLaneShuffles.TryGetValue(index, out var laneShuffled))
+            {
+                foreach (var instruction in laneShuffled) Append(instruction, native[index].IP);
             }
             else if (packedSinglePairs.Contains(index))
             {
@@ -894,37 +899,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
 
             case Mnemonic.Shufps: // Packed Interleave Shuffle of Quadruplets of Single Precision Floating-Point Values
-                {
-                    if (instruction.Op1Kind == OpKind.Memory)
-                        goto default;
-
-                    var imm = instruction.Immediate8;
-                    var src1 = X86Utils.GetRegisterName(instruction.Op0Register);
-                    var src2 = X86Utils.GetRegisterName(instruction.Op1Register);
-
-                    // Element selection
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, "XMM_TEMP" + "_0"),
-                        new ISIL.Register(null, $"{src1}_{imm & 0b11}"));
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, "XMM_TEMP" + "_1"),
-                        new ISIL.Register(null, $"{src1}_{(imm >> 2) & 0b11}"));
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, "XMM_TEMP" + "_2"),
-                        new ISIL.Register(null, $"{src2}_{(imm >> 4) & 0b11}"));
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        new ISIL.Register(null, "XMM_TEMP" + "_3"),
-                        new ISIL.Register(null, $"{src2}_{(imm >> 6) & 0b11}"));
-
-                    Add(instruction.IP, ISIL.OpCode.Move,
-                        ConvertOperand(instruction, 0),
-                        new ISIL.Register(null, "XMM_TEMP"));
-
-                    break;
-                }
+                // Handled by X86ScalarVectorLanes, X86ScalarShuffleInputs, or X86ScalarLaneShuffle
+                // when proven; disconnected synthetic XMM_TEMP lane moves would read an undefined register.
+                goto default;
 
             case Mnemonic.Unpcklps: // Unpack and Interleave Low Packed Single Precision Floating-Point Values
                 // Other consumers require an actual packed-vector value;

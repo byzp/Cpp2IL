@@ -9,7 +9,8 @@ namespace Cpp2IL.Core.InstructionSets;
 // are known scalars and every surviving result use ignores the other lanes.
 internal static class X86ScalarFloatingBitwise
 {
-    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context, ISet<int>? nonReturningCalls = null)
+    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context, ISet<int>? nonReturningCalls = null,
+        ISet<int>? scalarLaneShuffles = null, IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null)
     {
         var result = new Dictionary<int, int>();
         var found = false;
@@ -22,7 +23,7 @@ internal static class X86ScalarFloatingBitwise
         {
             var instruction = body[end];
             if (instruction.FlowControl is not (FlowControl.Next or FlowControl.Return))
-                return X86ScalarFloatingBitwiseControlFlow.Find(body, context, nonReturningCalls ?? X86NonReturningCalls.Find(context, body));
+                return X86ScalarFloatingBitwiseControlFlow.Find(body, context, nonReturningCalls ?? X86NonReturningCalls.Find(context, body), scalarLaneShuffles, dispatches);
             if (instruction.IsInvalid
                 || instruction.SegmentPrefix is Register.FS or Register.GS || TouchesFloatingState(instruction.Mnemonic)
                 || pe != null && context.UnderlyingPointer != 0 && (!pe.IsExceptionHandlerFree(instruction.IP)
@@ -36,7 +37,8 @@ internal static class X86ScalarFloatingBitwise
         {
             var instruction = body[index];
             var destination = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetFullRegister() : Register.None;
-            var width = DefinedPrecision(instruction, scalars, pe, out var candidate);
+            var candidate = false;
+            var width = scalarLaneShuffles?.Contains(index) == true ? 32 : DefinedPrecision(instruction, scalars, pe, out candidate);
             if (candidate) candidates[index] = width;
             foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
                 if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)

@@ -58,11 +58,11 @@ internal static class NativeReferenceValueCopies
 
     internal static bool Run(MethodAnalysisContext method)
     {
+        var changed = NativeStructChunkCoalescer.Run(method);
         var graph = method.ControlFlowGraph!;
         var definitions = graph.Instructions.Where(i => i.Destination is LocalVariable)
             .GroupBy(i => (LocalVariable)i.Destination!).ToDictionary(g => g.Key, g => g.Count() == 1 ? g.Single() : null);
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
-        var changed = false;
         foreach (var block in graph.Blocks)
         {
             var body = block.Instructions.ToArray();
@@ -353,61 +353,63 @@ internal static class NativeReferenceValueCopies
             return operand;
         }
 
-        static FieldAnalysisContext? FindContainingStructField(TypeAnalysisContext ownerType, long offset, int ptrSize)
+        bool SafeSource(LocalVariable value) => IsSafeSource(graph, value);
+    }
+
+    internal static FieldAnalysisContext? FindContainingStructField(TypeAnalysisContext ownerType, long offset, int ptrSize)
+    {
+        if (ownerType is GenericInstanceTypeAnalysisContext git)
         {
-            if (ownerType is GenericInstanceTypeAnalysisContext git)
-            {
-                if (!MetadataValueProof.IsClosedClassToken(git)
-                    || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, offset, offset + 1, out var rangeFields))
-                    return null;
-                foreach (var (f, fOff, fSz) in rangeFields)
-                {
-                    if (!f.FieldType.IsValueType || f.FieldType.IsEnumType) continue;
-                    if (fSz is > 8 and <= 4096 && offset >= fOff && offset < fOff + fSz)
-                        return f;
-                }
+            if (!MetadataValueProof.IsClosedClassToken(git)
+                || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, offset, offset + 1, out var rangeFields))
                 return null;
-            }
-            for (var cur = ownerType; cur != null; cur = cur.BaseType)
+            foreach (var (f, fOff, fSz) in rangeFields)
             {
-                foreach (var f in cur.Fields)
-                {
-                    if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
-                    if (!f.FieldType.IsValueType || f.FieldType.IsEnumType) continue;
-                    var sz = TypeSizes.UnboxedSize(f.FieldType, ptrSize);
-                    if (sz is > 8 and <= 4096 && offset >= f.Offset && offset < f.Offset + sz)
-                        return f;
-                }
+                if (!f.FieldType.IsValueType || f.FieldType.IsEnumType) continue;
+                if (fSz is > 8 and <= 4096 && offset >= fOff && offset < fOff + fSz)
+                    return f;
             }
             return null;
         }
-
-        bool SafeSource(LocalVariable value)
+        for (var cur = ownerType; cur != null; cur = cur.BaseType)
         {
-            if (value.Register.IsStorage) return true; // its addresses/reads have already been bound and checked
-            var aliases = new HashSet<LocalVariable> { value };
-            for (var more = true; more;)
+            foreach (var f in cur.Fields)
             {
-                more = false;
-                foreach (var instruction in graph.Instructions)
-                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable copied, LocalVariable source] }
-                        && !copied.Register.IsStorage && copied.Name != "returnBuffer"
-                        && aliases.Contains(source)) more |= aliases.Add(copied);
+                if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+                if (!f.FieldType.IsValueType || f.FieldType.IsEnumType) continue;
+                var sz = TypeSizes.UnboxedSize(f.FieldType, ptrSize);
+                if (sz is > 8 and <= 4096 && offset >= f.Offset && offset < f.Offset + sz)
+                    return f;
             }
-            foreach (var instruction in graph.Instructions)
-            {
-                if (instruction.Destination is MemoryOperand { Base: LocalVariable owner } && aliases.Contains(owner)) return false;
-                if (instruction.Operands.Any(operand => operand is AddressOf { Target: MemoryOperand { Base: LocalVariable owner } }
-                    && aliases.Contains(owner))) return false;
-                // A native value parameter owns writable storage. An opaque
-                // callee or an aliased receiver can change it before the copy.
-                if (instruction.IsCall && instruction.Operands.OfType<LocalVariable>().Any(aliases.Contains)) return false;
-            }
-            return true;
         }
+        return null;
     }
 
-    private static bool IsSpeculativeClobberedCallUse(Graphs.ISILControlFlowGraph graph, Graphs.Block readBlock,
+    internal static bool IsSafeSource(Graphs.ISILControlFlowGraph graph, LocalVariable value)
+    {
+        if (value.Register.IsStorage) return true; // its addresses/reads have already been bound and checked
+        var aliases = new HashSet<LocalVariable> { value };
+        for (var more = true; more;)
+        {
+            more = false;
+            foreach (var instruction in graph.Instructions)
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable copied, LocalVariable source] }
+                    && !copied.Register.IsStorage && copied.Name != "returnBuffer"
+                    && aliases.Contains(source)) more |= aliases.Add(copied);
+        }
+        foreach (var instruction in graph.Instructions)
+        {
+            if (instruction.Destination is MemoryOperand { Base: LocalVariable owner } && aliases.Contains(owner)) return false;
+            if (instruction.Operands.Any(operand => operand is AddressOf { Target: MemoryOperand { Base: LocalVariable owner } }
+                && aliases.Contains(owner))) return false;
+            // A native value parameter owns writable storage. An opaque
+            // callee or an aliased receiver can change it before the copy.
+            if (instruction.IsCall && instruction.Operands.OfType<LocalVariable>().Any(aliases.Contains)) return false;
+        }
+        return true;
+    }
+
+    internal static bool IsSpeculativeClobberedCallUse(Graphs.ISILControlFlowGraph graph, Graphs.Block readBlock,
         Instruction read, Instruction use, LocalVariable vector, out List<int> matchingOpIndices)
     {
         matchingOpIndices = [];

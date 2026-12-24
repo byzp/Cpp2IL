@@ -1360,6 +1360,11 @@ public static class IlGenerator
     {
         if(instruction.Operands is not [_,var source,Immediate { Value: >=0 and <=12 } offset] || offset.Value%4!=0)
             throw new DecompilerException("Invalid native floating lane extraction");
+        if (source is VectorZeroLiteral)
+        {
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldc_R4, 0f);
+            return;
+        }
         RequireAvailableScalar(source,method);
         var type=DestinationType(source) ?? (source is FloatLiteral?context.AppContext.SystemTypes.SystemSingleType
             :source is DoubleLiteral?context.AppContext.SystemTypes.SystemDoubleType:source is Immediate?context.AppContext.SystemTypes.SystemInt64Type:null);

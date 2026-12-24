@@ -9,13 +9,14 @@ namespace Cpp2IL.Core.InstructionSets;
 
 internal static class X86ScalarFloatingBitwiseControlFlow
 {
-    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context, ISet<int>? nonReturningCalls = null)
+    internal static Dictionary<int, int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context, ISet<int>? nonReturningCalls = null,
+        ISet<int>? scalarLaneShuffles = null, IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null)
     {
         var result = new Dictionary<int, int>();
         if (body.Count == 0 || body.Count > 32768 || context.AppContext.Binary.is32Bit) return result;
         var pe = context.AppContext.Binary as PE;
         if (context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(context.UnderlyingPointer))) return result;
-        if (!TryBuildGraph(body, context, pe, nonReturningCalls, out var successors, out var predecessors, out var reachable)) return result;
+        if (!TryBuildGraph(body, context, pe, nonReturningCalls, dispatches, out var successors, out var predecessors, out var reachable)) return result;
         var info = new InstructionInfoFactory();
         var inputs = new Dictionary<Register, int>?[body.Count]; var outputs = new Dictionary<Register, int>?[body.Count];
         var entry = X86ScalarFloatingBitwise.InitialScalars(context);
@@ -34,7 +35,9 @@ internal static class X86ScalarFloatingBitwiseControlFlow
             if (state == null) continue;
             inputs[index] = new Dictionary<Register, int>(state);
             var instruction = body[index];
-            var width = X86ScalarFloatingBitwise.DefinedPrecision(instruction, state, pe, out _);
+            var width = scalarLaneShuffles?.Contains(index) == true
+                ? 32
+                : X86ScalarFloatingBitwise.DefinedPrecision(instruction, state, pe, out _);
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
                 // Win64 ABI preserves callee-saved XMM6..XMM15 across calls; clear only volatile XMM0..XMM5.
@@ -66,17 +69,24 @@ internal static class X86ScalarFloatingBitwiseControlFlow
         var candidates = new Dictionary<int, int>(); var scalarUses = new Dictionary<int, int>();
         foreach (var index in reachable)
         {
+            if (scalarLaneShuffles?.Contains(index) == true)
+            {
+                scalarUses[index] = 32;
+                continue;
+            }
             var width = X86ScalarFloatingBitwise.DefinedPrecision(body[index], inputs[index]!, pe, out var candidate);
             if (candidate) candidates[index] = width;
             else if (width > 0) scalarUses[index] = width;
         }
+        var pairs = X86PackedSinglePairs.Find(body, context);
         foreach (var candidate in candidates)
-            if (HighLanesUnobserved(body, successors, candidate.Key, candidate.Value, context, candidates, scalarUses, info))
+            if (HighLanesUnobserved(body, successors, candidate.Key, candidate.Value, context, candidates, scalarUses, pairs, info))
                 result[candidate.Key] = candidate.Value;
         return result;
     }
 
     private static bool TryBuildGraph(IReadOnlyList<Instruction> body, MethodAnalysisContext context, PE? pe, ISet<int>? nonReturningCalls,
+        IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches,
         out List<int>[] successors, out List<int>[] predecessors, out HashSet<int> reachable)
     {
         successors = Enumerable.Range(0, body.Count).Select(_ => new List<int>()).ToArray();
@@ -128,6 +138,19 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                         if (target != index + 1) successors[index].Add(index + 1);
                     }
                     break;
+                case FlowControl.IndirectBranch when dispatches != null:
+                    {
+                        X86JumpTableRecovery.Dispatch? matched = null;
+                        foreach (var d in dispatches.Values)
+                            if (d.Lookup + 2 == index) { matched = d; break; }
+                        if (matched == null) return false;
+                        foreach (var targetIp in matched.Targets.Append(matched.DefaultTarget))
+                        {
+                            if (!addresses.TryGetValue(targetIp, out var t)) return false;
+                            if (!successors[index].Contains(t)) successors[index].Add(t);
+                        }
+                        break;
+                    }
                 default: return false;
             }
             foreach (var successor in successors[index])
@@ -137,10 +160,12 @@ internal static class X86ScalarFloatingBitwiseControlFlow
     }
 
     private static bool HighLanesUnobserved(IReadOnlyList<Instruction> body, List<int>[] successors, int producer, int width,
-        MethodAnalysisContext context, Dictionary<int, int> candidates, Dictionary<int, int> scalarUses, InstructionInfoFactory info)
+        MethodAnalysisContext context, Dictionary<int, int> candidates, Dictionary<int, int> scalarUses, HashSet<int> pairs, InstructionInfoFactory info)
     {
         var states = new Dictionary<int, HashSet<Register>>(); var queue = new Queue<int>(); var queued = new HashSet<int>();
         var root = new HashSet<Register> { body[producer].Op0Register.GetFullRegister() }; var visits = 0;
+        var isWin64 = context.AppContext.Binary is PE { is32Bit: false };
+        var regInputs = isWin64 ? X86RegisterInputs.ForApplication(context.AppContext) : null;
         foreach (var successor in successors[producer]) Push(successor, root);
         while (queue.Count != 0)
         {
@@ -155,8 +180,26 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                 continue;
             }
             // A callee can inspect argument lanes or saved vector state. An
-            // unobserved value must be replaced before crossing such a call.
-            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall) return false;
+            // unobserved value must be replaced before crossing such a call,
+            // unless Win64 ABI proves the volatile register is unread and clobbered.
+            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (!isWin64 || instruction.FlowControl != FlowControl.Call || instruction.Op0Kind != OpKind.NearBranch64)
+                    return false;
+                var toRemove = new List<Register>();
+                foreach (var alias in aliases)
+                {
+                    var xmm = X86ScalarLaneShuffle.ToVolatileXmm(alias);
+                    if (xmm == Register.None) continue; // Callee-saved XMM6..XMM15 survive untouched
+                    if (xmm is Register.XMM4 or Register.XMM5 || regInputs?.DoesNotRead(instruction.NearBranchTarget, xmm) == true)
+                        toRemove.Add(alias);
+                    else
+                        return false;
+                }
+                foreach (var r in toRemove) aliases.Remove(r);
+                foreach (var successor in successors[index]) Push(successor, aliases);
+                continue;
+            }
             var destination = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetFullRegister() : Register.None;
             if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
                 && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
@@ -172,6 +215,8 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                 }
                 if (reads)
                 {
+                    if (width == 32 && pairs.Contains(index))
+                    { aliases.Remove(destination); foreach (var successor in successors[index]) Push(successor, aliases); continue; }
                     var knownUse = scalarUses.TryGetValue(index, out var scalarPrecision) && scalarPrecision == width;
                     var copy = knownUse && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
                         && instruction.Op0Register.GetSize() == 16 && instruction.Op1Register.GetSize() == 16

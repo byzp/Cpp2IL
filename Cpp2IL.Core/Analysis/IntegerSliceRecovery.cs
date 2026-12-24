@@ -107,14 +107,12 @@ public static class IntegerSliceRecovery
             }
             // Fold `Move v, [base + disp]` (128-bit load) followed by `IntegerExtract dst, v, width, offset, sign`
             // (where offset % 8 == 0 and offset + width <= 128) directly into a single narrow memory load
-            // `[base + disp + offset/8]` when `v` has NO other uses (and the load is in the same block with
-            // no intervening calls or stores). This resolves `movups xmm0,[rcx+B0h]; psrldq xmm0,8; movd eax,xmm0`
-            // straight into `[rcx+B8h]` -> `this.errorState.code`!
+            // `[base + disp + offset/8]` when in the same block with no intervening calls or stores.
+            // Keep `wideDef` if `v` still has other uses (e.g. a stack spill); otherwise NOP `wideDef`.
             if (offset.Value % 8 == 0 && offset.Value + width.Value <= 128 && source is LocalVariable srcWide
                 && definitions.TryGetValue(srcWide, out var wideDef) && wideDef != null
                 && wideDef is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 128, IsLocalStorage: false } wideMem] }
-                && blocks.TryGetValue(wideDef, out var defBlk) && blocks.TryGetValue(instruction, out var useBlk) && defBlk == useBlk
-                && !cfg.Instructions.Any(other => !ReferenceEquals(other, instruction) && DeadCodeEliminator.UsedLocals(other).Contains(srcWide)))
+                && blocks.TryGetValue(wideDef, out var defBlk) && blocks.TryGetValue(instruction, out var useBlk) && defBlk == useBlk)
             {
                 var defIdx = defBlk.Instructions.IndexOf(wideDef);
                 var useIdx = defBlk.Instructions.IndexOf(instruction);
@@ -128,13 +126,33 @@ public static class IntegerSliceRecovery
                     narrowMem.ClearUpper32 = width.Value == 32 && sign.Value == 0;
                     narrowMem.RequiredAlignment = 0;
 
-                    wideDef.OpCode = OpCode.Nop;
-                    wideDef.SetOperands();
+                    var hasOtherUses = cfg.Instructions.Any(other => !ReferenceEquals(other, instruction) && DeadCodeEliminator.UsedLocals(other).Contains(srcWide));
+                    if (!hasOtherUses)
+                    {
+                        wideDef.OpCode = OpCode.Nop;
+                        wideDef.SetOperands();
+                    }
                     instruction.OpCode = OpCode.Move;
                     instruction.SetOperands(instruction.Operands[0], narrowMem);
+                    if (instruction.Operands[0] is LocalVariable destLocal && destLocal.Type?.FullName == "System.Int64")
+                        destLocal.Type = null;
                     changed = true;
                     continue;
                 }
+            }
+            // Recover 64-bit extraction of a managed GC reference field from a value-type local
+            // (e.g. `psrldq xmm0, 8; movq rdx, xmm0` extracting KeyValuePair<int, Ref>.value).
+            if (width.Value == 64 && offset.Value % 8 == 0 && sign.Value == 0
+                && source is LocalVariable srcStruct
+                && srcStruct.Type is { IsValueType: true, IsEnumType: false } structType
+                && TryFindExactReferenceField(structType, offset.Value / 8, out var refField))
+            {
+                instruction.OpCode = OpCode.Move;
+                instruction.SetOperands(instruction.Operands[0], new FieldReference(refField, srcStruct, (int)(offset.Value / 8)));
+                if (instruction.Operands[0] is LocalVariable refDest)
+                    refDest.Type = refField.FieldType;
+                changed = true;
+                continue;
             }
             if (offset.Value + width.Value > 64)
                 continue;
@@ -261,6 +279,35 @@ public static class IntegerSliceRecovery
             }
             return (source, bitOffset, false);
         }
+    }
+
+    private static bool TryFindExactReferenceField(TypeAnalysisContext structType, long byteOffset, out FieldAnalysisContext field)
+    {
+        field = null!;
+        if (structType is GenericInstanceTypeAnalysisContext git)
+        {
+            if (!MetadataValueProof.IsClosedClassToken(git)
+                || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, byteOffset, byteOffset + 8, out var entries)
+                || entries.Count != 1)
+                return false;
+            var (f, fOff, _) = entries[0];
+            if (fOff == byteOffset && NativeReferenceValueCopies.IsReference(f.FieldType))
+            {
+                field = f;
+                return true;
+            }
+            return false;
+        }
+        var matches = structType.Fields
+            .Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+                && f.Offset == byteOffset && NativeReferenceValueCopies.IsReference(f.FieldType))
+            .ToArray();
+        if (matches.Length == 1)
+        {
+            field = matches[0];
+            return true;
+        }
+        return false;
     }
 
     private static bool HasInterveningStoreOrCall(Block block, int startExclusive, int endExclusive)
