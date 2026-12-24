@@ -210,9 +210,204 @@ internal static class HierarchyIsInstRecovery
                 depthPred.KlassLoad.SetOperands();
                 DeadCodeEliminator.Run(method);
             }
+            TryFoldIsInstAsDiamond(method, cfg, depthBlock, matchEdge, failBlock, isInstResult, obj);
             return true;
         }
         return false;
+    }
+
+    // Folds the immediately following `as`-operator diamond produced by MSVC's
+    // `match: flag=1; fail: flag=0; merge: flag!=0 ? obj : null` directly into
+    // `dst = isinst` (preserving exact subtype `targetType` on downstream field accesses).
+    private static void TryFoldIsInstAsDiamond(MethodAnalysisContext method, ISILControlFlowGraph cfg,
+        Block depthBlock, Block matchEdge, Block failBlock, LocalVariable isInstResult, LocalVariable obj)
+    {
+        if (matchEdge.Predecessors.Count != 1 || failBlock.Predecessors.Count != 1
+            || matchEdge.Successors.Count != 1 || failBlock.Successors.Count != 1)
+            return;
+        var flagMerge = matchEdge.Successors[0];
+        if (flagMerge != failBlock.Successors[0] || flagMerge.Predecessors.Count != 2 || flagMerge.Successors.Count != 2)
+            return;
+        if (matchEdge == depthBlock || failBlock == depthBlock || flagMerge == depthBlock) return;
+        if (!IsPureFlagEdge(matchEdge) || !IsPureFlagEdge(failBlock)) return;
+
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var mIdx = flagMerge.Predecessors.IndexOf(matchEdge);
+        var fIdx = flagMerge.Predecessors.IndexOf(failBlock);
+        if (mIdx < 0 || fIdx < 0) return;
+
+        Instruction? flagPhi = null;
+        foreach (var phi in flagMerge.Instructions.Where(i => i.OpCode == OpCode.Phi))
+        {
+            if (phi.Operands.Count != 3 || phi.Destination is not LocalVariable) return;
+            var mVal = ResolveIntConst(phi.Operands[1 + mIdx], definitions);
+            var fVal = ResolveIntConst(phi.Operands[1 + fIdx], definitions);
+            if (mVal == 1 && fVal == 0 && flagPhi == null) flagPhi = phi;
+            else if (!MetadataValueProof.SameValue(phi.Operands[1 + mIdx], phi.Operands[1 + fIdx], definitions)) return;
+        }
+        if (flagPhi?.Destination is not LocalVariable flagLocal) return;
+
+        if (flagMerge.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump, Operands: [Block jumpTarget, var condOp] })
+            return;
+        if (!IsPureFlagMerge(flagMerge, flagLocal, condOp, definitions, out var jumpsWhenZero)) return;
+
+        var fallthrough = flagMerge.Successors.FirstOrDefault(s => s != jumpTarget);
+        if (fallthrough == null) return;
+        var trueBranch = jumpsWhenZero ? fallthrough : jumpTarget;
+        var falseBranch = jumpsWhenZero ? jumpTarget : fallthrough;
+
+        // Match `trueBranch` -> `finalMerge` (supplying `obj`) and `falseBranch` -> `finalMerge` (supplying `0`),
+        // allowing `falseBranch` to be `finalMerge` itself (when `cmovne` skipped a single-block assignment).
+        Block finalMerge;
+        Block truePred;
+        Block falsePred;
+        var excise = new HashSet<Block> { matchEdge, failBlock, flagMerge };
+
+        if (trueBranch.Predecessors.Count == 1 && trueBranch.Successors.Count == 1 && IsPureEmptyOrMoveOnly(trueBranch))
+        {
+            finalMerge = trueBranch.Successors[0];
+            truePred = trueBranch;
+            excise.Add(trueBranch);
+        }
+        else return;
+
+        if (falseBranch == finalMerge)
+        {
+            falsePred = flagMerge;
+        }
+        else if (falseBranch.Predecessors.Count == 1 && falseBranch.Successors.Count == 1
+            && falseBranch.Successors[0] == finalMerge && IsPureEmptyOrMoveOnly(falseBranch))
+        {
+            falsePred = falseBranch;
+            excise.Add(falseBranch);
+        }
+        else return;
+
+        if (excise.Contains(finalMerge) || excise.Contains(depthBlock)) return;
+
+        var tPredIdx = finalMerge.Predecessors.IndexOf(truePred);
+        var fPredIdx = finalMerge.Predecessors.IndexOf(falsePred);
+        if (tPredIdx < 0 || fPredIdx < 0 || tPredIdx == fPredIdx) return;
+
+        // Ensure no local defined inside `excise` escapes outside `excise` except through `finalMerge` Phis.
+        var internalDefs = new HashSet<LocalVariable>(excise.SelectMany(b => b.Instructions)
+            .Select(i => i.Destination).OfType<LocalVariable>());
+        foreach (var b in cfg.Blocks)
+        {
+            if (excise.Contains(b)) continue;
+            foreach (var ins in b.Instructions)
+            {
+                if (b == finalMerge && ins.OpCode == OpCode.Phi) continue;
+                if (DeadCodeEliminator.UsedLocals(ins).Any(internalDefs.Contains)) return;
+            }
+        }
+
+        // Verify every Phi in `finalMerge` either selects `(obj, 0)` on `(tPredIdx, fPredIdx)` or is identical on both!
+        var resultPhis = new List<Instruction>();
+        foreach (var phi in finalMerge.Instructions.Where(i => i.OpCode == OpCode.Phi))
+        {
+            if (phi.Operands.Count != 1 + finalMerge.Predecessors.Count) return;
+            var tOp = phi.Operands[1 + tPredIdx];
+            var fOp = phi.Operands[1 + fPredIdx];
+            if (MetadataValueProof.SameValue(tOp, obj, definitions) && ResolveIntConst(fOp, definitions) == 0)
+            {
+                resultPhis.Add(phi);
+            }
+            else if (!MetadataValueProof.SameValue(tOp, fOp, definitions))
+            {
+                return;
+            }
+        }
+        if (resultPhis.Count == 0) return;
+
+        // Rewrite `depthBlock` to jump directly to `finalMerge`, collapsing `(tPredIdx, fPredIdx)` into `depthBlock`
+        // and supplying `isInstResult` on every result Phi!
+        var keepIdx = System.Math.Min(tPredIdx, fPredIdx);
+        var dropIdx = System.Math.Max(tPredIdx, fPredIdx);
+        foreach (var phi in finalMerge.Instructions.Where(i => i.OpCode == OpCode.Phi).ToList())
+        {
+            if (resultPhis.Contains(phi))
+                phi.SetOperand(1 + keepIdx, isInstResult);
+            phi.RemoveOperandAt(1 + dropIdx);
+            if (phi.Operands.Count == 2)
+            {
+                phi.OpCode = OpCode.Move;
+                phi.SetOperands(phi.Operands[0], phi.Operands[1]);
+            }
+        }
+        finalMerge.Predecessors[keepIdx] = depthBlock;
+        finalMerge.Predecessors.RemoveAt(dropIdx);
+
+        // Remove the `CheckEqual isNull` and `ConditionalJump failBlock` at the end of `depthBlock`, replacing with `Jump finalMerge`.
+        if (depthBlock.Instructions.Count >= 2
+            && depthBlock.Instructions[^1].OpCode == OpCode.ConditionalJump
+            && depthBlock.Instructions[^2].OpCode == OpCode.CheckEqual)
+        {
+            depthBlock.Instructions.RemoveRange(depthBlock.Instructions.Count - 2, 2);
+        }
+        else
+        {
+            depthBlock.Instructions.RemoveAt(depthBlock.Instructions.Count - 1);
+        }
+        depthBlock.Instructions.Add(new Instruction(-1, OpCode.Jump, finalMerge));
+        depthBlock.Successors.Clear();
+        depthBlock.Successors.Add(finalMerge);
+        depthBlock.CalculateBlockType();
+        finalMerge.CalculateBlockType();
+
+        foreach (var ex in excise) cfg.Blocks.Remove(ex);
+        DeadCodeEliminator.Run(method);
+
+        static bool IsPureFlagEdge(Block b) => b.Instructions.All(ins =>
+            ins.OpCode is OpCode.Nop or OpCode.Jump or OpCode.Move or OpCode.IntegerInsert or OpCode.IntegerExtract
+                or OpCode.Xor or OpCode.And or OpCode.Or or OpCode.Not
+                or (>= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
+            && !ins.Operands.Any(DeadCodeEliminator.MayFault));
+
+        static bool IsPureEmptyOrMoveOnly(Block b) => b.Instructions.All(ins =>
+            ins.OpCode is OpCode.Nop or OpCode.Jump or OpCode.Move && !ins.Operands.Any(DeadCodeEliminator.MayFault));
+
+        static bool IsPureFlagMerge(Block b, LocalVariable flag, IOperand cond, Dictionary<LocalVariable, Instruction> defs, out bool jumpsWhenZero)
+        {
+            jumpsWhenZero = false;
+            if (!b.Instructions.All(ins => ins.OpCode is OpCode.Phi or OpCode.Nop or OpCode.ConditionalJump
+                or OpCode.Move or OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag or OpCode.CheckEqual or OpCode.Not
+                or OpCode.IntegerExtract && !ins.Operands.Any(DeadCodeEliminator.MayFault)))
+                return false;
+            var cur = cond;
+            var inverted = false;
+            var seen = new HashSet<LocalVariable>();
+            while (cur is LocalVariable lv && seen.Add(lv) && defs.TryGetValue(lv, out var def))
+            {
+                if (def is { OpCode: OpCode.Not, Operands: [_, var inner] }) { inverted = !inverted; cur = inner; continue; }
+                if (def is { OpCode: OpCode.Move, Operands: [_, var mSrc] }) { cur = mSrc; continue; }
+                if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, var a, var bOp, _, Immediate { Value: (int)IntegerFlag.Zero }] }
+                    && MetadataValueProof.SameValue(a, flag, defs) && MetadataValueProof.SameValue(bOp, flag, defs))
+                { jumpsWhenZero = !inverted; return true; }
+                if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a2, Immediate { Value: 0 }, _, Immediate { Value: (int)IntegerFlag.Zero }] }
+                    && MetadataValueProof.SameValue(a2, flag, defs))
+                { jumpsWhenZero = !inverted; return true; }
+                if (def is { OpCode: OpCode.CheckEqual, Operands: [_, var a3, Immediate { Value: 0 }] }
+                    && MetadataValueProof.SameValue(a3, flag, defs))
+                { jumpsWhenZero = !inverted; return true; }
+                break;
+            }
+            return false;
+        }
+
+        static long? ResolveIntConst(IOperand op, Dictionary<LocalVariable, Instruction> defs)
+        {
+            var cur = op;
+            var seen = new HashSet<LocalVariable>();
+            while (cur is LocalVariable lv && seen.Add(lv) && defs.TryGetValue(lv, out var def))
+            {
+                if (def is { OpCode: OpCode.Move, Operands: [_, var s] }) { cur = s; continue; }
+                if (def is { OpCode: OpCode.IntegerExtract, Operands: [_, var s2, _, Immediate { Value: 0 }, _] }) { cur = s2; continue; }
+                if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var s3, _, Immediate { Value: 0 }] }) { cur = s3; continue; }
+                break;
+            }
+            return cur is Immediate imm ? imm.Value : null;
+        }
     }
 
     private sealed record DepthPred(LocalVariable Object, LocalVariable KlassLocal, LocalVariable TargetDepthLocal,
