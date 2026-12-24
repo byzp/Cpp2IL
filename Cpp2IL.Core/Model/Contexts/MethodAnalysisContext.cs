@@ -517,6 +517,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ExactTypeIdentityRecovery.Run(this);
         IntegerSliceRecovery.Run(this);
         IntegerStorageRecovery.Run(this);
+        WriteBarrierRecovery.Run(this);
         KeyFunctionRecovery.RecoverClassInitializers(this);
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);

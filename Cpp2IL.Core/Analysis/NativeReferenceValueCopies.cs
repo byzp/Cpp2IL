@@ -21,6 +21,9 @@ internal static class NativeReferenceValueCopies
     {
         if (IsReference(type)) return true;
         if (!type.IsValueType || !visited.Add(type)) return false;
+        if (type is GenericInstanceTypeAnalysisContext git)
+            return git.GenericType.Fields.Any(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0
+                && ContainsReferences(GenericInstantiation.Instantiate(field.FieldType, git.GenericArguments, []), visited));
         return type.Fields.Any(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0
             && ContainsReferences(field.FieldType, visited));
     }
@@ -70,6 +73,17 @@ internal static class NativeReferenceValueCopies
                 var resolvedDest = destination.Register.IsStorage ? destination : Resolve(destination) as LocalVariable ?? destination;
                 var isReturnBufferAlias = resolvedDest.Name == "returnBuffer";
                 var destType = destination.Type ?? (isReturnBufferAlias ? resolvedDest.Type : null);
+                LocalVariable? addFieldOwner = null;
+                long addFieldBaseOffset = 0;
+                if (destType == null && !firstStore.IsLocalStorage
+                    && definitions.TryGetValue(destination, out var destDef)
+                    && destDef is { OpCode: OpCode.Add, Operands: [_, LocalVariable { Type: { } addOwnerType } addOwner, Immediate addOff] }
+                    && addOff.Value > 0)
+                {
+                    addFieldOwner = addOwner;
+                    addFieldBaseOffset = addOff.Value;
+                    destType = addOwnerType;
+                }
                 if (destType == null) continue;
 
                 // Determine destination target:
@@ -78,8 +92,8 @@ internal static class NativeReferenceValueCopies
                 TypeAnalysisContext? type = null;
                 long baseOffset = 0;
                 FieldAnalysisContext? targetField = null;
-                var isStorageLocal = firstStore.IsLocalStorage || destination.Register.IsStorage || isReturnBufferAlias;
-                if (isStorageLocal || destType is ByRefTypeAnalysisContext { ElementType.IsValueType: true })
+                var isStorageLocal = addFieldOwner == null && (firstStore.IsLocalStorage || destination.Register.IsStorage || isReturnBufferAlias);
+                if (addFieldOwner == null && (isStorageLocal || destType is ByRefTypeAnalysisContext { ElementType.IsValueType: true }))
                 {
                     var candidate = destType is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destType;
                     if (candidate.IsValueType && !candidate.IsEnumType)
@@ -96,12 +110,12 @@ internal static class NativeReferenceValueCopies
                     var ownerType = destType is ByRefTypeAnalysisContext b ? b.ElementType : destType;
                     if (ownerType != null && ownerType is not (GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext or PointerTypeAnalysisContext))
                     {
-                        var matched = FindContainingStructField(ownerType, firstStore.Addend, ptrSize);
+                        var matched = FindContainingStructField(ownerType, addFieldBaseOffset + firstStore.Addend, ptrSize);
                         if (matched != null)
                         {
                             targetField = matched;
                             type = matched.FieldType;
-                            baseOffset = matched.Offset;
+                            baseOffset = matched.Offset - addFieldBaseOffset;
                         }
                     }
                 }
@@ -198,7 +212,7 @@ internal static class NativeReferenceValueCopies
                             reads.Add(load);
                         }
                         else if (isStorageLocal && targetField == null && sourceValue == null && widthBytes <= 8
-                            && !DeadCodeEliminator.UsedLocals(instruction).Contains(destination))
+                            && !KeyFunctionRecovery.ReadLocals(source).Contains(destination))
                         {
                             // Explicit scalar/reference field write combined with zero-initialization of all
                             // remaining bytes of the struct (e.g. MSVC `movdqu [enum+8], 0; mov [enum+0], list`).
@@ -246,7 +260,7 @@ internal static class NativeReferenceValueCopies
                                 specCall.SetOperand(opIdx, new VectorZeroLiteral());
 
                             IOperand dstOp = targetField != null
-                                ? new FieldReference(targetField, destination, targetField.Offset)
+                                ? new FieldReference(targetField, addFieldOwner ?? destination, targetField.Offset)
                                 : isReturnBufferAlias
                                     ? resolvedDest
                                     : destination.Type is ByRefTypeAnalysisContext
@@ -255,15 +269,21 @@ internal static class NativeReferenceValueCopies
 
                             if (nonZeroFieldStores.Count > 0)
                             {
-                                // Rewrite into whole-struct `initobj` at the earliest store position, followed
-                                // by the explicit non-zero scalar/reference field store(s) in original order.
-                                var kept = nonZeroFieldStores.Select(s => new Instruction(s.Index, OpCode.Move, s.Operands[0], s.Operands[1])).ToList();
-                                foreach (var removed in stores) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
+                                // Emit whole-struct `initobj` BEFORE stores[0], nop ONLY the zero-stores,
+                                // and leave every non-zero scalar/reference field store in its original position
+                                // so no store is ever hoisted above a definition of its source value.
+                                var keptSet = new HashSet<Instruction>(nonZeroFieldStores);
                                 var firstIdx = block.Instructions.IndexOf(stores[0]);
-                                stores[0].OpCode = OpCode.Move;
-                                stores[0].SetOperands(dstOp, new VectorZeroLiteral());
-                                if (firstIdx >= 0)
-                                    block.Instructions.InsertRange(firstIdx + 1, kept);
+                                if (firstIdx < 0) { valid = false; break; }
+                                foreach (var removed in stores)
+                                {
+                                    if (!keptSet.Contains(removed))
+                                    {
+                                        removed.OpCode = OpCode.Nop;
+                                        removed.SetOperands();
+                                    }
+                                }
+                                block.Instructions.Insert(firstIdx, new Instruction(stores[0].Index, OpCode.Move, dstOp, new VectorZeroLiteral()));
                                 changed = true; position = end;
                                 break;
                             }

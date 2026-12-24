@@ -124,8 +124,8 @@ public static class MetadataResolver
             if (FindFieldReference(owner, displacement, true) is not { } field)
                 continue;
             if (field.Offset != field.Field.Offset)
-                field = new FieldReference(NativeScalarFieldAccessAnalysisContext.CreateSlice(field.Field,
-                    new MemoryOperand { WidthBits = 8 }, checked(field.Offset - field.Field.Offset)), field.Local, field.Offset);
+                field = new FieldReference(NativeScalarFieldAccessAnalysisContext.CreateInteriorAddress(field.Field,
+                    checked(field.Offset - field.Field.Offset)), field.Local, field.Offset);
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(address, new AddressOf(field));
             address.Type = new ByRefTypeAnalysisContext(field.Field.FieldType);
@@ -732,6 +732,18 @@ public static class MetadataResolver
             leaves.Add(new ConstantLeafField(rootField, 0, absOffset, (int)compSz, currentType));
             return true;
         }
+        if (currentType is GenericInstanceTypeAnalysisContext gitSub && (allowReferences || allowWholeCompositeZero))
+        {
+            if (!GenericInstanceFieldLayout.TryCollectFieldsInRange(gitSub, start - absOffset, end - absOffset, out var subGitFields))
+                return false;
+            foreach (var (subF, subOff, subSz) in subGitFields)
+            {
+                var subAbs = absOffset + subOff;
+                if (!CollectConstantLeaves(rootField, subF.FieldType, offsetInRoot + checked((int)subOff), subAbs, start, end, ptrSize, leaves, allowReferences, allowWholeCompositeZero))
+                    return false;
+            }
+            return true;
+        }
         if (!currentType.IsValueType || currentType is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext
             || currentType.GenericParameters.Count != 0)
             return false;
@@ -819,10 +831,29 @@ public static class MetadataResolver
                 checked(field.Offset - field.Field.Offset)), field.Local, field.Offset);
         if (memory.WidthBits == 128)
         {
-            if (field.Field.FieldType.IsValueType && TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) == 16)
-                return new FieldReference(NativeAggregateFieldAnalysisContext.Create(field.Field.FieldType, field.Field), field.Local, field.Offset);
+            var ptrSize = field.Field.AppContext.Binary.PointerSizeBytes;
+            if (field.Field.FieldType.IsValueType && TypeSizes.UnboxedSize(field.Field.FieldType, ptrSize) == 16)
+            {
+                var ft = field.Field.FieldType;
+                if (ft is GenericInstanceTypeAnalysisContext
+                    || NativeStackValueArguments.HasNestedAutoOrGenericLayout(ft)
+                    || NativeReferenceValueCopies.ContainsReferences(ft))
+                    return new FieldReference(NativeAggregateFieldAnalysisContext.CreateWholeValue(ft, field.Field), field.Local, field.Offset);
+                try { return new FieldReference(NativeAggregateFieldAnalysisContext.Create(ft, field.Field), field.Local, field.Offset); }
+                catch (DecompilerException)
+                {
+                    if (NativeStackValueArguments.IsManagedWholeValueLayout(ft))
+                        return new FieldReference(NativeAggregateFieldAnalysisContext.CreateWholeValue(ft, field.Field), field.Local, field.Offset);
+                    throw;
+                }
+            }
             if (field.Offset == 0 && field.Field.Offset == 0)
-                return new FieldReference(NativeAggregateFieldAnalysisContext.Create(field.Field.DeclaringType), field.Local, 0);
+            {
+                var dt = field.Field.DeclaringType;
+                if (dt is GenericInstanceTypeAnalysisContext || field.Local.Register.IsStorage)
+                    return new FieldReference(NativeAggregateFieldAnalysisContext.CreateWholeValue(dt), field.Local, 0);
+                return new FieldReference(NativeAggregateFieldAnalysisContext.Create(dt), field.Local, 0);
+            }
             throw new DecompilerException("Cannot recover a native wide access as one scalar field");
         }
         if (memory.WidthBits == 64 && NativeFieldSpanAnalysisContext.Width(field.Field.FieldType) is < 8)

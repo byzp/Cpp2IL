@@ -604,6 +604,14 @@ public static class WriteBarrierRecovery
     private static bool SameField(FieldAnalysisContext a, FieldAnalysisContext b)
     {
         if (ReferenceEquals(a, b)) return true;
+        if (a is NativeScalarFieldAccessAnalysisContext sa && b is NativeScalarFieldAccessAnalysisContext sb)
+            return SameField(sa.Storage, sb.Storage) && sa.Offset == sb.Offset
+                && sa.FieldPath.Count == sb.FieldPath.Count
+                && Enumerable.Range(0, sa.FieldPath.Count).All(i => SameField(sa.FieldPath[i], sb.FieldPath[i]));
+        if (a is NativeScalarFieldAccessAnalysisContext saOnly && SameField(saOnly.Storage, b) && saOnly.Offset == b.Offset)
+            return true;
+        if (b is NativeScalarFieldAccessAnalysisContext sbOnly && SameField(a, sbOnly.Storage) && a.Offset == sbOnly.Offset)
+            return true;
         if (a is ConcreteGenericFieldAnalysisContext ca && b is ConcreteGenericFieldAnalysisContext cb)
             return ReferenceEquals(ca.BaseFieldContext, cb.BaseFieldContext)
                 && NativeMethodInfoDispatchRecovery.SameType(ca.DeclaringType, cb.DeclaringType)

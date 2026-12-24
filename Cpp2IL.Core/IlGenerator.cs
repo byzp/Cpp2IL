@@ -347,7 +347,12 @@ public static class IlGenerator
                         if (stackStorage.Base is not LocalVariable { Register.IsNativeValueStorage: true }
                             || DestinationType(instruction.Operands[1]) is not { } copiedValue)
                             throw new DecompilerException("Cannot prove native vector value argument storage");
-                        NativeAggregateFieldAnalysisContext.Create(copiedValue).RequireManagedLayout();
+                        if (copiedValue is GenericInstanceTypeAnalysisContext
+                            || NativeStackValueArguments.HasNestedAutoOrGenericLayout(copiedValue)
+                            || NativeReferenceValueCopies.ContainsReferences(copiedValue))
+                            NativeAggregateFieldAnalysisContext.CreateWholeValue(copiedValue).RequireManagedLayout();
+                        else
+                            NativeAggregateFieldAnalysisContext.Create(copiedValue).RequireManagedLayout();
                         LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, copiedValue);
                         LoadOperand(instruction.Operands[1], method, locals, writeLine, copiedValue);
                         instructions.Add(CilOpCodes.Stobj, copiedValue.ToTypeSignature().ToTypeDefOrRef());
@@ -366,6 +371,14 @@ public static class IlGenerator
                 {
                     if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
                     {
+                        if (scalar.IsManagedReferenceLeaf)
+                        {
+                            LoadScalarFieldParentAddress(field, method, locals);
+                            var leafField = scalar.FieldPath[^1];
+                            LoadOperand(instruction.Operands[1], method, locals, writeLine, leafField.FieldType);
+                            instructions.Add(CilOpCodes.Stfld, leafField.ToFieldDescriptor());
+                            break;
+                        }
                         if (TryStorePrivateScalarField(field, instruction.Operands[1], method, locals, writeLine)) break;
                         var pinned = LoadScalarFieldAddress(field, method, locals, pinPointer: true);
                         LoadScalarStackBits(instruction.Operands[1], scalar.WidthBytes, method, locals, writeLine);
@@ -2201,6 +2214,12 @@ public static class IlGenerator
             case FieldReference field:
                 if (field.Field is NativeScalarFieldAccessAnalysisContext scalarAccess)
                 {
+                    if (scalarAccess.IsManagedReferenceLeaf)
+                    {
+                        LoadScalarFieldParentAddress(field, method, locals);
+                        instructions.Add(CilOpCodes.Ldfld, scalarAccess.FieldPath[^1].ToFieldDescriptor());
+                        break;
+                    }
                     var pinned = LoadScalarFieldAddress(field, method, locals, true, true);
                     var leaf = scalarAccess.FieldPath.LastOrDefault() ?? scalarAccess.Storage;
                     if (scalarAccess.ByteOffset == 0 && scalarAccess.WidthBytes is 4 or 8
@@ -2482,6 +2501,16 @@ public static class IlGenerator
         body.Instructions.Add(CilOpCodes.Stloc, storage);
         body.Instructions.Add(CilOpCodes.Ldloca, storage);
         body.Instructions.Add(wide ? CilOpCodes.Ldind_R8 : CilOpCodes.Ldind_R4);
+    }
+
+    private static void LoadScalarFieldParentAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
+        var storage = access.Storage;
+        if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+        method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
+        for (var index = 0; index < access.FieldPath.Count - 1; index++)
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, access.FieldPath[index].ToFieldDescriptor());
     }
 
     private static void LoadFieldOwner(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
@@ -3232,6 +3261,15 @@ public static class IlGenerator
             case FieldReference field:
                 if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
                 {
+                    if (scalar.IsManagedReferenceLeaf)
+                    {
+                        var refVal = new CilLocalVariable(scalar.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(refVal);
+                        instructions.Add(CilOpCodes.Stloc, refVal);
+                        LoadScalarFieldParentAddress(field, method, locals);
+                        instructions.Add(CilOpCodes.Ldloc, refVal);
+                        instructions.Add(CilOpCodes.Stfld, scalar.FieldPath[^1].ToFieldDescriptor());
+                        break;
+                    }
                     var value = new CilLocalVariable(scalar.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(value);
                     if (scalar.FieldType.FullName is not ("System.Single" or "System.Double"))
                         instructions.Add(scalar.WidthBytes switch { 1 => CilOpCodes.Conv_U1, 2 => CilOpCodes.Conv_U2, 4 => CilOpCodes.Conv_I4, _ => CilOpCodes.Conv_I8 });

@@ -14,8 +14,34 @@ internal static class MetadataValueProof
     internal static IOperand Origin(IOperand operand, Dictionary<LocalVariable, Instruction> definitions)
     {
         var visited = new HashSet<LocalVariable>();
-        while (operand is LocalVariable local && visited.Add(local) && definitions.TryGetValue(local, out var definition)
-            && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable or Immediate or TypeAnalysisContext] }) operand = definition.Operands[1];
+        while (operand is LocalVariable local && visited.Add(local) && definitions.TryGetValue(local, out var definition))
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable or Immediate or TypeAnalysisContext] })
+            {
+                operand = definition.Operands[1];
+                continue;
+            }
+            // Chase uniform / trivial loop-header Phis whose non-self incoming edges all agree on one operand.
+            if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            {
+                IOperand? unique = null;
+                var uniform = true;
+                for (var i = 1; i < definition.Operands.Count; i++)
+                {
+                    var inc = definition.Operands[i];
+                    if (ReferenceEquals(inc, local)) continue;
+                    if (unique == null) unique = inc;
+                    else if (!ReferenceEquals(unique, inc) && !(unique is Immediate ia && inc is Immediate ib && ia.Value == ib.Value))
+                    { uniform = false; break; }
+                }
+                if (uniform && unique is LocalVariable or Immediate or TypeAnalysisContext)
+                {
+                    operand = unique;
+                    continue;
+                }
+            }
+            break;
+        }
         return operand;
     }
 

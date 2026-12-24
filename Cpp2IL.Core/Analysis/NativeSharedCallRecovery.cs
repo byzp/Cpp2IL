@@ -402,7 +402,8 @@ internal static class NativeSharedCallRecovery
             if (!singleDefs.TryGetValue(local, out var def)) return memo[local] = false;
             if (call.OpCode != OpCode.Phi && !DominatesFast(homes, dominators, def, call)) return false;
             if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 32 }, Immediate { Value: 0 }] }
-                or { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+                or { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+                or { OpCode: OpCode.FloatToInteger, Operands: [_, _, _, Immediate { Value: 32 }] })
                 return memo[local] = true;
             if (def is { OpCode: OpCode.Move, Operands: [_, var moved] })
                 return memo[local] = DwordInput(caller, def, moved, singleDefs, homes, dominators, active, memo);

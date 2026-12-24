@@ -71,11 +71,14 @@ internal static class NativeStackByRefLocals
                 continue;
             }
 
-            // Shared generic value-type instance calls (e.g. List<T>.Enumerator.MoveNext, Buffer<T>..ctor/ToArray)
+            // Shared generic calls with value-type receiver or ByRef<TStruct> parameters
+            // (e.g. List<T>.Enumerator.MoveNext, ReadOnlySpan<T>.ToArray, AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>)
             // have raw register layouts; recover their concrete target via the hidden MethodInfo* register.
             if (ins.Operands[0] is Immediate genAddr && genAddr.UnsignedValue != 0
                 && method.AppContext.MethodsByAddress.TryGetValue(genAddr.UnsignedValue, out var genCands)
-                && genCands.Any(c => c is ConcreteGenericMethodAnalysisContext { IsStatic: false, DeclaringType.IsValueType: true }))
+                && genCands.Any(c => c is ConcreteGenericMethodAnalysisContext cm
+                    && ((!cm.IsStatic && cm.DeclaringType?.IsValueType == true)
+                        || cm.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } }))))
             {
                 if (methodInfoStates == null)
                 {
@@ -110,10 +113,9 @@ internal static class NativeStackByRefLocals
                 TryAddCandidate(call.Operands[argStart], receiverType, states[call]);
             }
 
-            if (isRawGeneric) continue;
-
             var paramStart = argStart + (target.IsStatic ? 0 : 1);
-            for (var p = 0; p < target.Parameters.Count && paramStart + p < call.Operands.Count; p++)
+            var maxParamCount = isRawGeneric ? System.Math.Min(target.Parameters.Count, 3 - (target.IsStatic ? 0 : 1)) : target.Parameters.Count;
+            for (var p = 0; p < maxParamCount && paramStart + p < call.Operands.Count; p++)
             {
                 if (target.Parameters[p].ParameterType is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } elemType })
                     continue;
@@ -517,15 +519,21 @@ internal static class NativeStackByRefLocals
             if (regNames[i] is not ("rdx" or "r8" or "r9")) continue;
             if (call.Operands[argStart + i] is not Register reg || !infoState.TryGetValue(reg.Number, out var original))
                 continue;
-            if (original.IsStatic || original.DeclaringType is not { IsValueType: true, IsEnumType: false }
-                || original.IsPartialInstantiation || original.IsAbstract)
+            if (original.DeclaringType == null || original.IsPartialInstantiation || original.IsAbstract)
+                continue;
+            var isValInst = !original.IsStatic && original.DeclaringType is { IsValueType: true, IsEnumType: false };
+            var hasByRefValParam = original.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } });
+            if (!isValInst && !hasByRefValParam)
                 continue;
             // Verify parameter count matches the hidden MethodInfo slot position (`this` + params == i).
-            if (1 + original.Parameters.Count != i) continue;
+            if ((original.IsStatic ? 0 : 1) + original.Parameters.Count != i) continue;
             var resolved = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
                 original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
-                allowValueTypeReceiver: true);
+                allowValueTypeReceiver: isValInst);
             if (resolved != null && resolved.UnderlyingPointer == address)
+                return original;
+            if (method.AppContext.MethodsByAddress.TryGetValue(address, out var atAddr) && atAddr.Count > 0
+                && atAddr.All(c => c is ConcreteGenericMethodAnalysisContext cc && ReferenceEquals(cc.BaseMethodContext, original.BaseMethodContext)))
                 return original;
         }
         return null;
@@ -642,7 +650,9 @@ internal static class NativeStackByRefLocals
                 if (callee != null && (instruction.NativeArgumentRegisters == null || rawTargetMap.ContainsKey(instruction)))
                 {
                     var argStart = instruction.OpCode == OpCode.Call ? 2 : 1;
-                    var maxIdx = rawTargetMap.ContainsKey(instruction) ? argStart + 1 : instruction.Operands.Count;
+                    var maxIdx = rawTargetMap.ContainsKey(instruction)
+                        ? System.Math.Min(instruction.Operands.Count, argStart + (callee.IsStatic ? 0 : 1) + callee.Parameters.Count)
+                        : instruction.Operands.Count;
                     for (var opIdx = argStart; opIdx < maxIdx && opIdx < instruction.Operands.Count; opIdx++)
                     {
                         var passedAddr = NativeStackReturnBuffers.Address(instruction.Operands[opIdx], states[instruction]);
