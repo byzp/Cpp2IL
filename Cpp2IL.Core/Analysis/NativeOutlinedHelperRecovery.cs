@@ -192,6 +192,14 @@ internal static class NativeOutlinedHelperRecovery
         return Caches.GetValue(app, _ => new AppCache()).LtcgClone.GetOrAdd(address, va => ProveLtcgConstantMethodInfoClone(app, va));
     }
 
+    internal static bool AreExactCfgDuplicatesCached(ApplicationAnalysisContext app, ulong vaA, ulong vaB)
+    {
+        if (vaA == 0 || vaB == 0 || vaA == vaB || app.Binary is not PE { is32Bit: false } pe)
+            return false;
+        var cache = Caches.GetValue(app, _ => new AppCache());
+        return cache.ExactDuplicates.GetOrAdd((vaA, vaB), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2, app));
+    }
+
     internal static MethodAnalysisContext? GetExactLtcgClone(ApplicationAnalysisContext app, ulong address)
     {
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet
@@ -1816,7 +1824,7 @@ internal static class NativeOutlinedHelperRecovery
                 origVa = mi.RepresentedMethod.UnderlyingPointer;
             }
             if (origVa != 0 && origVa != targetVa && method.AppContext.MethodsByAddress.ContainsKey(origVa)
-                && cache.ExactDuplicates.GetOrAdd((targetVa, origVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2)))
+                && cache.ExactDuplicates.GetOrAdd((targetVa, origVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2, method.AppContext)))
             {
                 if (RewriteDuplicateCallTarget(method, call, origVa))
                     return true;

@@ -25,6 +25,33 @@ public static class ThrowHelperRecovery
 
     internal static bool RecoverMessageFactory(MethodAnalysisContext method, Instruction call, ulong address)
     {
+        if (X86ExceptionHelpers.GetFixedMessageFactory(method.AppContext, address) is { } fixedFactory)
+        {
+            if (!call.IsCall || call.HasNativeReturnBuffer || call.IsVirtualCall) return false;
+            var sep = fixedFactory.FullTypeName.LastIndexOf('.');
+            if (sep < 0) return false;
+            var def = method.AppContext.LibCpp2IlContext.ReflectionCache.GetType(
+                fixedFactory.FullTypeName[(sep + 1)..], fixedFactory.FullTypeName[..sep]);
+            if (def == null || method.AppContext.ResolveContextForType(def) is not { } exType) return false;
+            // Verify message field offset matches System.Exception._message / m_message.
+            var hasMsgField = false;
+            for (var cur = exType; cur != null; cur = cur.BaseType)
+            {
+                if (cur.Fields.Any(f => !f.IsStatic && f.Offset == fixedFactory.MessageFieldOffset
+                    && f.FieldType.FullName == "System.String" && f.Name is "_message" or "m_message"))
+                { hasMsgField = true; break; }
+            }
+            if (!hasMsgField) return false;
+            if (FindStringConstructor(exType, X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage) is not { } msgCtor) return false;
+            var dest = call.OpCode == OpCode.Call && call.Destination is LocalVariable res ? res
+                : new LocalVariable("exception", new Register(null, "exception_" + call.Index), msgCtor.DeclaringType);
+            dest.Type = msgCtor.DeclaringType;
+            call.OpCode = OpCode.NewException;
+            call.SetOperands(dest, msgCtor, new StringLiteral(fixedFactory.Message));
+            call.NativeArgumentRegisters = null;
+            call.NativeStackArgumentOffsets = null;
+            return true;
+        }
         if (X86ExceptionHelpers.GetMessageFactory(method.AppContext, address) is not { } factory) return false;
         var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (!call.IsCall || call.HasNativeReturnBuffer || call.IsVirtualCall || call.Operands.Count <= first

@@ -284,7 +284,7 @@ internal static class NativeStructChunkCoalescer
                         var pred = mergeBlock.Predecessors[p];
                         var incoming = chunkPhis.Select(c => (Chunk: c, Val: ResolveSimple(c.Phi.Operands[p + 1], allDefs, c.WidthBytes * 8))).ToList();
 
-                        if (incoming.All(x => IsZeroLiteral(x.Val)))
+                        if (incoming.All(x => IsZeroLiteral(x.Val) || IsZeroLocalStorageLoadInBlock(pred, x.Val, allDefs)))
                         {
                             edgeActions.Add((pred, true, null, null, -1, []));
                             continue;
@@ -416,6 +416,9 @@ internal static class NativeStructChunkCoalescer
                     }
                     foreach (var cluster in storeClusters)
                     {
+                        if (cluster.DestOwner.Type == null && cluster.DestOwner.Register.IsStorage
+                            && cluster.DestOwner.Register.Name.StartsWith("native_stack_wide_"))
+                            cluster.DestOwner.Type = destInfo.Type;
                         for (var s = 0; s < cluster.Stores.Count - 1; s++)
                         {
                             cluster.Stores[s].OpCode = OpCode.Nop;
@@ -430,6 +433,32 @@ internal static class NativeStructChunkCoalescer
             }
         }
 
+        return false;
+    }
+
+    private static bool IsZeroLocalStorageLoadInBlock(Block pred, IOperand val, Dictionary<LocalVariable, Instruction?> allDefs)
+    {
+        if (val is not LocalVariable lv || !allDefs.TryGetValue(lv, out var def) || def == null)
+            return false;
+        if (def is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { IsLocalStorage: true, Base: LocalVariable slotBase, Index: null, Scale: 0 } loadMem] })
+            return false;
+        var idx = pred.Instructions.IndexOf(def);
+        if (idx <= 0) return false;
+        for (var k = idx - 1; k >= 0; k--)
+        {
+            var prev = pred.Instructions[k];
+            if (prev.IsCall || prev.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier) return false;
+            if (prev is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable wb, Index: null, Scale: 0 } wm, var wv] }
+                && ReferenceEquals(wb, slotBase))
+            {
+                if (wm.Addend == loadMem.Addend && wm.WidthBits == loadMem.WidthBits)
+                    return IsZeroLiteral(ResolveSimple(wv, allDefs, wm.WidthBits));
+                var wEnd = wm.Addend + Math.Max(1, wm.WidthBits / 8);
+                var lEnd = loadMem.Addend + Math.Max(1, loadMem.WidthBits / 8);
+                if (wm.Addend < lEnd && wEnd > loadMem.Addend)
+                    return false;
+            }
+        }
         return false;
     }
 

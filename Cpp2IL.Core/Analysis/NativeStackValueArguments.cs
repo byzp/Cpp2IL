@@ -29,14 +29,19 @@ internal static class NativeStackValueArguments
         var indirectTargets = graph.Instructions.Any(i => i.OpCode == OpCode.IndirectCall)
             ? ResolveIndirectMethodInfoTargets(method, graph)
             : [];
+        // Also resolve direct shared-generic calls (`call 0x18000CC10` with hidden MethodInfo* in rdx/r8/r9,
+        // even when 0x18000CC10 is not in MethodsByAddress) so >8B value arguments like Vector3/Quaternion bind pre-SSA.
+        var sharedGenericTargets = ResolveDirectSharedGenericTargets(method, graph);
         var calls = graph.Instructions
             .Where(instruction => (instruction.IsCall && (instruction.NativeArgumentRegisters == null
+                    || sharedGenericTargets.ContainsKey(instruction)
                     || (instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate imm
                         && (NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(method.AppContext, imm.UnsignedValue) != null
                             || NativeOutlinedHelperRecovery.GetExactLtcgClone(method.AppContext, imm.UnsignedValue) != null))))
                 || (instruction.OpCode == OpCode.IndirectCall && indirectTargets.ContainsKey(instruction)))
             .Select(instruction => (Call: instruction, Target: instruction.OpCode == OpCode.IndirectCall
-                ? indirectTargets[instruction] : Target(instruction, method)))
+                ? indirectTargets[instruction]
+                : sharedGenericTargets.TryGetValue(instruction, out var sg) ? sg : Target(instruction, method)))
             .Where(pair => pair.Target != null && (pair.Target.Parameters.Any(parameter => parameter.ParameterType.IsValueType
                 && NativeScalarValueLayout.Width(parameter.ParameterType) == null
                 && TypeSizes.UnboxedSize(parameter.ParameterType, method.AppContext.Binary.PointerSizeBytes) > 8)
@@ -147,6 +152,44 @@ internal static class NativeStackValueArguments
             }
         }
         if (regions.Count == 0) return;
+
+        // Also allow verified ByRef<T> / value-type-this calls on the exact same region start
+        // (e.g. `Transform.get_rotation_Injected(tr, out Quaternion)` populating the same stack slot
+        // then passed by value to `Object.Instantiate<T>(prefab, pos, rot)`).
+        foreach (var call in graph.Instructions)
+        {
+            if (!call.IsCall || call.NativeArgumentRegisters != null || call.Operands.Count < 2) continue;
+            var callee = Target(call, method);
+            if (callee == null) continue;
+            var argBase = call.OpCode == OpCode.Call ? 2 : 1;
+            var total = (callee.IsStatic ? 0 : 1) + callee.Parameters.Count;
+            for (var slotIdx = 0; slotIdx < total && argBase + slotIdx < call.Operands.Count; slotIdx++)
+            {
+                var opIdx = argBase + slotIdx;
+                if (arguments.ContainsKey((call, opIdx))) continue;
+                var passedAddr = NativeStackReturnBuffers.Address(call.Operands[opIdx], states[call]);
+                if (passedAddr == null) continue;
+                var matchingRegion = regions.FirstOrDefault(r => r.Start == passedAddr.Value);
+                if (matchingRegion == null) continue;
+                TypeAnalysisContext? expectedByRefElem = null;
+                if (!callee.IsStatic && slotIdx == 0)
+                {
+                    if (callee.DeclaringType is { IsValueType: true } dt) expectedByRefElem = dt;
+                }
+                else
+                {
+                    var pIdx = slotIdx - (callee.IsStatic ? 0 : 1);
+                    if (pIdx >= 0 && pIdx < callee.Parameters.Count
+                        && callee.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext br)
+                        expectedByRefElem = br.ElementType;
+                }
+                if (expectedByRefElem != null && NativeMethodInfoDispatchRecovery.SameType(expectedByRefElem, matchingRegion.Type))
+                {
+                    arguments[(call, opIdx)] = matchingRegion;
+                    receivers.Add((call, opIdx));
+                }
+            }
+        }
 
         foreach (var instruction in graph.Instructions)
         for (var index = 0; index < instruction.Operands.Count; index++)
@@ -483,6 +526,59 @@ internal static class NativeStackValueArguments
             }
         }
         throw new DecompilerException("Cannot prove a complete native vector value copy source");
+    }
+
+    private static Dictionary<ISIL.Instruction, MethodAnalysisContext> ResolveDirectSharedGenericTargets(
+        MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph)
+    {
+        var result = new Dictionary<ISIL.Instruction, MethodAnalysisContext>();
+        if (!graph.Instructions.Any(i => i.IsCall && i.NativeArgumentRegisters != null
+                && i.Operands.Count > 0 && i.Operands[0] is Immediate { UnsignedValue: not 0 }))
+            return result;
+        if (!graph.Instructions.Any(i => i is { OpCode: OpCode.Move, Operands: [Register, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false }] }))
+            return result;
+
+        var infoStates = NativeStackByRefLocals.MethodInfoStates(method);
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        foreach (var call in graph.Instructions)
+        {
+            if (!call.IsCall || call.NativeArgumentRegisters is not { Count: > 0 } regNames
+                || call.Operands.Count == 0 || call.Operands[0] is not Immediate { UnsignedValue: var address } || address == 0)
+                continue;
+            if (!infoStates.TryGetValue(call, out var state) || state.Count == 0) continue;
+            var argStart = call.OpCode == OpCode.Call ? 2 : 1;
+            for (var i = 1; i < regNames.Count && argStart + i < call.Operands.Count; i++)
+            {
+                if (regNames[i] is not ("rdx" or "r8" or "r9")) continue;
+                if (call.Operands[argStart + i] is not Register reg || !state.TryGetValue(reg.Number, out var original))
+                    continue;
+                if (original.DeclaringType == null || original.IsPartialInstantiation || original.IsAbstract)
+                    continue;
+                if ((original.IsStatic ? 0 : 1) + original.Parameters.Count != i) continue;
+                if (!original.Parameters.Any(p => p.ParameterType.IsValueType
+                        && NativeScalarValueLayout.Width(p.ParameterType) == null
+                        && TypeSizes.UnboxedSize(p.ParameterType, ptrSize) > 8))
+                    continue;
+                var isValInst = !original.IsStatic && original.DeclaringType.IsValueType;
+                var resolved = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
+                    original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
+                    allowValueTypeReceiver: isValInst);
+                if (resolved != null && (resolved.UnderlyingPointer == address
+                    || (resolved.UnderlyingPointer != 0 && !method.AppContext.MethodsByAddress.ContainsKey(address)
+                        && NativeOutlinedHelperRecovery.AreExactCfgDuplicatesCached(method.AppContext, address, resolved.UnderlyingPointer))))
+                {
+                    result[call] = original;
+                    break;
+                }
+                if (method.AppContext.MethodsByAddress.TryGetValue(address, out var atAddr) && atAddr.Count > 0
+                    && atAddr.All(c => c is ConcreteGenericMethodAnalysisContext cc && ReferenceEquals(cc.BaseMethodContext, original.BaseMethodContext)))
+                {
+                    result[call] = original;
+                    break;
+                }
+            }
+        }
+        return result;
     }
 
     private static Dictionary<ISIL.Instruction, MethodAnalysisContext> ResolveIndirectMethodInfoTargets(

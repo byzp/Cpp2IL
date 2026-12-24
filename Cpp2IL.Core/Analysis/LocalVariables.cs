@@ -327,33 +327,187 @@ public static class LocalVariables
                 .Where(g => g.Count() == 1)
                 .Select(g => g.Key));
 
-        var changed = true;
         var loopCount = 0;
 
-        while (changed)
+        for (var phase = 0; phase < 2; phase++)
         {
-            if (MaxTypePropagationLoopCount != -1 && ++loopCount > MaxTypePropagationLoopCount)
-                throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times)");
+            var deferWide = phase == 0;
+            var changed = true;
 
-            changed = false;
-            changed |= KeyFunctionRecovery.RecoverDynamicTypeObjects(method);
-            changed |= NativeMethodInfoDispatchRecovery.Run(method);
-            changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
-            changed |= MetadataResolver.ResolveAmbiguousCalls(method);
-            changed |= MetadataResolver.ResolveVirtualCalls(method);
-            changed |= NativeInterfaceCallRecovery.Run(method);
-            changed |= NativeReferenceValueCopies.Run(method);
-            changed |= StructArrayFieldRecovery.Run(method);
-            changed |= MetadataResolver.ResolveFieldOffsets(method);
-            changed |= NativeListEnumeratorRecovery.Run(method);
-            changed |= CompareExchangeRecovery.ResolveResultTypes(method);
-            changed |= RgctxResolver.Run(method);
-            changed |= PropagateStaticFieldStorage(method);
-            changed |= TypeAddressedLocals(method);
-            changed |= TypeAddressedLocalsFromIndirectStores(method);
-            changed |= PropagateFromCallParameters(method);
-            changed |= PropagateTypesOnce(method, singleDefLocals);
-            changed |= DynamicArrayTypeTestRecovery.Run(method);
+            while (changed)
+            {
+                if (MaxTypePropagationLoopCount != -1 && ++loopCount > MaxTypePropagationLoopCount)
+                    throw new DecompilerException($"Type and field resolution not settling! (looped {MaxTypePropagationLoopCount} times)");
+
+                changed = false;
+                changed |= KeyFunctionRecovery.RecoverDynamicTypeObjects(method);
+                changed |= NativeMethodInfoDispatchRecovery.Run(method);
+                changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
+                changed |= MetadataResolver.ResolveAmbiguousCalls(method);
+                changed |= MetadataResolver.ResolveVirtualCalls(method);
+                changed |= NativeInterfaceCallRecovery.Run(method);
+                changed |= NativeReferenceValueCopies.Run(method);
+                changed |= StructArrayFieldRecovery.Run(method);
+                changed |= MetadataResolver.ResolveFieldOffsets(method, deferWideStructChunks: deferWide);
+                changed |= NativeListEnumeratorRecovery.Run(method);
+                changed |= CompareExchangeRecovery.ResolveResultTypes(method);
+                changed |= RgctxResolver.Run(method);
+                changed |= PropagateStaticFieldStorage(method);
+                changed |= TypeAddressedLocals(method);
+                changed |= TypeAddressedLocalsFromIndirectStores(method);
+                changed |= PropagateFromCallParameters(method);
+                changed |= PropagateTypesOnce(method, singleDefLocals);
+                changed |= DynamicArrayTypeTestRecovery.Run(method);
+            }
+
+            if (phase == 0)
+                EliminateDeadPrivateStorageStores(method);
+        }
+    }
+
+    // Eliminates dead byte-overwritten MemoryOperand stores to private IsStorage stack locals
+    // (e.g. partial 44B RaycastHit writes unconditionally overwritten across all bytes before any
+    // read or AddressOf escape) so dead wide chunks do not survive into strict field resolution.
+    private static void EliminateDeadPrivateStorageStores(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph;
+        if (cfg == null) return;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+
+        var candidates = new Dictionary<LocalVariable, int>();
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable dst, Index: null, Scale: 0, WidthBits: 128 } mem, _] }
+                && dst.Register.IsStorage && !mem.IsLocalStorage && dst.Type is { IsValueType: true, IsEnumType: false } vt)
+            {
+                var sz = TypeSizes.UnboxedSize(vt, ptrSize);
+                if (sz is > 16 and <= 256) candidates[dst] = checked((int)sz);
+            }
+        }
+        if (candidates.Count == 0) return;
+
+        foreach (var kv in candidates)
+        {
+            var local = kv.Key;
+            var size = kv.Value;
+
+            // Backward byte-liveness over [0..size): live[b] == true means byte b may be read or
+            // observed via AddressOf before being overwritten.
+            var blockIns = cfg.Blocks.ToDictionary(b => b, _ => new bool[size]);
+            var queue = new Queue<Graphs.Block>(cfg.Blocks);
+            var queued = new HashSet<Graphs.Block>(cfg.Blocks);
+            var visits = 0;
+
+            while (queue.Count > 0)
+            {
+                if (++visits > 100000) goto nextLocal;
+                var blk = queue.Dequeue();
+                queued.Remove(blk);
+
+                var live = new bool[size];
+                foreach (var succ in blk.Successors)
+                {
+                    var sIn = blockIns[succ];
+                    for (var b = 0; b < size; b++) live[b] |= sIn[b];
+                }
+
+                for (var i = blk.Instructions.Count - 1; i >= 0; i--)
+                    StepBackward(blk.Instructions[i], local, size, live);
+
+                var existing = blockIns[blk];
+                var same = true;
+                for (var b = 0; b < size; b++)
+                    if (existing[b] != live[b]) { same = false; break; }
+                if (same) continue;
+                blockIns[blk] = live;
+                foreach (var pred in blk.Predecessors)
+                    if (queued.Add(pred)) queue.Enqueue(pred);
+            }
+
+            foreach (var blk in cfg.Blocks)
+            {
+                var live = new bool[size];
+                foreach (var succ in blk.Successors)
+                {
+                    var sIn = blockIns[succ];
+                    for (var b = 0; b < size; b++) live[b] |= sIn[b];
+                }
+
+                for (var i = blk.Instructions.Count - 1; i >= 0; i--)
+                {
+                    var ins = blk.Instructions[i];
+                    if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null, Scale: 0 } mm, var src] }
+                        && ReferenceEquals(mb, local) && !DeadCodeEliminator.MayFault(src))
+                    {
+                        var w = System.Math.Max(1, mm.WidthBits / 8);
+                        if (mm.Addend >= 0 && mm.Addend + w <= size)
+                        {
+                            var anyLive = false;
+                            for (var b = (int)mm.Addend; b < (int)(mm.Addend + w); b++)
+                                if (live[b]) { anyLive = true; break; }
+                            if (!anyLive)
+                            {
+                                ins.OpCode = OpCode.Nop;
+                                ins.SetOperands();
+                                continue;
+                            }
+                        }
+                    }
+                    StepBackward(ins, local, size, live);
+                }
+            }
+            nextLocal:;
+        }
+
+        static void StepBackward(Instruction ins, LocalVariable target, int size, bool[] live)
+        {
+            if (ins.OpCode == OpCode.Nop) return;
+            // Strong kill on exact MemoryOperand / FieldReference write to `target`.
+            if (ins.OpCode == OpCode.Move && ins.Operands.Count >= 2)
+            {
+                if (ins.Operands[0] is MemoryOperand { Base: LocalVariable wb, Index: null, Scale: 0 } wm && ReferenceEquals(wb, target))
+                {
+                    var w = System.Math.Max(1, wm.WidthBits / 8);
+                    if (wm.Addend >= 0 && wm.Addend + w <= size)
+                        for (var b = (int)wm.Addend; b < (int)(wm.Addend + w); b++) live[b] = false;
+                }
+                else if (ReferenceEquals(ins.Operands[0], target))
+                {
+                    for (var b = 0; b < size; b++) live[b] = false;
+                }
+                else if (ins.Operands[0] is FieldReference { Field.IsStatic: false } wf && ReferenceEquals(wf.Local, target))
+                {
+                    var fw = NativeScalarValueLayout.Width(wf.Field.FieldType) ?? (wf.Field is NativeFieldSpanAnalysisContext ? 8 : 0);
+                    if (fw > 0 && wf.Offset >= 0 && wf.Offset + fw <= size)
+                        for (var b = wf.Offset; b < wf.Offset + fw; b++) live[b] = false;
+                }
+            }
+
+            // Any read, AddressOf, or non-Move reference to `target` marks its bytes live.
+            for (var oi = 0; oi < ins.Operands.Count; oi++)
+            {
+                if (oi == 0 && ins.OpCode == OpCode.Move) continue;
+                var op = ins.Operands[oi];
+                if (op is MemoryOperand { Base: LocalVariable rb, Index: null, Scale: 0 } rm && ReferenceEquals(rb, target))
+                {
+                    var w = System.Math.Max(1, rm.WidthBits / 8);
+                    var lo = (int)System.Math.Max(0, rm.Addend);
+                    var hi = (int)System.Math.Min(size, rm.Addend + w);
+                    for (var b = lo; b < hi; b++) live[b] = true;
+                }
+                else if (op is FieldReference { Field.IsStatic: false } rf && ReferenceEquals(rf.Local, target))
+                {
+                    for (var b = 0; b < size; b++) live[b] = true;
+                }
+                else if (op is AddressOf a && DeadCodeEliminator.UsedLocals(ins).Contains(target))
+                {
+                    for (var b = 0; b < size; b++) live[b] = true;
+                }
+                else if (ReferenceEquals(op, target))
+                {
+                    for (var b = 0; b < size; b++) live[b] = true;
+                }
+            }
         }
     }
 

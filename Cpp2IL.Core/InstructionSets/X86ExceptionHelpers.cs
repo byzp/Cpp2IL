@@ -14,14 +14,17 @@ internal static class X86ExceptionHelpers
 {
     internal sealed record Functions(ulong CorlibSlot, ISet<ulong> ClassFromName, ISet<ulong> ObjectNew,
         ISet<ulong> InitializeObject, ISet<ulong> Raise,
-        ISet<ulong>? FromNameMsg = null, ISet<ulong>? ArgumentNullFactory = null);
+        ISet<ulong>? FromNameMsg = null, ISet<ulong>? ArgumentNullFactory = null,
+        (ulong WrapperCtor, ulong ThrowInfo, ulong CxxThrow)? RethrowTriple = null);
 
     internal enum MessageFactoryKind { ExceptionMessage, ArgumentNullParamName, ArgumentParamAndMessage }
     internal sealed record MessageFactory(string FullTypeName, MessageFactoryKind Kind, long ParamNameOffset = 0);
+    internal sealed record FixedMessageFactory(string FullTypeName, string Message, long MessageFieldOffset);
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Functions> Cache = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, string?>> DefaultFactories = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, MessageFactory?>> MessageFactories = new();
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, FixedMessageFactory?>> FixedMessageFactories = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, bool>> InvalidCastRaisers = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, bool>> NonNullAllocations = new();
 
@@ -31,8 +34,12 @@ internal static class X86ExceptionHelpers
         return FindThrownType(address, Cache.GetValue(app, FindFunctions), target => ReadBody(app, target), target => ReadString(app, target));
     }
 
-    internal static bool IsPureRaiser(ApplicationAnalysisContext app, ulong address) => Supported(app)
-        && ProvePureRaiser(address, Cache.GetValue(app, FindFunctions).Raise, target => ReadBody(app, target));
+    internal static bool IsPureRaiser(ApplicationAnalysisContext app, ulong address)
+    {
+        if (!Supported(app)) return false;
+        var funcs = Cache.GetValue(app, FindFunctions);
+        return ProvePureRaiser(address, funcs.Raise, target => ReadBody(app, target), funcs.RethrowTriple);
+    }
 
     internal sealed record StackReset(long TraceOffset, long StringOffset);
 
@@ -77,6 +84,80 @@ internal static class X86ExceptionHelpers
     internal static MessageFactory? GetMessageFactory(ApplicationAnalysisContext app, ulong address) => Supported(app)
         ? MessageFactories.GetValue(app, _ => new()).GetOrAdd(address, target =>
             FindMessageFactory(target, Cache.GetValue(app, FindFunctions), entry => ReadBody(app, entry), entry => ReadString(app, entry))) : null;
+
+    internal static FixedMessageFactory? GetFixedMessageFactory(ApplicationAnalysisContext app, ulong address) => Supported(app)
+        ? FixedMessageFactories.GetValue(app, _ => new()).GetOrAdd(address, target =>
+            FindFixedMessageFactory(app, target, Cache.GetValue(app, FindFunctions))) : null;
+
+    // Structurally proves a zero-argument fixed-message exception factory (e.g. il2cpp_codegen_get_overflow_exception):
+    //   mov rbx, [corlibSlot]; ... lea r8d, [rdi+len]; lea rdx, [msgAscii]; call utf8ToUtf16;
+    //   ... lea r8, [typeName]; lea rdx, [ns]; mov rcx, rbx; call ClassFromName;
+    //   mov rcx, rax; call ObjectNew; mov rdi, rax; xor edx, edx; mov rcx, rax; call InitializeObject;
+    //   ... lea r8, [rdi+msgOff]; mov [r8], rbx; ... ret
+    private static FixedMessageFactory? FindFixedMessageFactory(ApplicationAnalysisContext app, ulong address, Functions functions)
+    {
+        if (functions.CorlibSlot == 0 || functions.ClassFromName.Count == 0 || functions.ObjectNew.Count == 0 || functions.InitializeObject.Count == 0)
+            return null;
+        if (app.Binary is not PE { is32Bit: false } pe || !pe.TryReadReadOnlyExecutableBytes(address, 512, out var bytes) || bytes.Length < 160)
+            return null;
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        decoder.IP = address;
+        var endIp = address + (ulong)bytes.Length;
+
+        var sawCorlib = false;
+        ulong msgVa = 0;
+        long msgLen = -1;
+        ulong nsVa = 0;
+        ulong nameVa = 0;
+        var sawClassFromName = false;
+        var sawObjectNew = false;
+        var sawInitObj = false;
+        long msgFieldOff = -1;
+
+        for (var i = 0; i < 120 && decoder.IP < endIp; i++)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid) break;
+
+            if (RipLoad(ins, Register.RBX) && ins.IPRelativeMemoryAddress == functions.CorlibSlot)
+                sawCorlib = true;
+
+            if (!sawClassFromName && ins.Code == Code.Lea_r32_m && ins.Op0Register == Register.R8D
+                && ins.MemoryBase == Register.RDI && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 is > 0 and < 512)
+                msgLen = (long)ins.MemoryDisplacement64;
+
+            if (!sawClassFromName && RipLea(ins, Register.RDX))
+            {
+                if (msgVa == 0 && msgLen > 0) msgVa = ins.IPRelativeMemoryAddress;
+                else nsVa = ins.IPRelativeMemoryAddress;
+            }
+            if (!sawClassFromName && RipLea(ins, Register.R8))
+                nameVa = ins.IPRelativeMemoryAddress;
+
+            if (Call(ins, functions.ClassFromName)) sawClassFromName = true;
+            else if (sawClassFromName && Call(ins, functions.ObjectNew)) sawObjectNew = true;
+            else if (sawObjectNew && Call(ins, functions.InitializeObject)) sawInitObj = true;
+
+            if (sawInitObj && ins.Code == Code.Lea_r64_m && ins.Op0Register == Register.R8
+                && ins.MemoryBase == Register.RDI && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 is >= 8 and <= 64)
+                msgFieldOff = (long)ins.MemoryDisplacement64;
+
+            if (sawInitObj && msgFieldOff > 0 && ins.Mnemonic == Mnemonic.Ret)
+                break;
+        }
+
+        if (!sawCorlib || !sawClassFromName || !sawObjectNew || !sawInitObj || msgVa == 0 || nsVa == 0 || nameVa == 0 || msgFieldOff <= 0)
+            return null;
+
+        var ns = ReadString(app, nsVa);
+        var name = ReadString(app, nameVa);
+        if (ns != "System" || name?.EndsWith("Exception", StringComparison.Ordinal) != true)
+            return null;
+        var msg = ThrowHelperRecovery.ReadReadOnlyCStringAtVirtualAddress(app, msgVa, 512);
+        if (msg == null || msg.Length != msgLen)
+            return null;
+        return new FixedMessageFactory(ns + "." + name, msg, msgFieldOff);
+    }
 
     internal static MessageFactory? FindMessageFactory(ulong address, Functions functions,
         Func<ulong, IReadOnlyList<Instruction>?> readBody, Func<ulong, string?> readString)
@@ -440,12 +521,38 @@ internal static class X86ExceptionHelpers
         var keys = app.GetOrCreateKeyFunctionAddresses();
         var corlib = ExportTargets("il2cpp_get_corlib").Select(a => ReadBody(app, a))
             .FirstOrDefault(body => body is { Count: 2 } && RipLoad(body[0], Register.RAX) && body[1].Code == Code.Retnq);
+        var raiseSet = new HashSet<ulong>(new[] { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise }.Where(a => a != 0));
+        (ulong WrapperCtor, ulong ThrowInfo, ulong CxxThrow)? rethrowTriple = null;
+        foreach (var rva in raiseSet)
+        {
+            if (ExtractRethrowTriple(ReadBody(app, rva)) is { } triple)
+            {
+                rethrowTriple = triple;
+                break;
+            }
+        }
         return new Functions(corlib?[0].IPRelativeMemoryAddress ?? 0, ExportTargets("il2cpp_class_from_name"),
             new HashSet<ulong>(new[] { keys.il2cpp_object_new, keys.il2cpp_vm_object_new, keys.il2cpp_codegen_object_new }.Where(a => a != 0)),
             ExportTargets("il2cpp_runtime_object_init_exception"),
-            new HashSet<ulong>(new[] { keys.il2cpp_raise_exception, keys.il2cpp_vm_exception_raise }.Where(a => a != 0)),
+            raiseSet,
             ExportTargets("il2cpp_exception_from_name_msg"),
-            ExportTargets("il2cpp_get_exception_argument_null"));
+            ExportTargets("il2cpp_get_exception_argument_null"),
+            rethrowTriple);
+
+        static (ulong WrapperCtor, ulong ThrowInfo, ulong CxxThrow)? ExtractRethrowTriple(IReadOnlyList<Instruction>? body)
+        {
+            // Match `... mov rdx, rbx/rcx; lea rcx, [rsp+N]; call wrapperCtor; lea rdx, [throwInfo]; lea rcx, [rsp+N]; call _CxxThrowException; int 3`
+            if (body == null || body.Count < 7 || body[^1].Code != Code.Int3) return null;
+            var n = body.Count;
+            if (!Direct(body[n - 2], Mnemonic.Call)
+                || body[n - 3].Code != Code.Lea_r64_m || body[n - 3].Op0Register != Register.RCX || body[n - 3].MemoryBase != Register.RSP
+                || !RipLea(body[n - 4], Register.RDX)
+                || !Direct(body[n - 5], Mnemonic.Call)
+                || body[n - 6].Code != Code.Lea_r64_m || body[n - 6].Op0Register != Register.RCX
+                || body[n - 6].MemoryBase != Register.RSP || body[n - 6].MemoryDisplacement64 != body[n - 3].MemoryDisplacement64)
+                return null;
+            return (body[n - 5].NearBranchTarget, body[n - 4].IPRelativeMemoryAddress, body[n - 2].NearBranchTarget);
+        }
 
         HashSet<ulong> ExportTargets(string name)
         {
@@ -480,7 +587,8 @@ internal static class X86ExceptionHelpers
         return null; // bounded reads must include the terminal instruction
     }
 
-    internal static bool ProvePureRaiser(ulong address, ISet<ulong> raisers, Func<ulong, IReadOnlyList<Instruction>?> readBody)
+    internal static bool ProvePureRaiser(ulong address, ISet<ulong> raisers, Func<ulong, IReadOnlyList<Instruction>?> readBody,
+        (ulong WrapperCtor, ulong ThrowInfo, ulong CxxThrow)? rethrowTriple = null)
     {
         var visited = new HashSet<ulong>();
         while (address != 0 && visited.Count < 6 && visited.Add(address))
@@ -490,6 +598,17 @@ internal static class X86ExceptionHelpers
             if (body is { Count: 1 } && Direct(body[0], Mnemonic.Jmp)) address = body[0].NearBranchTarget;
             else if (body is { Count: 3 } && Stack(body[0], Mnemonic.Sub, 0x28)
                 && Direct(body[1], Mnemonic.Call) && body[2].Code == Code.Int3) address = body[1].NearBranchTarget;
+            else if (rethrowTriple is { } triple && body is { Count: 8 }
+                && Stack(body[0], Mnemonic.Sub, 0x28)
+                && Move(body[1], Register.RDX, Register.RCX)
+                && body[2].Code == Code.Lea_r64_m && body[2].Op0Register == Register.RCX && body[2].MemoryBase == Register.RSP
+                && Direct(body[3], Mnemonic.Call) && body[3].NearBranchTarget == triple.WrapperCtor
+                && RipLea(body[4], Register.RDX) && body[4].IPRelativeMemoryAddress == triple.ThrowInfo
+                && body[5].Code == Code.Lea_r64_m && body[5].Op0Register == Register.RCX && body[5].MemoryBase == Register.RSP
+                && body[5].MemoryDisplacement64 == body[2].MemoryDisplacement64
+                && Direct(body[6], Mnemonic.Call) && body[6].NearBranchTarget == triple.CxxThrow
+                && body[7].Code == Code.Int3)
+                return true;
             else return false;
         }
         return false;

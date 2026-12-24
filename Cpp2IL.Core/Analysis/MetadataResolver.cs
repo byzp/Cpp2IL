@@ -108,7 +108,7 @@ public static class MetadataResolver
     /// typed (a field load types its result, which is the base of the next load), more offsets
     /// resolve, so this is re-run until it stops finding new fields.
     /// </summary>
-    public static bool ResolveFieldOffsets(MethodAnalysisContext method)
+    public static bool ResolveFieldOffsets(MethodAnalysisContext method, bool deferWideStructChunks = false)
     {
         var changed = false;
 
@@ -287,6 +287,48 @@ public static class MetadataResolver
                     changed = true;
                     continue;
                 }
+                if (instruction.OpCode == OpCode.Move
+                    && instruction.Operands is [LocalVariable vecLoadDst, MemoryOperand { Base: LocalVariable vecLoadBase, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } vecLoadMem]
+                    && vecLoadBase.Type != null
+                    && TryPeelNarrowVectorLoadSlices(block, ref instIdx, instruction, vecLoadDst, vecLoadBase, vecLoadMem, method))
+                {
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // When `deferWideStructChunks` is active (during the LocalVariables fixpoint), collect any
+            // (local, [spanStart..spanEnd)) for >16B value types that currently have a 128-bit chunk access
+            // in this block so sibling narrower stores into the same struct stay MemoryOperands until
+            // NativeStructChunkCoalescer / NativeReferenceValueCopies can coalesce the complete copy.
+            List<(LocalVariable Base, long Start, long End)>? deferredSpans = null;
+            if (deferWideStructChunks)
+            {
+                var ptrSz = method.AppContext.Binary.PointerSizeBytes;
+                foreach (var ins in block.Instructions)
+                {
+                    foreach (var op in ins.Operands)
+                    {
+                        if (op is not MemoryOperand { Base: LocalVariable loc, Index: null, Scale: 0, WidthBits: 128 } wm || loc.Type == null)
+                            continue;
+                        var owner = loc.Type is ByRefTypeAnalysisContext br ? br.ElementType : loc.Type;
+                        if (owner.IsValueType && !owner.IsEnumType)
+                        {
+                            var ownSz = TypeSizes.UnboxedSize(owner, ptrSz);
+                            if (ownSz > 16)
+                            {
+                                (deferredSpans ??= []).Add((loc, 0, ownSz));
+                                continue;
+                            }
+                        }
+                        if (!wm.IsLocalStorage && NativeReferenceValueCopies.FindContainingStructField(owner, wm.Addend, ptrSz) is { } cf)
+                        {
+                            var cfSz = TypeSizes.UnboxedSize(cf.FieldType, ptrSz);
+                            if (cfSz > 16)
+                                (deferredSpans ??= []).Add((loc, cf.Offset, cf.Offset + cfSz));
+                        }
+                    }
+                }
             }
 
             // Pass 2: resolve individual MemoryOperands to FieldReferences.
@@ -365,6 +407,8 @@ public static class MetadataResolver
 
                     if (FindFieldReference(local, memory.Addend, memory.WidthBits is 8 or 16 or 32 or 64) is { } resolved)
                     {
+                        if (deferWideStructChunks && ShouldDeferWideStructChunk(local, memory, resolved, deferredSpans))
+                            continue;
                         instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
                         changed = true;
                     }
@@ -373,6 +417,160 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    private static bool ShouldDeferWideStructChunk(LocalVariable local, MemoryOperand memory, FieldReference resolved,
+        List<(LocalVariable Base, long Start, long End)>? deferredSpans)
+    {
+        if (deferredSpans != null)
+        {
+            var w = System.Math.Max(1, memory.WidthBits / 8);
+            foreach (var (dBase, dStart, dEnd) in deferredSpans)
+                if (ReferenceEquals(dBase, local) && memory.Addend >= dStart && memory.Addend + w <= dEnd)
+                    return true;
+        }
+        if (memory.WidthBits != 128) return false;
+        var ptrSize = resolved.Field.AppContext.Binary.PointerSizeBytes;
+        if (resolved.Field.FieldType.IsValueType && TypeSizes.UnboxedSize(resolved.Field.FieldType, ptrSize) > 16)
+            return true;
+        if (resolved.Field.DeclaringType.IsValueType && TypeSizes.UnboxedSize(resolved.Field.DeclaringType, ptrSize) > 16)
+            return true;
+        return false;
+    }
+
+    // Peels narrow sub-128-bit consumers (64-bit store of low qword, IntegerExtract of byte-aligned slice,
+    // FloatExtract of 32-bit lane) off a 128-bit load `Move vec, [srcBase + srcOff]` by inserting exact
+    // aliasing-safe narrow loads at `loadIdx`. Handles both pure 128-bit over-reads (e.g. 16B load of 44B
+    // RaycastHit sliced into 12B m_Point) and dual-use loads (e.g. 24B Ray copy + in-register 12B m_Origin slice).
+    private static bool TryPeelNarrowVectorLoadSlices(Block block, ref int loadIdx, Instruction loadIns,
+        LocalVariable vecLocal, LocalVariable srcBase, MemoryOperand srcMem, MethodAnalysisContext method)
+    {
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var srcOwner = srcBase.Type is ByRefTypeAnalysisContext br ? br.ElementType : srcBase.Type!;
+        var isArrayElem = srcOwner is SzArrayTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } arrElem }
+            && TypeSizes.UnboxedSize(arrElem, ptrSize) > 16
+            && srcMem.Addend >= 4 * ptrSize;
+        var isWideStruct = !isArrayElem && srcMem.Index == null && srcMem.Scale == 0
+            && ((srcOwner.IsValueType && !srcOwner.IsEnumType && TypeSizes.UnboxedSize(srcOwner, ptrSize) > 16)
+                || (NativeReferenceValueCopies.FindContainingStructField(srcOwner, srcMem.Addend, ptrSize) is { } cf
+                    && TypeSizes.UnboxedSize(cf.FieldType, ptrSize) > 16));
+        if (!isArrayElem && !isWideStruct) return false;
+
+        // Collect all narrow consumers of `vecLocal` in the same call-free segment after `loadIdx`.
+        var narrowConsumers = new List<(Instruction Ins, int Kind, int RelByte, int WidthBits, bool IsFp, bool Signed)>();
+        for (var k = loadIdx + 1; k < block.Instructions.Count; k++)
+        {
+            var cur = block.Instructions[k];
+            if (cur.OpCode == OpCode.Nop) continue;
+            if (cur.IsCall || !cur.IsFallThrough || cur.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier)
+                break;
+            if (ReferenceEquals(cur.Destination, vecLocal))
+                break;
+
+            if (cur is { OpCode: OpCode.Move, Operands: [MemoryOperand { WidthBits: 8 or 16 or 32 or 64 } dstMem, LocalVariable srcV] }
+                && ReferenceEquals(srcV, vecLocal))
+            {
+                narrowConsumers.Add((cur, 0, 0, dstMem.WidthBits, dstMem.IsFloatingPoint, false));
+            }
+            else if (cur is { OpCode: OpCode.Move, Operands: [FieldReference dstFr, LocalVariable srcFv] }
+                && ReferenceEquals(srcFv, vecLocal))
+            {
+                var fWidth = dstFr.Field is NativeFieldSpanAnalysisContext ? 8
+                    : NativeScalarValueLayout.Width(dstFr.Field.FieldType)
+                        ?? (!dstFr.Field.FieldType.IsValueType ? (int?)ptrSize : null);
+                if (fWidth is 1 or 2 or 4 or 8)
+                {
+                    var isFpField = dstFr.Field is NativeFieldSpanAnalysisContext spanF
+                        ? spanF.FieldType.FullName == "System.Double"
+                        : dstFr.Field.FieldType.FullName is "System.Single" or "System.Double";
+                    narrowConsumers.Add((cur, 0, 0, fWidth.Value * 8, isFpField, false));
+                }
+            }
+            else if (cur is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable, LocalVariable extSrc, Immediate wImm, Immediate offImm, Immediate signImm] }
+                && ReferenceEquals(extSrc, vecLocal)
+                && wImm.Value is 8 or 16 or 32 or 64 && offImm.Value is >= 0 and <= 120 && offImm.Value % 8 == 0
+                && offImm.Value + wImm.Value <= 128)
+            {
+                narrowConsumers.Add((cur, 1, (int)(offImm.Value / 8), (int)wImm.Value, false, signImm.Value != 0));
+            }
+            else if (cur is { OpCode: OpCode.FloatExtract, Operands: [LocalVariable, LocalVariable fSrc, Immediate fOff] }
+                && ReferenceEquals(fSrc, vecLocal)
+                && fOff.Value is 0 or 4 or 8 or 12)
+            {
+                narrowConsumers.Add((cur, 2, (int)fOff.Value, 32, true, false));
+            }
+        }
+        if (narrowConsumers.Count == 0) return false;
+
+        // Validate every narrow slice lies within the wide struct / array element bounds.
+        long structMaxEnd;
+        if (isArrayElem)
+        {
+            var elemSz = TypeSizes.UnboxedSize(((SzArrayTypeAnalysisContext)srcOwner).ElementType, ptrSize);
+            var elemRel = (srcMem.Addend - 4 * ptrSize) % elemSz;
+            structMaxEnd = elemSz - elemRel;
+        }
+        else if (srcOwner.IsValueType && !srcOwner.IsEnumType)
+        {
+            structMaxEnd = TypeSizes.UnboxedSize(srcOwner, ptrSize) - srcMem.Addend;
+        }
+        else
+        {
+            var cf2 = NativeReferenceValueCopies.FindContainingStructField(srcOwner, srcMem.Addend, ptrSize)!;
+            structMaxEnd = cf2.Offset + TypeSizes.UnboxedSize(cf2.FieldType, ptrSize) - srcMem.Addend;
+        }
+        foreach (var nc in narrowConsumers)
+            if (nc.RelByte < 0 || nc.RelByte + nc.WidthBits / 8 > structMaxEnd)
+                return false;
+
+        // Insert exact narrow snapshot loads AT `loadIdx` (before any intervening stores) and rewrite consumers!
+        var inserted = 0;
+        var cacheBySlice = new Dictionary<(int RelByte, int WidthBits, bool IsFp, bool Signed), LocalVariable>();
+        foreach (var (cIns, kind, relByte, widthBits, isFp, signed) in narrowConsumers)
+        {
+            var key = (relByte, widthBits, isFp, signed);
+            if (!cacheBySlice.TryGetValue(key, out var snap))
+            {
+                snap = new LocalVariable($"vecSlice_{block.ID}_{loadIdx}_{relByte}_{widthBits}",
+                    new Register(null, $"TEMP_VEC_SLICE_{block.ID}_{loadIdx}_{relByte}_{widthBits}"), null);
+                method.Locals.Add(snap);
+                var sliceMem = new MemoryOperand(srcBase, srcMem.Index, srcMem.Addend + relByte, srcMem.Scale)
+                {
+                    IsLocalStorage = false,
+                    WidthBits = widthBits,
+                    IsFloatingPoint = isFp,
+                    SignExtend = signed,
+                    ClearUpper32 = !isFp && !signed && widthBits == 32,
+                };
+                block.Instructions.Insert(loadIdx + inserted, new Instruction(loadIns.Index, OpCode.Move, snap, sliceMem));
+                inserted++;
+                cacheBySlice[key] = snap;
+            }
+            if (kind == 0)
+            {
+                cIns.SetOperand(1, snap);
+            }
+            else if (kind == 1)
+            {
+                cIns.SetOperand(1, snap);
+                cIns.SetOperand(3, new Immediate(0));
+            }
+            else if (kind == 2)
+            {
+                cIns.OpCode = OpCode.Move;
+                cIns.SetOperands(cIns.Operands[0], snap);
+            }
+        }
+        loadIdx += inserted;
+
+        // If `vecLocal` has zero remaining uses across the entire CFG, drop the 128-bit over-read.
+        var cfg = method.ControlFlowGraph!;
+        if (!cfg.Instructions.Any(other => !ReferenceEquals(other, loadIns) && DeadCodeEliminator.UsedLocals(other).Contains(vecLocal)))
+        {
+            loadIns.OpCode = OpCode.Nop;
+            loadIns.SetOperands();
+        }
+        return true;
     }
 
     private sealed record ConstantLeafField(FieldAnalysisContext RootField, int ByteOffsetInRoot, long AbsoluteOffset,
@@ -2025,7 +2223,14 @@ public static class MetadataResolver
 
             var slot = (int)(offset / invokeDataSize);
             if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
+            {
+                if (tail && TryUnmergePhiVirtualTailDispatch(method, block, instruction, klassLocal, originalReceiver, target, slot, lookupReads, pointerSize))
+                {
+                    changed = true;
+                    break;
+                }
                 continue;
+            }
             var convention = resolved.AppContext.InstructionSet.CallingConventionResolver;
             var returnsViaBuffer = convention != null
                 && convention.ReturnsViaHiddenBuffer(resolved)
@@ -2117,6 +2322,164 @@ public static class MetadataResolver
                 local = source;
             return local;
         }
+    }
+
+    // Tail-unmerges CRTP / Phi-merged virtual tail jumps (e.g. switch cases returning distinct
+    // `SingletonMonoUI<A>`, `SingletonMonoUI<B>` widened by CommonManagedBaseType to `MonoBehaviour`,
+    // then jumping through a shared vtable slot defined on `SingletonMonoUI<T>`).
+    private static bool TryUnmergePhiVirtualTailDispatch(
+        MethodAnalysisContext method,
+        Block dispatchBlock,
+        Instruction tailJump,
+        LocalVariable klassLocal,
+        LocalVariable originalReceiver,
+        MemoryOperand targetMem,
+        int slot,
+        Dictionary<LocalVariable, List<(Instruction, MemoryOperand)>> lookupReads,
+        int pointerSize)
+    {
+        var cfg = method.ControlFlowGraph!;
+        if (dispatchBlock.Instructions.Count == 0 || !ReferenceEquals(dispatchBlock.Instructions[^1], tailJump))
+            return false;
+        if (dispatchBlock.Successors.Count != 1 || dispatchBlock.Successors[0] != cfg.ExitBlock)
+            return false;
+        var convention = method.AppContext.InstructionSet.CallingConventionResolver;
+        if (convention == null || !convention.HasRawArgumentLayout(tailJump, method.AppContext))
+            return false;
+
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+
+        // Locate the Phi defining `originalReceiver`, either in `dispatchBlock` itself or in a single
+        // preceding pure null-check block (`if (phi == null) goto nreBlock; else goto dispatchBlock;`).
+        Block? nullCheckBlock = null;
+        Block? nreBlock = null;
+        var phiBlock = dispatchBlock;
+        if (!definitions.TryGetValue(originalReceiver, out var phiDef) || phiDef.OpCode != OpCode.Phi)
+            return false;
+        var actualPhiBlock = cfg.FindBlockByInstruction(phiDef);
+        if (actualPhiBlock == null) return false;
+        if (actualPhiBlock != dispatchBlock)
+        {
+            if (dispatchBlock.Predecessors.Count != 1 || dispatchBlock.Predecessors[0] != actualPhiBlock)
+                return false;
+            if (actualPhiBlock.Successors.Count != 2) return false;
+            var otherSucc = actualPhiBlock.Successors.Single(s => s != dispatchBlock);
+            foreach (var ci in actualPhiBlock.Instructions)
+            {
+                if (ci.OpCode is OpCode.Phi or OpCode.Nop or OpCode.Not or OpCode.ConditionalJump or OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag or OpCode.CheckEqual or OpCode.CheckNotEqual)
+                    continue;
+                if (ci is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] })
+                    continue;
+                return false;
+            }
+            nullCheckBlock = actualPhiBlock;
+            nreBlock = otherSucc;
+            phiBlock = actualPhiBlock;
+        }
+
+        var predCount = phiBlock.Predecessors.Count;
+        if (predCount < 2 || phiDef.Operands.Count != predCount + 1)
+            return false;
+
+        foreach (var di in dispatchBlock.Instructions)
+        {
+            if (ReferenceEquals(di, tailJump) || di.OpCode is OpCode.Phi or OpCode.Nop) continue;
+            if (di is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }) continue;
+            if (di is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Index: null, Scale: 0 } dm] })
+            {
+                if (ReferenceEquals(dm.Base, originalReceiver) && dm.Addend == 0) continue;
+                if (ReferenceEquals(dm.Base, klassLocal) && (dm.Addend == targetMem.Addend || dm.Addend == targetMem.Addend + pointerSize)) continue;
+            }
+            return false;
+        }
+
+        var armTargets = new List<(Block Pred, LocalVariable ArmLocal, MethodAnalysisContext Resolved)>(predCount);
+        for (var p = 0; p < predCount; p++)
+        {
+            var pred = phiBlock.Predecessors[p];
+            if (pred.Successors.Count != 1 || pred.Successors[0] != phiBlock)
+                return false;
+            if (phiDef.Operands[p + 1] is not LocalVariable { Type: { } armType } armLocal)
+                return false;
+            if (ResolveVTableSlot(method.AppContext, armType, slot) is not { } armMethod)
+                return false;
+            if (armMethod.IsStatic || !armMethod.IsVirtual || armMethod.GenericParameters.Count != 0
+                || convention.ReturnsViaHiddenBuffer(armMethod)
+                || (!convention.HasCompleteRawArguments(tailJump, armMethod)
+                    && !convention.ResolveForManaged(armMethod).Take(armMethod.Parameters.Count + 1).All(a => a is Register))
+                || (!method.IsVoid && (armMethod.IsVoid || armMethod.ReturnType.FullName != method.ReturnType.FullName)))
+                return false;
+            armTargets.Add((pred, armLocal, armMethod));
+        }
+
+        var phisInPhiBlock = phiBlock.Instructions.Where(i => i.OpCode == OpCode.Phi && i.Destination is LocalVariable).ToList();
+
+        foreach (var (pred, armLocal, armMethod) in armTargets)
+        {
+            var pIdx = phiBlock.Predecessors.IndexOf(pred);
+            var subMap = new Dictionary<LocalVariable, IOperand>();
+            foreach (var phi in phisInPhiBlock)
+                if (phi.Destination is LocalVariable pd && 1 + pIdx < phi.Operands.Count)
+                    subMap[pd] = phi.Operands[1 + pIdx];
+            subMap[originalReceiver] = armLocal;
+
+            if (pred.Instructions.Count > 0 && pred.Instructions[^1].OpCode == OpCode.Jump)
+                pred.Instructions.RemoveAt(pred.Instructions.Count - 1);
+
+            pred.Successors.Remove(phiBlock);
+            phiBlock.Predecessors.Remove(pred);
+
+            var callHost = pred;
+            if (nullCheckBlock != null && nreBlock != null)
+            {
+                var checkBlock = pred;
+                var armCallBlock = new Block();
+                cfg.Blocks.Add(armCallBlock);
+                var cmpLocal = new LocalVariable($"vtailNull_{pred.ID}", new Register(null, $"TEMP_VTAIL_NULL_{pred.ID}"), method.AppContext.SystemTypes.SystemBooleanType);
+                method.Locals.Add(cmpLocal);
+                checkBlock.Instructions.Add(new Instruction(tailJump.Index, OpCode.CheckEqual, cmpLocal, armLocal, new Immediate(0)));
+                checkBlock.Instructions.Add(new Instruction(tailJump.Index, OpCode.ConditionalJump, nreBlock, cmpLocal));
+                checkBlock.Successors.Add(nreBlock);
+                if (!nreBlock.Predecessors.Contains(checkBlock)) nreBlock.Predecessors.Add(checkBlock);
+                checkBlock.Successors.Add(armCallBlock);
+                armCallBlock.Predecessors.Add(checkBlock);
+                checkBlock.CalculateBlockType();
+                callHost = armCallBlock;
+            }
+
+            LocalVariable? tailResult = armMethod.IsVoid ? null
+                : new LocalVariable($"virtualTailCallResult_{pred.ID}", convention.ReturnRegister(armMethod), armMethod.ReturnType);
+            if (tailResult != null) method.Locals.Add(tailResult);
+
+            var clonedOps = new List<IOperand> { armMethod, tailResult ?? (IOperand)new Immediate(0) };
+            for (var oi = 2; oi < tailJump.Operands.Count; oi++)
+            {
+                var op = tailJump.Operands[oi];
+                if (op is LocalVariable lv && subMap.TryGetValue(lv, out var mapped))
+                    op = mapped;
+                clonedOps.Add(op);
+            }
+            var newCall = new Instruction(tailJump.Index, OpCode.Call, clonedOps)
+            {
+                IsVirtualCall = true,
+                NativeArgumentRegisters = tailJump.NativeArgumentRegisters?.ToList(),
+                NativeStackArgumentOffsets = tailJump.NativeStackArgumentOffsets?.ToList(),
+            };
+            convention.RemapRawArguments(newCall, armMethod);
+            if (armMethod.IsVoid)
+            {
+                newCall.OpCode = OpCode.CallVoid;
+                newCall.RemoveOperandAt(1);
+            }
+            callHost.Instructions.Add(newCall);
+            callHost.Instructions.Add(new Instruction(tailJump.Index, OpCode.Return, method.IsVoid ? [] : [tailResult!]));
+            callHost.Successors.Add(cfg.ExitBlock);
+            if (!cfg.ExitBlock.Predecessors.Contains(callHost)) cfg.ExitBlock.Predecessors.Add(callHost);
+            callHost.CalculateBlockType();
+        }
+
+        cfg.RemoveUnreachableBlocks();
+        return true;
     }
 
     public static void RemoveUnusedVirtualDispatchLookups(MethodAnalysisContext method)

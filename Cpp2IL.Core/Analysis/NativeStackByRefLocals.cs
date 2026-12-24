@@ -17,6 +17,7 @@ internal static class NativeStackByRefLocals
     private sealed record Region(int Start, int Size, TypeAnalysisContext Type, Register Storage)
     {
         internal long End => (long)Start + Size;
+        internal HashSet<Graphs.Block>? AllowedBlocks { get; set; }
     }
 
     internal static void Bind(MethodAnalysisContext method)
@@ -157,6 +158,7 @@ internal static class NativeStackByRefLocals
         foreach (var (deadLoads, speculativeClears, stores, srcRegion, dstRegion) in reverseCopies)
         {
             if (!validSet.Contains(srcRegion) || !validSet.Contains(dstRegion)) continue;
+            if (srcRegion.AllowedBlocks != null || dstRegion.AllowedBlocks != null) continue;
             foreach (var (specCall, opIdx) in speculativeClears) specCall.SetOperand(opIdx, new VectorZeroLiteral());
             foreach (var load in deadLoads) { load.OpCode = OpCode.Nop; load.SetOperands(); }
             for (var s = 0; s < stores.Count - 1; s++) { stores[s].OpCode = OpCode.Nop; stores[s].SetOperands(); }
@@ -171,7 +173,8 @@ internal static class NativeStackByRefLocals
             storageTypes[region.Storage.Name] = region.Type;
         method.PutExtraData(NativeStackReturnBuffers.TypesKey, storageTypes);
 
-        foreach (var instruction in graph.Instructions)
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions)
         {
             for (var index = 0; index < instruction.Operands.Count; index++)
             {
@@ -180,7 +183,8 @@ internal static class NativeStackByRefLocals
                 var slot = (addressed?.Target ?? operand) as StackOffset?;
                 if (slot is { } stack)
                 {
-                    var region = validRegions.FirstOrDefault(r => stack.Offset >= r.Start && stack.Offset < r.End);
+                    var region = validRegions.FirstOrDefault(r => stack.Offset >= r.Start && stack.Offset < r.End
+                        && (r.AllowedBlocks == null || r.AllowedBlocks.Contains(block)));
                     if (region == null) continue;
                     if (addressed != null)
                     {
@@ -202,7 +206,8 @@ internal static class NativeStackByRefLocals
                     && states[instruction].TryGetValue(baseReg.Number, out var baseOff))
                 {
                     var abs = (long)baseOff + mem.Addend;
-                    var region = validRegions.FirstOrDefault(r => abs >= r.Start && abs < r.End);
+                    var region = validRegions.FirstOrDefault(r => abs >= r.Start && abs < r.End
+                        && (r.AllowedBlocks == null || r.AllowedBlocks.Contains(block)));
                     if (region == null) continue;
                     mem.Base = region.Storage;
                     mem.Addend = abs - region.Start;
@@ -585,7 +590,7 @@ internal static class NativeStackByRefLocals
         return null;
     }
 
-    private static Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>> MethodInfoStates(MethodAnalysisContext method)
+    internal static Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>> MethodInfoStates(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
         var outputs = cfg.Blocks.ToDictionary(b => b, _ => new Dictionary<int, object>());
@@ -695,10 +700,13 @@ internal static class NativeStackByRefLocals
         Dictionary<Instruction, TypeAnalysisContext> boxCallMap,
         List<Region> regions)
     {
-        var invalid = new HashSet<Region>();
-        foreach (var instruction in graph.Instructions)
+        var conflictBlocks = regions.ToDictionary(r => r, _ => new HashSet<Graphs.Block>());
+        var seedBlocks = regions.ToDictionary(r => r, _ => new HashSet<Graphs.Block>());
+        var touchingBlocks = regions.ToDictionary(r => r, _ => new HashSet<Graphs.Block>());
+
+        foreach (var block in graph.Blocks)
+        foreach (var instruction in block.Instructions)
         {
-            if (invalid.Count == regions.Count) break;
             if (boxCallMap.TryGetValue(instruction, out var boxedType))
             {
                 var passedAddr = NativeStackReturnBuffers.Address(instruction.Operands[3], states[instruction]);
@@ -706,9 +714,14 @@ internal static class NativeStackByRefLocals
                 {
                     var pOff = passedAddr.Value;
                     foreach (var region in regions)
-                        if (!invalid.Contains(region) && pOff >= region.Start && pOff < region.End
-                            && (pOff != region.Start || region.Type.FullName != boxedType.FullName))
-                            invalid.Add(region);
+                    {
+                        if (pOff < region.Start || pOff >= region.End) continue;
+                        touchingBlocks[region].Add(block);
+                        if (pOff != region.Start || region.Type.FullName != boxedType.FullName)
+                            conflictBlocks[region].Add(block);
+                        else
+                            seedBlocks[region].Add(block);
+                    }
                 }
                 continue;
             }
@@ -733,8 +746,9 @@ internal static class NativeStackByRefLocals
                         var pOff = passedAddr.Value;
                         foreach (var region in regions)
                         {
-                            if (invalid.Contains(region) || pOff < region.Start || pOff >= region.End) continue;
-                            if (pOff != region.Start) { invalid.Add(region); continue; }
+                            if (pOff < region.Start || pOff >= region.End) continue;
+                            touchingBlocks[region].Add(block);
+                            if (pOff != region.Start) { conflictBlocks[region].Add(block); continue; }
                             TypeAnalysisContext? expected = null;
                             if (!callee.IsStatic && opIdx == argStart)
                                 expected = callee.DeclaringType;
@@ -745,7 +759,9 @@ internal static class NativeStackByRefLocals
                                     expected = callee.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext br ? br.ElementType : callee.Parameters[pIdx].ParameterType;
                             }
                             if (expected == null || expected.FullName != region.Type.FullName)
-                                invalid.Add(region);
+                                conflictBlocks[region].Add(block);
+                            else
+                                seedBlocks[region].Add(block);
                         }
                     }
                 }
@@ -760,21 +776,27 @@ internal static class NativeStackByRefLocals
                     if (addressed != null)
                     {
                         foreach (var region in regions)
-                            if (!invalid.Contains(region) && stack.Offset > region.Start && stack.Offset < region.End)
-                                invalid.Add(region);
+                        {
+                            if (stack.Offset >= region.Start && stack.Offset < region.End)
+                            {
+                                touchingBlocks[region].Add(block);
+                                if (stack.Offset > region.Start) conflictBlocks[region].Add(block);
+                            }
+                        }
                         continue;
                     }
                     var widthBytes = stack.WidthBits / 8;
                     var endOff = (long)stack.Offset + System.Math.Max(1, widthBytes);
                     foreach (var region in regions)
                     {
-                        if (invalid.Contains(region) || stack.Offset >= region.End || endOff <= region.Start) continue;
+                        if (stack.Offset >= region.End || endOff <= region.Start) continue;
+                        touchingBlocks[region].Add(block);
                         if (stack.Offset < region.Start || widthBytes <= 0
                             || stack.WidthBits is not (8 or 16 or 32 or 64 or 128)
                             || (long)stack.Offset + widthBytes > region.End
                             || stack.RequiredAlignment != 0
                                 && !(stack.WidthBits == 128 && stack.RequiredAlignment == 16 && ((long)stack.Offset + 8) % 16 == 0))
-                            invalid.Add(region);
+                            conflictBlocks[region].Add(block);
                     }
                 }
                 else if (operand is MemoryOperand { Base: Register baseReg } mem
@@ -783,8 +805,11 @@ internal static class NativeStackByRefLocals
                     if (mem.Index != null || mem.Scale != 0)
                     {
                         foreach (var region in regions)
-                            if (!invalid.Contains(region) && baseOff >= region.Start && baseOff < region.End)
-                                invalid.Add(region);
+                            if (baseOff >= region.Start && baseOff < region.End)
+                            {
+                                touchingBlocks[region].Add(block);
+                                conflictBlocks[region].Add(block);
+                            }
                         continue;
                     }
                     var abs = (long)baseOff + mem.Addend;
@@ -792,17 +817,76 @@ internal static class NativeStackByRefLocals
                     var endOff = abs + System.Math.Max(1, widthBytes);
                     foreach (var region in regions)
                     {
-                        if (invalid.Contains(region) || abs >= region.End || endOff <= region.Start) continue;
+                        if (abs >= region.End || endOff <= region.Start) continue;
+                        touchingBlocks[region].Add(block);
                         if (abs < region.Start || widthBytes <= 0
                             || mem.WidthBits is not (8 or 16 or 32 or 64 or 128)
                             || abs + widthBytes > region.End
                             || mem.RequiredAlignment != 0
                                 && !(mem.WidthBits == 128 && mem.RequiredAlignment == 16 && (abs + 8) % 16 == 0))
-                            invalid.Add(region);
+                            conflictBlocks[region].Add(block);
                     }
                 }
             }
         }
-        return regions.Where(r => !invalid.Contains(r)).ToList();
+
+        var result = new List<Region>();
+        foreach (var region in regions)
+        {
+            if (conflictBlocks[region].Count == 0)
+            {
+                result.Add(region);
+                continue;
+            }
+            // CFG-component scoping: when MSVC stack-colored the same frame slot across two mutually
+            // unreachable CFG subgraphs (e.g. a Ray lifetime on the normal branch vs an Il2CppFakeBox
+            // on the throw branch), keep `region` scoped strictly to the weakly connected reachability
+            // component of its matching seed blocks if ZERO conflict blocks reach or are reachable from it.
+            var seeds = seedBlocks[region];
+            var touching = touchingBlocks[region];
+            if (seeds.Count == 0 || touching.Count > 128) continue;
+
+            var comp = ComputeReachabilityComponent(touching, seeds);
+            if (!comp.Overlaps(conflictBlocks[region]))
+            {
+                region.AllowedBlocks = comp;
+                result.Add(region);
+            }
+        }
+        return result;
+
+        static HashSet<Graphs.Block> ComputeReachabilityComponent(HashSet<Graphs.Block> touching, HashSet<Graphs.Block> seeds)
+        {
+            // Precompute forward reachability from every block in `touching` to other blocks in `touching`.
+            var touchList = touching.ToList();
+            var adj = touching.ToDictionary(b => b, _ => new HashSet<Graphs.Block>());
+            foreach (var src in touchList)
+            {
+                var visited = new HashSet<Graphs.Block>();
+                var q = new Queue<Graphs.Block>();
+                foreach (var s in src.Successors)
+                    if (visited.Add(s)) q.Enqueue(s);
+                while (q.Count > 0)
+                {
+                    var cur = q.Dequeue();
+                    if (touching.Contains(cur))
+                    {
+                        adj[src].Add(cur);
+                        adj[cur].Add(src);
+                    }
+                    foreach (var s in cur.Successors)
+                        if (visited.Add(s)) q.Enqueue(s);
+                }
+            }
+            var comp = new HashSet<Graphs.Block>(seeds);
+            var bfs = new Queue<Graphs.Block>(seeds);
+            while (bfs.Count > 0)
+            {
+                var cur = bfs.Dequeue();
+                foreach (var nb in adj[cur])
+                    if (comp.Add(nb)) bfs.Enqueue(nb);
+            }
+            return comp;
+        }
     }
 }

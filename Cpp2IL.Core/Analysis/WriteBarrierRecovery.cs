@@ -589,10 +589,11 @@ public static class WriteBarrierRecovery
 
         // Reads of application storage can throw or influence a result, even when
         // the instruction only assigns a scratch register. Only runtime data (or non-faulting
-        // value-type local field reloads) is allowed.
+        // value-type local field / private IsStorage stack reloads) is allowed.
         foreach (var operand in instruction.Operands)
             if (operand is MemoryOperand memory
                 ? !IsFlagValue(memory, barrier.FlagAddress, definitions) && !TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out _)
+                    && !(instruction.Destination is LocalVariable && memory is { Base: LocalVariable { Register.IsStorage: true }, Index: null, Scale: 0 })
                 : operand is FieldReference { Field.IsStatic: false, Local.Type.IsValueType: true } && instruction.Destination is LocalVariable
                     ? false
                     : DeadCodeEliminator.MayFault(operand))
@@ -872,7 +873,9 @@ public static class WriteBarrierRecovery
                 var pred = merge.Predecessors[edge];
                 if (candidate.Region.Contains(pred))
                 {
-                    if (1 + edge >= phi.Operands.Count || !EquivalentOperands(phi.Operands[1 + edge], guardVal, merge, candidate.Guard, definitions))
+                    if (1 + edge >= phi.Operands.Count) return true;
+                    var regVal = ResolveBarrierStorageReload(phi.Operands[1 + edge], candidate, definitions);
+                    if (!EquivalentOperands(regVal, guardVal, merge, candidate.Guard, definitions))
                         return true;
                 }
                 else if (candidate.Bridges.Contains(pred))
@@ -883,7 +886,7 @@ public static class WriteBarrierRecovery
                     for (var bEdge = 0; bEdge < pred.Predecessors.Count; bEdge++)
                     {
                         if (!candidate.Region.Contains(pred.Predecessors[bEdge])) continue;
-                        var resolved = EvalThroughBridge(bridgeVal, pred, bEdge, definitions);
+                        var resolved = ResolveBarrierStorageReload(EvalThroughBridge(bridgeVal, pred, bEdge, definitions), candidate, definitions);
                         if (!EquivalentOperands(resolved, guardVal, merge, candidate.Guard, definitions))
                             return true;
                     }
@@ -891,6 +894,40 @@ public static class WriteBarrierRecovery
             }
         }
         return false;
+
+        // If a barrier-path local reloads a private IsStorage stack slice that was never written inside
+        // the barrier region and was written with value `v` in `candidate.Guard`, resolve to `v`.
+        static IOperand ResolveBarrierStorageReload(IOperand op, Candidate cand, Dictionary<LocalVariable, ISIL.Instruction> defs)
+        {
+            if (ChaseCopies(op, defs) is not LocalVariable lv || !defs.TryGetValue(lv, out var def)
+                || def is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable storage, Index: null, Scale: 0 } readMem] }
+                || !storage.Register.IsStorage)
+                return op;
+            if (!cand.Region.Any(b => b.Instructions.Contains(def))) return op;
+            // Ensure no instruction in the barrier region writes to `storage`.
+            foreach (var rb in cand.Region)
+                foreach (var ri in rb.Instructions)
+                    if (ri.Destination is MemoryOperand { Base: LocalVariable wb } && ReferenceEquals(wb, storage))
+                        return op;
+            // Find the last store to `[storage + readMem.Addend]` of matching width in `cand.Guard` with no intervening overlap.
+            var gIns = cand.Guard.Instructions;
+            var rEnd = readMem.Addend + System.Math.Max(1, readMem.WidthBits / 8);
+            for (var k = gIns.Count - 1; k >= 0; k--)
+            {
+                var gi = gIns[k];
+                if (gi.IsCall || gi.OpCode == OpCode.IndirectCall) return op;
+                if (gi is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable gb, Index: null, Scale: 0 } gm, var gv] }
+                    && ReferenceEquals(gb, storage))
+                {
+                    if (gm.Addend == readMem.Addend && gm.WidthBits == readMem.WidthBits)
+                        return gv;
+                    var gEnd = gm.Addend + System.Math.Max(1, gm.WidthBits / 8);
+                    if (gm.Addend < rEnd && gEnd > readMem.Addend)
+                        return op;
+                }
+            }
+            return op;
+        }
 
         static IOperand EvalThroughBridge(IOperand op, Block bridge, int predEdgeIdx, Dictionary<LocalVariable, ISIL.Instruction> defs)
         {

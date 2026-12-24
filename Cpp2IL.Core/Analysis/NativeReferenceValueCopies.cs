@@ -178,10 +178,12 @@ internal static class NativeReferenceValueCopies
                 var stores = new List<Instruction>(); var reads = new List<Instruction>();
                 var nonZeroFieldStores = new List<Instruction>();
                 var postCopyOverrides = new List<Instruction>();
+                var forwardedChunks = new List<(long RelOff, int WidthBytes, IOperand Value, int StoreIdx)>();
                 var covered = new bool[size];
                 LocalVariable? sourceValue = null;
                 long sourceBaseOffset = 0;
                 FieldAnalysisContext? sourceField = null;
+                var untypedWideSource = false;
                 var zero = false; var valid = true; var firstRead = position;
                 for (var end = position; end < body.Length; end++)
                 {
@@ -236,8 +238,21 @@ internal static class NativeReferenceValueCopies
                             && load is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0 } memory] }
                             && memory.WidthBits == store.WidthBits
                             && memory.RequiredAlignment == 0
-                            && (owner.Register.IsStorage ? owner : Resolve(owner)) is LocalVariable { Type: { } rawSourceType } value)
+                            && (owner.Register.IsStorage ? owner : Resolve(owner)) is LocalVariable value
+                            && (value.Type != null || (owner.Register.IsStorage && !memory.IsLocalStorage && owner.Register.Name.StartsWith("native_stack_wide_"))))
                         {
+                            var isUntypedWide = value.Type == null;
+                            if (isUntypedWide && (memory.Addend != relOff || !AllWideStorageAccessesWithinBounds(graph, owner, size)))
+                            {
+                                // Fall through to check if `origin` is a forwarded chunk stored into the source struct!
+                                if (widthBytes >= 8 && !zero)
+                                {
+                                    forwardedChunks.Add((relOff, widthBytes, origin, end));
+                                    continue;
+                                }
+                                valid = false; break;
+                            }
+                            var rawSourceType = value.Type ?? type;
                             var srcType = rawSourceType is ByRefTypeAnalysisContext byRefSrc ? byRefSrc.ElementType : rawSourceType;
                             FieldAnalysisContext? curSrcField = null;
                             long curSrcBase = 0;
@@ -262,11 +277,27 @@ internal static class NativeReferenceValueCopies
                                 || !SafeSource(value))
                             { valid = false; break; }
                             var atRead = System.Array.IndexOf(body, load);
-                            if (atRead < 0 || atRead >= end) { valid = false; break; }
+                            if (atRead < 0 || atRead >= end)
+                            {
+                                // Load happened in an earlier block — still eligible as a forwarded chunk if stored into `sourceValue`!
+                                if (widthBytes >= 8 && !zero)
+                                {
+                                    forwardedChunks.Add((relOff, widthBytes, origin, end));
+                                    continue;
+                                }
+                                valid = false; break;
+                            }
                             firstRead = System.Math.Min(firstRead, atRead);
-                            owner.Type ??= rawSourceType;
+                            if (isUntypedWide) untypedWideSource = true;
+                            else owner.Type ??= rawSourceType;
                             sourceValue = owner; sourceBaseOffset = curSrcBase; sourceField = curSrcField;
                             reads.Add(load);
+                        }
+                        else if (nonZeroFieldStores.Count == 0 && !zero && widthBytes >= 8 && origin is LocalVariable)
+                        {
+                            // Candidate store-to-load forwarded chunk (e.g. `movups [wide+10h], xmm1` earlier in block/guard
+                            // followed by `movaps [dst+10h], xmm1; movaps [dst+0], [wide+0]`); verified once `sourceValue` is known.
+                            forwardedChunks.Add((relOff, widthBytes, origin, end));
                         }
                         else if (isStorageLocal && targetField == null && sourceValue == null && widthBytes <= 8
                             && !KeyFunctionRecovery.ReadLocals(source).Contains(destination))
@@ -280,6 +311,18 @@ internal static class NativeReferenceValueCopies
                         if (covered.All(bit => bit))
                         {
                             if (nonZeroFieldStores.Count > 0 && !zero) { valid = false; break; }
+                            if (forwardedChunks.Count > 0)
+                            {
+                                if (sourceValue == null || zero) { valid = false; break; }
+                                foreach (var fc in forwardedChunks)
+                                {
+                                    if (!SourceSliceForwardedTo(graph, block, body, firstRead, sourceValue, sourceBaseOffset + fc.RelOff, fc.WidthBytes, fc.Value))
+                                    { valid = false; break; }
+                                }
+                                if (!valid) break;
+                            }
+                            if (untypedWideSource && sourceValue != null && sourceValue.Type == null)
+                                sourceValue.Type = type;
                             // Require at least 2 chunks OR a >16B / local-storage / zero-init / closed-generic-or-AutoLayout store
                             // so ordinary single-chunk 16B ByRef moves (including non-generic SequentialLayout DictionaryEntry)
                             // stay on their existing paths.
@@ -405,6 +448,61 @@ internal static class NativeReferenceValueCopies
                 }
             }
             return zeroCov.All(x => x);
+        }
+
+        bool SourceSliceForwardedTo(Graphs.ISILControlFlowGraph cfgGraph, Graphs.Block curBlock, Instruction[] blkBody, int beforeIdx,
+            LocalVariable srcOwner, long sliceOff, int sliceWidth, IOperand expectedVal)
+        {
+            // Verify `[srcOwner + sliceOff .. + sliceWidth)` was last written with `expectedVal` (no intervening clobber)
+            // in `curBlock` before `beforeIdx`, or in every immediate single-step dominating predecessor (e.g. guard block).
+            if (FindLastStoreInSegment(blkBody, beforeIdx, srcOwner, sliceOff, sliceWidth, expectedVal, out var matched, out var clobbered))
+                return matched;
+            if (clobbered || curBlock.Predecessors.Count == 0) return false;
+            var allPredsMatch = true;
+            foreach (var pred in curBlock.Predecessors)
+            {
+                if (!FindLastStoreInSegment(pred.Instructions.ToArray(), pred.Instructions.Count, srcOwner, sliceOff, sliceWidth, expectedVal, out var pMatched, out _) || !pMatched)
+                { allPredsMatch = false; break; }
+            }
+            return allPredsMatch;
+        }
+
+        bool FindLastStoreInSegment(Instruction[] segBody, int beforeIdx, LocalVariable srcOwner, long sliceOff, int sliceWidth,
+            IOperand expectedVal, out bool matched, out bool clobbered)
+        {
+            matched = false;
+            clobbered = false;
+            for (var k = beforeIdx - 1; k >= 0; k--)
+            {
+                var p = segBody[k];
+                if (p.IsCall || p.OpCode is OpCode.IndirectCall) { clobbered = true; return false; }
+                if (p is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null, Scale: 0 } mm, var mv] }
+                    && ReferenceEquals(mb, srcOwner) && mm.Addend < sliceOff + sliceWidth && mm.Addend + System.Math.Max(1, mm.WidthBits / 8) > sliceOff)
+                {
+                    if (mm.Addend == sliceOff && mm.WidthBits == sliceWidth * 8
+                        && ReferenceEquals(Resolve(mv), expectedVal))
+                    {
+                        matched = true;
+                        return true;
+                    }
+                    clobbered = true;
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        static bool AllWideStorageAccessesWithinBounds(Graphs.ISILControlFlowGraph cfgGraph, LocalVariable wideLocal, int structSize)
+        {
+            foreach (var ins in cfgGraph.Instructions)
+                foreach (var op in ins.Operands)
+                    if (op is MemoryOperand m && ReferenceEquals(m.Base, wideLocal))
+                    {
+                        if (m.Index != null || m.Scale != 0) return false;
+                        var w = System.Math.Max(1, m.WidthBits / 8);
+                        if (m.Addend < 0 || m.Addend + w > structSize) return false;
+                    }
+            return true;
         }
 
         bool SafeSource(LocalVariable value) => IsSafeSource(graph, value);
