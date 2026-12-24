@@ -59,7 +59,7 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
         var path = new List<FieldAnalysisContext>();
         var value = storage.FieldType;
         var offset = byteOffset;
-        while (offset > 0 || (NativeScalarValueLayout.Width(value) == null && !NativeReferenceValueCopies.IsReference(value)))
+        while (path.Count < 16 && NativeScalarValueLayout.Width(value) == null && !NativeReferenceValueCopies.IsReference(value))
         {
             if (TryMatchContainingField(value, offset, 1, ptrSize, out var matchedField, out var matchedOffset))
             {
