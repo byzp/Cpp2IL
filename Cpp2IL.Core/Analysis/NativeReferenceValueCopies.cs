@@ -108,7 +108,8 @@ internal static class NativeReferenceValueCopies
                 {
                     // Check if firstStore writes into a >8B struct field of a class/struct/ByRef owner!
                     var ownerType = destType is ByRefTypeAnalysisContext b ? b.ElementType : destType;
-                    if (ownerType != null && ownerType is not (GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext or PointerTypeAnalysisContext))
+                    if (ownerType != null && ownerType is not (ReferencedTypeAnalysisContext and not GenericInstanceTypeAnalysisContext)
+                        && ownerType is not PointerTypeAnalysisContext)
                     {
                         var matched = FindContainingStructField(ownerType, addFieldBaseOffset + firstStore.Addend, ptrSize);
                         if (matched != null)
@@ -116,6 +117,34 @@ internal static class NativeReferenceValueCopies
                             targetField = matched;
                             type = matched.FieldType;
                             baseOffset = matched.Offset - addFieldBaseOffset;
+                        }
+                    }
+                }
+                else if (type != null && isStorageLocal && targetField == null && firstStore.Addend > 0)
+                {
+                    // If firstStore starts at a non-zero offset inside a >16B storage struct (e.g.
+                    // `Enumerator._current` at offset +16 of a 48B List<Struct>.Enumerator), check
+                    // whether it cleanly targets a nested >8B struct field when whole-struct coverage won't apply.
+                    var subField = FindContainingStructField(type, firstStore.Addend, ptrSize);
+                    if (subField != null && firstStore.Addend == subField.Offset)
+                    {
+                        // Check if any store in the same call-free run writes byte 0 of the outer struct;
+                        // if not, target the nested struct field directly!
+                        var writesOuterBase = false;
+                        for (var probe = position; probe < body.Length; probe++)
+                        {
+                            var pi = body[probe];
+                            if (pi.IsCall || !pi.IsFallThrough) break;
+                            if (pi is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable pw, Index: null, Scale: 0 } ps, _] }
+                                && pw == destination && ps.Addend == 0)
+                            { writesOuterBase = true; break; }
+                        }
+                        if (!writesOuterBase)
+                        {
+                            targetField = subField;
+                            type = subField.FieldType;
+                            baseOffset = subField.Offset;
+                            isStorageLocal = false;
                         }
                     }
                 }
@@ -328,6 +357,19 @@ internal static class NativeReferenceValueCopies
 
         static FieldAnalysisContext? FindContainingStructField(TypeAnalysisContext ownerType, long offset, int ptrSize)
         {
+            if (ownerType is GenericInstanceTypeAnalysisContext git)
+            {
+                if (!MetadataValueProof.IsClosedClassToken(git)
+                    || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, offset, offset + 1, out var rangeFields))
+                    return null;
+                foreach (var (f, fOff, fSz) in rangeFields)
+                {
+                    if (!f.FieldType.IsValueType || f.FieldType.IsEnumType) continue;
+                    if (fSz is > 8 and <= 4096 && offset >= fOff && offset < fOff + fSz)
+                        return f;
+                }
+                return null;
+            }
             for (var cur = ownerType; cur != null; cur = cur.BaseType)
             {
                 foreach (var f in cur.Fields)

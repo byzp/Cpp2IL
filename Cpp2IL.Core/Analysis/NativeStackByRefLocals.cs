@@ -364,7 +364,7 @@ internal static class NativeStackByRefLocals
                 // Verify every zero-propagated chunk was ALSO proven all-zero at `[srcOff + relOff .. +w)` before `storeIdx`.
                 foreach (var (relOff, wBytes, storeIdx) in zeroChunks)
                 {
-                    if (!SliceIsProvenZeroAt(insns, storeIdx, srcOff + relOff, wBytes))
+                    if (!SliceIsProvenZeroAt(block, storeIdx, srcOff + relOff, wBytes, new HashSet<Block>(), 0))
                     { valid = false; break; }
                 }
                 if (!valid) continue;
@@ -405,14 +405,16 @@ internal static class NativeStackByRefLocals
             return false;
         }
 
-        static bool SliceIsProvenZeroAt(List<Instruction> insns, int beforeIdx, int sliceStart, int sliceLen)
+        static bool SliceIsProvenZeroAt(Block curBlock, int beforeIdx, int sliceStart, int sliceLen, HashSet<Block> visited, int depth)
         {
+            if (depth > 8) return false;
+            var insns = curBlock.Instructions;
             var zeroed = new bool[sliceLen];
             var sliceEnd = sliceStart + sliceLen;
             for (var k = beforeIdx - 1; k >= 0; k--)
             {
                 var prev = insns[k];
-                if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
+                if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) return false;
                 if (prev is { OpCode: OpCode.Move, Operands: [StackOffset slot, var val] })
                 {
                     var w = slot.WidthBits / 8;
@@ -431,7 +433,31 @@ internal static class NativeStackByRefLocals
                     if (zeroed.All(x => x)) return true;
                 }
             }
-            return zeroed.All(x => x);
+            if (zeroed.All(x => x)) return true;
+            if (curBlock.Predecessors.Count == 0 || !visited.Add(curBlock)) return false;
+            try
+            {
+                // Verify every incoming predecessor proves the remaining unzeroed byte sub-ranges as zero.
+                foreach (var pred in curBlock.Predecessors)
+                {
+                    if (pred.Instructions.Count == 0 && pred.Predecessors.Count == 0) return false;
+                    // Check remaining contiguous unzeroed spans.
+                    var spanStart = -1;
+                    for (var idx = 0; idx <= sliceLen; idx++)
+                    {
+                        var need = idx < sliceLen && !zeroed[idx];
+                        if (need && spanStart < 0) spanStart = idx;
+                        else if (!need && spanStart >= 0)
+                        {
+                            if (!SliceIsProvenZeroAt(pred, pred.Instructions.Count, sliceStart + spanStart, idx - spanStart, visited, depth + 1))
+                                return false;
+                            spanStart = -1;
+                        }
+                    }
+                }
+                return true;
+            }
+            finally { visited.Remove(curBlock); }
         }
     }
 

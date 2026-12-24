@@ -112,6 +112,55 @@ public static class MetadataResolver
     {
         var changed = false;
 
+        // A static field at offset 0 of static_fields has no `Add` instruction when its address
+        // is passed directly to a ByRef or value-type `this` parameter (e.g. `Int32.ToString(ref StaticInt)`).
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (!instruction.IsCall || instruction.Operands.Count < 2 || instruction.Operands[0] is not MethodAnalysisContext callee)
+                continue;
+            var argBase = instruction.OpCode == OpCode.Call ? 2 : 1;
+            var totalExpected = (callee.IsStatic ? 0 : 1) + callee.Parameters.Count;
+            for (var paramPos = 0; paramPos < totalExpected && argBase + paramPos < instruction.Operands.Count; paramPos++)
+            {
+                if (instruction.Operands[argBase + paramPos] is not LocalVariable { Type: StaticFieldStorageTypeAnalysisContext } storageLocal)
+                    continue;
+                TypeAnalysisContext expectedParamType;
+                if (!callee.IsStatic && paramPos == 0)
+                {
+                    if (callee.DeclaringType == null || !callee.DeclaringType.IsValueType) continue;
+                    expectedParamType = new ByRefTypeAnalysisContext(callee.DeclaringType);
+                }
+                else
+                {
+                    var pIdx = paramPos - (callee.IsStatic ? 0 : 1);
+                    if (pIdx < 0 || pIdx >= callee.Parameters.Count) continue;
+                    expectedParamType = callee.Parameters[pIdx].ParameterType;
+                }
+                if (expectedParamType is not ByRefTypeAnalysisContext { ElementType: var elemType })
+                    continue;
+                if (FindFieldReference(storageLocal, 0, allowInterior: true) is not { Field.IsStatic: true } staticFieldRef)
+                    continue;
+                if (NativeMethodInfoDispatchRecovery.SameType(staticFieldRef.Field.FieldType, elemType))
+                {
+                    instruction.SetOperand(argBase + paramPos, new AddressOf(staticFieldRef));
+                    changed = true;
+                }
+                else if (staticFieldRef.Field.FieldType.IsValueType && NativeScalarValueLayout.Width(staticFieldRef.Field.FieldType) == null)
+                {
+                    try
+                    {
+                        var nested = NativeScalarFieldAccessAnalysisContext.CreateInteriorAddress(staticFieldRef.Field, 0);
+                        if (NativeMethodInfoDispatchRecovery.SameType(nested.FieldType, elemType))
+                        {
+                            instruction.SetOperand(argBase + paramPos, new AddressOf(new FieldReference(nested, storageLocal, 0)));
+                            changed = true;
+                        }
+                    }
+                    catch (DecompilerException) { }
+                }
+            }
+        }
+
         // lea of a field is a managed field address, not arithmetic on an object.
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -970,6 +1019,18 @@ public static class MetadataResolver
                     && TypeSizes.UnboxedSize(member.FieldType, owner.AppContext.Binary.PointerSizeBytes) is > 0 and <= 4096
                     && offset - member.Offset < TypeSizes.UnboxedSize(member.FieldType, owner.AppContext.Binary.PointerSizeBytes)));
             if (containing.Count == 1) field = containing[0];
+        }
+        else if (field == null && allowInterior && staticOwner == null
+            && genericOwner != null && MetadataValueProof.IsClosedClassToken(genericOwner)
+            && GenericInstanceFieldLayout.TryCollectFieldsInRange(genericOwner, offset, offset + 1, out var rangeFields))
+        {
+            var containing = rangeFields.Where(entry => entry.Offset < offset
+                && entry.Field.FieldType.IsValueType
+                && NativeScalarValueLayout.Width(entry.Field.FieldType) == null
+                && entry.Size is > 0 and <= 4096
+                && offset - entry.Offset < entry.Size).ToList();
+            if (containing.Count == 1)
+                field = containing[0].Field;
         }
         if (field == null)
             return null;

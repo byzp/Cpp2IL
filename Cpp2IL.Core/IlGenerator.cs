@@ -1542,26 +1542,46 @@ public static class IlGenerator
     private static bool TryFindScalarFieldChain(TypeAnalysisContext owner, int targetOffset, int targetWidth, out List<FieldAnalysisContext> chain)
     {
         chain = [];
-        var generic = owner as GenericInstanceTypeAnalysisContext;
-        var def = generic?.GenericType ?? owner;
-        foreach (var field in def.Fields)
+        var ptrSize = owner.AppContext.Binary.PointerSizeBytes;
+        if (owner is GenericInstanceTypeAnalysisContext git)
+        {
+            if (!MetadataValueProof.IsClosedClassToken(git)
+                || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, targetOffset, targetOffset + targetWidth, out var gitFields)
+                || gitFields.Count != 1)
+                return false;
+            var (f, fOff, fSize) = gitFields[0];
+            if (fOff == targetOffset && NativeScalarValueLayout.Width(f.FieldType) == targetWidth)
+            {
+                chain.Add(f);
+                return true;
+            }
+            if (f.FieldType.IsValueType && !f.FieldType.IsEnumType && NativeScalarValueLayout.Width(f.FieldType) == null
+                && fOff <= targetOffset && targetOffset - fOff + targetWidth <= fSize
+                && TryFindScalarFieldChain(f.FieldType, checked((int)(targetOffset - fOff)), targetWidth, out var subChain))
+            {
+                chain.Add(f);
+                chain.AddRange(subChain);
+                return true;
+            }
+            return false;
+        }
+        foreach (var field in owner.Fields)
         {
             if (field.IsStatic || (field.Attributes & System.Reflection.FieldAttributes.Literal) != 0 || field.Offset < 0) continue;
-            var actualType = generic == null ? field.FieldType : Utils.GenericInstantiation.Instantiate(field.FieldType, generic.GenericArguments, []);
-            var actualField = generic != null ? new ConcreteGenericFieldAnalysisContext(field, generic) : field;
+            var actualType = field.FieldType;
             if (field.Offset == targetOffset && NativeScalarValueLayout.Width(actualType) == targetWidth)
             {
-                chain.Add(actualField);
+                chain.Add(field);
                 return true;
             }
             if (actualType.IsValueType && !actualType.IsEnumType && NativeScalarValueLayout.Width(actualType) == null
                 && field.Offset <= targetOffset)
             {
-                var subSize = Utils.TypeSizes.UnboxedSize(actualType, owner.AppContext.Binary.PointerSizeBytes);
+                var subSize = Utils.TypeSizes.UnboxedSize(actualType, ptrSize);
                 if (subSize > 0 && targetOffset - field.Offset + targetWidth <= subSize
                     && TryFindScalarFieldChain(actualType, targetOffset - field.Offset, targetWidth, out var subChain))
                 {
-                    chain.Add(actualField);
+                    chain.Add(field);
                     chain.AddRange(subChain);
                     return true;
                 }

@@ -502,6 +502,15 @@ public static class LocalVariables
     private static bool PropagateTypesOnce(MethodAnalysisContext method, HashSet<LocalVariable> singleDefLocals)
     {
         var changed = false;
+        var zeroConstants = new HashSet<LocalVariable>();
+        foreach (var ins in method.ControlFlowGraph!.Instructions)
+        {
+            if (ins.Destination is LocalVariable zLocal && singleDefLocals.Contains(zLocal)
+                && (ins is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or VectorZeroLiteral] }
+                    || ins is { OpCode: OpCode.Xor, Operands: [_, var xl, var xr] } && ReferenceEquals(xl, xr)
+                    || ins is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }))
+                zeroConstants.Add(zLocal);
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -530,7 +539,7 @@ public static class LocalVariables
                         changed |= SetTypeIfUnknown(prevInt, method.AppContext.SystemTypes.SystemInt64Type);
                     break;
                 case OpCode.Move:
-                    changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals);
+                    changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals, zeroConstants);
                     break;
                 case OpCode.Phi:
                     changed |= PropagatePhi(instruction, singleDefLocals);
@@ -771,7 +780,7 @@ public static class LocalVariables
         return false;
     }
 
-    private static bool PropagateMove(Instruction move, int pointerSize, HashSet<LocalVariable> singleDefLocals)
+    private static bool PropagateMove(Instruction move, int pointerSize, HashSet<LocalVariable> singleDefLocals, HashSet<LocalVariable> zeroConstants)
     {
         var destination = move.Operands[0];
         var source = move.Operands[1];
@@ -794,9 +803,12 @@ public static class LocalVariables
                 ? scalarMemory.WidthBits == 32 ? storage.Type!.AppContext.SystemTypes.SystemSingleType : storage.Type!.AppContext.SystemTypes.SystemDoubleType
                 : storage.Type!.AppContext.SystemTypes.SystemInt64Type);
 
-        // Move local, local: copy a known type in whichever direction is missing it (refining System.Object forward).
+        // Move local, local: copy a known type in whichever direction is missing it (refining forward).
+        // Never backward-propagate a concrete destination type onto a shared constant-zero register
+        // (e.g. `xor r12d, r12d` zeroing multiple unrelated out locals of different enum/reference types).
         if (destination is LocalVariable destLocal && source is LocalVariable sourceLocal)
-            return SetProducerType(destLocal, sourceLocal.Type, singleDefLocals) || SetTypeIfUnknown(sourceLocal, destLocal.Type);
+            return SetProducerType(destLocal, sourceLocal.Type, singleDefLocals)
+                || (!zeroConstants.Contains(sourceLocal) && SetTypeIfUnknown(sourceLocal, destLocal.Type));
 
         // Move local, field: a field load types its result with the field's type. This is the edge
         // that lets the loaded value go on to be the base of a further field access.
@@ -969,7 +981,7 @@ public static class LocalVariables
                     // were still IndirectCall during pre-SSA NativeStackReturnBuffers.Bind. Safely
                     // promote the stack local to storage ONLY when it is used solely via AddressOf
                     // (no direct scalar reads/writes) and no other stack_* local overlaps its byte extent.
-                    if (!instruction.IsVirtualCall || !CanPromotePostSsaStackReturnBuffer(method, bufferValue, calledMethod.ReturnType))
+                    if (!CanPromotePostSsaStackReturnBuffer(method, bufferValue, calledMethod.ReturnType))
                         throw new DecompilerException("Native stack return buffer was not bound before SSA");
                     bufferValue.Register.IsStorage = true;
                 }

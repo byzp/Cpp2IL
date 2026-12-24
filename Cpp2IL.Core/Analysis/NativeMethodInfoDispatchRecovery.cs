@@ -59,12 +59,14 @@ internal static class NativeMethodInfoDispatchRecovery
                 || target is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration.AdjustorThunkPtr: not 0 })) continue;
 
             var convention = method.AppContext.InstructionSet.CallingConventionResolver;
-            if (convention == null || convention.ReturnsViaHiddenBuffer(target)) continue;
+            if (convention == null) continue;
+            var returnsViaBuffer = convention.ReturnsViaHiddenBuffer(target) && convention.HiddenReturnBufferRegister(target) != null;
+            if (returnsViaBuffer && isTail) continue;
             if (isTail)
             {
                 if (!method.IsVoid && (target.IsVoid || !SameType(target.ReturnType, method.ReturnType))) continue;
             }
-            else
+            else if (!returnsViaBuffer)
             {
                 // The lifter guesses RAX for an indirect call. It cannot stand in
                 // for an XMM return or a different physical result register.
@@ -77,6 +79,8 @@ internal static class NativeMethodInfoDispatchRecovery
             if (cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand storage, _] }
                 && Origin(storage.Base, instruction, new HashSet<LocalVariable>()) is { } written
                 && ReferenceEquals(written.RepresentedMethod, target))) continue;
+            var rawBufferOp = returnsViaBuffer && call.Operands.Count > 2 ? call.Operands[2] : null;
+            if (returnsViaBuffer && rawBufferOp == null) continue;
             LocalVariable? tailResult = null;
             var probeOperands = call.Operands.ToList();
             if (isTail)
@@ -93,6 +97,7 @@ internal static class NativeMethodInfoDispatchRecovery
             }
             else
             {
+                if (returnsViaBuffer) continue;
                 if (expected.Any(argument => argument is not Register)) continue;
                 if (!convention.HasManagedArgumentLayout(rebound, target)
                     || rebound.NativeArgumentRegisters is not { } identities || identities.Count > expected.Length
@@ -130,6 +135,11 @@ internal static class NativeMethodInfoDispatchRecovery
             call.SetOperands(rebound.Operands.ToList());
             call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
             call.NativeStackArgumentOffsets = rebound.NativeStackArgumentOffsets;
+            if (returnsViaBuffer && rawBufferOp != null)
+            {
+                convention.AddNativeReturnBuffer(call, target);
+                call.SetOperand(call.Operands.Count - 1, rawBufferOp);
+            }
             if (isTail)
             {
                 var blk = homes[call];
@@ -187,7 +197,11 @@ internal static class NativeMethodInfoDispatchRecovery
 
     internal static bool Compatible(IOperand value, TypeAnalysisContext expected)
     {
-        if (expected is PointerTypeAnalysisContext) return false;
+        if (expected is PointerTypeAnalysisContext)
+        {
+            var ptrValType = value switch { LocalVariable local => local.Type, FieldReference field => field.Field.FieldType, _ => null };
+            return ptrValType is PointerTypeAnalysisContext || ptrValType?.FullName is "System.IntPtr" or "System.UIntPtr";
+        }
         if (expected is GenericParameterTypeAnalysisContext expectedGp)
         {
             if (!OpenGenericBodyResolution.IsReferenceConstrained(expectedGp)) return false;

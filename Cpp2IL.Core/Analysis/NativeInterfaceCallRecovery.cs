@@ -51,7 +51,15 @@ internal static class NativeInterfaceCallRecovery
             if (type == null || !(type.IsInterface || type is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true })) continue;
 
             var receiver = call.Operands[4];
-            if (!NativeMethodInfoDispatchRecovery.Compatible(receiver, type)) continue;
+            LocalVariable? untypedReceiver = null;
+            if (!NativeMethodInfoDispatchRecovery.Compatible(receiver, type))
+            {
+                if (receiver is LocalVariable { Type: null, Register.IsStorage: false } recvLocal
+                    && !recvLocal.Register.Name.StartsWith("stack_"))
+                    untypedReceiver = recvLocal;
+                else
+                    continue;
+            }
 
             // Assert unique slot match on interface definition BEFORE checking parameter count.
             var owner = type is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : type;
@@ -84,6 +92,7 @@ internal static class NativeInterfaceCallRecovery
                 mappedArgs.Add(operand);
             }
             if (!argsValid) continue;
+            if (untypedReceiver != null) untypedReceiver.Type = type;
 
             foreach (var (addressed, elemType, alias) in addressedToType)
             {

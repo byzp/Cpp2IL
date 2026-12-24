@@ -185,6 +185,18 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             && X86ClassInitHelpers.IsMetadataInitializer2Arg(app, address)) return true;
         if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) != null
             || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address))) return true;
+        if (register is Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
+            && X86InterfaceInvoker.ForApplication(app)?.Describe(address) is { } ifaceInvoker)
+        {
+            // Interface invokers read only: rcx (slot, if dynamic), rdx (iface, if dynamic), r8 (receiver),
+            // and their declared forwarded argument slots (IncomingR9 / IncomingXmm3).
+            if (register == Register.R9
+                ? !ifaceInvoker.Arguments.Any(arg => arg.SourceKind == X86InterfaceInvoker.ArgSourceKind.IncomingR9)
+                : register == Register.XMM3
+                    ? !ifaceInvoker.Arguments.Any(arg => arg.SourceKind == X86InterfaceInvoker.ArgSourceKind.IncomingXmm3)
+                    : true)
+                return true;
+        }
         if (!app.MethodsByAddress.TryGetValue(address, out var methods) || methods is not [{ } method]
             || method.UnderlyingPointer != address || method.Definition == null || method.GenericParameters.Count != 0
             || method.Definition.IsUnmanagedCallersOnly
