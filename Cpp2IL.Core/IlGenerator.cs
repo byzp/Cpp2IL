@@ -349,7 +349,8 @@ public static class IlGenerator
                             throw new DecompilerException("Cannot prove native vector value argument storage");
                         if (copiedValue is GenericInstanceTypeAnalysisContext
                             || NativeStackValueArguments.HasNestedAutoOrGenericLayout(copiedValue)
-                            || NativeReferenceValueCopies.ContainsReferences(copiedValue))
+                            || NativeReferenceValueCopies.ContainsReferences(copiedValue)
+                            || NativeStackValueArguments.IsManagedWholeValueLayout(copiedValue))
                         {
                             NativeAggregateFieldAnalysisContext.CreateWholeValue(copiedValue).RequireManagedLayout();
                             if (stackStorage.Addend == 0 && dstStorageLocal.Type != null
@@ -383,6 +384,22 @@ public static class IlGenerator
                     {
                         if (scalar.IsManagedReferenceLeaf)
                         {
+                            if (DestinationType(instruction.Operands[1]) is { } refSrcType
+                                && NativeMethodInfoDispatchRecovery.SameType(refSrcType, scalar.Storage.FieldType))
+                            {
+                                if (scalar.Storage.IsStatic)
+                                {
+                                    LoadOperand(instruction.Operands[1], method, locals, writeLine, scalar.Storage.FieldType);
+                                    instructions.Add(CilOpCodes.Stsfld, scalar.Storage.ToFieldDescriptor());
+                                }
+                                else
+                                {
+                                    LoadLocal(field.Local, method, locals);
+                                    LoadOperand(instruction.Operands[1], method, locals, writeLine, scalar.Storage.FieldType);
+                                    instructions.Add(CilOpCodes.Stfld, scalar.Storage.ToFieldDescriptor());
+                                }
+                                break;
+                            }
                             LoadScalarFieldParentAddress(field, method, locals);
                             var leafField = scalar.FieldPath[^1];
                             LoadOperand(instruction.Operands[1], method, locals, writeLine, leafField.FieldType);
@@ -2213,7 +2230,8 @@ public static class IlGenerator
                     { /* initobj zero-initializes every managed field cleanly */ }
                     else if (NativeReferenceValueCopies.ContainsReferences(expectedType))
                         NativeReferenceValueCopies.RequireCompleteLayout(expectedType);
-                    else if (Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) > 16)
+                    else if (Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) >= 16
+                        && NativeStackValueArguments.IsManagedWholeValueLayout(expectedType))
                         NativeStackValueArguments.RequireStorageLayout(expectedType, emitted: true, allowReferences: true);
                     else
                         NativeAggregateFieldAnalysisContext.Create(expectedType).RequireManagedLayout();
@@ -3233,7 +3251,8 @@ public static class IlGenerator
             {
                 if (localType is GenericInstanceTypeAnalysisContext
                     || NativeStackValueArguments.HasNestedAutoOrGenericLayout(localType)
-                    || NativeReferenceValueCopies.ContainsReferences(localType))
+                    || NativeReferenceValueCopies.ContainsReferences(localType)
+                    || NativeStackValueArguments.IsManagedWholeValueLayout(localType))
                     NativeAggregateFieldAnalysisContext.CreateWholeValue(localType).RequireManagedLayout();
                 else
                     NativeAggregateFieldAnalysisContext.Create(localType).RequireManagedLayout();

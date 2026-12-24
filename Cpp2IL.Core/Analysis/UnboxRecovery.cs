@@ -105,6 +105,10 @@ internal static class UnboxRecovery
             {
                 // Handled by single-width dominated scalar path.
             }
+            else if (TryRecoverWholeStructPayloadLoads(method, cfg, okBlock, checkJump, obj, valueType, definitions))
+            {
+                // Handled by 128-bit single-load or contiguous multi-chunk struct copy unbox path.
+            }
             else if (TryRecoverStructFieldPayloadLoads(method, cfg, okBlock, checkJump, obj, valueType, definitions))
             {
                 // Handled by multi-field/multi-chunk struct payload unbox path.
@@ -209,6 +213,122 @@ internal static class UnboxRecovery
                 addrAdd.SetOperands();
             }
         }
+        return true;
+    }
+
+    // Recovers whole-struct unboxing for:
+    //  (1) 16-byte closed non-Nullable value types loaded via a single 128-bit `Move dst, [obj+0x10]`
+    //      (e.g. UnityEngine.Quaternion, System.Decimal, Color, Vector4, Rect); and
+    //  (2) >8B closed non-Nullable value types copied chunk-by-chunk from `[obj+0x10 .. +0x10+size)`
+    //      into a storage destination local (e.g. 24-byte `KeyValuePair<string, ES3Data>` in ES3Writer::Merge).
+    private static bool TryRecoverWholeStructPayloadLoads(MethodAnalysisContext method, ISILControlFlowGraph cfg,
+        Block okBlock, Instruction checkJump, LocalVariable obj, TypeAnalysisContext valueType,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        if (valueType.IsEnumType) return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var unboxedSize = TypeSizes.UnboxedSize(valueType, ptrSize);
+        if (unboxedSize <= 8 || unboxedSize > 4096) return false;
+
+        // Case 1: 16-byte value type loaded directly via `Move dst, [obj + 0x10]` (128-bit) in `okBlock`.
+        if (unboxedSize == 16)
+        {
+            foreach (var ins in okBlock.Instructions)
+            {
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, MemoryOperand { Base: LocalVariable mb, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128 } mem] }
+                    && mem.Addend == 0x10 && MetadataValueProof.SameValue(mb, obj, definitions))
+                {
+                    ins.OpCode = OpCode.UnboxAny;
+                    ins.SetOperands(dst, valueType, obj);
+                    dst.Type = valueType;
+                    return true;
+                }
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump)
+                    break;
+            }
+        }
+
+        // Case 2: Contiguous multi-chunk copy from `[obj + 0x10 .. + 0x10 + unboxedSize)` into a storage local in `okBlock`.
+        var size = checked((int)unboxedSize);
+        var covered = new bool[size];
+        var loads = new List<(Instruction Ins, LocalVariable Reg, int RelOff, int WidthBytes)>();
+        var stores = new List<(Instruction Ins, LocalVariable Dst, int RelOff, int WidthBytes)>();
+        LocalVariable? copyDst = null;
+
+        for (var i = 0; i < okBlock.Instructions.Count; i++)
+        {
+            var ins = okBlock.Instructions[i];
+            if (ins.OpCode == OpCode.Nop) continue;
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                break;
+
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable loadReg, MemoryOperand { Base: LocalVariable lb, Index: null, Scale: 0, IsLocalStorage: false } lm] }
+                && MetadataValueProof.SameValue(lb, obj, definitions)
+                && lm.Addend >= 0x10 && lm.WidthBits is 8 or 16 or 32 or 64 or 128)
+            {
+                var rel = (int)(lm.Addend - 0x10);
+                var w = lm.WidthBits / 8;
+                if (rel < 0 || rel + w > size) return false;
+                loads.Add((ins, loadReg, rel, w));
+                continue;
+            }
+
+            if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable sb, Index: null, Scale: 0 } sm, LocalVariable srcReg] }
+                && sb.Register.IsStorage && sm.WidthBits is 8 or 16 or 32 or 64 or 128)
+            {
+                var matchedLoad = loads.LastOrDefault(l => ReferenceEquals(l.Reg, srcReg));
+                if (matchedLoad.Ins == null) continue;
+                var w = sm.WidthBits / 8;
+                if (w != matchedLoad.WidthBytes || sm.Addend != matchedLoad.RelOff) return false;
+                if (copyDst != null && !ReferenceEquals(copyDst, sb)) return false;
+                if (sb.Type != null && !NativeMethodInfoDispatchRecovery.SameType(sb.Type, valueType)) return false;
+                copyDst = sb;
+                for (var b = matchedLoad.RelOff; b < matchedLoad.RelOff + w; b++)
+                {
+                    if (covered[b]) return false;
+                    covered[b] = true;
+                }
+                stores.Add((ins, sb, matchedLoad.RelOff, w));
+                if (covered.All(x => x)) break;
+            }
+        }
+
+        if (copyDst == null || loads.Count < 2 || stores.Count != loads.Count || !covered.All(x => x))
+            return false;
+
+        // Verify none of the chunk registers are read outside `stores`, and all accesses on `copyDst` stay within [0..size).
+        var storeSet = new HashSet<Instruction>(stores.Select(s => s.Ins));
+        var loadSet = new HashSet<Instruction>(loads.Select(l => l.Ins));
+        foreach (var l in loads)
+        {
+            if (cfg.Instructions.Any(other => !storeSet.Contains(other) && !loadSet.Contains(other)
+                && DeadCodeEliminator.UsedLocals(other).Contains(l.Reg)))
+                return false;
+        }
+        foreach (var other in cfg.Instructions)
+        {
+            foreach (var op in other.Operands)
+            {
+                if (op is MemoryOperand m && ReferenceEquals(m.Base, copyDst))
+                {
+                    if (m.Index != null || m.Scale != 0) return false;
+                    var mw = System.Math.Max(1, m.WidthBits / 8);
+                    if (m.Addend < 0 || m.Addend + mw > size) return false;
+                }
+            }
+        }
+
+        // Rewrite into `UnboxAny copyDst, valueType, obj`!
+        copyDst.Type = valueType;
+        foreach (var l in loads) { l.Ins.OpCode = OpCode.Nop; l.Ins.SetOperands(); }
+        for (var s = 0; s < stores.Count - 1; s++)
+        {
+            stores[s].Ins.OpCode = OpCode.Nop;
+            stores[s].Ins.SetOperands();
+        }
+        var lastStore = stores[^1].Ins;
+        lastStore.OpCode = OpCode.UnboxAny;
+        lastStore.SetOperands(copyDst, valueType, obj);
         return true;
     }
 

@@ -18,6 +18,7 @@ internal static class ExactTypeIdentityRecovery
         internal readonly HashSet<LocalVariable> Values = [(LocalVariable)header.Destination!];
         internal readonly HashSet<Group> Dependencies = [];
         internal readonly HashSet<Instruction> Comparisons = [];
+        internal readonly List<(Instruction AddIns, Instruction CallIns, LocalVariable Value)> ReflectionCalls = [];
         internal bool Valid = true;
     }
 
@@ -71,6 +72,9 @@ internal static class ExactTypeIdentityRecovery
             if (value is RuntimeClassTypeAnalysisContext klass) value = klass.RepresentedType;
             return value is TypeAnalysisContext type && MetadataValueProof.IsClosedClassToken(type) ? type : null;
         }
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var byvalArgOffset = 4L * ptrSize;
+        var getTypeObjVa = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_vm_reflection_get_type_object;
         foreach (var group in groups)
         foreach (var value in group.Values)
         {
@@ -80,6 +84,18 @@ internal static class ExactTypeIdentityRecovery
                 if (!Dominates(definitions[value], use)) { group.Valid = false; continue; }
                 if (use is { OpCode: OpCode.Move, Operands: [LocalVariable alias, LocalVariable source] }
                     && ReferenceEquals(source, value) && group.Values.Contains(alias)) continue;
+                // Accept `&klass->byval_arg` (`Add typePtr, value, 4*ptrSize`) used solely as the argument to
+                // `il2cpp_vm_reflection_get_type_object` (returning the exact same runtime `System.Type` object).
+                if (use is { OpCode: OpCode.Add, Operands: [LocalVariable typePtr, LocalVariable addBase, Immediate { Value: var addOff }] }
+                    && ReferenceEquals(addBase, value) && addOff == byvalArgOffset
+                    && definitions.TryGetValue(typePtr, out var tpDef) && ReferenceEquals(tpDef, use)
+                    && readers.TryGetValue(typePtr, out var tpUses) && tpUses.Count > 0
+                    && tpUses.All(u => IsReflectionGetTypeObjectCall(u, typePtr, getTypeObjVa) && Dominates(use, u)))
+                {
+                    foreach (var callUse in tpUses)
+                        group.ReflectionCalls.Add((use, callUse, value));
+                    continue;
+                }
                 if (!Equality(use, bits) || !ReferenceEquals(use.Operands[1], value) && !ReferenceEquals(use.Operands[2], value))
                 { group.Valid = false; continue; }
                 var other = ReferenceEquals(use.Operands[1], value) ? use.Operands[2] : use.Operands[1];
@@ -113,8 +129,30 @@ internal static class ExactTypeIdentityRecovery
             group.Header.OpCode = OpCode.GetType;
             group.Header.SetOperands(group.Header.Operands[0], group.Receiver);
             foreach (var value in group.Values) value.Type = method.AppContext.SystemTypes.SystemTypeType;
+            foreach (var (addIns, callIns, val) in group.ReflectionCalls)
+            {
+                if (callIns.Destination is LocalVariable callDst)
+                {
+                    callIns.OpCode = OpCode.Move;
+                    callIns.SetOperands(callDst, val);
+                    callIns.NativeArgumentRegisters = null;
+                    callIns.NativeStackArgumentOffsets = null;
+                    callDst.Type = method.AppContext.SystemTypes.SystemTypeType;
+                }
+                addIns.OpCode = OpCode.Nop;
+                addIns.SetOperands();
+            }
         }
         return true;
+    }
+
+    private static bool IsReflectionGetTypeObjectCall(Instruction ins, LocalVariable typePtr, ulong getTypeObjVa)
+    {
+        if (ins.OpCode != OpCode.Call || ins.Operands.Count < 3 || ins.Destination is not LocalVariable)
+            return false;
+        var isTarget = ins.Operands[0] is StringLiteral { Value: "il2cpp_vm_reflection_get_type_object" }
+            || (getTypeObjVa != 0 && ins.Operands[0] is Immediate { UnsignedValue: var va } && va == getTypeObjVa);
+        return isTarget && ReferenceEquals(ins.Operands[2], typePtr);
     }
 
     private static bool Equality(Instruction instruction, int bits) => instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual

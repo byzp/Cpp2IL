@@ -267,10 +267,12 @@ public static class MetadataResolver
                     changed = true;
                     continue;
                 }
-                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable localPadBase, Index: null, Scale: 0, IsLocalStorage: true, WidthBits: 64 } localPadMem, var localPadSrc]
-                    && localPadMem.RequiredAlignment == 0
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable localPadBase, Index: null, Scale: 0, IsLocalStorage: true } localPadMem, var localPadSrc]
+                    && localPadMem.WidthBits is 16 or 32 or 64 or 128 && localPadMem.RequiredAlignment == 0
                     && IsManagedWholeValueLocal(localPadBase)
-                    && TryNarrowTrailingPadding64BitStore(block, instruction, localPadBase, localPadMem, localPadSrc, definitions, method))
+                    && (TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, localPadBase, localPadMem, localPadSrc, definitions, method)
+                        || TryNarrowConstantZeroOverTrailingPadding(instruction, localPadBase, localPadMem, localPadSrc, definitions, method)
+                        || (localPadMem.WidthBits == 64 && TryNarrowTrailingPadding64BitStore(block, instruction, localPadBase, localPadMem, localPadSrc, definitions, method))))
                 {
                     changed = true;
                     continue;
@@ -462,7 +464,7 @@ public static class MetadataResolver
         {
             var cur = block.Instructions[k];
             if (cur.OpCode == OpCode.Nop) continue;
-            if (cur.IsCall || !cur.IsFallThrough || cur.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier)
+            if (cur.IsCall || !cur.IsFallThrough || cur.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier or OpCode.NotImplemented)
                 break;
             if (ReferenceEquals(cur.Destination, vecLocal))
                 break;
@@ -1016,39 +1018,51 @@ public static class MetadataResolver
             if (mid.IsCall || mid.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
                 return false;
         }
-        // Require packedSrc to be used ONLY by storeIns.
         var cfg = method.ControlFlowGraph!;
-        if (cfg.Instructions.Any(other => !ReferenceEquals(other, storeIns) && !ReferenceEquals(other, loadIns)
-            && DeadCodeEliminator.UsedLocals(other).Contains(packedSrc)))
-            return false;
+        var hasOtherPackedUses = cfg.Instructions.Any(other => !ReferenceEquals(other, storeIns) && !ReferenceEquals(other, loadIns)
+            && DeadCodeEliminator.UsedLocals(other).Contains(packedSrc));
 
-        // Collect same-block non-overlapping scalar writes covering [scalarMem.Addend .. scalarMem.Addend + 8).
+        // Collect non-overlapping scalar writes covering [scalarMem.Addend .. scalarMem.Addend + 8),
+        // scanning backward through `block` and across a bounded unique-predecessor chain (e.g. across
+        // a null-check split scheduled between the scalar writes and the 64-bit `movsd` load).
         var srcStart = scalarMem.Addend;
         var srcEnd = srcStart + 8;
         var covered = new bool[8];
         var scalarWrites = new List<(Instruction Ins, long RelOff, int WidthBytes, IOperand Value)>();
-        for (var k = loadIdx - 1; k >= 0; k--)
+        var scanBlock = block;
+        var scanStartIdx = loadIdx - 1;
+        var visitedScan = new HashSet<Block> { block };
+        var stopScan = false;
+        for (var hops = 0; hops < 4 && !stopScan && !covered.All(x => x); hops++)
         {
-            var prev = block.Instructions[k];
-            if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
-            if (prev is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable wb, Index: null, Scale: 0 } wm, var wv] }
-                && ReferenceEquals(wb, scalarLocal) && wm.Addend >= srcStart && wm.Addend < srcEnd)
+            for (var k = scanStartIdx; k >= 0; k--)
             {
-                var w = wm.WidthBits / 8;
-                var rel = wm.Addend - srcStart;
-                if (wm.WidthBits is not (8 or 16 or 32) || rel + w > 8) break;
-                var already = false;
-                for (var b = (int)rel; b < rel + w; b++) if (covered[b]) { already = true; break; }
-                if (already) continue;
-                for (var b = (int)rel; b < rel + w; b++) covered[b] = true;
-                scalarWrites.Add((prev, rel, w, wv));
-                if (covered.All(x => x)) break;
+                var prev = scanBlock.Instructions[k];
+                if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) { stopScan = true; break; }
+                if (prev is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable wb, Index: null, Scale: 0 } wm, var wv] }
+                    && ReferenceEquals(wb, scalarLocal) && wm.Addend >= srcStart && wm.Addend < srcEnd)
+                {
+                    var w = wm.WidthBits / 8;
+                    var rel = wm.Addend - srcStart;
+                    if (wm.WidthBits is not (8 or 16 or 32) || rel + w > 8) { stopScan = true; break; }
+                    var already = false;
+                    for (var b = (int)rel; b < rel + w; b++) if (covered[b]) { already = true; break; }
+                    if (already) continue;
+                    for (var b = (int)rel; b < rel + w; b++) covered[b] = true;
+                    scalarWrites.Add((prev, rel, w, wv));
+                    if (covered.All(x => x)) break;
+                }
+                else if (prev.Operands.Any(o => o is MemoryOperand { IsLocalStorage: true, Base: LocalVariable ob } om
+                    && ReferenceEquals(ob, scalarLocal) && om.Addend < srcEnd && om.Addend + System.Math.Max(1, om.WidthBits / 8) > srcStart))
+                {
+                    stopScan = true;
+                    break;
+                }
             }
-            else if (prev.Operands.Any(o => o is MemoryOperand { IsLocalStorage: true, Base: LocalVariable ob } om
-                && ReferenceEquals(ob, scalarLocal) && om.Addend < srcEnd && om.Addend + System.Math.Max(1, om.WidthBits / 8) > srcStart))
-            {
-                break;
-            }
+            if (stopScan || covered.All(x => x)) break;
+            if (scanBlock.Predecessors is not [var solePred] || !visitedScan.Add(solePred)) break;
+            scanBlock = solePred;
+            scanStartIdx = scanBlock.Instructions.Count - 1;
         }
         if (scalarWrites.Count < 2 || !covered.All(x => x)) return false;
 
@@ -1065,18 +1079,22 @@ public static class MetadataResolver
             fieldStores.Add(new Instruction(storeIns.Index, OpCode.Move, fieldRef, sw.Value));
         }
 
-        // Check if scalarLocal has any other reads anywhere in the CFG; if not, NOP its writes too.
-        var hasOtherScalarReads = cfg.Instructions.Any(other => !ReferenceEquals(other, loadIns)
-            && !scalarWrites.Any(w => ReferenceEquals(w.Ins, other))
-            && DeadCodeEliminator.UsedLocals(other).Contains(scalarLocal));
-        loadIns.OpCode = OpCode.Nop;
-        loadIns.SetOperands();
-        if (!hasOtherScalarReads)
+        // Only delete `loadIns` / `scalarWrites` when `packedSrc` has no other uses (e.g. a dummy ABI slot
+        // on a not-yet-trimmed call still holds `packedSrc` until CallArgumentTrimmer runs).
+        if (!hasOtherPackedUses)
         {
-            foreach (var sw in scalarWrites)
+            var hasOtherScalarReads = cfg.Instructions.Any(other => !ReferenceEquals(other, loadIns)
+                && !scalarWrites.Any(w => ReferenceEquals(w.Ins, other))
+                && DeadCodeEliminator.UsedLocals(other).Contains(scalarLocal));
+            loadIns.OpCode = OpCode.Nop;
+            loadIns.SetOperands();
+            if (!hasOtherScalarReads)
             {
-                sw.Ins.OpCode = OpCode.Nop;
-                sw.Ins.SetOperands();
+                foreach (var sw in scalarWrites)
+                {
+                    sw.Ins.OpCode = OpCode.Nop;
+                    sw.Ins.SetOperands();
+                }
             }
         }
         storeIns.OpCode = OpCode.Nop;
@@ -1125,26 +1143,48 @@ public static class MetadataResolver
             }
         }
 
-        // Only narrow when rawSource is a single-use 64-bit load in the same block (narrowing both load and store to 32-bit).
-        if (rawSource is not LocalVariable srcLocal || !definitions.TryGetValue(srcLocal, out var srcDef)
-            || srcDef is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 64, Index: null, Scale: 0 } srcMem] })
-            return false;
-        if (block.Instructions.IndexOf(srcDef) < 0) return false;
-        var cfg = method.ControlFlowGraph!;
-        if (cfg.Instructions.Any(other => !ReferenceEquals(other, instruction) && !ReferenceEquals(other, srcDef)
-            && DeadCodeEliminator.UsedLocals(other).Contains(srcLocal)))
-            return false;
+        // Case 1: single-use 64-bit load in the same block -> narrow both load and store to 32-bit.
+        if (rawSource is LocalVariable srcLocal && definitions.TryGetValue(srcLocal, out var srcDef)
+            && srcDef is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 64, Index: null, Scale: 0 } srcMem] }
+            && block.Instructions.IndexOf(srcDef) >= 0)
+        {
+            var cfg = method.ControlFlowGraph!;
+            if (!cfg.Instructions.Any(other => !ReferenceEquals(other, instruction) && !ReferenceEquals(other, srcDef)
+                && DeadCodeEliminator.UsedLocals(other).Contains(srcLocal)))
+            {
+                var isFloatField = fieldRef.Field.FieldType.FullName == "System.Single";
+                srcMem.WidthBits = 32;
+                srcMem.IsFloatingPoint = isFloatField;
+                srcMem.SignExtend = false;
+                srcMem.ClearUpper32 = !isFloatField;
+                srcDef.SetOperand(1, srcMem);
+                srcLocal.Type = fieldRef.Field.FieldType;
 
-        var isFloatField = fieldRef.Field.FieldType.FullName == "System.Single";
-        srcMem.WidthBits = 32;
-        srcMem.IsFloatingPoint = isFloatField;
-        srcMem.SignExtend = false;
-        srcMem.ClearUpper32 = !isFloatField;
-        srcDef.SetOperand(1, srcMem);
-        srcLocal.Type = fieldRef.Field.FieldType;
+                instruction.SetOperand(0, fieldRef);
+                return true;
+            }
+        }
 
-        instruction.SetOperand(0, fieldRef);
-        return true;
+        // Case 2: non-FP 64-bit integer register store covering a 4B non-InitOnly integer/enum field
+        // + 4B strictly trailing struct alignment padding (end == ownerSize, never an interior gap).
+        if (!storeMem.IsFloatingPoint && end == ownerSize
+            && (fieldRef.Field.Attributes & FieldAttributes.InitOnly) == 0
+            && fieldRef.Field.FieldType.FullName != "System.Single"
+            && rawSource is LocalVariable regSrc
+            && regSrc.Type?.FullName is not ("System.Single" or "System.Double"))
+        {
+            var insPos = block.Instructions.IndexOf(instruction);
+            if (insPos < 0) return false;
+            var low32 = new LocalVariable($"narrowTail_{block.ID}_{insPos}",
+                new Register(null, $"TEMP_NARROW_TAIL_{block.ID}_{insPos}"), method.AppContext.SystemTypes.SystemInt64Type);
+            method.Locals.Add(low32);
+            block.Instructions.Insert(insPos, new Instruction(instruction.Index, OpCode.IntegerExtract,
+                low32, regSrc, new Immediate(32), new Immediate(0), new Immediate(0)));
+            instruction.SetOperand(0, fieldRef);
+            instruction.SetOperand(1, low32);
+            return true;
+        }
+        return false;
     }
 
     // When MSVC writes a scalar struct field plus adjacent trailing alignment padding in one
@@ -1578,7 +1618,9 @@ public static class MetadataResolver
             field = new FieldReference(previous.Storage, field.Local, field.Offset);
         if (memory.WidthBits is 8 or 16 or 32 or 64 && field.Field.FieldType.IsValueType
             && NativeScalarValueLayout.Width(field.Field.FieldType) == null
-            && (field.Offset != field.Field.Offset || TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) > 8))
+            && (field.Offset != field.Field.Offset
+                || TypeSizes.UnboxedSize(field.Field.FieldType, field.Field.AppContext.Binary.PointerSizeBytes) > 8
+                || NativeReferenceValueCopies.ContainsReferences(field.Field.FieldType)))
             return new FieldReference(NativeScalarFieldAccessAnalysisContext.CreateSlice(field.Field, memory,
                 checked(field.Offset - field.Field.Offset)), field.Local, field.Offset);
         if (memory.WidthBits == 128)
@@ -1603,13 +1645,10 @@ public static class MetadataResolver
             {
                 var dt = field.Field.DeclaringType;
                 // Keep non-generic ByRef/Pointer *parameters* (ParameterIndex != null) on strict dense Create(dt)
-                // so MixedAggregateLayoutTests invariants stay enforced; allow CreateWholeValue for non-parameter
-                // locals (e.g. Phi-merged sret UniTask pointers) when IsManagedWholeValueLayout holds.
+                // so MixedAggregateLayoutTests invariants stay enforced; allow CreateWholeValue for value-type
+                // `this` receivers (e.g. ReadHandle&) and non-parameter locals when IsManagedWholeValueLayout holds.
                 if (dt is GenericInstanceTypeAnalysisContext || field.Local.Register.IsStorage
-                    || (field.Local.ParameterIndex == null && !field.Local.IsThis
-                        && (NativeStackValueArguments.HasNestedAutoOrGenericLayout(dt)
-                            || NativeReferenceValueCopies.ContainsReferences(dt))
-                        && NativeStackValueArguments.IsManagedWholeValueLayout(dt)))
+                    || (field.Local.ParameterIndex == null && NativeStackValueArguments.IsManagedWholeValueLayout(dt)))
                     return new FieldReference(NativeAggregateFieldAnalysisContext.CreateWholeValue(dt), field.Local, 0);
                 return new FieldReference(NativeAggregateFieldAnalysisContext.Create(dt), field.Local, 0);
             }

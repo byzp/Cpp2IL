@@ -13,8 +13,10 @@ internal static class X86ScalarFloatResults
     internal static int? OutputPrecision(Mnemonic mnemonic) => mnemonic switch
     {
         Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss
+            or Mnemonic.Cvtpd2ps or Mnemonic.Vcvtpd2ps
             or Mnemonic.Sqrtss or Mnemonic.Vsqrtss => 32,
         Mnemonic.Cvtsi2sd or Mnemonic.Vcvtsi2sd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd
+            or Mnemonic.Cvtps2pd or Mnemonic.Vcvtps2pd
             or Mnemonic.Sqrtsd or Mnemonic.Vsqrtsd or Mnemonic.Sqrtpd => 64,
         Mnemonic.Addsd or Mnemonic.Subsd or Mnemonic.Mulsd or Mnemonic.Divsd
             or Mnemonic.Vaddsd or Mnemonic.Vsubsd or Mnemonic.Vmulsd or Mnemonic.Vdivsd => 64,

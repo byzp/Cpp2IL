@@ -83,7 +83,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var localFloat4Packs = X86LocalFloat4Pack.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
             (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var localFloat4Lane0Starts, dispatches, nonReturning);
         var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs, icallSites);
-        var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand));
+        var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand), icallSites);
         Func<Instruction, bool>? constantCode = null;
         if (context.UnderlyingPointer != 0)
             constantCode = context.AppContext.Binary is LibCpp2IL.PE.PE constantPe
@@ -275,19 +275,50 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             return 0;
 
         var decoder = Decoder.Create(binary.is32Bit ? 32 : 64, new ByteArrayCodeReader(raw.Slice((int)rawAddress, length).ToArray()), thunkAddress);
-        
+        var headerSize = (ulong)(2 * binary.PointerSizeBytes);
+        var sawAdjust = false;
+
+        // Only follow genuine IL2CPP adjustor thunks: optional NOPs, at most one `add/lea thisReg, 2*ptrSize`
+        // (unboxing offset adjustment), followed immediately by a near unconditional `jmp`.
+        // Reject tail-call forwarding wrappers (e.g. `mov rcx, rdx; mov rax, [r8+38h]; ...; jmp otherMethod`)
+        // so MethodsByAddress is never polluted with a different method's entry point.
         for (var i = 0; i < 4; i++)
         {
             var instruction = decoder.Decode();
+            if (instruction.IsInvalid) return 0;
 
             if (instruction.FlowControl == FlowControl.UnconditionalBranch && instruction.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                 return instruction.NearBranchTarget;
 
-            if (instruction.FlowControl != FlowControl.Next)
-                return 0;
+            if (instruction.Mnemonic == Mnemonic.Nop)
+                continue;
+
+            if (!sawAdjust && IsAdjustorOffsetInstruction(instruction, headerSize, binary.is32Bit))
+            {
+                sawAdjust = true;
+                continue;
+            }
+
+            return 0;
         }
 
         return 0;
+
+        static bool IsAdjustorOffsetInstruction(Instruction ins, ulong expectedDelta, bool is32Bit)
+        {
+            if (ins.Op0Kind != OpKind.Register) return false;
+            var r = ins.Op0Register;
+            var validReg = is32Bit ? r is Register.ECX or Register.EDX : r is Register.RCX or Register.RDX or Register.RDI or Register.RSI;
+            if (!validReg) return false;
+            if (ins.Mnemonic == Mnemonic.Add && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == expectedDelta)
+                return true;
+            if (ins.Mnemonic == Mnemonic.Sub && ins.Op1Kind.IsImmediate() && unchecked((long)ins.GetImmediate(1)) == -(long)expectedDelta)
+                return true;
+            if (ins.Mnemonic == Mnemonic.Lea && ins.Op1Kind == OpKind.Memory && ins.MemoryBase == r
+                && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == expectedDelta)
+                return true;
+            return false;
+        }
     }
 
     public override ulong GetPureJumpTarget(ApplicationAnalysisContext context, ulong address)
@@ -515,9 +546,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Movd: // Mov but specifically dword
             case Mnemonic.Movq: // Mov but specifically qword
             case Mnemonic.Movdqa: // Movaps but multiple integers at once in theory
-            case Mnemonic.Cvtps2pd: // same, but float to double
             case Mnemonic.Cvtdq2pd: // int to double
-            case Mnemonic.Cvtpd2ps: // double to float
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
                 if (instruction.Mnemonic == Mnemonic.Movq && instruction.Op0Kind == OpKind.Register
                     && instruction.Op0Register.IsGPR64() && instruction.Op1Kind == OpKind.Register && instruction.Op1Register.GetSize() == 16)
@@ -594,6 +623,23 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.FloatConvert, ConvertOperand(instruction, 0),
                     ConvertScalarFloatOperand(instruction, instruction.OpCount - 1, widening, context),
                     Imm(widening ? 32 : 64), Imm(widening ? 64 : 32));
+                break;
+            case Mnemonic.Cvtps2pd:
+            case Mnemonic.Vcvtps2pd:
+            case Mnemonic.Cvtpd2ps:
+            case Mnemonic.Vcvtpd2ps:
+                if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                    && instruction.Op0Register.GetSize() == 16 && instruction.Op1Register.GetSize() == 16)
+                {
+                    var packedWidening = instruction.Mnemonic is Mnemonic.Cvtps2pd or Mnemonic.Vcvtps2pd;
+                    Add(instruction.IP, ISIL.OpCode.FloatConvert, ConvertOperand(instruction, 0),
+                        ConvertOperand(instruction, instruction.OpCount - 1),
+                        Imm(packedWidening ? 32 : 64), Imm(packedWidening ? 64 : 32));
+                }
+                else
+                {
+                    Add(instruction.IP, ISIL.OpCode.NotImplemented, new ISIL.StringLiteral(FormatInstruction(instruction)));
+                }
                 break;
             case Mnemonic.Cvttss2si:
             case Mnemonic.Cvttsd2si:

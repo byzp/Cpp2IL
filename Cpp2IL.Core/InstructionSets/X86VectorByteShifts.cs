@@ -16,7 +16,8 @@ internal static class X86VectorByteShifts
     internal sealed record Replacement(List<ISIL.Instruction> Instructions);
 
     internal static Dictionary<int, List<ISIL.Instruction>> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context,
-        System.Func<Instruction, int, ISIL.IOperand> convertOperand)
+        System.Func<Instruction, int, ISIL.IOperand> convertOperand,
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null)
     {
         var result = new Dictionary<int, List<ISIL.Instruction>>();
         if (!body.Any(ins => ins.Mnemonic == Mnemonic.Psrldq)) return result;
@@ -81,15 +82,36 @@ internal static class X86VectorByteShifts
                 }
                 if (use.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
                 {
-                    // On Windows x64, XMM0..XMM5 are volatile across calls. If a direct callee
-                    // provably does not read `reg`, the call kills `reg` cleanly without observing
-                    // the shifted lanes.
+                    // On Windows x64, XMM0..XMM5 are volatile across calls. If a callee provably
+                    // does not read `reg`, the call kills `reg` cleanly without observing shifted lanes.
                     var xmmReg = ToXmmRegister(reg);
-                    if (use.FlowControl == FlowControl.Call && use.Op0Kind == OpKind.NearBranch64
-                        && xmmReg is Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3 or Register.XMM4 or Register.XMM5
-                        && (xmmReg is Register.XMM4 or Register.XMM5
-                            || X86RegisterInputs.ForApplication(context.AppContext)?.DoesNotRead(use.NearBranchTarget, xmmReg) == true))
-                        continue;
+                    if (xmmReg is Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3 or Register.XMM4 or Register.XMM5)
+                    {
+                        if (use.FlowControl == FlowControl.Call && use.Op0Kind == OpKind.NearBranch64
+                            && (xmmReg is Register.XMM4 or Register.XMM5
+                                || X86RegisterInputs.ForApplication(context.AppContext)?.DoesNotRead(use.NearBranchTarget, xmmReg) == true
+                                || X86RegisterInputs.SemanticCallDoesNotRead(context.AppContext, use.NearBranchTarget, xmmReg)))
+                            continue;
+                        if (use.FlowControl == FlowControl.IndirectCall && context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false })
+                        {
+                            if (xmmReg is Register.XMM4 or Register.XMM5)
+                                continue;
+                            if (icallSites != null && icallSites.TryGetValue(cur, out var icallTarget))
+                            {
+                                var icallXmmName = X86Utils.GetRegisterName(xmmReg);
+                                var icallParams = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(icallTarget);
+                                if (!icallParams.Any(op => op is ISIL.Register r && r.Name == icallXmmName))
+                                    continue;
+                            }
+                            else if (xmmReg == Register.XMM0 && IsProvenInstanceIndirectCallSlot0Gp(body, cur))
+                            {
+                                // On Win64 non-variadic ABI, slot 0 is mutually exclusive between rcx and xmm0.
+                                // A proven IL2CPP virtual/interface/MethodInfo instance dispatch loading a non-float
+                                // GP value into rcx never reads xmm0.
+                                continue;
+                            }
+                        }
+                    }
                     valid = false;
                     break;
                 }
@@ -185,6 +207,43 @@ internal static class X86VectorByteShifts
         }
 
         return result;
+    }
+
+    private static bool IsProvenInstanceIndirectCallSlot0Gp(IReadOnlyList<Instruction> body, int callIdx)
+    {
+        var call = body[callIdx];
+        if (call.FlowControl != FlowControl.IndirectCall) return false;
+
+        // Verify the call target was loaded from a pointer dereference (`call [reg+off]` or `mov r, [reg+off]; ...; call r`)
+        // matching IL2CPP virtual/interface/MethodInfo dispatch, AND `rcx` (Win64 slot 0) was loaded as a non-float GP
+        // value within the same straight-line run preceding the call.
+        var sawRcxGp = false;
+        var sawMemTargetLoad = call.Op0Kind == OpKind.Memory && call.MemoryBase != Register.None && !call.IsIPRelativeMemoryOperand;
+        var targetFull = call.Op0Kind == OpKind.Register ? call.Op0Register.GetFullRegister() : Register.None;
+
+        for (var k = callIdx - 1; k >= 0 && k >= callIdx - 24; k--)
+        {
+            var pre = body[k];
+            if (pre.FlowControl != FlowControl.Next) break;
+            if (!sawRcxGp && pre.Op0Kind == OpKind.Register && pre.Op0Register.GetFullRegister() == Register.RCX)
+            {
+                if (pre.Mnemonic is Mnemonic.Mov or Mnemonic.Lea && pre.Op0Register == Register.RCX)
+                    sawRcxGp = true;
+                else
+                    break;
+            }
+            if (!sawMemTargetLoad && targetFull != Register.None
+                && pre.Op0Kind == OpKind.Register && pre.Op0Register.GetFullRegister() == targetFull)
+            {
+                if (pre.Mnemonic == Mnemonic.Mov && pre.Op1Kind == OpKind.Memory && pre.MemorySize.GetSize() == 8
+                    && pre.MemoryBase != Register.None && !pre.IsIPRelativeMemoryOperand)
+                    sawMemTargetLoad = true;
+                else
+                    break;
+            }
+            if (sawRcxGp && sawMemTargetLoad) return true;
+        }
+        return sawRcxGp && sawMemTargetLoad;
     }
 
     private static Register ToXmmRegister(Register fullReg)

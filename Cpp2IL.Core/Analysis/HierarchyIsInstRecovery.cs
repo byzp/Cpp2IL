@@ -571,7 +571,29 @@ internal static class HierarchyIsInstRecovery
         if (operand is not MemoryOperand { Base: LocalVariable hierLocal, Index: LocalVariable idxLocal, Scale: 8,
                 Addend: -8, WidthBits: 64, IsFloatingPoint: false, IsLocalStorage: false })
             return false;
-        if (!MetadataValueProof.SameValue(idxLocal, targetDepthLocal, definitions)) return false;
+        if (!MetadataValueProof.SameValue(idxLocal, targetDepthLocal, definitions))
+        {
+            IOperand unwrappedIdx = idxLocal;
+            var seenIdx = new HashSet<LocalVariable>();
+            var matchedDepth = false;
+            while (unwrappedIdx is LocalVariable il && seenIdx.Add(il) && definitions.TryGetValue(il, out var idxDef))
+            {
+                if (idxDef is { OpCode: OpCode.Move, Operands: [_, var iSrc] })
+                {
+                    if (MetadataValueProof.SameValue(iSrc, targetDepthLocal, definitions)) { matchedDepth = true; break; }
+                    unwrappedIdx = iSrc;
+                    continue;
+                }
+                if (idxDef is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var iSrc32, Immediate { Value: 32 }, Immediate { Value: 0 }] })
+                {
+                    if (MetadataValueProof.SameValue(iSrc32, targetDepthLocal, definitions)) { matchedDepth = true; break; }
+                    unwrappedIdx = iSrc32;
+                    continue;
+                }
+                break;
+            }
+            if (!matchedDepth) return false;
+        }
 
         // Verify hierLocal = [klassLocal + 0xC8]
         IOperand cur = hierLocal;
@@ -592,6 +614,9 @@ internal static class HierarchyIsInstRecovery
             if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
                 or OpCode.IntegerCompareFlag) continue;
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] })
+                continue;
+            if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, var insSrc, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+                && MetadataValueProof.SameValue(insSrc, targetDepthLocal, definitions))
                 continue;
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable hb, Index: null, Scale: 0, Addend: TypeHierarchyOffset64, WidthBits: 64 }] }
                 && MetadataValueProof.SameValue(hb, klassLocal, definitions))

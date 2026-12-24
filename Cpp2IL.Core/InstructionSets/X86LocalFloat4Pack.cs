@@ -81,6 +81,23 @@ internal static class X86LocalFloat4Pack
                 ];
                 isMemLoadStart = true;
             }
+            else if (first.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq
+                && first.Op0Kind == OpKind.Register && first.Op0Register.GetSize() == 16
+                && first.Op1Kind == OpKind.Memory && first.MemorySize.GetSize() == 8
+                && first.MemoryIndex == Register.None && first.MemoryBase != Register.None)
+            {
+                // `movsd/movq xmm, m64` loads 2 single lanes and zero-extends lanes 2..3.
+                packReg = first.Op0Register.GetFullRegister();
+                var zeroLane = new Lane(LaneKind.Zero, start, 0, null);
+                lanes =
+                [
+                    new Lane(LaneKind.Mem32, start, 0, null),
+                    new Lane(LaneKind.Mem32, start, 4, null),
+                    zeroLane,
+                    zeroLane,
+                ];
+                isMemLoadStart = true;
+            }
             else if (first.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
                 && first.Op0Kind == OpKind.Register && first.Op1Kind == OpKind.Register
                 && first.Op0Register == first.Op1Register && first.Op0Register.GetSize() == 16)
@@ -111,7 +128,7 @@ internal static class X86LocalFloat4Pack
 
             var chainSteps = new List<(int Index, Lane? CaptureLane)>();
             if (isScalarShuffleStart) chainSteps.Add((start, null));
-            var stores = new List<int>();
+            var stores = new List<(int Index, int LaneCount)>();
             var endIdx = start;
             var valid = true;
 
@@ -135,14 +152,22 @@ internal static class X86LocalFloat4Pack
                     continue;
                 }
 
-                // Store of packed 128-bit vector to memory (`movaps/movups/movdqa/movdqu [dst], packReg`).
-                if (ins.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                // Store of packed 128-bit vector (4 lanes) or 64-bit float pair (2 lanes) to memory.
+                var storeLaneCount = ins.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
                     && ins.Op0Kind == OpKind.Memory && ins.MemorySize.GetSize() == 16
                     && ins.MemoryIndex == Register.None && ins.MemoryBase != Register.None
-                    && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == packReg)
+                    && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == packReg
+                    ? 4
+                    : ins.Mnemonic is Mnemonic.Movsd or Mnemonic.Movq
+                        && ins.Op0Kind == OpKind.Memory && ins.MemorySize.GetSize() == 8
+                        && ins.MemoryIndex == Register.None && ins.MemoryBase != Register.None
+                        && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == packReg
+                        ? 2
+                        : 0;
+                if (storeLaneCount > 0)
                 {
-                    if (shufCount == 0 || lanes.Any(l => l.Kind == LaneKind.Dead)) { valid = false; break; }
-                    stores.Add(cur);
+                    if (shufCount == 0 || lanes.Take(storeLaneCount).Any(l => l.Kind == LaneKind.Dead)) { valid = false; break; }
+                    stores.Add((cur, storeLaneCount));
                     endIdx = cur;
                     continue;
                 }
@@ -170,7 +195,7 @@ internal static class X86LocalFloat4Pack
                     continue;
                 }
 
-                // Scalar lane-0 insert: `movss packReg, srcReg` or `movss packReg, m32`
+                // Scalar lane-0 insert: `movss packReg, srcReg` (preserves lanes 1..3) or `movss packReg, m32` (zeroes lanes 1..3).
                 if (ins.Mnemonic == Mnemonic.Movss
                     && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == packReg
                     && (ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() != packReg
@@ -178,7 +203,15 @@ internal static class X86LocalFloat4Pack
                 {
                     var snap = new ISIL.Register(null, "TEMP_FLOAT4_LANE_" + ++snapCount);
                     var captured = new Lane(LaneKind.CapturedReg, cur, 0, snap);
-                    lanes = [captured, lanes[1], lanes[2], lanes[3]];
+                    if (ins.Op1Kind == OpKind.Memory)
+                    {
+                        var zeroL = new Lane(LaneKind.Zero, cur, 0, null);
+                        lanes = [captured, zeroL, zeroL, zeroL];
+                    }
+                    else
+                    {
+                        lanes = [captured, lanes[1], lanes[2], lanes[3]];
+                    }
                     chainSteps.Add((cur, captured));
                     continue;
                 }
@@ -187,7 +220,10 @@ internal static class X86LocalFloat4Pack
                 break;
             }
 
-            if (!valid || shufCount == 0 || stores.Count == 0 || lanes.Any(l => l.Kind == LaneKind.Dead))
+            if (!valid || shufCount == 0 || stores.Count == 0)
+                continue;
+            var maxStoreLanes = stores.Max(s => s.LaneCount);
+            if (lanes.Take(maxStoreLanes).Any(l => l.Kind == LaneKind.Dead))
                 continue;
 
             // Verify `packReg` is completely dead after the last store across the CFG!
@@ -197,7 +233,7 @@ internal static class X86LocalFloat4Pack
             // Verify no step/store was already claimed.
             var allIndices = new HashSet<int> { start };
             foreach (var s in chainSteps) allIndices.Add(s.Index);
-            foreach (var st in stores) allIndices.Add(st);
+            foreach (var st in stores) allIndices.Add(st.Index);
             if (allIndices.Any(claimed.Contains)) continue;
 
             // Emit replacements!
@@ -205,8 +241,8 @@ internal static class X86LocalFloat4Pack
             var memLaneSnaps = new Dictionary<int, ISIL.Register>();
             if (isMemLoadStart)
             {
-                // Capture ONLY the 32-bit memory lanes that actually survived into the final 4 lanes!
-                foreach (var lane in lanes.Where(l => l.Kind == LaneKind.Mem32).Select(l => l.LaneOffset).Distinct().OrderBy(o => o))
+                // Capture ONLY the 32-bit memory lanes that actually survived into the stored lanes!
+                foreach (var lane in lanes.Take(maxStoreLanes).Where(l => l.Kind == LaneKind.Mem32).Select(l => l.LaneOffset).Distinct().OrderBy(o => o))
                 {
                     var snap = new ISIL.Register(null, "TEMP_FLOAT4_MEM_" + ++snapCount);
                     memLaneSnaps[lane] = snap;
@@ -216,7 +252,7 @@ internal static class X86LocalFloat4Pack
             }
             else if (isScalarShuffleStart)
             {
-                var initLane = lanes.FirstOrDefault(l => l.Kind == LaneKind.InitScalar);
+                var initLane = lanes.Take(maxStoreLanes).FirstOrDefault(l => l.Kind == LaneKind.InitScalar);
                 if (initLane.SnapReg != null)
                 {
                     startRows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move, initLane.SnapReg,
@@ -240,19 +276,19 @@ internal static class X86LocalFloat4Pack
                 }
             }
 
-            // Emit 4 scalar 32-bit float stores at each store site (skipping redundant identical back-to-back stores to same address).
-            (Register Base, ulong Disp)? prevStoreTarget = null;
-            foreach (var stIdx in stores)
+            // Emit scalar 32-bit float stores at each store site (skipping redundant identical back-to-back stores to same address).
+            (Register Base, ulong Disp, int Count)? prevStoreTarget = null;
+            foreach (var (stIdx, laneCount) in stores)
             {
                 var stIns = body[stIdx];
-                if (prevStoreTarget is { } prev && prev.Base == stIns.MemoryBase && prev.Disp == stIns.MemoryDisplacement64)
+                if (prevStoreTarget is { } prev && prev.Base == stIns.MemoryBase && prev.Disp == stIns.MemoryDisplacement64 && prev.Count == laneCount)
                 {
                     result[stIdx] = [new ISIL.Instruction(-1, ISIL.OpCode.Nop)];
                     continue;
                 }
-                prevStoreTarget = (stIns.MemoryBase, stIns.MemoryDisplacement64);
-                var stRows = new List<ISIL.Instruction>(4);
-                for (var li = 0; li < 4; li++)
+                prevStoreTarget = (stIns.MemoryBase, stIns.MemoryDisplacement64, laneCount);
+                var stRows = new List<ISIL.Instruction>(laneCount);
+                for (var li = 0; li < laneCount; li++)
                 {
                     var lane = lanes[li];
                     ISIL.IOperand laneVal = lane.Kind switch

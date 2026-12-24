@@ -172,7 +172,15 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
         if (NativeStackValueArguments.HasNestedAutoOrGenericLayout(value))
         {
             if (!NativeStackValueArguments.IsManagedWholeValueLayout(value))
-                return false;
+            {
+                // A single-field 8-byte AutoLayout struct holding one managed reference at offset 0
+                // (e.g. TaskAwaiter / single-ref wrapper) has a layout-independent managed leaf field.
+                var singleRefFields = value.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
+                if (!(singleRefFields.Length == 1 && singleRefFields[0].Offset == 0 && offset == 0 && width == ptrSize
+                    && TypeSizes.UnboxedSize(value, ptrSize) == ptrSize
+                    && NativeReferenceValueCopies.IsReference(singleRefFields[0].FieldType)))
+                    return false;
+            }
         }
         else
         {
