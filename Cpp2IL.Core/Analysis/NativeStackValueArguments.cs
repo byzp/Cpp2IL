@@ -26,8 +26,14 @@ internal static class NativeStackValueArguments
         method.RemoveExtraData(TypesKey);
         if (method.AppContext.Binary is not PE || method.AppContext.Binary.is32Bit) return;
         var graph = method.ControlFlowGraph!;
-        var calls = graph.Instructions.Where(instruction => instruction.IsCall && instruction.NativeArgumentRegisters == null)
-            .Select(instruction => (Call: instruction, Target: Target(instruction, method)))
+        var indirectTargets = graph.Instructions.Any(i => i.OpCode == OpCode.IndirectCall)
+            ? ResolveIndirectMethodInfoTargets(method, graph)
+            : [];
+        var calls = graph.Instructions
+            .Where(instruction => (instruction.IsCall && instruction.NativeArgumentRegisters == null)
+                || (instruction.OpCode == OpCode.IndirectCall && indirectTargets.ContainsKey(instruction)))
+            .Select(instruction => (Call: instruction, Target: instruction.OpCode == OpCode.IndirectCall
+                ? indirectTargets[instruction] : Target(instruction, method)))
             .Where(pair => pair.Target != null && (pair.Target.Parameters.Any(parameter => parameter.ParameterType.IsValueType
                 && NativeScalarValueLayout.Width(parameter.ParameterType) == null
                 && TypeSizes.UnboxedSize(parameter.ParameterType, method.AppContext.Binary.PointerSizeBytes) > 8)
@@ -41,8 +47,9 @@ internal static class NativeStackValueArguments
         var receivers = new HashSet<(ISIL.Instruction Call, int Index)>();
         foreach (var (call, target) in calls)
         {
-            var first = (call.OpCode == OpCode.Call ? 2 : 1) + (target!.IsStatic ? 0 : 1);
-            if (!target.IsStatic && target.Name == ".ctor" && target.DeclaringType is { IsValueType: true } receiver
+            var isIndirect = call.OpCode == OpCode.IndirectCall;
+            var first = (call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1) + (target!.IsStatic ? 0 : 1);
+            if (!isIndirect && !target.IsStatic && target.Name == ".ctor" && target.DeclaringType is { IsValueType: true } receiver
                 && TypeSizes.UnboxedSize(receiver, method.AppContext.Binary.PointerSizeBytes) > 8
                 && NativeReferenceValueCopies.ContainsReferences(receiver) && first > 0 && first - 1 < call.Operands.Count
                 && NativeStackReturnBuffers.Address(call.Operands[first - 1], states[call]) is { } receiverStart)
@@ -50,7 +57,8 @@ internal static class NativeStackValueArguments
                 var receiverSize = TypeSizes.UnboxedSize(receiver, method.AppContext.Binary.PointerSizeBytes);
                 if (receiverSize is <= 8 or > 4096 || receiverStart >= 0 || (long)receiverStart + receiverSize > 0)
                     throw new DecompilerException("Cannot prove private native value constructor storage");
-                if (receiver is GenericInstanceTypeAnalysisContext)
+                if (receiver is GenericInstanceTypeAnalysisContext
+                    || (receiver.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout)
                 {
                     if (!IsManagedWholeValueLayout(receiver)) continue;
                 }
@@ -62,16 +70,25 @@ internal static class NativeStackValueArguments
                 arguments[(call, first - 1)] = region;
                 receivers.Add((call, first - 1));
             }
-            for (var parameter = 0; parameter < target.Parameters.Count && first + parameter < call.Operands.Count; parameter++)
+            for (var parameter = 0; parameter < target.Parameters.Count; parameter++)
             {
+                var logicalSlot = (target.IsStatic ? 0 : 1) + parameter;
+                var opIndex = isIndirect
+                    ? (logicalSlot < 4 ? 2 + logicalSlot : 10 + (logicalSlot - 4))
+                    : first + parameter;
+                if (opIndex >= call.Operands.Count) continue;
                 var type = target.Parameters[parameter].ParameterType;
                 if (!type.IsValueType || NativeScalarValueLayout.Width(type) != null) continue;
                 var size = TypeSizes.UnboxedSize(type, method.AppContext.Binary.PointerSizeBytes);
-                if (size is <= 8 or > 4096 || NativeStackReturnBuffers.Address(call.Operands[first + parameter], states[call]) is not { } start)
+                if (size is <= 8 or > 4096 || NativeStackReturnBuffers.Address(call.Operands[opIndex], states[call]) is not { } start)
                     continue;
                 if (start >= 0 || (long)start + size > 0)
+                {
+                    if (isIndirect) continue;
                     throw new DecompilerException("Cannot prove a private native value argument copy");
-                if (type is GenericInstanceTypeAnalysisContext)
+                }
+                if (type is GenericInstanceTypeAnalysisContext
+                    || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout)
                 {
                     if (!IsManagedWholeValueLayout(type)) continue;
                 }
@@ -80,7 +97,7 @@ internal static class NativeStackValueArguments
                     RequireLayout(type, false, true);
                 }
                 var region = RegionAt(start, checked((int)size), type);
-                arguments[(call, first + parameter)] = region;
+                arguments[(call, opIndex)] = region;
             }
         }
         if (regions.Count == 0) return;
@@ -179,24 +196,172 @@ internal static class NativeStackValueArguments
         _ => null,
     };
 
+    private static readonly HashSet<string> Win64CalleeSavedXmm =
+    [
+        "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    ];
+
     private static void RequireCompleteVectorSource(MethodAnalysisContext method, ISIL.Instruction store)
     {
         // Scalar XMM writes do not define the other vector lanes. Type recovery
         // alone cannot prove a MOVAPS store captured every original input bit.
+        if (store.Operands[1] is VectorZeroLiteral) return;
         if (store.Operands[1] is Register source)
         {
-            var block = method.ControlFlowGraph!.Blocks.Single(candidate => candidate.Instructions.Contains(store));
-            for (var index = block.Instructions.IndexOf(store) - 1; index >= 0; index--)
+            var graph = method.ControlFlowGraph!;
+            var startBlock = graph.Blocks.Single(candidate => candidate.Instructions.Contains(store));
+            var startIdx = startBlock.Instructions.IndexOf(store);
+            var visited = new HashSet<(Graphs.Block, int)>();
+            if (ProveComplete(startBlock, startIdx - 1, source))
+                return;
+
+            bool ProveComplete(Graphs.Block block, int fromIdx, Register reg)
             {
-                var previous = block.Instructions[index];
-                if (previous.IsCall || previous.OpCode is OpCode.Invalid or OpCode.NotImplemented) break;
-                if (previous.Destination is not Register written || written != source) continue;
-                if (previous is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 128 }] }) return;
-                break;
+                for (var index = fromIdx; index >= 0; index--)
+                {
+                    var previous = block.Instructions[index];
+                    if (previous.OpCode is OpCode.Invalid or OpCode.NotImplemented) return false;
+                    if (previous.IsCall || previous.OpCode == OpCode.IndirectCall)
+                    {
+                        if (!Win64CalleeSavedXmm.Contains(reg.Name)) return false;
+                        continue;
+                    }
+                    if (previous.Destination is not Register written || written.Number != reg.Number) continue;
+                    if (previous is { OpCode: OpCode.Move, Operands: [_, VectorZeroLiteral or MemoryOperand { WidthBits: 128 } or StackOffset { WidthBits: 128 }] })
+                        return true;
+                    if (previous is { OpCode: OpCode.Move, Operands: [_, Register copied] })
+                    {
+                        reg = copied;
+                        continue;
+                    }
+                    return false;
+                }
+                if (block == graph.EntryBlock || block.Predecessors.Count == 0) return false;
+                if (!visited.Add((block, reg.Number))) return true;
+                foreach (var pred in block.Predecessors)
+                    if (!ProveComplete(pred, pred.Instructions.Count - 1, reg))
+                        return false;
+                return true;
             }
         }
         throw new DecompilerException("Cannot prove a complete native vector value copy source");
     }
+
+    private static Dictionary<ISIL.Instruction, MethodAnalysisContext> ResolveIndirectMethodInfoTargets(
+        MethodAnalysisContext method, Graphs.ISILControlFlowGraph graph)
+    {
+        var result = new Dictionary<ISIL.Instruction, MethodAnalysisContext>();
+        var app = method.AppContext;
+        var ptrSize = app.Binary.PointerSizeBytes;
+        var klassOffset = ptrSize == 8 ? 0x20 : 0x10;
+        var rgctxOffset = ptrSize == 8 ? 0xC0 : 0x60;
+
+        // Track register -> object (MethodAnalysisContext | TypeAnalysisContext | RgctxTable | FuncPtr(MethodAnalysisContext))
+        var outputs = graph.Blocks.ToDictionary(b => b, _ => new Dictionary<int, object>());
+        var queue = new Queue<Graphs.Block>(graph.Blocks);
+        var queued = new HashSet<Graphs.Block>(graph.Blocks);
+        var visits = 0;
+        while (queue.Count > 0 && ++visits <= 50000)
+        {
+            var block = queue.Dequeue(); queued.Remove(block);
+            var state = EntryState(block);
+            foreach (var ins in block.Instructions) Step(ins, state);
+            if (state.Count == outputs[block].Count && state.All(kv => outputs[block].TryGetValue(kv.Key, out var v) && ReferenceEquals(v, kv.Value)))
+                continue;
+            outputs[block] = state;
+            foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+
+        foreach (var block in graph.Blocks)
+        {
+            var state = EntryState(block);
+            foreach (var ins in block.Instructions)
+            {
+                if (ins.OpCode == OpCode.IndirectCall && ins.Operands.Count >= 2 && ins.Operands[0] is Register fnReg
+                    && state.TryGetValue(fnReg.Number, out var val) && val is FuncPtr fp)
+                {
+                    result[ins] = fp.Method;
+                }
+                Step(ins, state);
+            }
+        }
+        return result;
+
+        Dictionary<int, object> EntryState(Graphs.Block b)
+        {
+            if (b == graph.EntryBlock || b.Predecessors.Count == 0) return new Dictionary<int, object>();
+            var first = outputs[b.Predecessors[0]];
+            if (first.Count == 0) return new Dictionary<int, object>();
+            var s = new Dictionary<int, object>(first);
+            for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
+            {
+                var po = outputs[b.Predecessors[p]];
+                foreach (var kv in s.ToArray())
+                    if (!po.TryGetValue(kv.Key, out var v) || !ReferenceEquals(v, kv.Value))
+                        s.Remove(kv.Key);
+            }
+            return s;
+        }
+
+        void Step(ISIL.Instruction ins, Dictionary<int, object> state)
+        {
+            object? produced = null;
+            if (ins is { OpCode: OpCode.Move, Operands: [Register, var src] })
+            {
+                if (src is Register srcReg && state.TryGetValue(srcReg.Number, out var copied))
+                    produced = copied;
+                else if (src is MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } gmem)
+                {
+                    var va = unchecked((ulong)gmem.Addend);
+                    var mUsage = app.LibCpp2IlContext.GetMethodGlobalByAddress(va);
+                    if (mUsage is { IsValid: true } && app.ResolveContextForMethod(mUsage) is { } mCtx)
+                        produced = mCtx;
+                    else
+                    {
+                        var tUsage = app.LibCpp2IlContext.GetRawTypeGlobalByAddress(va);
+                        if (tUsage is { Type: LibCpp2IL.MetadataUsageType.TypeInfo, IsValid: true }
+                            && app.ResolveIl2CppType(tUsage.AsType()) is { } tCtx)
+                            produced = tCtx;
+                    }
+                }
+                else if (src is MemoryOperand { Base: Register baseReg, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem
+                    && state.TryGetValue(baseReg.Number, out var baseVal))
+                {
+                    if (baseVal is MethodAnalysisContext mi && mem.Addend is 0 or 8)
+                    {
+                        if (!mi.IsAbstract && mi is not ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }
+                            && mi is not OpenGenericSharedMethodAnalysisContext)
+                            produced = new FuncPtr(mi);
+                    }
+                    else if (baseVal is MethodAnalysisContext mi2 && mem.Addend == klassOffset && mi2.DeclaringType != null)
+                    {
+                        produced = mi2.DeclaringType;
+                    }
+                    else if (baseVal is TypeAnalysisContext ownerType && mem.Addend == rgctxOffset)
+                    {
+                        produced = new RgctxBox(ownerType);
+                    }
+                    else if (baseVal is RgctxBox rgctx && mem.Addend >= 0 && mem.Addend % ptrSize == 0)
+                    {
+                        var slot = (int)(mem.Addend / ptrSize);
+                        if (RgctxResolver.ResolveTypeEntry(rgctx.Owner, slot) is RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } rgMethod })
+                            produced = rgMethod;
+                    }
+                }
+            }
+            if (ins.Destination is Register dst)
+            {
+                state.Remove(dst.Number);
+                if (produced != null) state[dst.Number] = produced;
+            }
+            if (ins.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                foreach (var name in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
+                    state.Remove(new Register(null, name).Number);
+        }
+    }
+
+    private sealed class FuncPtr(MethodAnalysisContext m) { internal readonly MethodAnalysisContext Method = m; }
+    private sealed class RgctxBox(TypeAnalysisContext t) { internal readonly TypeAnalysisContext Owner = t; }
 
     internal static void RequireLayout(TypeAnalysisContext type, bool emitted)
         => RequireLayout(type, emitted, false);
@@ -213,7 +378,7 @@ internal static class NativeStackValueArguments
         => RequireLayout(type, emitted, allowReferences, new HashSet<TypeAnalysisContext>());
 
     // Whole-value managed layout proof for closed generic and/or AutoLayout value types
-    // (e.g., KeyValuePair<enum, Ref>, ValueTuple<Ref, int>) used ONLY for whole-value
+    // (e.g., KeyValuePair<enum, Ref>, ValueTuple<Ref, int>, MinMaxGradient) used ONLY for whole-value
     // managed transfers (return buffer binding, value argument binding, whole-struct copy,
     // initobj) where individual padding bytes are never observed and field accesses resolve
     // via managed ldfld/stfld rather than raw byte punning.
@@ -226,6 +391,28 @@ internal static class NativeStackValueArguments
         if (type is GenericInstanceTypeAnalysisContext)
             return MetadataValueProof.IsClosedClassToken(type)
                 && GenericInstanceFieldLayout.ComputeUnboxedLayout(type, ptrSize) is { } layout && layout.Size == size;
+        if (type.GenericParameters.Count == 0
+            && (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+            && type.BaseType?.FullName == "System.ValueType")
+        {
+            var fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
+            if (fields.Length == 0) return false;
+            var occupied = new bool[size];
+            foreach (var f in fields)
+            {
+                if (f.Offset < 0) return false;
+                var w = NativeScalarValueLayout.Width(f.FieldType)
+                    ?? (NativeReferenceValueCopies.IsReference(f.FieldType) ? ptrSize
+                        : f.FieldType.IsValueType && TypeSizes.UnboxedSize(f.FieldType, ptrSize) is var u && u > 0 ? (int?)u : null);
+                if (w is null or <= 0 || f.Offset + w.Value > size) return false;
+                for (var b = f.Offset; b < f.Offset + w.Value; b++)
+                {
+                    if (occupied[b]) return false;
+                    occupied[b] = true;
+                }
+            }
+            return true;
+        }
         try
         {
             RequireStorageLayout(type, emitted: false, allowReferences: true);

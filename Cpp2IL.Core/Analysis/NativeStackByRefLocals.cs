@@ -127,20 +127,24 @@ internal static class NativeStackByRefLocals
 
         // Also bind any private stack source range completely copied into a 16-byte candidate region via
         // same-block 128-bit `movaps/movups/movdqa` (e.g. ValueTuple<Ref, int> built at [rsp+20h] and copied
-        // into [rsp+30h] before `il2cpp_value_box(..., &[rsp+30h])`).
-        var reverseCopies = FindReverse16ByteCopies(graph, regions, TryAddOffsetCandidate);
+        // Reverse-propagate stack-to-stack struct copies (>=16B, single or multi-chunk, including
+        // zero-propagated chunks such as 24B List<T>.Enumerator / 40B Dictionary<K,V>.Enumerator copies).
+        var reverseCopies = FindReverseStructCopies(graph, regions, TryAddOffsetCandidate);
 
         // Validate all candidate regions in a single pass over graph.Instructions (O(N * log R) / O(N) instead of O(R * N)).
         var validRegions = FilterValidRegions(method, graph, states, rawTargetMap, boxCallMap, regions);
         if (validRegions.Count == 0) return;
 
-        // Replace verified reverse 16-byte stack copies with whole-struct `Move destStorage, srcStorage` before rewriting accesses.
+        // Replace verified reverse struct stack copies with whole-struct `Move destStorage, srcStorage` before rewriting accesses.
         var validSet = new HashSet<Region>(validRegions);
-        foreach (var (loadIns, storeIns, srcRegion, dstRegion) in reverseCopies)
+        foreach (var (deadLoads, stores, srcRegion, dstRegion) in reverseCopies)
         {
             if (!validSet.Contains(srcRegion) || !validSet.Contains(dstRegion)) continue;
-            loadIns.OpCode = OpCode.Nop; loadIns.SetOperands();
-            storeIns.OpCode = OpCode.Move; storeIns.SetOperands(dstRegion.Storage, srcRegion.Storage);
+            foreach (var load in deadLoads) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+            for (var s = 0; s < stores.Count - 1; s++) { stores[s].OpCode = OpCode.Nop; stores[s].SetOperands(); }
+            var last = stores[^1];
+            last.OpCode = OpCode.Move;
+            last.SetOperands(dstRegion.Storage, srcRegion.Storage);
         }
 
         var storageTypes = new Dictionary<string, TypeAnalysisContext>(
@@ -228,49 +232,177 @@ internal static class NativeStackByRefLocals
         }
     }
 
-    private static List<(Instruction Load, Instruction Store, Region Src, Region Dst)> FindReverse16ByteCopies(
+    private static List<(List<Instruction> DeadLoads, List<Instruction> Stores, Region Src, Region Dst)> FindReverseStructCopies(
         ISILControlFlowGraph graph, List<Region> regions, System.Func<int, TypeAnalysisContext, Region?> addAtOffset)
     {
-        var copies = new List<(Instruction, Instruction, Region, Region)>();
-        var initial = regions.Where(r => r.Size == 16).ToArray();
+        var copies = new List<(List<Instruction>, List<Instruction>, Region, Region)>();
+        var initial = regions.Where(r => r.Size >= 16 && r.Size <= 256).ToArray();
         if (initial.Length == 0) return copies;
+        var claimedStores = new HashSet<Instruction>();
         foreach (var block in graph.Blocks)
         {
             var insns = block.Instructions;
-            for (var i = 1; i < insns.Count; i++)
+            for (var i = 0; i < insns.Count; i++)
             {
-                if (insns[i] is not { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 128 } dstSlot, Register vecReg] })
+                if (insns[i] is not { OpCode: OpCode.Move, Operands: [StackOffset firstDst, _] })
                     continue;
-                var dstRegion = initial.FirstOrDefault(r => r.Start == dstSlot.Offset && r.Size == 16);
+                if (claimedStores.Contains(insns[i])) continue;
+                var dstRegion = initial.FirstOrDefault(r => firstDst.Offset >= r.Start && firstDst.Offset < r.End);
                 if (dstRegion == null) continue;
-                // Find the preceding 128-bit load into vecReg in the same block with no intervening calls or writes to vecReg.
-                for (var k = i - 1; k >= 0; k--)
+
+                // Gather contiguous non-overlapping stores into dstRegion inside a call-free segment starting at `i`.
+                var covered = new bool[dstRegion.Size];
+                var chunkStores = new List<(Instruction Store, int RelOff, int WidthBytes, IOperand SrcOp, int StoreIdx)>();
+                var complete = false;
+                for (var j = i; j < insns.Count; j++)
                 {
-                    var prev = insns[k];
-                    if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
-                    if (prev.Destination is Register dr && dr.Number == vecReg.Number)
+                    var cur = insns[j];
+                    if (cur.IsCall || cur.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                        break;
+                    if (cur is { OpCode: OpCode.Move, Operands: [StackOffset sSlot, var sVal] }
+                        && sSlot.Offset >= dstRegion.Start && sSlot.Offset < dstRegion.End)
                     {
-                        if (prev is { OpCode: OpCode.Move, Operands: [_, StackOffset { WidthBits: 128 } srcSlot] }
-                            && srcSlot.Offset != dstSlot.Offset)
-                        {
-                            // Ensure vecReg is not read after insns[i] in this block before being overwritten.
-                            var usedAfter = false;
-                            for (var j = i + 1; j < insns.Count; j++)
-                            {
-                                var aft = insns[j];
-                                if (aft.Operands.Any(o => o is Register r && r.Number == vecReg.Number && !ReferenceEquals(o, aft.Destination)))
-                                { usedAfter = true; break; }
-                                if (aft.Destination is Register ad && ad.Number == vecReg.Number) break;
-                            }
-                            if (!usedAfter && addAtOffset(srcSlot.Offset, dstRegion.Type) is { } srcRegion)
-                                copies.Add((prev, insns[i], srcRegion, dstRegion));
-                        }
+                        var rel = sSlot.Offset - dstRegion.Start;
+                        var wBytes = sSlot.WidthBits / 8;
+                        if (sSlot.WidthBits is not (8 or 16 or 32 or 64 or 128) || rel + wBytes > dstRegion.Size) break;
+                        var overlap = false;
+                        for (var b = rel; b < rel + wBytes; b++) { if (covered[b]) { overlap = true; break; } covered[b] = true; }
+                        if (overlap) break;
+                        chunkStores.Add((cur, rel, wBytes, sVal, j));
+                        if (covered.All(x => x)) { complete = true; break; }
+                    }
+                    else if (cur.Operands.Any(o => o is StackOffset so && so.Offset < dstRegion.End && (long)so.Offset + System.Math.Max(1, so.WidthBits / 8) > dstRegion.Start))
+                    {
                         break;
                     }
+                }
+                if (!complete) continue;
+
+                // Match each chunk to either a same-block load from `srcStart + relOff` or a zero-propagated chunk
+                // whose corresponding slice `[srcStart + relOff .. +w)` was also proven zero in the same call-free segment.
+                int? srcStart = null;
+                var deadLoads = new List<Instruction>();
+                var zeroChunks = new List<(int RelOff, int WidthBytes, int StoreIdx)>();
+                var valid = true;
+                var lastStoreIdx = chunkStores[^1].StoreIdx;
+
+                foreach (var (storeIns, relOff, wBytes, srcOp, storeIdx) in chunkStores)
+                {
+                    if (IsZeroConstantInSegment(insns, storeIdx, srcOp))
+                    {
+                        zeroChunks.Add((relOff, wBytes, storeIdx));
+                        continue;
+                    }
+                    if (srcOp is not Register vecReg) { valid = false; break; }
+                    Instruction? matchedLoad = null;
+                    int matchedSrcOff = 0;
+                    for (var k = storeIdx - 1; k >= 0; k--)
+                    {
+                        var prev = insns[k];
+                        if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
+                        if (prev.Destination is Register dr && dr.Number == vecReg.Number)
+                        {
+                            if (prev is { OpCode: OpCode.Move, Operands: [_, StackOffset srcSlot] }
+                                && srcSlot.WidthBits == wBytes * 8)
+                            {
+                                matchedLoad = prev;
+                                matchedSrcOff = srcSlot.Offset - relOff;
+                            }
+                            break;
+                        }
+                    }
+                    if (matchedLoad == null || matchedSrcOff == dstRegion.Start) { valid = false; break; }
+                    if (srcStart == null) srcStart = matchedSrcOff;
+                    else if (srcStart.Value != matchedSrcOff) { valid = false; break; }
+
+                    // Ensure `vecReg` is not read after `storeIdx` in this block before being overwritten (so load can be nopped).
+                    var usedAfter = false;
+                    for (var j = storeIdx + 1; j < insns.Count; j++)
+                    {
+                        var aft = insns[j];
+                        if (aft.Operands.Any(o => o is Register r && r.Number == vecReg.Number && !ReferenceEquals(o, aft.Destination)))
+                        { usedAfter = true; break; }
+                        if (aft.Destination is Register ad && ad.Number == vecReg.Number) break;
+                    }
+                    if (!usedAfter) deadLoads.Add(matchedLoad);
+                }
+
+                if (!valid || srcStart == null) continue;
+                var srcOff = srcStart.Value;
+                if (srcOff < dstRegion.End && (long)srcOff + dstRegion.Size > dstRegion.Start) continue;
+
+                // Verify every zero-propagated chunk was ALSO proven all-zero at `[srcOff + relOff .. +w)` before `storeIdx`.
+                foreach (var (relOff, wBytes, storeIdx) in zeroChunks)
+                {
+                    if (!SliceIsProvenZeroAt(insns, storeIdx, srcOff + relOff, wBytes))
+                    { valid = false; break; }
+                }
+                if (!valid) continue;
+
+                // Verify NO write to `src` occurs between the earliest chunk load and `lastStoreIdx`.
+                var earliest = deadLoads.Count > 0 ? deadLoads.Min(l => insns.IndexOf(l)) : chunkStores[0].StoreIdx;
+                for (var k = earliest; k < lastStoreIdx; k++)
+                {
+                    if (insns[k].Destination is StackOffset wso
+                        && wso.Offset < (long)srcOff + dstRegion.Size
+                        && (long)wso.Offset + System.Math.Max(1, wso.WidthBits / 8) > srcOff)
+                    { valid = false; break; }
+                }
+                if (!valid) continue;
+
+                if (addAtOffset(srcOff, dstRegion.Type) is { } srcRegion)
+                {
+                    var storesList = chunkStores.Select(c => c.Store).ToList();
+                    foreach (var s in storesList) claimedStores.Add(s);
+                    copies.Add((deadLoads, storesList, srcRegion, dstRegion));
+                    i = lastStoreIdx;
                 }
             }
         }
         return copies;
+
+        static bool IsZeroConstantInSegment(List<Instruction> insns, int beforeIdx, IOperand op)
+        {
+            if (op is VectorZeroLiteral or Immediate { Value: 0 }) return true;
+            if (op is not Register reg) return false;
+            for (var k = beforeIdx - 1; k >= 0; k--)
+            {
+                var prev = insns[k];
+                if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) return false;
+                if (prev.Destination is Register dr && dr.Number == reg.Number)
+                    return prev is { OpCode: OpCode.Move, Operands: [_, VectorZeroLiteral or Immediate { Value: 0 }] };
+            }
+            return false;
+        }
+
+        static bool SliceIsProvenZeroAt(List<Instruction> insns, int beforeIdx, int sliceStart, int sliceLen)
+        {
+            var zeroed = new bool[sliceLen];
+            var sliceEnd = sliceStart + sliceLen;
+            for (var k = beforeIdx - 1; k >= 0; k--)
+            {
+                var prev = insns[k];
+                if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
+                if (prev is { OpCode: OpCode.Move, Operands: [StackOffset slot, var val] })
+                {
+                    var w = slot.WidthBits / 8;
+                    if (w <= 0 || slot.Offset >= sliceEnd || slot.Offset + w <= sliceStart) continue;
+                    var isZero = IsZeroConstantInSegment(insns, k, val);
+                    var lo = System.Math.Max(sliceStart, slot.Offset);
+                    var hi = System.Math.Min(sliceEnd, slot.Offset + w);
+                    for (var b = lo; b < hi; b++)
+                    {
+                        if (!zeroed[b - sliceStart])
+                        {
+                            if (!isZero) return false;
+                            zeroed[b - sliceStart] = true;
+                        }
+                    }
+                    if (zeroed.All(x => x)) return true;
+                }
+            }
+            return zeroed.All(x => x);
+        }
     }
 
     private static TypeAnalysisContext? ResolveBoxType(IOperand operand, Dictionary<int, TypeAnalysisContext>? state, MethodAnalysisContext method)

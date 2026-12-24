@@ -85,7 +85,7 @@ public static class RgctxResolver
         return cache[index] = resolve();
     }
 
-    private static TypeAnalysisContext? ResolveTypeEntry(TypeAnalysisContext instance, int index)
+    internal static TypeAnalysisContext? ResolveTypeEntry(TypeAnalysisContext instance, int index)
     {
         var definition = (instance as GenericInstanceTypeAnalysisContext)?.GenericType ?? instance;
 

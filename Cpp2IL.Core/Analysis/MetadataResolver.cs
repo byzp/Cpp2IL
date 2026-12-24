@@ -193,17 +193,18 @@ public static class MetadataResolver
             for (var instIdx = 0; instIdx < block.Instructions.Count; instIdx++)
             {
                 var instruction = block.Instructions[instIdx];
-                // Normalize all-zero 128-bit stores to a 16-byte struct field into VectorZeroLiteral
-                // so IlGenerator emits clean initobj without requiring a typed 128-bit source local.
+                // Normalize all-zero 128-bit stores to a 16-byte struct field into a plain FieldReference + VectorZeroLiteral
+                // so IlGenerator emits clean initobj for any 16B value type (including closed generics / reference-bearing structs).
                 if (instruction.OpCode == OpCode.Move
                     && instruction.Operands is [MemoryOperand { Base: LocalVariable zBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } zMem, var zSrc]
-                    && zBase.Type != null && zSrc is not VectorZeroLiteral
+                    && zBase.Type != null
                     && TryResolveConstantBits(zSrc, 128, definitions, out var zLow, out var zHigh) && zLow == 0 && zHigh == 0
                     && FindFieldReference(zBase, zMem.Addend, allowInterior: false) is { } zField
+                    && zField.Offset == zField.Field.Offset
                     && zField.Field.FieldType.IsValueType
                     && TypeSizes.UnboxedSize(zField.Field.FieldType, method.AppContext.Binary.PointerSizeBytes) == 16)
                 {
-                    instruction.SetOperand(0, ResolveFieldAccess(zField, zMem, true));
+                    instruction.SetOperand(0, zField);
                     instruction.SetOperand(1, new VectorZeroLiteral());
                     changed = true;
                     continue;
@@ -285,9 +286,11 @@ public static class MetadataResolver
         var loadIdx = block.Instructions.IndexOf(loadIns);
         if (loadIdx < 0 || loadIdx >= storeIdx) return false;
 
-        // Require `vecReg` to be consumed ONLY by this store (or dead local stores inside the same block with no intervening calls).
+        // Require `vecReg` to be consumed ONLY by this store (or dead local stores / speculative unused
+        // call arguments on resolved calls whose signature does not take this operand).
         var cfg = method.ControlFlowGraph!;
         var deadUses = new List<Instruction>();
+        var speculativeCallArgs = new List<(Instruction Call, int OpIdx)>();
         foreach (var ins in cfg.Instructions)
         {
             if (ReferenceEquals(ins, storeIns) || ReferenceEquals(ins, loadIns)) continue;
@@ -298,6 +301,29 @@ public static class MetadataResolver
             {
                 deadUses.Add(ins);
                 continue;
+            }
+            // Allow speculative Win64 XMM argument slots on a resolved Call whose signature does not take a float/vector at that index.
+            if (ins.IsCall && ins.Operands.Count > 0 && ins.Operands[0] is MethodAnalysisContext callee)
+            {
+                var argStart = ins.OpCode == OpCode.Call ? 2 : 1;
+                var expectedCount = (callee.IsStatic ? 0 : 1) + callee.Parameters.Count;
+                var allSpeculative = true;
+                var indices = new List<int>();
+                for (var opI = 0; opI < ins.Operands.Count; opI++)
+                {
+                    if (!ReferenceEquals(ins.Operands[opI], vecReg))
+                    {
+                        if (KeyFunctionRecovery.ReadLocals(ins.Operands[opI]).Contains(vecReg)) { allSpeculative = false; break; }
+                        continue;
+                    }
+                    if (opI < argStart + expectedCount) { allSpeculative = false; break; }
+                    indices.Add(opI);
+                }
+                if (allSpeculative && indices.Count > 0)
+                {
+                    foreach (var idx in indices) speculativeCallArgs.Add((ins, idx));
+                    continue;
+                }
             }
             return false;
         }
@@ -354,6 +380,7 @@ public static class MetadataResolver
             storeInsns.Add(new Instruction(storeIns.Index, OpCode.Move, dstFieldRef, tmp));
         }
 
+        foreach (var (specCall, opIdx) in speculativeCallArgs) specCall.SetOperand(opIdx, new VectorZeroLiteral());
         foreach (var dead in deadUses) { dead.OpCode = OpCode.Nop; dead.SetOperands(); }
         loadIns.OpCode = OpCode.Nop; loadIns.SetOperands();
         storeIns.OpCode = OpCode.Nop; storeIns.SetOperands();

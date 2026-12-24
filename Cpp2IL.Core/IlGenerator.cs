@@ -2057,7 +2057,11 @@ public static class IlGenerator
                     && NativeFieldSpanAnalysisContext.Width(expectedType) == null)
                 {
                     if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out _)
-                        || (expectedType is GenericInstanceTypeAnalysisContext && NativeStackValueArguments.IsManagedWholeValueLayout(expectedType)))
+                        || ((expectedType is GenericInstanceTypeAnalysisContext
+                                || ((expectedType.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+                                    && (Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) > 16
+                                        || NativeReferenceValueCopies.ContainsReferences(expectedType))))
+                            && NativeStackValueArguments.IsManagedWholeValueLayout(expectedType)))
                     { /* initobj zero-initializes every managed field cleanly */ }
                     else if (NativeReferenceValueCopies.ContainsReferences(expectedType))
                         NativeReferenceValueCopies.RequireCompleteLayout(expectedType);

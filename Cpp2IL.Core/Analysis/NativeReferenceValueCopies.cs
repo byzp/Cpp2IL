@@ -29,9 +29,8 @@ internal static class NativeReferenceValueCopies
     {
         NativeStackValueArguments.RequireStorageLayout(type, true, true);
         var size = checked((int)TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes));
-        var initialized = new bool[size];
+        var occupied = new bool[size];
         Visit(type, 0);
-        if (initialized.Any(bit => !bit)) throw new DecompilerException("Native reference value copy observes unproven padding bytes");
         return size;
 
         void Visit(TypeAnalysisContext value, int start)
@@ -43,7 +42,11 @@ internal static class NativeReferenceValueCopies
                 if (width is { } bytes)
                 {
                     if (offset < 0 || offset + bytes > size) throw new DecompilerException("Native reference value fields exceed their storage");
-                    for (var index = offset; index < offset + bytes; index++) initialized[index] = true;
+                    for (var index = offset; index < offset + bytes; index++)
+                    {
+                        if (occupied[index]) throw new DecompilerException("Native reference value fields overlap in storage");
+                        occupied[index] = true;
+                    }
                 }
                 else Visit(field.FieldType, offset);
             }
@@ -103,7 +106,8 @@ internal static class NativeReferenceValueCopies
 
                 int size;
                 var isClosedGenericOrAuto = type is GenericInstanceTypeAnalysisContext
-                    || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout;
+                    || ((type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+                        && (TypeSizes.UnboxedSize(type, ptrSize) > 16 || ContainsReferences(type)));
                 if (isClosedGenericOrAuto)
                 {
                     if (!NativeStackValueArguments.IsManagedWholeValueLayout(type)) continue;

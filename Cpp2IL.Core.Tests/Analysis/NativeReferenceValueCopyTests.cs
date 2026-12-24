@@ -152,13 +152,13 @@ public class NativeReferenceValueCopyTests
 
     [TestCase("partial")] [TestCase("mixed")] [TestCase("changed source")]
     [TestCase("early read")] [TestCase("branch")] [TestCase("scalar lane")]
-    [TestCase("padding")] [TestCase("aligned source")]
+    [TestCase("misaligned")] [TestCase("aligned source")]
     public void UnprovenReferenceTransfersNeverBecomeRawReferenceBuffers(string kind)
     {
         var app=TestGameLoader.LoadSimple2019Game();new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
         var value=app.AssembliesByName["mscorlib"].GetTypeByFullName("System.ParamsArray")!;
         var fields=value.Fields.Where(f=>!f.IsStatic).ToArray();
-        if(kind=="padding")fields[2].OverrideFieldType=app.SystemTypes.SystemBooleanType;
+        if(kind=="misaligned")fields[2].OverrideFieldType=app.SystemTypes.SystemBooleanType;
         var assembly=new AssemblyDefinition("RejectedReferenceCopy"+Guid.NewGuid().ToString("N"),new Version(1,0,0,0));
         var module=new ModuleDefinition("RejectedReferenceCopy.dll",new AsmResolver.DotNet.AssemblyReference("mscorlib",new Version(4,0,0,0)));assembly.Modules.Add(module);
         var data=new TypeDefinition("Tests","Data",A.TypeAttributes.Public | A.TypeAttributes.SequentialLayout | A.TypeAttributes.Sealed,
@@ -166,7 +166,7 @@ public class NativeReferenceValueCopyTests
         for(var index=0;index<fields.Length;index++)
         {
             var signature=index==3 ? module.CorLibTypeFactory.Object.MakeSzArrayType()
-                : kind=="padding" && index==2 ? (TypeSignature)module.CorLibTypeFactory.Boolean : module.CorLibTypeFactory.Object;
+                : kind=="misaligned" && index==2 ? (TypeSignature)module.CorLibTypeFactory.Int32 : module.CorLibTypeFactory.Object;
             var field=new FieldDefinition(fields[index].Name,A.FieldAttributes.Public | A.FieldAttributes.InitOnly,signature);
             data.Fields.Add(field);fields[index].PutExtraData("AsmResolverField",field);
         }
@@ -184,7 +184,7 @@ public class NativeReferenceValueCopyTests
             "early read"=>"0f10010f1049100f29442420488b5424200f294c2430",
             "branch"=>"0f1001eb000f1049100f294424200f294c2430",
             "scalar lane"=>"f30f10010f294424200f1049100f294c2430",
-            "padding"=>"0f57c00f114424200f11442430",
+            "misaligned"=>"0f57c00f114424200f11442430",
             _=>"0f28010f2849100f294424200f294c2430",
         };
         var head=Hex("534883ec40"+transfer+"488d4c2420");
@@ -198,7 +198,46 @@ public class NativeReferenceValueCopyTests
             var error=Assert.Throws<DecompilerException>(()=>{Lift(context,program,0);IlGenerator.GenerateIl(context,method);});
             Assert.That(error!.Message,Does.Contain("native").IgnoreCase);
         }
-        finally {app.MethodsByAddress.Remove(128);if(kind=="padding")fields[2].OverrideFieldType=null;}
+        finally {app.MethodsByAddress.Remove(128);if(kind=="misaligned")fields[2].OverrideFieldType=null;}
+    }
+
+    [Test]
+    public void PaddedSequentialReferenceStructZeroInitRecoversCleanInitobj()
+    {
+        var app=TestGameLoader.LoadSimple2019Game();new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var value=app.AssembliesByName["mscorlib"].GetTypeByFullName("System.ParamsArray")!;
+        var fields=value.Fields.Where(f=>!f.IsStatic).ToArray();
+        fields[2].OverrideFieldType=app.SystemTypes.SystemBooleanType;
+        var assembly=new AssemblyDefinition("PaddedReferenceCopy"+Guid.NewGuid().ToString("N"),new Version(1,0,0,0));
+        var module=new ModuleDefinition("PaddedReferenceCopy.dll",new AsmResolver.DotNet.AssemblyReference("mscorlib",new Version(4,0,0,0)));assembly.Modules.Add(module);
+        var data=new TypeDefinition("Tests","Data",A.TypeAttributes.Public | A.TypeAttributes.SequentialLayout | A.TypeAttributes.Sealed,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System","ValueType"));module.TopLevelTypes.Add(data);value.PutExtraData("AsmResolverType",data);
+        for(var index=0;index<fields.Length;index++)
+        {
+            var signature=index==3 ? module.CorLibTypeFactory.Object.MakeSzArrayType()
+                : index==2 ? (TypeSignature)module.CorLibTypeFactory.Boolean : module.CorLibTypeFactory.Object;
+            var field=new FieldDefinition(fields[index].Name,A.FieldAttributes.Public | A.FieldAttributes.InitOnly,signature);
+            data.Fields.Add(field);fields[index].PutExtraData("AsmResolverField",field);
+        }
+        var owner=new TypeDefinition("Tests","Calls",A.TypeAttributes.Public,module.CorLibTypeFactory.Object.Type);module.TopLevelTypes.Add(owner);
+        var target=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Observe",app.SystemTypes.SystemObjectType,
+            MethodAttributes.Public | MethodAttributes.Static,[value]);
+        var targetDefinition=new MethodDefinition("Observe",A.MethodAttributes.Public | A.MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Object,[data.ToTypeSignature()]));owner.Methods.Add(targetDefinition);target.PutExtraData("AsmResolverMethod",targetDefinition);
+        Lift(target,Hex("488b01c3"),128);IlGenerator.GenerateIl(target,targetDefinition);app.MethodsByAddress[128]=[target];
+        var head=Hex("534883ec400f57c00f114424200f11442430488d4c2420");
+        var program=head.Concat(new byte[]{0xe8}).Concat(BitConverter.GetBytes(128-head.Length-5)).Concat(Hex("4883c4405bc3")).ToArray();
+        var context=new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType,"Run",app.SystemTypes.SystemObjectType,
+            MethodAttributes.Public | MethodAttributes.Static,[value,value]);
+        var method=new MethodDefinition("Run",A.MethodAttributes.Public | A.MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Object,[data.ToTypeSignature(),data.ToTypeSignature()]));owner.Methods.Add(method);
+        try
+        {
+            Lift(context,program,0);
+            IlGenerator.GenerateIl(context,method);
+            Assert.That(method.CilMethodBody!.Instructions.Any(i=>i.OpCode.Code==AsmResolver.PE.DotNet.Cil.CilCode.Initobj),Is.True);
+        }
+        finally {app.MethodsByAddress.Remove(128);fields[2].OverrideFieldType=null;}
     }
     private static byte[] Hex(string s)=>Convert.FromHexString(s);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]private delegate IntPtr NativeRun(IntPtr input);
