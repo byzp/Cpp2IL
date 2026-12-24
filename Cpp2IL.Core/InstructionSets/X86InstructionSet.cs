@@ -161,7 +161,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
                         new ISIL.StringLiteral("Unproven upper SIMD conversion lanes: " + FormatInstruction(native[index]))), native[index].IP);
                 else
-                    ConvertInstructionStatement(native[index], instructions, addresses, context);
+                {
+                    var emitIndirectXmm0 = !context.AppContext.Binary.is32Bit
+                        && native[index].FlowControl == FlowControl.IndirectCall
+                        && IndirectCallMayReturnXmm0(native, index, context);
+                    ConvertInstructionStatement(native[index], instructions, addresses, context, emitIndirectXmm0);
+                }
                 NormalizeDwordArithmetic(native[index], instructions, addresses);
                 if (nonReturning.Contains(index))
                     for (var i = start; i < instructions.Count; i++)
@@ -369,6 +374,83 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         return instructions;
     }
 
+    private static bool IndirectCallMayReturnXmm0(IReadOnlyList<Instruction> body, int callIndex, MethodAnalysisContext context)
+    {
+        if (callIndex + 1 >= body.Count) return false;
+        var byIp = new Dictionary<ulong, int>(body.Count);
+        for (var i = 0; i < body.Count; i++) byIp[body[i].IP] = i;
+        var xmm0Full = Register.XMM0.GetFullRegister();
+        var info = new InstructionInfoFactory();
+        var visited = new HashSet<int>();
+        var queue = new Queue<int>();
+        queue.Enqueue(callIndex + 1);
+        var visits = 0;
+        while (queue.Count > 0 && ++visits <= 256)
+        {
+            var idx = queue.Dequeue();
+            if (idx < 0 || idx >= body.Count || !visited.Add(idx)) continue;
+            var ins = body[idx];
+            if (ins.IsInvalid) continue;
+            if (ins.FlowControl == FlowControl.Return)
+            {
+                if (context.ReturnType.FullName is "System.Single" or "System.Double") return true;
+                continue;
+            }
+            if (ins.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register && ins.Op0Register.GetFullRegister() == xmm0Full)
+                continue;
+            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (ins.FlowControl == FlowControl.Call && ins.Op0Kind == OpKind.NearBranch64
+                    && context.AppContext.MethodsByAddress.TryGetValue(ins.NearBranchTarget, out var targets))
+                {
+                    foreach (var t in targets)
+                        if (context.AppContext.InstructionSet.GetParameterOperandsFromMethod(t)
+                            .Any(op => op is ISIL.Register r && r.Name == "xmm0"))
+                            return true;
+                }
+                continue;
+            }
+            var reads = false;
+            var fullWrite = false;
+            foreach (var used in info.GetInfo(ins).GetUsedRegisters())
+            {
+                if (used.Register.GetFullRegister() != xmm0Full) continue;
+                var preservesUpper = ins.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd && ins.Op1Kind == OpKind.Register;
+                if (used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
+                {
+                    if (!(preservesUpper && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == xmm0Full
+                        && ins.Op1Register.GetFullRegister() != xmm0Full))
+                        reads = true;
+                }
+                else if (used.Access == OpAccess.Write && used.Register.GetSize() >= 16
+                    && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == xmm0Full)
+                {
+                    fullWrite = true;
+                }
+            }
+            if (reads) return true;
+            if (fullWrite) continue;
+            if (ins.FlowControl == FlowControl.Next)
+            {
+                queue.Enqueue(idx + 1);
+            }
+            else if (ins.FlowControl == FlowControl.UnconditionalBranch)
+            {
+                if (ins.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64 && byIp.TryGetValue(ins.NearBranchTarget, out var t))
+                    queue.Enqueue(t);
+            }
+            else if (ins.FlowControl == FlowControl.ConditionalBranch)
+            {
+                queue.Enqueue(idx + 1);
+                if (ins.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64 && byIp.TryGetValue(ins.NearBranchTarget, out var t))
+                    queue.Enqueue(t);
+            }
+        }
+        return false;
+    }
+
     private void NormalizeDwordArithmetic(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses)
     {
         if (instruction.Op0Kind != OpKind.Register || instruction.Op0Register.GetSize() != 4
@@ -383,7 +465,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             destination, destination, destination, Imm(32), Imm(0)));
     }
 
-    private void ConvertInstructionStatement(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses, MethodAnalysisContext context)
+    private void ConvertInstructionStatement(Instruction instruction, List<ISIL.Instruction> instructions, List<ulong> addresses, MethodAnalysisContext context, bool emitIndirectXmm0Placeholder = false)
     {
         var callNoReturn = false;
         int operandSize;
@@ -401,11 +483,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         {
             var call = Add(source.IP, ISIL.OpCode.IndirectCall, ConvertOperand(source, 0), new ISIL.Register(null, "rax") /* return value */);
             CallingConventions.AddUnmanagedArguments(call, context.AppContext, source.IP);
-            if (!context.AppContext.Binary.is32Bit)
+            if (emitIndirectXmm0Placeholder)
             {
                 // On 64-bit x86, xmm0 is volatile and holds floating-point return values.
-                // Emitting a linked UnknownValue gives SSA a distinct xmm0 version per indirect
-                // call; DeadCodeEliminator drops it automatically when the call does not return in xmm0.
+                // Emitting a linked UnknownValue only when xmm0 is actually read downstream gives
+                // SSA a distinct xmm0 version for float/double indirect calls without polluting non-float calls.
                 Add(source.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, "xmm0"),
                     new ISIL.StringLiteral("floating return register of an indirect call")).NativeValueProducer = call;
             }

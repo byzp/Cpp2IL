@@ -2011,6 +2011,17 @@ internal static class NativeOutlinedHelperRecovery
     {
         if (app.Binary is not PE { is32Bit: false } pe || targetVa == 0 || app.MethodsByAddress.ContainsKey(targetVa))
             return null;
+        // Never hijack runtime helpers (null checks, throw helpers, exception factories, class inits, interface invokers)
+        // that happen to share a short structural body with a managed method (e.g. Instruction.NullCheck).
+        if (X86NullCheckHelpers.GetThrowTarget(app, targetVa) != 0
+            || X86ExceptionHelpers.IsPureRaiser(app, targetVa)
+            || X86ExceptionHelpers.GetStackResetRaiser(app, targetVa) != null
+            || X86ExceptionHelpers.GetThrownType(app, targetVa) != null
+            || X86ExceptionHelpers.GetDefaultFactoryType(app, targetVa) != null
+            || X86ExceptionHelpers.GetMessageFactory(app, targetVa) != null
+            || X86ClassInitHelpers.IsClassInitializer(app, targetVa)
+            || X86InterfaceInvoker.ForApplication(app)?.Describe(targetVa) != null)
+            return null;
         var buf = new byte[128];
         if (!TryComputeEntryPrefixFingerprint(pe, pe.GetRawBinaryContent(), targetVa, buf, out var fp) || fp.Count < 4)
             return null;
@@ -2019,7 +2030,7 @@ internal static class NativeOutlinedHelperRecovery
         if (!fpIndex.TryGetValue(fp, out var candVas) || candVas.Count > 32) return null;
 
         var targetCfg = DecodeBoundedFunction(pe, targetVa, ExactLtcgMaxInsns);
-        if (targetCfg == null) return null;
+        if (targetCfg == null || targetCfg.Instructions.Count(i => i.Mnemonic != Mnemonic.Nop) < 6) return null;
 
         var matchedVas = new List<ulong>();
         foreach (var candVa in candVas)
