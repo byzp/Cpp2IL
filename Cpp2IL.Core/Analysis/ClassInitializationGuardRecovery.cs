@@ -75,6 +75,8 @@ internal static class ClassInitializationGuardRecovery
                     }
                     if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
                         continue;
+                    if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, LocalVariable or Immediate, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+                        continue;
                     valid = false;
                     break;
                 }
@@ -98,7 +100,8 @@ internal static class ClassInitializationGuardRecovery
                     if (!region.Contains(merge.Predecessors[edge])) continue;
                     if (phi.Operands.Count <= edge + 1) { phisOk = false; break; }
                     var initVal = phi.Operands[edge + 1];
-                    if (MetadataValueProof.SameValue(initVal, bypassVal, definitions)) continue;
+                    if (MetadataValueProof.SameValue(initVal, bypassVal, definitions)
+                        || MetadataValueProof.SameValue(PeelInsert(initVal, definitions), PeelInsert(bypassVal, definitions), definitions)) continue;
                     if (ChasesTo(initVal, callResult, definitions)
                         && MetadataValueProof.ExactType(bypassVal, definitions, method) is { } bypassType
                         && NativeMethodInfoDispatchRecovery.SameType(bypassType, pred.Type))
@@ -137,6 +140,18 @@ internal static class ClassInitializationGuardRecovery
         DeadCodeEliminator.Run(method);
         method.DominatorInfo = new DominatorInfo(cfg);
         return true;
+
+        static IOperand PeelInsert(IOperand op, Dictionary<LocalVariable, Instruction> defs)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (op is LocalVariable lv && seen.Add(lv) && defs.TryGetValue(lv, out var d))
+            {
+                if (d is { OpCode: OpCode.Move, Operands: [_, var s] }) { op = s; continue; }
+                if (d is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var s2, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }) { op = s2; continue; }
+                break;
+            }
+            return op;
+        }
 
         static bool ChasesTo(IOperand op, LocalVariable target, Dictionary<LocalVariable, Instruction> defs)
         {

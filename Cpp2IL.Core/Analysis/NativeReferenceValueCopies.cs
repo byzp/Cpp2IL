@@ -108,7 +108,7 @@ internal static class NativeReferenceValueCopies
                 {
                     // Check if firstStore writes into a >8B struct field of a class/struct/ByRef owner!
                     var ownerType = destType is ByRefTypeAnalysisContext b ? b.ElementType : destType;
-                    if (ownerType != null && ownerType is not (ReferencedTypeAnalysisContext and not GenericInstanceTypeAnalysisContext)
+                    if (ownerType != null && ownerType is not (ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext))
                         && ownerType is not PointerTypeAnalysisContext)
                     {
                         var matched = FindContainingStructField(ownerType, addFieldBaseOffset + firstStore.Addend, ptrSize);
@@ -177,6 +177,7 @@ internal static class NativeReferenceValueCopies
 
                 var stores = new List<Instruction>(); var reads = new List<Instruction>();
                 var nonZeroFieldStores = new List<Instruction>();
+                var postCopyOverrides = new List<Instruction>();
                 var covered = new bool[size];
                 LocalVariable? sourceValue = null;
                 long sourceBaseOffset = 0;
@@ -193,17 +194,43 @@ internal static class NativeReferenceValueCopies
                         var widthBytes = store.WidthBits / 8;
                         if (store.WidthBits is not (8 or 16 or 32 or 64 or 128) || relOff < 0 || relOff + widthBytes > size)
                         { valid = false; break; }
+                        var allAlreadyCovered = true;
+                        var anyAlreadyCovered = false;
                         for (var offset = (int)relOff; offset < relOff + widthBytes; offset++)
                         {
-                            if (covered[offset]) { valid = false; break; }
-                            covered[offset] = true;
+                            if (covered[offset]) anyAlreadyCovered = true;
+                            else allAlreadyCovered = false;
                         }
-                        if (!valid) break;
+                        if (anyAlreadyCovered)
+                        {
+                            // Allow an interleaved scalar/reference field overwrite of bytes already covered by an
+                            // earlier source chunk (e.g. `movups [tmp], xmm0; mov [tmp], rdx; movups [tmp+10h], xmm1`),
+                            // keeping the overwrite right after the coalesced whole-struct copy.
+                            if (allAlreadyCovered && sourceValue != null && widthBytes <= 8
+                                && !KeyFunctionRecovery.ReadLocals(source).Contains(destination)
+                                && !KeyFunctionRecovery.ReadLocals(source).Contains(sourceValue))
+                            {
+                                postCopyOverrides.Add(instruction);
+                                continue;
+                            }
+                            valid = false; break;
+                        }
+                        for (var offset = (int)relOff; offset < relOff + widthBytes; offset++)
+                            covered[offset] = true;
                         var origin = Resolve(source);
                         if (origin is VectorZeroLiteral or Immediate { Value: 0 } or DoubleLiteral { Value: 0.0 } or FloatLiteral { Value: 0.0f })
                         {
-                            if (sourceValue != null) { valid = false; break; }
-                            zero = true;
+                            if (sourceValue != null)
+                            {
+                                // Allow zero-forwarded chunk inside a source copy when the source struct's exact
+                                // slice [sourceBaseOffset + relOff .. + widthBytes) was zero-initialized in the same block!
+                                if (!SourceSliceZeroedInBlock(body, firstRead, sourceValue, sourceBaseOffset + relOff, widthBytes))
+                                { valid = false; break; }
+                            }
+                            else
+                            {
+                                zero = true;
+                            }
                         }
                         else if (nonZeroFieldStores.Count == 0 && origin is LocalVariable vector && definitions.TryGetValue(vector, out var load)
                             && load is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0 } memory] }
@@ -218,7 +245,8 @@ internal static class NativeReferenceValueCopies
                             {
                                 if (memory.Addend != relOff) { valid = false; break; }
                             }
-                            else if (!memory.IsLocalStorage && srcType is not (GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext or PointerTypeAnalysisContext))
+                            else if (!memory.IsLocalStorage && srcType is not (ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext))
+                                && srcType is not PointerTypeAnalysisContext)
                             {
                                 curSrcField = FindContainingStructField(srcType, memory.Addend, ptrSize);
                                 if (curSrcField == null || curSrcField.FieldType.FullName != type.FullName
@@ -260,7 +288,8 @@ internal static class NativeReferenceValueCopies
                             // The source must stay stable and the partially
                             // written destination must remain unobserved.
                             var cluster = body.Skip(firstRead).Take(end - firstRead + 1).ToArray();
-                            if (cluster.Any(i => !stores.Contains(i) && !reads.Contains(i) && !PrivateIndependent(i, destination, sourceValue, isReturnBufferAlias)))
+                            if (cluster.Any(i => !stores.Contains(i) && !reads.Contains(i) && !postCopyOverrides.Contains(i)
+                                && !PrivateIndependent(i, destination, sourceValue, isReturnBufferAlias)))
                             { valid = false; break; }
                             var clobberedSpeculativeUses = new List<(Instruction Call, int OpIdx)>();
                             foreach (var read in reads)
@@ -316,13 +345,16 @@ internal static class NativeReferenceValueCopies
                             }
 
                             foreach (var removed in stores.Concat(reads)) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
-                            instruction.OpCode = OpCode.Move;
                             IOperand srcOp = zero
                                 ? new VectorZeroLiteral()
                                 : sourceField != null
                                     ? new FieldReference(sourceField, sourceValue!, sourceField.Offset)
                                     : sourceValue!;
-                            instruction.SetOperands(dstOp, srcOp);
+                            // If post-copy field overrides were interleaved mid-copy, emit the whole-struct copy
+                            // at stores[0] (BEFORE the overrides) so the overrides win in exact native order.
+                            var copySlot = postCopyOverrides.Count > 0 ? stores[0] : instruction;
+                            copySlot.OpCode = OpCode.Move;
+                            copySlot.SetOperands(dstOp, srcOp);
                             changed = true; position = end;
                             break;
                         }
@@ -353,11 +385,43 @@ internal static class NativeReferenceValueCopies
             return operand;
         }
 
+        bool SourceSliceZeroedInBlock(Instruction[] blkBody, int beforeIdx, LocalVariable srcOwner, long sliceOff, int sliceWidth)
+        {
+            var zeroCov = new bool[sliceWidth];
+            for (var k = beforeIdx - 1; k >= 0; k--)
+            {
+                var p = blkBody[k];
+                if (p.IsCall || p.OpCode is OpCode.IndirectCall) return false;
+                if (p is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null, Scale: 0 } mm, var mv] }
+                    && ReferenceEquals(mb, srcOwner) && mm.Addend < sliceOff + sliceWidth && mm.Addend + System.Math.Max(1, mm.WidthBits / 8) > sliceOff)
+                {
+                    var r = Resolve(mv);
+                    if (r is not (VectorZeroLiteral or Immediate { Value: 0 } or DoubleLiteral { Value: 0.0 } or FloatLiteral { Value: 0.0f }))
+                        return false;
+                    var ovS = System.Math.Max(sliceOff, mm.Addend);
+                    var ovE = System.Math.Min(sliceOff + sliceWidth, mm.Addend + mm.WidthBits / 8);
+                    for (var b = (int)(ovS - sliceOff); b < (int)(ovE - sliceOff); b++) zeroCov[b] = true;
+                    if (zeroCov.All(x => x)) return true;
+                }
+            }
+            return zeroCov.All(x => x);
+        }
+
         bool SafeSource(LocalVariable value) => IsSafeSource(graph, value);
     }
 
     internal static FieldAnalysisContext? FindContainingStructField(TypeAnalysisContext ownerType, long offset, int ptrSize)
     {
+        if (ownerType is GenericParameterTypeAnalysisContext gp)
+        {
+            foreach (var constraint in gp.ConstraintTypes)
+            {
+                if (constraint.IsInterface || constraint.IsValueType) continue;
+                if (FindContainingStructField(constraint, offset, ptrSize) is { } matched)
+                    return matched;
+            }
+            return null;
+        }
         if (ownerType is GenericInstanceTypeAnalysisContext git)
         {
             if (!MetadataValueProof.IsClosedClassToken(git)

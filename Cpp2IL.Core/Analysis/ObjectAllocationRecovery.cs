@@ -17,7 +17,7 @@ internal static class ObjectAllocationRecovery
         foreach (var instruction in instructions)
         {
             if (instruction is { OpCode: OpCode.Newobj, Operands: [LocalVariable directResult, TypeAnalysisContext directType] }
-                && CanAllocate(directType))
+                && CanAllocate(directType, context))
             {
                 if (!ReferenceEquals(directResult.Type, directType))
                 {
@@ -27,7 +27,7 @@ internal static class ObjectAllocationRecovery
                 continue;
             }
             if (instruction is not { OpCode: OpCode.Newobj, Operands: [LocalVariable result, LocalVariable klass] }
-                || MetadataValueProof.ExactType(klass, definitions) is not { } type || !CanAllocate(type)) continue;
+                || MetadataValueProof.ExactType(klass, definitions, context) is not { } type || !CanAllocate(type, context)) continue;
             // Consume the proven token while SSA still describes every input.
             // This does not load or manufacture an Il2CppClass* in managed code.
             // The original metadata initializer and any other use remain live.
@@ -50,12 +50,16 @@ internal static class ObjectAllocationRecovery
             while (type is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
                 && definition is { OpCode: OpCode.Move, Operands: [_, var source] }) type = source;
         }
-        if (type is not TypeAnalysisContext exact || !CanAllocate(exact))
+        if (type is not TypeAnalysisContext exact || !CanAllocate(exact, context))
             throw new DecompilerException("Cannot prove an ordinary concrete reference type for object allocation");
         return exact;
     }
 
-    internal static bool CanAllocate(TypeAnalysisContext type) => KeyFunctionRecovery.IsInstTarget(type) && !ContainsGenericVariable(type)
+    internal static bool CanAllocate(TypeAnalysisContext type, MethodAnalysisContext? method = null) =>
+        KeyFunctionRecovery.IsInstTarget(type)
+        && (method is OpenGenericSharedMethodAnalysisContext
+            ? MetadataValueProof.IsValidClassTokenInMethod(type, method)
+            : !ContainsGenericVariable(type))
         && !type.IsValueType && !type.IsAbstract && !type.IsInterface
         && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext) && type.FullName != "System.String";
 

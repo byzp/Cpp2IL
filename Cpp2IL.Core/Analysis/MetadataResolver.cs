@@ -260,7 +260,16 @@ public static class MetadataResolver
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable storeBase, Index: null, Scale: 0, IsLocalStorage: false } storeMem, var storeSrc]
                     && storeMem.WidthBits is 16 or 32 or 64 or 128 && storeMem.RequiredAlignment == 0
                     && (TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
-                        || TryNarrowConstantZeroOverTrailingPadding(instruction, storeBase, storeMem, storeSrc, definitions, method)))
+                        || TryNarrowConstantZeroOverTrailingPadding(instruction, storeBase, storeMem, storeSrc, definitions, method)
+                        || TryNarrowTrailingPadding64BitStore(block, instruction, storeBase, storeMem, storeSrc, definitions, method)))
+                {
+                    changed = true;
+                    continue;
+                }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable localPadBase, Index: null, Scale: 0, IsLocalStorage: true, WidthBits: 64 } localPadMem, var localPadSrc]
+                    && localPadMem.RequiredAlignment == 0
+                    && IsManagedWholeValueLocal(localPadBase)
+                    && TryNarrowTrailingPadding64BitStore(block, instruction, localPadBase, localPadMem, localPadSrc, definitions, method))
                 {
                     changed = true;
                     continue;
@@ -867,6 +876,67 @@ public static class MetadataResolver
         storeIns.SetOperands();
         block.Instructions.InsertRange(storeIdx + 1, fieldStores);
         storeIdx += fieldStores.Count;
+        return true;
+    }
+
+    // Narrows a 64-bit store covering a 4-byte scalar struct field + 4 bytes of trailing struct
+    // alignment padding (e.g. `movsd xmm0, [enum1+0x20]; movsd [enum2+0x20], xmm0` copying
+    // 4-byte `Dictionary.Enumerator._getEnumeratorRetType` + 4B padding) to exact 32-bit accesses.
+    private static bool TryNarrowTrailingPadding64BitStore(Block block, Instruction instruction, LocalVariable storeBase,
+        MemoryOperand storeMem, IOperand rawSource, Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (storeBase.Type == null || storeMem.WidthBits != 64) return false;
+        var owner = storeBase.Type is ByRefTypeAnalysisContext br ? br.ElementType : storeBase.Type;
+        if (!owner.IsValueType || owner.IsEnumType) return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var ownerSize = TypeSizes.UnboxedSize(owner, ptrSize);
+        if (ownerSize <= 0 || storeMem.Addend < 0 || storeMem.Addend + 8 > ownerSize) return false;
+
+        var start = storeMem.Addend;
+        var end = start + 8;
+        var fieldRef = FindFieldReference(storeBase, start, allowInterior: false);
+        if (fieldRef == null || fieldRef.Offset != fieldRef.Field.Offset) return false;
+        if (NativeScalarValueLayout.Width(fieldRef.Field.FieldType) != 4) return false;
+
+        var checkStart = start + 4;
+        if (owner is GenericInstanceTypeAnalysisContext git)
+        {
+            if (!MetadataValueProof.IsClosedClassToken(git)
+                || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, checkStart, end, out var trailing)
+                || trailing.Count != 0)
+                return false;
+        }
+        else
+        {
+            foreach (var f in owner.Fields)
+            {
+                if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+                var fSz = NativeFieldSpanAnalysisContext.Width(f.FieldType)
+                    ?? (f.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(f.FieldType, ptrSize) : ptrSize);
+                if (fSz is null or <= 0) return false;
+                if (f.Offset < end && f.Offset + fSz.Value > checkStart) return false;
+            }
+        }
+
+        // Only narrow when rawSource is a single-use 64-bit load in the same block (narrowing both load and store to 32-bit).
+        if (rawSource is not LocalVariable srcLocal || !definitions.TryGetValue(srcLocal, out var srcDef)
+            || srcDef is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 64, Index: null, Scale: 0 } srcMem] })
+            return false;
+        if (block.Instructions.IndexOf(srcDef) < 0) return false;
+        var cfg = method.ControlFlowGraph!;
+        if (cfg.Instructions.Any(other => !ReferenceEquals(other, instruction) && !ReferenceEquals(other, srcDef)
+            && DeadCodeEliminator.UsedLocals(other).Contains(srcLocal)))
+            return false;
+
+        var isFloatField = fieldRef.Field.FieldType.FullName == "System.Single";
+        srcMem.WidthBits = 32;
+        srcMem.IsFloatingPoint = isFloatField;
+        srcMem.SignExtend = false;
+        srcMem.ClearUpper32 = !isFloatField;
+        srcDef.SetOperand(1, srcMem);
+        srcLocal.Type = fieldRef.Field.FieldType;
+
+        instruction.SetOperand(0, fieldRef);
         return true;
     }
 

@@ -832,7 +832,7 @@ internal static class NativeOutlinedHelperRecovery
     private static MethodAnalysisContext? ProveUcrtCosf(ApplicationAnalysisContext app, ulong address)
     {
         if (app.Binary is not PE { is32Bit: false } pe) return null;
-        if (!pe.TryReadReadOnlyExecutableBytes(address, 1024, out var bytes) || bytes.Length < 128) return null;
+        if (!pe.TryReadReadOnlyExecutableBytes(address, 1400, out var bytes) || bytes.Length < 128) return null;
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
         decoder.IP = address;
 
@@ -848,13 +848,14 @@ internal static class NativeOutlinedHelperRecovery
         var sawSinfTinyConst = false;
         var prevAddEax1 = false;
 
-        for (var i = 0; i < 180 && decoder.IP < address + (ulong)bytes.Length; i++)
+        for (var i = 0; i < 260 && decoder.IP < address + (ulong)bytes.Length; i++)
         {
             var ins = decoder.Decode();
             if (ins.IsInvalid) break;
 
             if (ins.Mnemonic == Mnemonic.Cvtss2sd && ins.Op0Register == NativeReg.XMM0) sawCvtS2D = true;
             if (ins.Mnemonic == Mnemonic.Cvtsd2ss && ins.Op0Register == NativeReg.XMM0) sawCvtD2S = true;
+            if (sawCvtD2S && ins.Mnemonic == Mnemonic.Ret) break;
             if (ins.Mnemonic == Mnemonic.Btr && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FUL) sawBtr63 = true;
 
             if (ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register && ins.Op0Register == NativeReg.EAX
@@ -1653,7 +1654,7 @@ internal static class NativeOutlinedHelperRecovery
             }
         }
 
-        // Case 2: MethodInfo*-free LTCG duplicate on a known closed receiver type (e.g. RepeatedField<int>.get_Item).
+        // Case 2: MethodInfo*-free LTCG duplicate on a known closed receiver type (class, struct ref, or &struct).
         IOperand? rcxOp = null;
         if (call.NativeArgumentRegisters is { } nativeRegs)
         {
@@ -1664,9 +1665,14 @@ internal static class NativeOutlinedHelperRecovery
         {
             rcxOp = call.Operands[argStart];
         }
-        if (rcxOp is LocalVariable { Type: { } recvType }
-            && recvType is not PointerTypeAnalysisContext and not ByRefTypeAnalysisContext
-            && MetadataValueProof.IsClosedClassToken(recvType))
+        var recvType = rcxOp switch
+        {
+            LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true } vt } } => vt,
+            AddressOf { Target: LocalVariable { Type: { IsValueType: true } vt2 } } => vt2,
+            LocalVariable { Type: { } directT } when directT is not PointerTypeAnalysisContext and not ByRefTypeAnalysisContext => directT,
+            _ => null,
+        };
+        if (recvType != null && MetadataValueProof.IsClosedClassToken(recvType))
         {
             var matchedVa = 0UL;
             var checkedVas = new HashSet<ulong>();
@@ -1686,7 +1692,7 @@ internal static class NativeOutlinedHelperRecovery
                 if (candidateVa == 0 || candidateVa == targetVa || !checkedVas.Add(candidateVa)
                     || !method.AppContext.MethodsByAddress.ContainsKey(candidateVa))
                     continue;
-                if (cache.ExactDuplicates.GetOrAdd((targetVa, candidateVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2)))
+                if (cache.ExactDuplicates.GetOrAdd((targetVa, candidateVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2, method.AppContext)))
                 {
                     if (matchedVa != 0 && matchedVa != candidateVa) return false;
                     matchedVa = candidateVa;
@@ -1719,7 +1725,7 @@ internal static class NativeOutlinedHelperRecovery
         return true;
     }
 
-    private static bool AreExactCfgDuplicates(PE pe, ulong vaA, ulong vaB)
+    private static bool AreExactCfgDuplicates(PE pe, ulong vaA, ulong vaB, ApplicationAnalysisContext? app = null)
     {
         var cfgA = DecodeBoundedFunction(pe, vaA, 256);
         var cfgB = DecodeBoundedFunction(pe, vaB, 256);
@@ -1728,6 +1734,10 @@ internal static class NativeOutlinedHelperRecovery
         var listB = cfgB.Instructions.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
         if (listA.Count == 0 || listA.Count != listB.Count)
             return false;
+
+        var flagsA = app != null ? CollectInitGuardFlags(listA, app) : null;
+        var flagsB = app != null ? CollectInitGuardFlags(listB, app) : null;
+        var flagMap = new Dictionary<ulong, ulong>();
 
         var idxA = new Dictionary<ulong, int>(listA.Count);
         var idxB = new Dictionary<ulong, int>(listB.Count);
@@ -1757,7 +1767,20 @@ internal static class NativeOutlinedHelperRecovery
                         if (a.IsIPRelativeMemoryOperand != b.IsIPRelativeMemoryOperand || a.MemorySize != b.MemorySize) return false;
                         if (a.IsIPRelativeMemoryOperand)
                         {
-                            if (a.IPRelativeMemoryAddress != b.IPRelativeMemoryAddress) return false;
+                            var addrA = a.IPRelativeMemoryAddress;
+                            var addrB = b.IPRelativeMemoryAddress;
+                            if (addrA != addrB)
+                            {
+                                // Allow TU-local 1-byte metadata-init guard flags to differ 1-to-1 when
+                                // both guard the exact same metadata slot inside identical init blocks.
+                                if (a.MemorySize.GetSize() == 1 && flagsA != null && flagsB != null
+                                    && flagsA.Contains(addrA) && flagsB.Contains(addrB))
+                                {
+                                    if (flagMap.TryGetValue(addrA, out var mapped) && mapped != addrB) return false;
+                                    flagMap[addrA] = addrB;
+                                }
+                                else return false;
+                            }
                         }
                         else if (a.MemoryBase != b.MemoryBase || a.MemoryIndex != b.MemoryIndex
                             || a.MemoryIndexScale != b.MemoryIndexScale || a.MemoryDisplacement64 != b.MemoryDisplacement64)
@@ -1778,6 +1801,36 @@ internal static class NativeOutlinedHelperRecovery
             }
         }
         return true;
+
+        static HashSet<ulong> CollectInitGuardFlags(List<NativeIns> insns, ApplicationAnalysisContext appCtx)
+        {
+            var keys = appCtx.GetOrCreateKeyFunctionAddresses();
+            var flags = new HashSet<ulong>();
+            for (var i = 0; i < insns.Count; i++)
+            {
+                var ins = insns[i];
+                if (ins.Mnemonic == Mnemonic.Cmp && ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 1
+                    && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0)
+                {
+                    var flagVa = ins.IPRelativeMemoryAddress;
+                    var sawInitCall = false;
+                    var sawSetOne = false;
+                    for (var k = i + 1; k < Math.Min(insns.Count, i + 12); k++)
+                    {
+                        var cur = insns[k];
+                        if (cur.Mnemonic == Mnemonic.Call && cur.Op0Kind == OpKind.NearBranch64
+                            && (cur.NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata
+                                || cur.NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata_inline))
+                            sawInitCall = true;
+                        if (cur.Mnemonic == Mnemonic.Mov && cur.IsIPRelativeMemoryOperand && cur.MemorySize.GetSize() == 1
+                            && cur.IPRelativeMemoryAddress == flagVa && cur.Op1Kind.IsImmediate() && cur.GetImmediate(1) == 1)
+                            sawSetOne = true;
+                    }
+                    if (sawInitCall && sawSetOne) flags.Add(flagVa);
+                }
+            }
+            return flags;
+        }
     }
 
     private static List<NativeIns>? DecodeEntryBlock(ApplicationAnalysisContext app, ulong address, int maxInsns)

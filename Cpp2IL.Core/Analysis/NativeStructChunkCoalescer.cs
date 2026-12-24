@@ -656,7 +656,7 @@ internal static class NativeStructChunkCoalescer
                     return true;
                 }
             }
-            if (!mem.IsLocalStorage && srcType is not (ReferencedTypeAnalysisContext and not GenericInstanceTypeAnalysisContext)
+            if (!mem.IsLocalStorage && srcType is not (ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext))
                 && srcType is not PointerTypeAnalysisContext)
             {
                 var srcField = NativeReferenceValueCopies.FindContainingStructField(srcType, mem.Addend, ptrSize);
@@ -722,7 +722,7 @@ internal static class NativeStructChunkCoalescer
         if (type == null && !firstStore.IsLocalStorage)
         {
             var ownerType = destType is ByRefTypeAnalysisContext b ? b.ElementType : destType;
-            if (ownerType != null && ownerType is not (ReferencedTypeAnalysisContext and not GenericInstanceTypeAnalysisContext)
+            if (ownerType != null && ownerType is not (ReferencedTypeAnalysisContext and not (GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext))
                 && ownerType is not PointerTypeAnalysisContext)
             {
                 var matched = NativeReferenceValueCopies.FindContainingStructField(ownerType, addFieldBaseOffset + firstStore.Addend, ptrSize);
