@@ -170,13 +170,27 @@ public static class WriteBarrierRecovery
                               && field.Offset >= written.Offset
                               && field.Offset < written.Offset + TypeSizes.UnboxedSize(written.Field.FieldType, written.Field.AppContext.Binary.PointerSizeBytes))))
                 && (homes[store].block == after.block
-                    ? homes[store].index < after.index : dominators.Dominates(homes[store].block, after.block))))
+                    ? (homes[store].index < after.index
+                        || (homes[store].index > after.index
+                            && NoInterveningCallOrFault(after.block, after.index, homes[store].index)))
+                    : dominators.Dominates(homes[store].block, after.block))))
                 // The original application write already established this exact
                 // field address (or threw). Preserve that write; only its later,
                 // wholly unobserved GC address calculation may be removed.
                 result.Add(address);
         }
         return result;
+
+        static bool NoInterveningCallOrFault(Block blk, int fromIdx, int toIdx)
+        {
+            for (var k = fromIdx + 1; k < toIdx; k++)
+            {
+                var mid = blk.Instructions[k];
+                if (mid.IsCall || mid.OpCode is OpCode.IndirectCall or OpCode.Throw or OpCode.Return or OpCode.Jump or OpCode.ConditionalJump)
+                    return false;
+            }
+            return true;
+        }
     }
 
     private static void Excise(ISILControlFlowGraph cfg, List<Candidate> candidates)

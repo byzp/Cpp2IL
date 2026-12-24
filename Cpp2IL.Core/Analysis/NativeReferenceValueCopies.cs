@@ -181,7 +181,7 @@ internal static class NativeReferenceValueCopies
                     size = (int)rawSize;
                 }
 
-                var stores = new List<Instruction>(); var reads = new List<Instruction>();
+                var stores = new List<Instruction>(); var reads = new List<(Instruction Load, Graphs.Block LoadBlock)>();
                 var nonZeroFieldStores = new List<Instruction>();
                 var postCopyOverrides = new List<Instruction>();
                 var forwardedChunks = new List<(long RelOff, int WidthBytes, IOperand Value, int StoreIdx)>();
@@ -191,6 +191,7 @@ internal static class NativeReferenceValueCopies
                 FieldAnalysisContext? sourceField = null;
                 var untypedWideSource = false;
                 var zero = false; var valid = true; var firstRead = position;
+                Graphs.DominatorInfo? domInfo = null;
                 for (var end = position; end < body.Length; end++)
                 {
                     var instruction = body[end];
@@ -285,6 +286,26 @@ internal static class NativeReferenceValueCopies
                             var atRead = System.Array.IndexOf(body, load);
                             if (atRead < 0 || atRead >= end)
                             {
+                                // Check whether `load` is a hoisted dominating read from the exact same `owner`
+                                // with no intervening calls or potentially aliasing writes along any path to `block`
+                                // and with `owner` already proven non-null/safe at `load`.
+                                if (atRead < 0 && !zero)
+                                {
+                                    var lb = graph.FindBlockByInstruction(load);
+                                    if (lb != null && lb != block)
+                                    {
+                                        domInfo ??= new Graphs.DominatorInfo(graph);
+                                        if (domInfo.Dominates(lb, block)
+                                            && IsHoistedLoadSafeAndStable(lb, load, block, owner, destination, isReturnBufferAlias))
+                                        {
+                                            if (isUntypedWide) untypedWideSource = true;
+                                            else owner.Type ??= rawSourceType;
+                                            sourceValue = owner; sourceBaseOffset = curSrcBase; sourceField = curSrcField;
+                                            reads.Add((load, lb));
+                                            goto chunkRecorded;
+                                        }
+                                    }
+                                }
                                 // Load happened in an earlier block — still eligible as a forwarded chunk if stored into `sourceValue`!
                                 if (widthBytes >= 8 && !zero)
                                 {
@@ -297,7 +318,7 @@ internal static class NativeReferenceValueCopies
                             if (isUntypedWide) untypedWideSource = true;
                             else owner.Type ??= rawSourceType;
                             sourceValue = owner; sourceBaseOffset = curSrcBase; sourceField = curSrcField;
-                            reads.Add(load);
+                            reads.Add((load, block));
                         }
                         else if (nonZeroFieldStores.Count == 0 && !zero && widthBytes >= 8 && origin is LocalVariable)
                         {
@@ -337,12 +358,13 @@ internal static class NativeReferenceValueCopies
                             { valid = false; break; }
                             // The source must stay stable and the partially
                             // written destination must remain unobserved.
+                            var readSet = new HashSet<Instruction>(reads.Select(r => r.Load));
                             var cluster = body.Skip(firstRead).Take(end - firstRead + 1).ToArray();
-                            if (cluster.Any(i => !stores.Contains(i) && !reads.Contains(i) && !postCopyOverrides.Contains(i)
+                            if (cluster.Any(i => !stores.Contains(i) && !readSet.Contains(i) && !postCopyOverrides.Contains(i)
                                 && !PrivateIndependent(i, destination, sourceValue, isReturnBufferAlias)))
                             { valid = false; break; }
                             var clobberedSpeculativeUses = new List<(Instruction Call, int OpIdx)>();
-                            foreach (var read in reads)
+                            foreach (var (read, rBlock) in reads)
                             {
                                 var vector = (LocalVariable)read.Destination!;
                                 var isWin64VolatileXmm = method.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
@@ -354,7 +376,7 @@ internal static class NativeReferenceValueCopies
                                     // A Win64 volatile XMM register (xmm0..xmm5) cannot survive an intervening call;
                                     // any speculative argument slot on a later unresolved/indirect call after an intervening
                                     // call is ABI-clobbered dead noise, not a live observation of this struct copy.
-                                    if (isWin64VolatileXmm && IsSpeculativeClobberedCallUse(graph, block, read, other, vector, out var opIndices, method.AppContext))
+                                    if (isWin64VolatileXmm && IsSpeculativeClobberedCallUse(graph, rBlock, read, other, vector, out var opIndices, method.AppContext))
                                     {
                                         foreach (var idx in opIndices) clobberedSpeculativeUses.Add((other, idx));
                                         continue;
@@ -394,7 +416,7 @@ internal static class NativeReferenceValueCopies
                                 break;
                             }
 
-                            foreach (var removed in stores.Concat(reads)) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
+                            foreach (var removed in stores.Concat(reads.Select(r => r.Load))) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
                             IOperand srcOp = zero
                                 ? new VectorZeroLiteral()
                                 : sourceField != null
@@ -592,6 +614,93 @@ internal static class NativeReferenceValueCopies
             }
         }
         return new VectorZeroLiteral();
+    }
+
+    internal static bool CalleeDoesNotReadRegArg(ApplicationAnalysisContext app, Instruction call, int opIdx)
+    {
+        if (!call.IsCall || call.Operands.Count == 0 || call.NativeArgumentRegisters is not { } nativeRegs)
+            return false;
+        var startArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        var regSlotIdx = opIdx - startArg;
+        if (regSlotIdx < 0 || regSlotIdx >= nativeRegs.Count) return false;
+        var regName = nativeRegs[regSlotIdx];
+        var xmmReg = regName switch
+        {
+            "xmm0" => Iced.Intel.Register.XMM0,
+            "xmm1" => Iced.Intel.Register.XMM1,
+            "xmm2" => Iced.Intel.Register.XMM2,
+            "xmm3" => Iced.Intel.Register.XMM3,
+            "xmm4" => Iced.Intel.Register.XMM4,
+            "xmm5" => Iced.Intel.Register.XMM5,
+            _ => Iced.Intel.Register.None,
+        };
+        if (xmmReg == Iced.Intel.Register.None) return false;
+        if (call.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+            return InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, xmmReg) == true
+                || InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, xmmReg);
+        if (call.Operands[0] is MethodAnalysisContext resolvedCallee)
+        {
+            var conv = app.InstructionSet.CallingConventionResolver;
+            if (conv != null && !conv.ResolveForManaged(resolvedCallee)
+                .Take((resolvedCallee.IsStatic ? 0 : 1) + resolvedCallee.Parameters.Count)
+                .Any(a => a is Register r && r.Name == regName))
+                return true;
+            return resolvedCallee.UnderlyingPointer != 0
+                && InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedCallee.UnderlyingPointer, xmmReg) == true;
+        }
+        return false;
+    }
+
+    private static bool IsHoistedLoadSafeAndStable(Graphs.Block loadBlock, Instruction load, Graphs.Block useBlock, LocalVariable owner, LocalVariable destination, bool isReturnBufferAlias)
+    {
+        var loadIdx = loadBlock.Instructions.IndexOf(load);
+        if (loadIdx < 0) return false;
+        // Prove removing `load` cannot eliminate a NullReferenceException on paths skipping `useBlock`:
+        // either `owner` is private local storage or was already dereferenced in `loadBlock` before `load`.
+        var safeToRemove = owner.Register.IsStorage;
+        if (!safeToRemove)
+        {
+            for (var i = 0; i < loadIdx; i++)
+            {
+                var prev = loadBlock.Instructions[i];
+                if (prev.Operands.Any(o => o is MemoryOperand { Base: LocalVariable b } && ReferenceEquals(b, owner)
+                    || o is FieldReference { Local: LocalVariable fl } && ReferenceEquals(fl, owner)))
+                {
+                    safeToRemove = true;
+                    break;
+                }
+            }
+        }
+        if (!safeToRemove) return false;
+
+        // Every instruction after `load` in `loadBlock` must be PrivateIndependent (no calls or aliasing stores).
+        for (var i = loadIdx + 1; i < loadBlock.Instructions.Count; i++)
+        {
+            var ins = loadBlock.Instructions[i];
+            if (ins.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) continue;
+            if (!PrivateIndependent(ins, destination, owner, isReturnBufferAlias)) return false;
+        }
+
+        // Backward BFS from `useBlock` stopping at `loadBlock`: every intermediate block on paths
+        // from `loadBlock` to `useBlock` must contain only PrivateIndependent / branch instructions.
+        var visited = new HashSet<Graphs.Block> { loadBlock, useBlock };
+        var queue = new Queue<Graphs.Block>();
+        foreach (var pred in useBlock.Predecessors)
+            if (visited.Add(pred)) queue.Enqueue(pred);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            foreach (var ins in cur.Instructions)
+            {
+                if (ins.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Nop) continue;
+                if (!PrivateIndependent(ins, destination, owner, isReturnBufferAlias)) return false;
+            }
+            if (cur.Predecessors.Count == 0) return false;
+            foreach (var pred in cur.Predecessors)
+                if (visited.Add(pred)) queue.Enqueue(pred);
+        }
+        return true;
     }
 
     internal static bool IsSpeculativeClobberedCallUse(Graphs.ISILControlFlowGraph graph, Graphs.Block readBlock,

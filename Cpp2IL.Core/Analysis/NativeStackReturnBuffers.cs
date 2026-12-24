@@ -268,27 +268,15 @@ internal static class NativeStackReturnBuffers
                 }
 
                 // Hoist whole-struct copy `Move destStorage, srcStorage` to startIdx (before any interleaved read),
-                // Nop the piecewise stores (and loads whose temp register is unused outside the stores).
+                // Nop the piecewise stores (and loads whose temp register is provably dead across the CFG).
                 var storeSet = new HashSet<Instruction>(stores);
                 foreach (var load in loads.Distinct())
                 {
-                    if (load.Destination is Register loadReg)
+                    if (load.Destination is Register loadReg
+                        && IsRegisterDeadAfterLoad(method.AppContext, block, System.Array.IndexOf(body, load), loadReg, storeSet))
                     {
-                        // Only NOP the load pre-SSA if `loadReg` is DEFINITELY overwritten in this block
-                        // before any read (so live-out callee-saved registers like xmm6 are never corrupted);
-                        // genuinely dead loads are removed cleanly post-SSA by DeadCodeEliminator.
-                        var lIdx = System.Array.IndexOf(body, load);
-                        var definitelyOverwritten = false;
-                        for (var k = lIdx + 1; k < body.Length; k++)
-                        {
-                            var cand = body[k];
-                            if (storeSet.Contains(cand)) continue;
-                            if (cand.Operands.Any(o => o is Register r && r.Number == loadReg.Number && !ReferenceEquals(o, cand.Destination)))
-                                break;
-                            if (cand.Destination is Register dr && dr.Number == loadReg.Number)
-                            { definitelyOverwritten = true; break; }
-                        }
-                        if (definitelyOverwritten) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+                        load.OpCode = OpCode.Nop;
+                        load.SetOperands();
                     }
                 }
                 foreach (var st in stores) { st.OpCode = OpCode.Nop; st.SetOperands(); }
@@ -456,20 +444,11 @@ internal static class NativeStackReturnBuffers
                 // NOP unused chunk loads & scatter stores, replace first store with whole-struct Move spillStorage, srcStorage.
                 foreach (var load in chunks.Select(c => c.Load).Distinct())
                 {
-                    if (load.Destination is Register loadReg)
+                    if (load.Destination is Register loadReg
+                        && IsRegisterDeadAfterLoad(method.AppContext, block, System.Array.IndexOf(body, load), loadReg, storeSet))
                     {
-                        var lIdx = System.Array.IndexOf(body, load);
-                        var definitelyOverwritten = false;
-                        for (var k = lIdx + 1; k < body.Length; k++)
-                        {
-                            var cand = body[k];
-                            if (storeSet.Contains(cand)) continue;
-                            if (cand.Operands.Any(o => o is Register r && r.Number == loadReg.Number && !ReferenceEquals(o, cand.Destination)))
-                                break;
-                            if (cand.Destination is Register dr && dr.Number == loadReg.Number)
-                            { definitelyOverwritten = true; break; }
-                        }
-                        if (definitelyOverwritten) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+                        load.OpCode = OpCode.Nop;
+                        load.SetOperands();
                     }
                 }
                 foreach (var c in chunks) { c.Store.OpCode = OpCode.Nop; c.Store.SetOperands(); }
@@ -489,6 +468,74 @@ internal static class NativeStackReturnBuffers
                 }
             }
         }
+    }
+
+    private static bool IsRegisterDeadAfterLoad(ApplicationAnalysisContext app, Block startBlock, int loadIdx, Register loadReg, HashSet<Instruction> ignoredStores)
+    {
+        if (loadIdx < 0) return false;
+        var isWin64 = app.Binary is PE { is32Bit: false };
+        var isVolatile = isWin64 && loadReg.Name is "rax" or "rcx" or "rdx" or "r8" or "r9" or "r10" or "r11"
+            or "xmm0" or "xmm1" or "xmm2" or "xmm3" or "xmm4" or "xmm5";
+
+        var status = ScanBlock(app, startBlock, loadIdx + 1, loadReg, ignoredStores, isVolatile);
+        if (status == 1) return false; // genuinely read
+        if (status == -1) return true; // definitely killed/exited in startBlock
+
+        var visited = new HashSet<Block>();
+        var queue = new Queue<Block>();
+        foreach (var succ in startBlock.Successors)
+            if (visited.Add(succ)) queue.Enqueue(succ);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            var s = ScanBlock(app, cur, 0, loadReg, ignoredStores, isVolatile);
+            if (s == 1) return false;
+            if (s == -1) continue;
+            foreach (var succ in cur.Successors)
+                if (visited.Add(succ)) queue.Enqueue(succ);
+        }
+        return true;
+
+        static int ScanBlock(ApplicationAnalysisContext app, Block blk, int start, Register reg, HashSet<Instruction> ignored, bool volatileReg)
+        {
+            for (var k = start; k < blk.Instructions.Count; k++)
+            {
+                var cand = blk.Instructions[k];
+                if (cand.OpCode == OpCode.Nop || ignored.Contains(cand)) continue;
+                if (InstructionReadsRegister(app, cand, reg)) return 1;
+                if (cand.Destination is Register dr && dr.Number == reg.Number) return -1;
+                if (volatileReg && (cand.IsCall || cand.OpCode == OpCode.IndirectCall)) return -1;
+                if (cand.OpCode == OpCode.Return) return -1;
+            }
+            return 0;
+        }
+
+        static bool InstructionReadsRegister(ApplicationAnalysisContext app, Instruction ins, Register reg)
+        {
+            var startArg = ins.OpCode == OpCode.CallVoid ? 1 : 2;
+            for (var i = 0; i < ins.Operands.Count; i++)
+            {
+                var op = ins.Operands[i];
+                if (ReferenceEquals(op, ins.Destination) && op is Register) continue;
+                if (op is Register r && r.Number == reg.Number)
+                {
+                    if (ins.IsCall && i >= startArg && NativeReferenceValueCopies.CalleeDoesNotReadRegArg(app, ins, i))
+                        continue;
+                    return true;
+                }
+                if (OperandReadsRegister(op, reg.Number)) return true;
+            }
+            return false;
+        }
+
+        static bool OperandReadsRegister(IOperand op, int regNum) => op switch
+        {
+            Register r => r.Number == regNum,
+            MemoryOperand m => (m.Base is Register rb && rb.Number == regNum) || (m.Index is Register ri && ri.Number == regNum),
+            AddressOf a => OperandReadsRegister(a.Target, regNum),
+            _ => false,
+        };
     }
 
     private static int FindChunkLoadInBlock(Instruction[] body, int beforeIdx, Register reg,

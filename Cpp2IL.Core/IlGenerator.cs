@@ -340,10 +340,26 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover native value: " + instruction.Operands[1]);
                 if (instruction.Operands[0] is MemoryOperand { IsLocalStorage: true } stackStorage)
                 {
-                    if (stackStorage.Base is LocalVariable { Type: { } nativeValue } && NativeReferenceValueCopies.ContainsReferences(nativeValue))
-                        throw new DecompilerException("Native reference value storage requires a complete managed value copy");
                     if (stackStorage.WidthBits == 128)
                     {
+                        if (stackStorage.Base is LocalVariable { Register.IsNativeValueStorage: true, Type: { } dst16Type } dst16Local
+                            && stackStorage.Addend == 0 && stackStorage.Index == null && stackStorage.Scale == 0
+                            && Utils.TypeSizes.UnboxedSize(dst16Type, dst16Type.AppContext.Binary.PointerSizeBytes) == 16
+                            && (instruction.Operands[1] is VectorZeroLiteral
+                                || DestinationType(instruction.Operands[1]) is { } copied16Val
+                                    && NativeMethodInfoDispatchRecovery.SameType(dst16Type, copied16Val))
+                            && (dst16Type is GenericInstanceTypeAnalysisContext
+                                || NativeStackValueArguments.HasNestedAutoOrGenericLayout(dst16Type)
+                                || NativeReferenceValueCopies.ContainsReferences(dst16Type)
+                                || NativeStackValueArguments.IsManagedWholeValueLayout(dst16Type)))
+                        {
+                            NativeAggregateFieldAnalysisContext.CreateWholeValue(dst16Type).RequireManagedLayout();
+                            LoadOperand(instruction.Operands[1], method, locals, writeLine, dst16Type);
+                            StoreToOperand(dst16Local, method, locals, writeLine);
+                            break;
+                        }
+                        if (stackStorage.Base is LocalVariable { Type: { } nativeRefValue } && NativeReferenceValueCopies.ContainsReferences(nativeRefValue))
+                            throw new DecompilerException("Native reference value storage requires a complete managed value copy");
                         if (stackStorage.Base is not LocalVariable { Register.IsNativeValueStorage: true } dstStorageLocal
                             || DestinationType(instruction.Operands[1]) is not { } copiedValue)
                             throw new DecompilerException("Cannot prove native vector value argument storage");
@@ -351,17 +367,7 @@ public static class IlGenerator
                             || NativeStackValueArguments.HasNestedAutoOrGenericLayout(copiedValue)
                             || NativeReferenceValueCopies.ContainsReferences(copiedValue)
                             || NativeStackValueArguments.IsManagedWholeValueLayout(copiedValue))
-                        {
                             NativeAggregateFieldAnalysisContext.CreateWholeValue(copiedValue).RequireManagedLayout();
-                            if (stackStorage.Addend == 0 && dstStorageLocal.Type != null
-                                && NativeMethodInfoDispatchRecovery.SameType(dstStorageLocal.Type, copiedValue)
-                                && Utils.TypeSizes.UnboxedSize(copiedValue, copiedValue.AppContext.Binary.PointerSizeBytes) == 16)
-                            {
-                                LoadOperand(instruction.Operands[1], method, locals, writeLine, dstStorageLocal.Type);
-                                StoreToOperand(dstStorageLocal, method, locals, writeLine);
-                                break;
-                            }
-                        }
                         else
                             NativeAggregateFieldAnalysisContext.Create(copiedValue).RequireManagedLayout();
                         LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, copiedValue);
@@ -369,6 +375,8 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Stobj, copiedValue.ToTypeSignature().ToTypeDefOrRef());
                         break;
                     }
+                    if (stackStorage.Base is LocalVariable { Type: { } nativeValue } && NativeReferenceValueCopies.ContainsReferences(nativeValue))
+                        throw new DecompilerException("Native reference value storage requires a complete managed value copy");
                     LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, context.AppContext.SystemTypes.SystemByteType);
                     LoadScalarStackBits(instruction.Operands[1], stackStorage.WidthBits / 8, method, locals, writeLine);
                     instructions.Add(stackStorage.WidthBits switch
@@ -2326,7 +2334,8 @@ public static class IlGenerator
                 if (local.Register.IsNativeValueStorage)
                 {
                     var nativeArgType = local.Type ?? throw new DecompilerException("Untyped native value argument storage");
-                    if (!(nativeArgType is GenericInstanceTypeAnalysisContext && NativeStackValueArguments.IsManagedWholeValueLayout(nativeArgType)))
+                    if (!((nativeArgType is GenericInstanceTypeAnalysisContext || NativeStackValueArguments.HasNestedAutoOrGenericLayout(nativeArgType))
+                        && NativeStackValueArguments.IsManagedWholeValueLayout(nativeArgType)))
                         NativeStackValueArguments.RequireLayout(nativeArgType, true, true);
                 }
                 LoadLocal(local, method, locals);
@@ -2833,8 +2842,17 @@ public static class IlGenerator
             return true;
         }
         var leaf = access.FieldPath[^1];
-        if (!NativePropertyFieldReads.IsPrivateOutsideOwner(leaf, method)
-            || NativePropertyFieldReads.ScalarHelper(leaf, access.FieldType, access.WidthBytes, true) is not { } helper) return false;
+        if (!NativePropertyFieldReads.IsPrivateOutsideOwner(leaf, method)) return false;
+        if (NativePropertyFieldReads.FindSetter(leaf, method) is { } leafSetter
+            && (NativeScalarValueLayout.Width(leaf.FieldType) is { } leafScalar && leafScalar == access.WidthBytes
+                || NativeScalarValueLayout.Width(leaf.FieldType) == null && NativeScalarValueLayout.RegisterWidth(leaf.FieldType) == access.WidthBytes * 8))
+        {
+            LoadPrivateScalarOwnerAddress(field, method, locals);
+            LoadOperand(source, method, locals, writeLine, leaf.FieldType);
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, leafSetter.ToMethodDescriptor());
+            return true;
+        }
+        if (NativePropertyFieldReads.ScalarHelper(leaf, access.FieldType, access.WidthBytes, true) is not { } helper) return false;
         LoadPrivateScalarOwnerAddress(field, method, locals);
         LoadScalarStackBits(source, access.WidthBytes, method, locals, writeLine);
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, helper);

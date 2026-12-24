@@ -1,7 +1,9 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using LibCpp2IL;
 using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Analysis;
@@ -166,6 +168,36 @@ public static class RgctxResolver
                     return new RuntimeMethodInfoAnalysisContext(inflatedMethod, declaringType.DeclaringAssembly);
                 }
 
+                case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CONSTRAINED:
+                {
+                    var constrainedType = GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
+                    var encoded = unchecked((uint)entry.MethodIndex);
+                    var usageKind = (MetadataUsageType)(encoded >> 29);
+                    var rawIndex = (int)(encoded & 0x1FFFFFFFu);
+                    MethodAnalysisContext? ifaceOrBaseMethod = null;
+                    if (usageKind == MetadataUsageType.MethodDef && rawIndex >= 0 && rawIndex < appContext.LibCpp2IlContext.Metadata.methodDefs.Length)
+                    {
+                        var md = appContext.LibCpp2IlContext.Metadata.methodDefs[rawIndex];
+                        ifaceOrBaseMethod = appContext.ResolveContextForMethod(md);
+                    }
+                    else if (usageKind == MetadataUsageType.MethodRef)
+                    {
+                        var spec = appContext.LibCpp2IlContext.Metadata.GetMethodSpec(rawIndex);
+                        if (spec.MethodDefinition is { } baseDef && appContext.ResolveContextForMethod(baseDef) is { } bc)
+                        {
+                            var st = InflateAll(spec.GenericClassParams, typeArguments, methodArguments, appContext);
+                            var sm = InflateAll(spec.GenericMethodParams, typeArguments, methodArguments, appContext);
+                            ifaceOrBaseMethod = st.Length == 0 && sm.Length == 0
+                                ? bc
+                                : RuntimeGenericMethodResolution.Resolve(bc, st, sm)
+                                    ?? new ConcreteGenericMethodAnalysisContext(bc, st, sm);
+                        }
+                    }
+                    if (ifaceOrBaseMethod == null) return null;
+                    var resolvedConstrained = ResolveConstrainedMethod(constrainedType, ifaceOrBaseMethod) ?? ifaceOrBaseMethod;
+                    return new RuntimeMethodInfoAnalysisContext(resolvedConstrained, constrainedType.DeclaringAssembly);
+                }
+
                 default:
                     return null;
             }
@@ -174,6 +206,26 @@ public static class RgctxResolver
         {
             return null;
         }
+    }
+
+    private static MethodAnalysisContext? ResolveConstrainedMethod(TypeAnalysisContext constrainedType, MethodAnalysisContext ifaceMethod)
+    {
+        var baseDecl = constrainedType is GenericInstanceTypeAnalysisContext git ? git.GenericType : constrainedType;
+        var typeArgs = constrainedType is GenericInstanceTypeAnalysisContext git2 ? git2.GenericArguments : [];
+        var methodArgs = ifaceMethod is ConcreteGenericMethodAnalysisContext cgm ? cgm.MethodGenericParameters : [];
+        var candidates = baseDecl.Methods.Where(m => !m.IsStatic
+            && (m.Name == ifaceMethod.Name || m.Name.EndsWith("." + ifaceMethod.Name, System.StringComparison.Ordinal))
+            && m.Parameters.Count == ifaceMethod.Parameters.Count
+            && m.GenericParameters.Count == methodArgs.Count).ToList();
+        if (candidates.Count == 1)
+        {
+            var m = candidates[0];
+            return typeArgs.Count == 0 && methodArgs.Count == 0
+                ? m
+                : RuntimeGenericMethodResolution.Resolve(m, typeArgs.ToArray(), methodArgs.ToArray(), allowValueTypeReceiver: constrainedType.IsValueType)
+                    ?? new ConcreteGenericMethodAnalysisContext(m, typeArgs.ToArray(), methodArgs.ToArray());
+        }
+        return null;
     }
 
     private static TypeAnalysisContext[] InflateAll(Il2CppType[] types, IReadOnlyList<TypeAnalysisContext> typeArguments, IReadOnlyList<TypeAnalysisContext> methodArguments, ApplicationAnalysisContext appContext)
