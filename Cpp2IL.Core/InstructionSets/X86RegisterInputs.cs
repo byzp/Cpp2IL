@@ -172,8 +172,12 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || X86ExceptionHelpers.IsInvalidCastRaiser(app, address)
                 || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address)
                 || NativeOutlinedHelperRecovery.IsOutlinedListGetItem(app, address)
+                || NativeOutlinedHelperRecovery.IsOutlinedStaticGetter(app, address)
                 || NativeOutlinedHelperRecovery.GetTailForwardingTarget(app, address) != null) return true;
         }
+        if (NativeOutlinedHelperRecovery.IsOutlinedStaticGetter(app, address)
+            && register is Register.RCX or Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)
+            return true;
         if (register is Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
             && (X86ClassInitHelpers.IsMetadataInitializer(app, address)
                 || X86ClassInitHelpers.IsClassInitializer(app, address)

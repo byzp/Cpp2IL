@@ -485,19 +485,20 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (ObjectAllocationRecovery.ResolveKnownTypes(this))
             LocalVariables.ResolveTypesAndFields(this);
 
-        // Copy propagation can expose the exact captured stack MethodInfo.
-        // Bind while definitions still have SSA identity, before void-result
-        // handling and unused metadata/argument cleanup.
-        var lateResolved = NativeMethodInfoDispatchRecovery.Run(this);
-        lateResolved |= NativeGenericMethodCallRecovery.Run(this);
-        lateResolved |= NativeOrdinarySharedCallRecovery.Run(this);
-        lateResolved |= NativeInterfaceCallRecovery.Run(this);
-        lateResolved |= MetadataResolver.ResolveAmbiguousCalls(this);
-        lateResolved |= NativeDelegateConstructorRecovery.Run(this);
-        lateResolved |= VirtualDelegateRecovery.Run(this);
-        lateResolved |= NativeOutlinedHelperRecovery.Run(this);
-        if (lateResolved)
+        // Copy propagation can expose the exact captured stack MethodInfo or outlined helper return types.
+        // Run a bounded fixpoint loop so recovering an outlined helper (e.g. get_Parser / ToList) or
+        // generic call (e.g. TryGetValue) immediately unlocks downstream generic/virtual calls.
+        for (var latePass = 0; latePass < 4; latePass++)
         {
+            var lateResolved = NativeMethodInfoDispatchRecovery.Run(this);
+            lateResolved |= NativeGenericMethodCallRecovery.Run(this);
+            lateResolved |= NativeOrdinarySharedCallRecovery.Run(this);
+            lateResolved |= NativeInterfaceCallRecovery.Run(this);
+            lateResolved |= MetadataResolver.ResolveAmbiguousCalls(this);
+            lateResolved |= NativeDelegateConstructorRecovery.Run(this);
+            lateResolved |= VirtualDelegateRecovery.Run(this);
+            lateResolved |= NativeOutlinedHelperRecovery.Run(this);
+            if (!lateResolved) break;
             LocalVariables.ResolveTypesAndFields(this);
             SsaSimplifier.Run(this);
             DelegateInvokeRecovery.Run(this);

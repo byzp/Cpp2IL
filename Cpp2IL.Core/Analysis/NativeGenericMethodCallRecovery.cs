@@ -101,8 +101,33 @@ internal static class NativeGenericMethodCallRecovery
                     rebound.Operands[firstArg + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType, addressedToType)).Any()) continue;
                 foreach (var (local, elementType, byRefAlias) in addressedToType)
                 {
+                    var oldType = local.Type;
                     local.Type = elementType;
                     if (byRefAlias != null) byRefAlias.Type = new ByRefTypeAnalysisContext(elementType);
+                    // Clear stale Int32/Int64 placeholder copies so downstream LocalVariables propagates `elementType`.
+                    if (oldType != null && (ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt32Type)
+                        || ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt64Type)))
+                    {
+                        var work = new Queue<LocalVariable>();
+                        var visitedCopies = new HashSet<LocalVariable> { local };
+                        work.Enqueue(local);
+                        while (work.Count > 0)
+                        {
+                            var cur = work.Dequeue();
+                            foreach (var ins in cfg.Instructions)
+                            {
+                                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] }
+                                    && ReferenceEquals(src, cur)
+                                    && ReferenceEquals(dst.Type, oldType)
+                                    && !dst.IsThis && dst.ParameterIndex == null
+                                    && visitedCopies.Add(dst))
+                                {
+                                    dst.Type = elementType;
+                                    work.Enqueue(dst);
+                                }
+                            }
+                        }
+                    }
                 }
                 rebound.SetOperand(0, target);
                 call.SetOperands(rebound.Operands.ToList());
@@ -131,7 +156,9 @@ internal static class NativeGenericMethodCallRecovery
                         if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
                         return true;
                     }
-                    if ((addressed.Type == null || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type))
+                    if ((addressed.Type == null
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
                         && OnlyZeroInitialized(addressed))
                     {
                         addressedToType.Add((addressed, expectedByRef.ElementType, alias));

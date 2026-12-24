@@ -1198,7 +1198,7 @@ public static class MetadataResolver
             // Handle methods with shared bodies
             var match = default(MethodAnalysisContext);
 
-            for (var type = receiverType; type != null && match == null; type = type.BaseType)
+            for (var type = receiverType; type != null && match == null; type = NextBaseType(type, method.AppContext))
             {
                 var matches = candidates.Where(c => !c.IsStatic && IsSameType(c.DeclaringType, type)).ToList();
 
@@ -1220,6 +1220,16 @@ public static class MetadataResolver
         }
 
         return changed;
+
+        static TypeAnalysisContext? NextBaseType(TypeAnalysisContext type, ApplicationAnalysisContext app)
+        {
+            if (type.BaseType != null) return type.BaseType;
+            if (type is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext)
+                return app.AssembliesByName.TryGetValue("mscorlib", out var corlib)
+                    ? corlib.GetTypeByFullName("System.Array")
+                    : null;
+            return null;
+        }
     }
 
     private static bool AreInterchangeable(List<MethodAnalysisContext> candidates)

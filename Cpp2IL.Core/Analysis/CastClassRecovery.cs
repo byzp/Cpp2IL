@@ -100,7 +100,7 @@ internal static class CastClassRecovery
         if (!definitions.TryGetValue(resNullPred.Object, out var isInstDef)
             || isInstDef is not { OpCode: OpCode.IsInst, Operands: [LocalVariable tmp, TypeAnalysisContext castType, LocalVariable obj] }
             || !ReferenceEquals(tmp, resNullPred.Object)
-            || !IsCastReferenceTarget(castType))
+            || !IsCastReferenceTarget(castType, method))
             return false;
 
         // `ISILControlFlowGraph` splits a block after every `Call`, so `IsInst` (rewritten from
@@ -384,7 +384,7 @@ internal static class CastClassRecovery
             || isInstDef is not { OpCode: OpCode.IsInst, Operands: [LocalVariable tmp, TypeAnalysisContext castType, var testedObj] }
             || !ReferenceEquals(tmp, resNullPred.Object)
             || !MetadataValueProof.SameValue(testedObj, obj, definitions)
-            || !IsCastReferenceTarget(castType)
+            || !IsCastReferenceTarget(castType, method)
             || !check.Instructions.Contains(isInstDef))
             return false;
 
@@ -672,7 +672,7 @@ internal static class CastClassRecovery
                 var argObj = ins.Operands[firstArg];
                 var argType = ins.Operands[firstArg + 1];
                 if (!MetadataValueProof.SameValue(argObj, obj, definitions)) return false;
-                var resolvedArgType = MetadataValueProof.ExactType(argType, definitions);
+                var resolvedArgType = MetadataValueProof.ExactType(argType, definitions, method);
                 if (resolvedArgType == null || !NativeMethodInfoDispatchRecovery.SameType(resolvedArgType, targetType)) return false;
                 raiseCall = ins;
                 continue;
@@ -789,8 +789,10 @@ internal static class CastClassRecovery
         _ => null,
     };
 
-    private static bool IsCastReferenceTarget(TypeAnalysisContext type) =>
-        MetadataValueProof.IsClosedClassToken(type) && !type.IsValueType && KeyFunctionRecovery.IsInstTarget(type);
+    private static bool IsCastReferenceTarget(TypeAnalysisContext type, MethodAnalysisContext? method = null) =>
+        (method != null ? MetadataValueProof.IsValidClassTokenInMethod(type, method) : MetadataValueProof.IsClosedClassToken(type))
+        && !type.IsValueType && KeyFunctionRecovery.IsInstTarget(type)
+        && (type is not GenericParameterTypeAnalysisContext gp || OpenGenericBodyResolution.IsReferenceConstrained(gp));
 
     private static bool IsSealedReferenceClass(TypeAnalysisContext type)
     {

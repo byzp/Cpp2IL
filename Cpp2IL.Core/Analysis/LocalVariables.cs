@@ -251,8 +251,10 @@ public static class LocalVariables
             if (instruction is { OpCode: OpCode.GetType or OpCode.GetElementType, Destination: LocalVariable reflected })
                 reflected.Type = method.AppContext.SystemTypes.SystemTypeType;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
-            if (instruction is { OpCode: OpCode.IsInst or OpCode.CastClass, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
+            if (instruction is { OpCode: OpCode.IsInst, Operands: [LocalVariable result, TypeAnalysisContext target, _] })
                 result.Type = KeyFunctionRecovery.IsInstResultType(target, method.AppContext);
+            else if (instruction is { OpCode: OpCode.CastClass, Operands: [LocalVariable castResult, TypeAnalysisContext castTarget, _] })
+                castResult.Type = castTarget is GenericParameterTypeAnalysisContext ? castTarget : KeyFunctionRecovery.IsInstResultType(castTarget, method.AppContext);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.UnboxAny, Operands: [LocalVariable unboxed, TypeAnalysisContext targetValue, _] })
                 unboxed.Type = targetValue;
@@ -826,13 +828,22 @@ public static class LocalVariables
 
         // An element of T[] is a T, unless T is a composite struct whose unboxed size exceeds the memory load width
         // (in which case the load is reading an individual struct field, handled by StructArrayFieldRecovery).
-        if (destination is LocalVariable elementDest
-            && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } } elementAccess
-            && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize)
-            && !(elementAccess.WidthBits > 0 && elementType.IsValueType && !elementType.IsEnumType
-                && NativeScalarValueLayout.Width(elementType) == null
-                && TypeSizes.UnboxedSize(elementType, pointerSize) is var elemBytes && elemBytes > elementAccess.WidthBits / 8))
-            return SetProducerType(elementDest, elementType, singleDefLocals);
+        // Recognize both `[arr + 0x20 + idx*s]` and swapped-SIB `[offsetReg + arr*1]`.
+        if (destination is LocalVariable elementDest && source is MemoryOperand elementAccess)
+        {
+            TypeAnalysisContext? elemType = null;
+            if (elementAccess.Base is LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } bElem } }
+                && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize))
+                elemType = bElem;
+            else if (elementAccess.Index is LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } iElem } }
+                && elementAccess.Scale is 0 or 1 && elementAccess.Base != null)
+                elemType = iElem;
+            if (elemType != null
+                && !(elementAccess.WidthBits > 0 && elemType.IsValueType && !elemType.IsEnumType
+                    && NativeScalarValueLayout.Width(elemType) == null
+                    && TypeSizes.UnboxedSize(elemType, pointerSize) is var elemBytes && elemBytes > elementAccess.WidthBits / 8))
+                return SetProducerType(elementDest, elemType, singleDefLocals);
+        }
 
         // A scalar or reference read through a managed pointer yields its referent.
         // Struct field accesses still require their actual field layout and width.
