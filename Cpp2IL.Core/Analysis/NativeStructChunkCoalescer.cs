@@ -520,12 +520,25 @@ internal static class NativeStructChunkCoalescer
                         continue;
                     }
 
-                    // Store of this chunk into a destination memory operand
+                    // Store of this chunk into a destination memory operand or already-resolved FieldReference on a struct local/ByRef
                     if (other is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable dstLocal, Index: null, Scale: 0 } stMem, LocalVariable stSrc] }
                         && stSrc == cur && stMem.WidthBits == widthBytes * 8 && !KeyFunctionRecovery.ReadLocals(stMem).Contains(cur))
                     {
                         if (chunkByStore.ContainsKey(other)) return false;
                         chunkByStore[other] = (ci, dstLocal, stMem);
+                        continue;
+                    }
+                    if (other is { OpCode: OpCode.Move, Operands: [FieldReference { Field.IsStatic: false, Local: LocalVariable dstFieldLocal } dstFr, LocalVariable dstFrSrc] }
+                        && dstFrSrc == cur && !ReferenceEquals(dstFieldLocal, cur)
+                        && TryGetFieldRefStoreWidth(dstFr, ptrSize) == widthBytes)
+                    {
+                        if (chunkByStore.ContainsKey(other)) return false;
+                        var synthMem = new MemoryOperand(dstFieldLocal, addend: dstFr.Offset)
+                        {
+                            WidthBits = widthBytes * 8,
+                            IsLocalStorage = dstFieldLocal.Register.IsStorage && dstFieldLocal.Type is not ByRefTypeAnalysisContext,
+                        };
+                        chunkByStore[other] = (ci, dstFieldLocal, synthMem);
                         continue;
                     }
 
@@ -612,6 +625,15 @@ internal static class NativeStructChunkCoalescer
         }
 
         return consumedStores.Count == chunkByStore.Count;
+
+        static int TryGetFieldRefStoreWidth(FieldReference fr, int pointerSize) => fr.Field switch
+        {
+            NativeFieldSpanAnalysisContext => 8,
+            NativeScalarFieldAccessAnalysisContext s => s.WidthBytes,
+            NativeAggregateFieldAnalysisContext => 16,
+            _ => NativeScalarValueLayout.Width(fr.Field.FieldType)
+                ?? (fr.Field.FieldType.IsValueType ? checked((int)TypeSizes.UnboxedSize(fr.Field.FieldType, pointerSize)) : pointerSize),
+        };
     }
 
     private static bool TryMatchChunkLoad(Instruction ins, out LocalVariable dest, out MemoryOperand mem)
@@ -761,7 +783,7 @@ internal static class NativeStructChunkCoalescer
             if (candidate.IsValueType && !candidate.IsEnumType)
             {
                 var candidateSize = TypeSizes.UnboxedSize(candidate, ptrSize);
-                if (isStorageLocal && (NativeReferenceValueCopies.ContainsReferences(candidate) || candidate is GenericInstanceTypeAnalysisContext || candidateSize > 16)
+                if (isStorageLocal && (NativeReferenceValueCopies.ContainsReferences(candidate) || candidate is GenericInstanceTypeAnalysisContext || candidateSize > 8)
                     || !isStorageLocal && candidateSize > 8 && candidateSize <= 4096)
                     type = candidate;
             }

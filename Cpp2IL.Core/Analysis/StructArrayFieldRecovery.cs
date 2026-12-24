@@ -66,7 +66,7 @@ internal static class StructArrayFieldRecovery
                     var elemSize = TypeSizes.UnboxedSize(elemType, ptrSize);
                     if (fieldOffset < 0 || fieldOffset + widthBytes > elemSize) continue;
 
-                    var field = FindExactStructField(elemType, fieldOffset, widthBytes, mem.IsFloatingPoint, ptrSize);
+                    var field = FindExactStructField(elemType, fieldOffset, widthBytes, mem.IsFloatingPoint, ptrSize, store: opIdx == 0, mem);
                     if (field == null) continue;
 
                     // Rewrite: insert `Move elemRef (ByRef<T>), AddressOf(ArrayAccess(arr, index))` right before `ins`,
@@ -195,7 +195,7 @@ internal static class StructArrayFieldRecovery
         return true;
     }
 
-    private static FieldAnalysisContext? FindExactStructField(TypeAnalysisContext structType, long fieldOffset, int widthBytes, bool isFloating, int ptrSize)
+    private static FieldAnalysisContext? FindExactStructField(TypeAnalysisContext structType, long fieldOffset, int widthBytes, bool isFloating, int ptrSize, bool store, MemoryOperand mem)
     {
         FieldAnalysisContext? field;
         if (structType is GenericInstanceTypeAnalysisContext git)
@@ -222,10 +222,30 @@ internal static class StructArrayFieldRecovery
 
         if (NativeScalarValueLayout.Width(ft) is { } scalarWidth)
         {
-            if (scalarWidth != widthBytes) return null;
             var fieldIsFloat = ft.FullName is "System.Single" or "System.Double";
-            if (isFloating != fieldIsFloat) return null;
-            return field;
+            if (scalarWidth == widthBytes && isFloating == fieldIsFloat)
+                return field;
+            // Support packed 8-byte adjacent dword span (e.g. `movsd [Vector3[]+0x20+idx*12]` reading x,y)
+            // and raw-bit scalar access (e.g. `mov edi, [Vector3[]+0x28+idx*12]` reading Single z as 32-bit int),
+            // enforcing the exact same managed-layout proofs as MetadataResolver.ResolveFieldAccess.
+            try
+            {
+                if (widthBytes == 8 && scalarWidth < 8)
+                {
+                    var span = NativeFieldSpanAnalysisContext.Create(field, !store && isFloating);
+                    span.RequireManagedLayout();
+                    return span;
+                }
+                if (widthBytes <= scalarWidth && (widthBytes != scalarWidth || (!store && isFloating != fieldIsFloat)))
+                {
+                    var scalarAccess = NativeScalarFieldAccessAnalysisContext.Create(field, mem);
+                    return scalarAccess;
+                }
+            }
+            catch (DecompilerException)
+            {
+                return null;
+            }
         }
         return null;
     }

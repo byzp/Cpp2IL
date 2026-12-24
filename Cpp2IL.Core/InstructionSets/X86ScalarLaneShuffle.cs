@@ -168,6 +168,12 @@ internal static class X86ScalarLaneShuffle
                     {
                         volatileToRemove.Add(alias);
                     }
+                    else if (use.FlowControl == FlowControl.Call && use.Op0Kind == OpKind.NearBranch64
+                        && AllMappedCalleesAcceptSingleOrIgnore(context, use.NearBranchTarget, xmm))
+                    {
+                        // Keep `alias` live across the call (the callee does not read high lanes,
+                        // but we do not assume it clobbers them without proving overwrite).
+                    }
                     else
                     {
                         return false;
@@ -354,6 +360,16 @@ internal static class X86ScalarLaneShuffle
             if (slot < paramOps.Count && paramOps[slot] is ISIL.Register r && r.Name == regName)
                 return target.Parameters[i].ParameterType.FullName == "System.Single";
         }
+        return true;
+    }
+
+    private static bool AllMappedCalleesAcceptSingleOrIgnore(MethodAnalysisContext context, ulong targetVa, Register xmm)
+    {
+        if (!context.AppContext.MethodsByAddress.TryGetValue(targetVa, out var callees) || callees.Count == 0)
+            return false;
+        foreach (var callee in callees)
+            if (!IsUnusedOrSingleParamOf(context, callee, xmm))
+                return false;
         return true;
     }
 

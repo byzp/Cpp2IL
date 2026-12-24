@@ -337,7 +337,7 @@ internal static class NativeReturnBufferInitialization
         {
             // When the method's CFG has branches/calls (e.g. post-Analyze managed CFG in HasCompleteValueOutput),
             // run a forward must-write / may-read dataflow over the CFG instead of failing on any branch!
-            if (allowEntryOverwrite && TrySummarizeManagedCfg(graph, buffer, size) is { } cfgSummary)
+            if (allowEntryOverwrite && TrySummarizeManagedCfg(method, graph, buffer, size) is { } cfgSummary)
                 return cfgSummary;
             var linear = new List<Instruction>(); var visited = new HashSet<Block>(); var block = graph.EntryBlock;
             while (block != graph.ExitBlock)
@@ -427,7 +427,7 @@ internal static class NativeReturnBufferInitialization
 
     // Forward must-write / may-read dataflow over a recovered CFG for `returnBuffer`:
     // proves complete initialization across branches, loops, throws, and managed calls that do not touch `returnBuffer`.
-    private static Summary? TrySummarizeManagedCfg(ISILControlFlowGraph graph, Register buffer, int size)
+    private static Summary? TrySummarizeManagedCfg(MethodAnalysisContext method, ISILControlFlowGraph graph, Register buffer, int size)
     {
         var aliases = new HashSet<IOperand> { buffer };
         foreach (var op in graph.Instructions.SelectMany(i => i.Operands).OfType<LocalVariable>())
@@ -489,7 +489,9 @@ internal static class NativeReturnBufferInitialization
                     return null;
                 if (op is FieldReference foreignField && !aliases.Contains(foreignField.Local)
                     && !foreignField.Field.IsStatic
-                    && foreignField.Local.Type is null or ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                    && foreignField.Local.Type is null or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+                    && !(ReferenceEquals(op, ins.Operands.Count > 1 ? ins.Operands[1] : null)
+                        && IsDisjointArrayElementByRef(foreignField.Local, method.ReturnType, graph)))
                     return null;
             }
         }
@@ -600,6 +602,28 @@ internal static class NativeReturnBufferInitialization
         && (precision.Value == 32 && result.Type?.FullName == "System.Single" || precision.Value == 64 && result.Type?.FullName == "System.Double")
         && (first is VectorZeroLiteral || FloatingPrecision(first) == result.Type!.FullName)
         && (second is VectorZeroLiteral || FloatingPrecision(second) == result.Type!.FullName);
+
+    private static bool IsDisjointArrayElementByRef(LocalVariable lv, TypeAnalysisContext returnType, ISILControlFlowGraph cfg)
+    {
+        if (lv.Type is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true } elemType })
+            return false;
+        var defs = cfg.Instructions.Where(i => ReferenceEquals(i.Destination, lv)).ToList();
+        if (defs.Count != 1 || defs[0] is not { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: ArrayAccess }] })
+            return false;
+        return !StructMayContain(elemType, returnType, new HashSet<string>());
+    }
+
+    private static bool StructMayContain(TypeAnalysisContext container, TypeAnalysisContext target, HashSet<string> seen)
+    {
+        if (NativeMethodInfoDispatchRecovery.SameType(container, target)) return true;
+        if (!container.IsValueType || container.IsEnumType || !seen.Add(container.FullName)) return false;
+        foreach (var f in container.Fields)
+        {
+            if (f.IsStatic || !f.FieldType.IsValueType) continue;
+            if (StructMayContain(f.FieldType, target, seen)) return true;
+        }
+        return false;
+    }
 
     private static bool IsPrivateScalarStorage(MemoryOperand memory)
     {

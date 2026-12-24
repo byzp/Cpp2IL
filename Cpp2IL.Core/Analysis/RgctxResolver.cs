@@ -25,6 +25,36 @@ public static class RgctxResolver
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
+            // Outlined RGCTX table-index helper (e.g. `movsxd rax, edx; mov rax, [rcx+rax*8]; ret`).
+            if (!is32Bit && instruction.OpCode == OpCode.Call && instruction.Operands.Count >= 4
+                && instruction.Operands[0] is Immediate { UnsignedValue: var helperVa } && helperVa != 0
+                && instruction.Operands[1] is LocalVariable callDest
+                && instruction.Operands[3] is Immediate { Value: >= 0 and <= 4096 } slotImm
+                && IsOutlinedRgctxFetchHelper(method.AppContext, helperVa))
+            {
+                var tableObj = instruction.Operands[2] switch
+                {
+                    TypeAnalysisContext t => t,
+                    LocalVariable lv => lv.Type,
+                    _ => null,
+                };
+                var callResolved = tableObj switch
+                {
+                    RgctxTableTypeAnalysisContext table => GetOrResolveEntry(table.ResolvedEntries, (int)slotImm.Value, () => ResolveTypeEntry(table.OwnerType, (int)slotImm.Value)),
+                    MethodRgctxTableTypeAnalysisContext table => GetOrResolveEntry(table.ResolvedEntries, (int)slotImm.Value, () => ResolveMethodEntry(table.OwnerMethod, (int)slotImm.Value)),
+                    _ => null,
+                };
+                if (callResolved != null)
+                {
+                    if (!DescribesSameThing(callDest.Type, callResolved))
+                        callDest.Type = callResolved;
+                    instruction.OpCode = OpCode.Move;
+                    instruction.SetOperands(callDest, callResolved);
+                    changed = true;
+                    continue;
+                }
+            }
+
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count < 2)
                 continue;
 
@@ -226,6 +256,53 @@ public static class RgctxResolver
                     ?? new ConcreteGenericMethodAnalysisContext(m, typeArgs.ToArray(), methodArgs.ToArray());
         }
         return null;
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<ulong, bool>> FetchHelperCache = new();
+
+    // Structurally proves a 2- or 3-instruction Win64 outlined RGCTX table fetch helper:
+    //   [movsxd rax, edx | mov eax, edx]
+    //   mov rax, [rcx + rax*8]   (or mov rax, [rcx + rdx*8])
+    //   ret
+    private static bool IsOutlinedRgctxFetchHelper(ApplicationAnalysisContext app, ulong va)
+    {
+        if (app.Binary is not LibCpp2IL.PE.PE { is32Bit: false } pe)
+            return false;
+        var cache = FetchHelperCache.GetOrCreateValue(app);
+        return cache.GetOrAdd(va, addr =>
+        {
+            if (!pe.TryReadReadOnlyExecutableBytes(addr, 16, out var bytes))
+                return false;
+            var decoder = Iced.Intel.Decoder.Create(64, bytes, addr);
+            var ins0 = decoder.Decode();
+            if (ins0.IsInvalid) return false;
+            Iced.Intel.Instruction loadIns;
+            Iced.Intel.Register expectedIdxReg;
+            if ((ins0.Mnemonic == Iced.Intel.Mnemonic.Movsxd && ins0.Op0Kind == Iced.Intel.OpKind.Register && ins0.Op0Register == Iced.Intel.Register.RAX
+                    && ins0.Op1Kind == Iced.Intel.OpKind.Register && ins0.Op1Register == Iced.Intel.Register.EDX)
+                || (ins0.Mnemonic == Iced.Intel.Mnemonic.Mov && ins0.Op0Kind == Iced.Intel.OpKind.Register && ins0.Op0Register == Iced.Intel.Register.EAX
+                    && ins0.Op1Kind == Iced.Intel.OpKind.Register && ins0.Op1Register == Iced.Intel.Register.EDX))
+            {
+                loadIns = decoder.Decode();
+                expectedIdxReg = Iced.Intel.Register.RAX;
+            }
+            else
+            {
+                loadIns = ins0;
+                expectedIdxReg = Iced.Intel.Register.RDX;
+            }
+            if (loadIns.IsInvalid || loadIns.Mnemonic != Iced.Intel.Mnemonic.Mov
+                || loadIns.Op0Kind != Iced.Intel.OpKind.Register || loadIns.Op0Register != Iced.Intel.Register.RAX
+                || loadIns.Op1Kind != Iced.Intel.OpKind.Memory || Iced.Intel.MemorySizeExtensions.GetSize(loadIns.MemorySize) != 8
+                || loadIns.MemoryBase != Iced.Intel.Register.RCX
+                || loadIns.MemoryIndex != expectedIdxReg
+                || loadIns.MemoryIndexScale != 8
+                || loadIns.MemoryDisplacement64 != 0
+                || loadIns.SegmentPrefix is Iced.Intel.Register.FS or Iced.Intel.Register.GS)
+                return false;
+            var retIns = decoder.Decode();
+            return !retIns.IsInvalid && retIns.FlowControl == Iced.Intel.FlowControl.Return;
+        });
     }
 
     private static TypeAnalysisContext[] InflateAll(Il2CppType[] types, IReadOnlyList<TypeAnalysisContext> typeArguments, IReadOnlyList<TypeAnalysisContext> methodArguments, ApplicationAnalysisContext appContext)

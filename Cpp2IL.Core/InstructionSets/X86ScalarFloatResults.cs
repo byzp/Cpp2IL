@@ -33,6 +33,19 @@ internal static class X86ScalarFloatResults
         var startRegister = body[conversion].Op0Register.GetFullRegister();
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
             .ToDictionary(group => group.Key, group => group.First().index);
+        var branchTargets = new HashSet<int>();
+        for (var bi = 0; bi < body.Count; bi++)
+        {
+            var bins = body[bi];
+            if (bins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                && bins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
+                && addresses.TryGetValue(bins.NearBranchTarget, out var bt))
+                branchTargets.Add(bt);
+        }
+        if (dispatches != null)
+            foreach (var d in dispatches.Values)
+                foreach (var tip in d.Targets.Append(d.DefaultTarget))
+                    if (addresses.TryGetValue(tip, out var bt)) branchTargets.Add(bt);
         var dispatchTargets = dispatches?.Values.ToDictionary(d => d.Lookup + 2, d => d.Targets);
         var registerInputs = X86RegisterInputs.ForApplication(context.AppContext);
         var pending = new Queue<(int Index, Register Reg, int Precision)>();
@@ -120,6 +133,17 @@ internal static class X86ScalarFloatResults
                         pending.Enqueue((index + 1, register, width));
                         continue;
                     }
+                    // On Win64, a proven IL2CPP vtable virtual call is always an instance method, so slot 0
+                    // (RCX) is always `this` or `returnBuffer*` and XMM0 is NEVER read as an argument.
+                    // Keep XMM0 live at `width` after the call to verify all downstream uses.
+                    if (instruction.FlowControl == FlowControl.IndirectCall
+                        && context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                        && register == Register.XMM0.GetFullRegister()
+                        && IsWin64Il2CppVtableVirtualCall(body, index, branchTargets))
+                    {
+                        pending.Enqueue((index + 1, register, width));
+                        continue;
+                    }
                     return false;
                 }
                 if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees))
@@ -141,6 +165,27 @@ internal static class X86ScalarFloatResults
                     // bits. Keep checking uses after the call, including saves.
                     if (register == Register.XMM0.GetFullRegister())
                         width = callees.Select(callee => FloatingWidth(callee.ReturnType.FullName) ?? width).Min();
+                    if (instruction.FlowControl == FlowControl.UnconditionalBranch || nonReturning?.Contains(index) == true) continue;
+                    pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
+                // Call-site MethodInfo* exact LTCG duplicate: when a direct call passes a closed global
+                // MethodInfo* in its exact Win64 hidden slot and the callee is an exact CFG duplicate of
+                // that managed method, validate its ABI parameter/return widths identically to MethodsByAddress.
+                if (context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                    && TryResolveCallSiteExactLtcgDuplicate(body, index, branchTargets, context.AppContext, out var ltcgCallee))
+                {
+                    var regName = XmmRegName(register);
+                    var arguments = new X64CallingConventionResolver().ResolveForManaged(ltcgCallee);
+                    for (var parameter = 0; parameter < ltcgCallee.Parameters.Count; parameter++)
+                    {
+                        var slot = parameter + (ltcgCallee.IsStatic ? 0 : 1);
+                        if (slot < arguments.Length && arguments[slot] is ISIL.Register argument
+                            && argument.Name == regName
+                            && FloatingWidth(ltcgCallee.Parameters[parameter].ParameterType.FullName) != width) return false;
+                    }
+                    if (register == Register.XMM0.GetFullRegister() && FloatingWidth(ltcgCallee.ReturnType.FullName) is { } retW)
+                        width = System.Math.Min(width, retW);
                     if (instruction.FlowControl == FlowControl.UnconditionalBranch || nonReturning?.Contains(index) == true) continue;
                     pending.Enqueue((index + 1, register, width));
                     continue;
@@ -281,4 +326,147 @@ internal static class X86ScalarFloatResults
             or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss or Mnemonic.Cvttsd2si or Mnemonic.Vcvttsd2si => 64,
         _ => null
     };
+
+    // Proves `body[callIndex]` is a canonical 64-bit IL2CPP vtable virtual call:
+    //   mov klassReg, [objReg]
+    //   mov fnReg, [klassReg + off]        (off >= 0x138, (off - 0x138) % 16 == 0)
+    //   mov miReg, [klassReg + off + 8]    (paired VirtualInvokeData.method load)
+    //   call fnReg
+    internal static bool IsWin64Il2CppVtableVirtualCall(IReadOnlyList<Instruction> body, int callIndex, HashSet<int> branchTargets)
+    {
+        const ulong vtableOffset64 = 0x138;
+        var call = body[callIndex];
+        if (call.FlowControl != FlowControl.IndirectCall || call.Op0Kind != OpKind.Register)
+            return false;
+        var fnReg = call.Op0Register.GetFullRegister();
+        if (fnReg == Register.None) return false;
+
+        Register klassReg = Register.None;
+        ulong vtableSlotOff = 0;
+        var foundFnLoad = false;
+        var foundMiLoad = false;
+        var fnLoadIdx = -1;
+
+        var start = System.Math.Max(0, callIndex - 20);
+        for (var i = callIndex - 1; i >= start; i--)
+        {
+            if (branchTargets.Contains(i + 1)) break;
+            var ins = body[i];
+            if (ins.FlowControl != FlowControl.Next || ins.IsInvalid || ins.SegmentPrefix is Register.FS or Register.GS)
+                break;
+
+            if (!foundFnLoad)
+            {
+                if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register
+                    && ins.Op0Register.GetFullRegister() == fnReg)
+                {
+                    if (ins.Op1Kind == OpKind.Memory && ins.MemorySize.GetSize() == 8
+                        && ins.MemoryBase is not (Register.None or Register.RSP or Register.RIP)
+                        && ins.MemoryIndex == Register.None
+                        && ins.MemoryDisplacement64 >= vtableOffset64
+                        && (ins.MemoryDisplacement64 - vtableOffset64) % 16 == 0)
+                    {
+                        klassReg = ins.MemoryBase.GetFullRegister();
+                        vtableSlotOff = ins.MemoryDisplacement64;
+                        foundFnLoad = true;
+                        fnLoadIdx = i;
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            else
+            {
+                if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register
+                    && ins.Op0Register.GetFullRegister() == klassReg)
+                {
+                    if (ins.Op1Kind == OpKind.Memory && ins.MemorySize.GetSize() == 8
+                        && ins.MemoryBase is not (Register.None or Register.RSP or Register.RIP)
+                        && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 == 0)
+                    {
+                        // Verify paired MethodInfo* load `[klassReg + vtableSlotOff + 8]` between here and `callIndex`.
+                        for (var k = i + 1; k < callIndex; k++)
+                        {
+                            var cand = body[k];
+                            if (cand.Mnemonic == Mnemonic.Mov && cand.Op0Kind == OpKind.Register
+                                && cand.Op1Kind == OpKind.Memory && cand.MemorySize.GetSize() == 8
+                                && cand.MemoryBase.GetFullRegister() == klassReg
+                                && cand.MemoryIndex == Register.None
+                                && cand.MemoryDisplacement64 == vtableSlotOff + 8)
+                            {
+                                foundMiLoad = true;
+                                break;
+                            }
+                            if (cand.Op0Kind == OpKind.Register && cand.Op0Register.GetFullRegister() == klassReg
+                                && k != fnLoadIdx && !(k > fnLoadIdx && cand.Op0Register.GetFullRegister() == klassReg && cand.MemoryBase.GetFullRegister() == klassReg))
+                                break;
+                        }
+                        return foundMiLoad;
+                    }
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Resolves an unmapped Win64 direct call that passes a closed MethodInfo* global in its exact
+    // hidden MethodInfo* register slot and whose body is a proven exact CFG duplicate of that method.
+    internal static bool TryResolveCallSiteExactLtcgDuplicate(IReadOnlyList<Instruction> body, int callIndex,
+        HashSet<int> branchTargets, ApplicationAnalysisContext app, out MethodAnalysisContext resolved)
+    {
+        resolved = null!;
+        var call = body[callIndex];
+        if (call.Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64))
+            return false;
+        var targetVa = call.NearBranchTarget;
+        if (targetVa == 0) return false;
+
+        var overwritten = new HashSet<Register>();
+        var start = System.Math.Max(0, callIndex - 20);
+        for (var i = callIndex - 1; i >= start; i--)
+        {
+            if (branchTargets.Contains(i + 1)) break;
+            var ins = body[i];
+            if (ins.FlowControl != FlowControl.Next || ins.IsInvalid || ins.SegmentPrefix is Register.FS or Register.GS)
+                break;
+
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register
+                && ins.Op1Kind == OpKind.Memory && ins.MemorySize.GetSize() == 8
+                && ins.IsIPRelativeMemoryOperand)
+            {
+                var dstFull = ins.Op0Register.GetFullRegister();
+                if (!overwritten.Contains(dstFull)
+                    && dstFull is Register.RCX or Register.RDX or Register.R8 or Register.R9)
+                {
+                    var globalVa = ins.IPRelativeMemoryAddress;
+                    var usage = app.LibCpp2IlContext.GetMethodGlobalByAddress(globalVa);
+                    if (usage is { IsValid: true } && app.ResolveContextForMethod(usage) is { } mi)
+                    {
+                        var conv = new X64CallingConventionResolver();
+                        var args = conv.ResolveForManaged(mi);
+                        var miSlot = (mi.IsStatic ? 0 : 1) + mi.Parameters.Count;
+                        if (miSlot < args.Length && args[miSlot] is ISIL.Register expectedReg
+                            && expectedReg.Name == X86Utils.GetRegisterName(dstFull))
+                        {
+                            var origVa = mi.UnderlyingPointer;
+                            if (origVa == 0 && mi is ConcreteGenericMethodAnalysisContext cgm)
+                                origVa = Analysis.RuntimeGenericMethodResolution.Resolve(cgm.BaseMethodContext,
+                                    cgm.TypeGenericParameters.ToArray(), cgm.MethodGenericParameters.ToArray())?.UnderlyingPointer ?? 0;
+                            if (origVa != 0 && (origVa == targetVa
+                                || Analysis.NativeOutlinedHelperRecovery.AreExactCfgDuplicatesCached(app, targetVa, origVa)))
+                            {
+                                resolved = mi;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (ins.Op0Kind == OpKind.Register)
+                overwritten.Add(ins.Op0Register.GetFullRegister());
+        }
+        return false;
+    }
 }
