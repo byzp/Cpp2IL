@@ -465,6 +465,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         KeyFunctionRecovery.Run(this);
         var castRecovered = HierarchyIsInstRecovery.Run(this);
         castRecovered |= SealedIsInstRecovery.Run(this);
+        castRecovered |= InlinedIsInstRecovery.Run(this);
         castRecovered |= CastClassRecovery.Run(this);
         castRecovered |= UnboxRecovery.Run(this);
         if (castRecovered)
