@@ -453,28 +453,65 @@ public static class WriteBarrierRecovery
         return true;
     }
 
-    private static bool EquivalentOperands(IOperand tailOperand, IOperand mergeOperand, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    private static bool EquivalentOperands(IOperand tailOperand, IOperand mergeOperand, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions, int depth = 0)
     {
+        if (depth > 8) return false;
         var a = ChaseCopies(tailOperand, definitions);
         var b = ResolveMergePhi(ChaseCopies(mergeOperand, definitions), merge, guard, definitions);
 
+        if ((a, b) is (LocalVariable la, LocalVariable lb))
+        {
+            if (ReferenceEquals(la, lb)) return true;
+            if (definitions.TryGetValue(la, out var da) && definitions.TryGetValue(lb, out var db)
+                && da is { OpCode: OpCode.IntegerExtract, Operands: [_, var srcA, Immediate wA, Immediate oA, Immediate sA] }
+                && db is { OpCode: OpCode.IntegerExtract, Operands: [_, var srcB, Immediate wB, Immediate oB, Immediate sB] }
+                && wA.Value == wB.Value && oA.Value == oB.Value && sA.Value == sB.Value)
+                return EquivalentOperands(srcA, srcB, merge, guard, definitions, depth + 1);
+            if (definitions.TryGetValue(la, out var phiA) && phiA is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                return AllPhiInputsEquivalent(phiA, la, b, merge, guard, definitions, depth + 1, isLeft: true);
+            if (definitions.TryGetValue(lb, out var phiB) && phiB is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+                return AllPhiInputsEquivalent(phiB, lb, a, merge, guard, definitions, depth + 1, isLeft: false);
+            return false;
+        }
+
+        if (a is LocalVariable phiLa && definitions.TryGetValue(phiLa, out var phiDefA) && phiDefA is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            return AllPhiInputsEquivalent(phiDefA, phiLa, b, merge, guard, definitions, depth + 1, isLeft: true);
+        if (b is LocalVariable phiLb && definitions.TryGetValue(phiLb, out var phiDefB) && phiDefB is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            return AllPhiInputsEquivalent(phiDefB, phiLb, a, merge, guard, definitions, depth + 1, isLeft: false);
+
         return (a, b) switch
         {
-            (LocalVariable la, LocalVariable lb) => ReferenceEquals(la, lb),
             (Immediate ia, Immediate ib) => ia.Value == ib.Value,
             (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
             (FieldReference fa, FieldReference fb) => SameField(fa.Field, fb.Field) && fa.Offset == fb.Offset
-                && (fa.Field.IsStatic || EquivalentOperands(fa.Local, fb.Local, merge, guard, definitions)),
+                && (fa.Field.IsStatic || EquivalentOperands(fa.Local, fb.Local, merge, guard, definitions, depth + 1)),
             (MemoryOperand ma, MemoryOperand mb) => ma.WidthBits == mb.WidthBits && ma.IsFloatingPoint == mb.IsFloatingPoint
                 && ma.SignExtend == mb.SignExtend && ma.ClearUpper32 == mb.ClearUpper32 && ma.Addend == mb.Addend && ma.Scale == mb.Scale
-                && EquivalentNullable(ma.Base, mb.Base, merge, guard, definitions)
-                && EquivalentNullable(ma.Index, mb.Index, merge, guard, definitions),
+                && EquivalentNullable(ma.Base, mb.Base, merge, guard, definitions, depth + 1)
+                && EquivalentNullable(ma.Index, mb.Index, merge, guard, definitions, depth + 1),
             _ => ReferenceEquals(a, b),
         };
     }
 
-    private static bool EquivalentNullable(IOperand? a, IOperand? b, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions) 
-        => a == null ? b == null : b != null && EquivalentOperands(a, b, merge, guard, definitions);
+    private static bool AllPhiInputsEquivalent(ISIL.Instruction phi, LocalVariable phiLocal, IOperand other, Block merge, Block guard,
+        Dictionary<LocalVariable, ISIL.Instruction> definitions, int depth, bool isLeft)
+    {
+        var anyNonSelf = false;
+        for (var i = 1; i < phi.Operands.Count; i++)
+        {
+            var input = phi.Operands[i];
+            if (ReferenceEquals(input, phiLocal)) continue;
+            anyNonSelf = true;
+            var ok = isLeft
+                ? EquivalentOperands(input, other, merge, guard, definitions, depth)
+                : EquivalentOperands(other, input, merge, guard, definitions, depth);
+            if (!ok) return false;
+        }
+        return anyNonSelf;
+    }
+
+    private static bool EquivalentNullable(IOperand? a, IOperand? b, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions, int depth = 0)
+        => a == null ? b == null : b != null && EquivalentOperands(a, b, merge, guard, definitions, depth);
 
     private static IOperand ResolveMergePhi(IOperand operand, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
     {
@@ -491,7 +528,7 @@ public static class WriteBarrierRecovery
         return ChaseCopies(definition.Operands[1 + guardEdge], definitions);
     }
 
-    private static IOperand ChaseCopies(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    private static IOperand ChaseCopies(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, HashSet<LocalVariable>? visited = null)
     {
         var hops = 0;
 
@@ -507,6 +544,32 @@ public static class WriteBarrierRecovery
             {
                 operand = definition.Operands[2];
                 continue;
+            }
+            if (definition is { OpCode: OpCode.Phi, Operands.Count: > 1 })
+            {
+                visited ??= [];
+                if (!visited.Add(local)) break;
+                IOperand? unique = null;
+                var uniform = true;
+                for (var i = 1; i < definition.Operands.Count; i++)
+                {
+                    var inc = definition.Operands[i];
+                    if (ReferenceEquals(inc, local)) continue;
+                    var chased = ChaseCopies(inc, definitions, visited);
+                    if (ReferenceEquals(chased, local)) continue;
+                    if (unique == null) unique = chased;
+                    else if (!ReferenceEquals(unique, chased)
+                        && !(unique is Immediate uImm && chased is Immediate cImm && uImm.Value == cImm.Value))
+                    {
+                        uniform = false;
+                        break;
+                    }
+                }
+                if (uniform && unique != null)
+                {
+                    operand = unique;
+                    continue;
+                }
             }
             break;
         }

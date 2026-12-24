@@ -19,8 +19,16 @@ internal static class NativeStackCallArguments
         var instructions = graph.Instructions.ToArray();
         if (!instructions.Any(IsCapturableCall)
             || instructions.Any(instruction => instruction.OpCode == OpCode.Invalid
-                || (instruction.OpCode == OpCode.NotImplemented && NotImplementedMayTouchStack(instruction))
-                || instruction.Operands.Any(EscapesRsp))) return;
+                || (instruction.OpCode == OpCode.NotImplemented && NotImplementedMayTouchStack(instruction)))) return;
+        foreach (var block in graph.Blocks)
+        {
+            for (var idx = 0; idx < block.Instructions.Count; idx++)
+            {
+                var ins = block.Instructions[idx];
+                if (ins.Operands.Any(EscapesRsp) && !IsSafeEpilogueRspRestore(block, idx))
+                    return;
+            }
+        }
 
         // Collect all addressed stack-frame offsets (from AddressOf(StackOffset)).
         // An outgoing stack argument slot [absolute, absolute + 8) can be captured safely
@@ -159,6 +167,37 @@ internal static class NativeStackCallArguments
             || text.IndexOf("pop", System.StringComparison.OrdinalIgnoreCase) >= 0
             || text.IndexOf("leave", System.StringComparison.OrdinalIgnoreCase) >= 0
             || text.IndexOf("enter", System.StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    // Win64 MSVC epilogue `lea r11, [rsp+N]; ...; mov rsp, r11; pop ...; ret/jmp`.
+    private static bool IsSafeEpilogueRspRestore(Block block, int idx)
+    {
+        var ins = block.Instructions[idx];
+        if (ins is not { OpCode: OpCode.Move, Operands: [Register { Name: "rsp" }, Register src] })
+            return false;
+        // Verify `src` was loaded from `AddressOf(StackOffset)` earlier in the same block with no intervening calls.
+        var foundBase = false;
+        for (var k = idx - 1; k >= 0; k--)
+        {
+            var prev = block.Instructions[k];
+            if (prev.IsCall || prev.OpCode == OpCode.IndirectCall) return false;
+            if (prev.Destination is Register d && d.Number == src.Number)
+            {
+                foundBase = prev is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: StackOffset }] };
+                break;
+            }
+        }
+        if (!foundBase) return false;
+        // Verify only epilogue unwind instructions (no calls, no memory stores) follow before exiting the block.
+        for (var k = idx + 1; k < block.Instructions.Count; k++)
+        {
+            var post = block.Instructions[k];
+            if (post.OpCode is OpCode.Nop or OpCode.ShiftStack or OpCode.Return or OpCode.IndirectJump) continue;
+            if (post.OpCode == OpCode.Move && post.Operands is [Register, StackOffset or Register]) continue;
+            if (post.OpCode is OpCode.CallVoid or OpCode.Call && k == block.Instructions.Count - 1) continue;
+            return false;
+        }
+        return true;
     }
 
     private static bool EscapesRsp(IOperand operand) => operand switch

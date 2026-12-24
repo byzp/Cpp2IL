@@ -38,8 +38,10 @@ internal static class NativeOutlinedHelperRecovery
         internal readonly ConcurrentDictionary<ulong, bool> VirtInvoker0 = new();
         internal readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> MathHelper = new();
         internal readonly ConcurrentDictionary<ulong, ConcreteGenericMethodAnalysisContext?> LtcgClone = new();
+        internal readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> ExactLtcgClone = new();
         internal readonly ConcurrentDictionary<(ulong, ulong), bool> ExactDuplicates = new();
         internal readonly ConcurrentDictionary<ulong, ISIL.Register?> KnownReturnRegister = new();
+        internal Lazy<Dictionary<(int Count, ulong Hash), List<ulong>>>? FingerprintIndex;
     }
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, AppCache> Caches = new();
@@ -137,6 +139,8 @@ internal static class NativeOutlinedHelperRecovery
                 return convention.ReturnRegister(rtw.Target);
             if (cache.LtcgClone.GetOrAdd(va, a => ProveLtcgConstantMethodInfoClone(app, a)) is { } ltcg && !ltcg.IsVoid)
                 return convention.ReturnRegister(ltcg);
+            if (cache.ExactLtcgClone.GetOrAdd(va, a => ProveExactLtcgClone(app, a, cache)) is { } exactLtcg && !exactLtcg.IsVoid)
+                return convention.ReturnRegister(exactLtcg);
             return null;
         });
     }
@@ -172,6 +176,15 @@ internal static class NativeOutlinedHelperRecovery
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
             return null;
         return Caches.GetValue(app, _ => new AppCache()).LtcgClone.GetOrAdd(address, va => ProveLtcgConstantMethodInfoClone(app, va));
+    }
+
+    internal static MethodAnalysisContext? GetExactLtcgClone(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet
+            || app.MethodsByAddress.ContainsKey(address))
+            return null;
+        var cache = Caches.GetValue(app, _ => new AppCache());
+        return cache.ExactLtcgClone.GetOrAdd(address, va => ProveExactLtcgClone(app, va, cache));
     }
 
     internal static MethodAnalysisContext? GetOutlinedInternalCall(ApplicationAnalysisContext app, ulong address)
@@ -254,7 +267,8 @@ internal static class NativeOutlinedHelperRecovery
         var resolved = cache.OutlinedIcall.GetOrAdd(targetVa, va => ProveOutlinedInternalCall(method.AppContext, va))
             ?? cache.TailWrapper.GetOrAdd(targetVa, va => ProveTailForwardingWrapper(method.AppContext, va))
             ?? cache.MathHelper.GetOrAdd(targetVa, va => ProveMathHelper(method.AppContext, va))
-            ?? (MethodAnalysisContext?)cache.LtcgClone.GetOrAdd(targetVa, va => ProveLtcgConstantMethodInfoClone(method.AppContext, va));
+            ?? (MethodAnalysisContext?)cache.LtcgClone.GetOrAdd(targetVa, va => ProveLtcgConstantMethodInfoClone(method.AppContext, va))
+            ?? cache.ExactLtcgClone.GetOrAdd(targetVa, va => ProveExactLtcgClone(method.AppContext, va, cache));
         if (resolved == null || ReferenceEquals(resolved, method) || resolved.IsAbstract || convention.ReturnsViaHiddenBuffer(resolved))
             return false;
 
@@ -303,6 +317,15 @@ internal static class NativeOutlinedHelperRecovery
             var paramType = !resolved.IsStatic && i == 0
                 ? (resolved.DeclaringType!.IsValueType ? new ByRefTypeAnalysisContext(resolved.DeclaringType) : resolved.DeclaringType)
                 : resolved.Parameters[i - (resolved.IsStatic ? 0 : 1)].ParameterType;
+
+            // On Win64, >8B value-type by-value parameters are passed by pointer; unwrap `&local`/`&field`
+            // when the caller passed the address of a matching typed value directly.
+            if (paramType.IsValueType && TypeSizes.UnboxedSize(paramType, 8) > 8
+                && rawArg is AddressOf { Target: var addrTarget }
+                && NativeMethodInfoDispatchRecovery.Compatible(addrTarget, paramType))
+            {
+                rawArg = addrTarget;
+            }
 
             if (!NativeMethodInfoDispatchRecovery.Compatible(rawArg, paramType)
                 && !NativeSharedCallRecovery.ScalarIntegerInput(method, call, rawArg, paramType))
@@ -1889,6 +1912,284 @@ internal static class NativeOutlinedHelperRecovery
                 }
             }
             return flags;
+        }
+    }
+
+    private const int ExactLtcgMaxInsns = 96;
+    private const int ExactLtcgPrefixLen = 8;
+
+    private static bool TryComputeEntryPrefixFingerprint(PE pe, ReadOnlySpan<byte> raw, ulong entryVa, byte[] buf, out (int Count, ulong Hash) fingerprint)
+    {
+        fingerprint = default;
+        if (!pe.TryMapVirtualAddressToRaw(entryVa, out var rawOffset) || rawOffset < 0 || rawOffset >= raw.Length)
+            return false;
+        var len = Math.Min(buf.Length, raw.Length - (int)rawOffset);
+        if (len <= 0) return false;
+        raw.Slice((int)rawOffset, len).CopyTo(buf);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(buf, 0, len));
+        decoder.IP = entryVa;
+        var endIp = entryVa + (ulong)len;
+
+        var count = 0;
+        ulong hash = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+
+        while (count < ExactLtcgPrefixLen && decoder.IP < endIp)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid) return false;
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            if (ins.Mnemonic == Mnemonic.Nop) continue;
+            count++;
+            hash = (hash ^ (ulong)ins.Mnemonic) * prime;
+            hash = (hash ^ (ulong)ins.OpCount) * prime;
+            for (var op = 0; op < ins.OpCount; op++)
+            {
+                var kind = ins.GetOpKind(op);
+                hash = (hash ^ (ulong)kind) * prime;
+                if (kind == OpKind.Register)
+                    hash = (hash ^ (ulong)ins.GetOpRegister(op)) * prime;
+                else if (kind == OpKind.Memory && !ins.IsIPRelativeMemoryOperand)
+                {
+                    hash = (hash ^ (ulong)ins.MemoryBase) * prime;
+                    hash = (hash ^ ins.MemoryDisplacement64) * prime;
+                }
+            }
+            if (ins.FlowControl is FlowControl.Return or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch or FlowControl.Interrupt or FlowControl.Exception)
+                break;
+        }
+        if (count == 0) return false;
+        fingerprint = (count, hash);
+        return true;
+    }
+
+    private static Dictionary<(int Count, ulong Hash), List<ulong>> GetOrBuildFingerprintIndex(ApplicationAnalysisContext app, AppCache cache)
+    {
+        var lazy = cache.FingerprintIndex;
+        if (lazy == null)
+        {
+            var created = new Lazy<Dictionary<(int Count, ulong Hash), List<ulong>>>(
+                () => BuildFingerprintIndex(app), System.Threading.LazyThreadSafetyMode.ExecutionAndPublication);
+            lazy = System.Threading.Interlocked.CompareExchange(ref cache.FingerprintIndex, created, null) ?? created;
+        }
+        return lazy.Value;
+    }
+
+    private static Dictionary<(int Count, ulong Hash), List<ulong>> BuildFingerprintIndex(ApplicationAnalysisContext app)
+    {
+        var index = new Dictionary<(int Count, ulong Hash), List<ulong>>();
+        if (app.Binary is not PE { is32Bit: false } pe) return index;
+        var raw = pe.GetRawBinaryContent();
+        var buf = new byte[128];
+        foreach (var kv in app.MethodsByAddress)
+        {
+            var va = kv.Key;
+            if (va == 0) continue;
+            var methods = kv.Value;
+            if (methods.Count == 0) continue;
+            // Only index VAs that have at least one non-abstract, non-partial-generic method.
+            var hasEligible = false;
+            for (var i = 0; i < methods.Count; i++)
+            {
+                var m = methods[i];
+                if (!m.IsAbstract && m is not ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true })
+                { hasEligible = true; break; }
+            }
+            if (!hasEligible) continue;
+            var nextStart = app.GetAddressOfNextFunctionStart(va);
+            if (nextStart > va && nextStart - va > ExactLtcgMaxInsns * 8UL) continue;
+            if (!TryComputeEntryPrefixFingerprint(pe, raw, va, buf, out var fp)) continue;
+            if (fp.Count < 4) continue;
+            if (!index.TryGetValue(fp, out var list))
+                index[fp] = list = [];
+            list.Add(va);
+        }
+        return index;
+    }
+
+    private static MethodAnalysisContext? ProveExactLtcgClone(ApplicationAnalysisContext app, ulong targetVa, AppCache cache)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe || targetVa == 0 || app.MethodsByAddress.ContainsKey(targetVa))
+            return null;
+        var buf = new byte[128];
+        if (!TryComputeEntryPrefixFingerprint(pe, pe.GetRawBinaryContent(), targetVa, buf, out var fp) || fp.Count < 4)
+            return null;
+
+        var fpIndex = GetOrBuildFingerprintIndex(app, cache);
+        if (!fpIndex.TryGetValue(fp, out var candVas) || candVas.Count > 32) return null;
+
+        var targetCfg = DecodeBoundedFunction(pe, targetVa, ExactLtcgMaxInsns);
+        if (targetCfg == null) return null;
+
+        var matchedVas = new List<ulong>();
+        foreach (var candVa in candVas)
+        {
+            if (candVa == targetVa) continue;
+            if (cache.ExactDuplicates.GetOrAdd((targetVa, candVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2, app)))
+                matchedVas.Add(candVa);
+        }
+        if (matchedVas.Count == 0) return null;
+
+        // Collect all eligible canonical methods across all structurally identical VAs.
+        var matches = new List<(ulong Va, MethodAnalysisContext Method)>();
+        foreach (var va in matchedVas)
+        {
+            if (!app.MethodsByAddress.TryGetValue(va, out var list)) continue;
+            foreach (var m in list)
+            {
+                if (m.IsAbstract || m is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true })
+                    continue;
+                if (m.GenericParameters.Count > 0 && m is not ConcreteGenericMethodAnalysisContext)
+                    continue;
+                matches.Add((va, m));
+            }
+        }
+        if (matches.Count == 0) return null;
+
+        // Require the native body does not read the hidden MethodInfo* slot (or unique match only if safe).
+        // When there is a unique canonical method match, accept it if it is a concrete/non-generic method
+        // whose hidden MethodInfo* argument is unused by targetVa (or has no MethodInfo* needed).
+        var convention = app.InstructionSet.CallingConventionResolver as X64CallingConventionResolver;
+        if (convention == null) return null;
+
+        if (matches.Count == 1)
+        {
+            var single = matches[0].Method;
+            if (convention.ReturnsViaHiddenBuffer(single)) return null;
+            if (!MethodInfoSlotUnused(app, targetVa, single, convention)) return null;
+            return single;
+        }
+
+        // Check if an exact byte-for-byte (non-flag-remapped) match uniquely identifies one method.
+        var exactMatches = new List<MethodAnalysisContext>();
+        foreach (var (va, m) in matches)
+        {
+            if (AreExactCfgDuplicates(pe, targetVa, va, app: null))
+                exactMatches.Add(m);
+        }
+        if (exactMatches.Count == 1 && !convention.ReturnsViaHiddenBuffer(exactMatches[0])
+            && MethodInfoSlotUnused(app, targetVa, exactMatches[0], convention))
+            return exactMatches[0];
+
+        // Disambiguate identical value-type instance vs static by-value overloads
+        // (e.g. `Vector3::get_magnitude()` vs `Vector3::Magnitude(Vector3)`):
+        // all matches must belong to the same non-enum value type, have identical return type,
+        // identical ABI parameter layout (instance `this` == static by-value param 0 of `vt`),
+        // and the native body must never write through `rcx`.
+        var firstDecl = matches[0].Method.DeclaringType;
+        var firstRet = matches[0].Method.ReturnType;
+        if (firstDecl is not { IsValueType: true, IsEnumType: false } || convention.ReturnsViaHiddenBuffer(matches[0].Method))
+            return null;
+
+        MethodAnalysisContext? staticOverload = null;
+        var expectedParamTypes = GetAbiParamTypes(matches[0].Method, firstDecl);
+        if (expectedParamTypes == null) return null;
+        foreach (var (_, m) in matches)
+        {
+            if (m.DeclaringType == null || !ReferenceEquals(m.DeclaringType, firstDecl)
+                || !NativeMethodInfoDispatchRecovery.SameType(m.ReturnType, firstRet)
+                || convention.ReturnsViaHiddenBuffer(m))
+                return null;
+            var pt = GetAbiParamTypes(m, firstDecl);
+            if (pt == null || pt.Count != expectedParamTypes.Count) return null;
+            for (var i = 0; i < pt.Count; i++)
+                if (!NativeMethodInfoDispatchRecovery.SameType(pt[i], expectedParamTypes[i]))
+                    return null;
+            if (m.IsStatic)
+            {
+                if (staticOverload != null) return null;
+                staticOverload = m;
+            }
+        }
+        if (staticOverload != null && DoesNotWriteThroughRcx(targetCfg)
+            && MethodInfoSlotUnused(app, targetVa, staticOverload, convention))
+            return staticOverload;
+
+        return null;
+
+        static List<TypeAnalysisContext>? GetAbiParamTypes(MethodAnalysisContext m, TypeAnalysisContext vt)
+        {
+            var list = new List<TypeAnalysisContext>();
+            if (!m.IsStatic) list.Add(vt);
+            foreach (var p in m.Parameters) list.Add(p.ParameterType);
+            return list.Count > 0 ? list : null;
+        }
+
+        static bool MethodInfoSlotUnused(ApplicationAnalysisContext appCtx, ulong va, MethodAnalysisContext m, X64CallingConventionResolver conv)
+        {
+            var expected = conv.ResolveForManaged(m);
+            var managedCount = (m.IsStatic ? 0 : 1) + m.Parameters.Count;
+            if (managedCount >= expected.Length) return true;
+            if (expected[managedCount] is ISIL.Register r)
+            {
+                var nr = r.Name switch
+                {
+                    "rcx" => NativeReg.RCX,
+                    "rdx" => NativeReg.RDX,
+                    "r8" => NativeReg.R8,
+                    "r9" => NativeReg.R9,
+                    _ => NativeReg.None,
+                };
+                if (nr == NativeReg.None) return false;
+                return X86RegisterInputs.ForApplication(appCtx)?.DoesNotRead(va, nr) == true;
+            }
+            return false;
+        }
+
+        static bool DoesNotWriteThroughRcx(BoundedNativeCfg cfg)
+        {
+            // Conservative flow-insensitive alias closure of `rcx` (never writes through any alias,
+            // and never passes any alias to a call unless overwritten first).
+            // Track exact aliases in cfg order; since LTCG clones like Vector3::Magnitude save rcx
+            // into rbx/rdi and call init_metadata/cctor_init with unrelated RIP-relative rcx, check
+            // that no call receives an rcx-derived register and no memory write targets an rcx-derived reg.
+            var info = new InstructionInfoFactory();
+            var aliases = new HashSet<NativeReg> { NativeReg.RCX.GetFullRegister() };
+            foreach (var ins in cfg.Instructions)
+            {
+                if (ins.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch)
+                    return false;
+                if (ins.FlowControl == FlowControl.Call)
+                {
+                    if (aliases.Contains(NativeReg.RCX.GetFullRegister())
+                        || aliases.Contains(NativeReg.RDX.GetFullRegister())
+                        || aliases.Contains(NativeReg.R8.GetFullRegister())
+                        || aliases.Contains(NativeReg.R9.GetFullRegister()))
+                        return false;
+                    aliases.Remove(NativeReg.RAX.GetFullRegister());
+                    aliases.Remove(NativeReg.RCX.GetFullRegister());
+                    aliases.Remove(NativeReg.RDX.GetFullRegister());
+                    aliases.Remove(NativeReg.R8.GetFullRegister());
+                    aliases.Remove(NativeReg.R9.GetFullRegister());
+                    aliases.Remove(NativeReg.R10.GetFullRegister());
+                    aliases.Remove(NativeReg.R11.GetFullRegister());
+                    continue;
+                }
+                if (ins.Op0Kind == OpKind.Memory
+                    && ((ins.MemoryBase != NativeReg.None && aliases.Contains(ins.MemoryBase.GetFullRegister()))
+                        || (ins.MemoryIndex != NativeReg.None && aliases.Contains(ins.MemoryIndex.GetFullRegister()))))
+                {
+                    var access = info.GetInfo(ins).GetOpAccess(0);
+                    if (access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        return false;
+                }
+                if (ins.Op0Kind == OpKind.Register)
+                {
+                    var dst = ins.Op0Register.GetFullRegister();
+                    if ((ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Register && aliases.Contains(ins.Op1Register.GetFullRegister()))
+                        || (ins.Mnemonic == Mnemonic.Lea && ins.MemoryBase != NativeReg.None && aliases.Contains(ins.MemoryBase.GetFullRegister())))
+                    {
+                        aliases.Add(dst);
+                    }
+                    else
+                    {
+                        var access = info.GetInfo(ins).GetOpAccess(0);
+                        if (access == OpAccess.Write)
+                            aliases.Remove(dst);
+                    }
+                }
+            }
+            return true;
         }
     }
 

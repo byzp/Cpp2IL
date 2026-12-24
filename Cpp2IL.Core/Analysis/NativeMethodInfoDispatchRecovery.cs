@@ -19,6 +19,7 @@ internal static class NativeMethodInfoDispatchRecovery
         if (method.AppContext.Binary is not PE { is32Bit: false } || method.AppContext.InstructionSet is not X86InstructionSet) return false;
         var cfg = method.ControlFlowGraph!;
         if (!cfg.Instructions.Any(instruction => instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)) return false;
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
         var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
             .ToDictionary(pair => pair.instruction, pair => pair.block);
@@ -70,16 +71,38 @@ internal static class NativeMethodInfoDispatchRecovery
             if (convention == null) continue;
             var returnsViaBuffer = convention.ReturnsViaHiddenBuffer(target) && convention.HiddenReturnBufferRegister(target) != null;
             if (returnsViaBuffer && isTail) continue;
+            Instruction? xmmReturnPlaceholder = null;
+            LocalVariable? xmmReturnSlot = null;
             if (isTail)
             {
                 if (!method.IsVoid && (target.IsVoid || !SameType(target.ReturnType, method.ReturnType))) continue;
             }
             else if (!returnsViaBuffer)
             {
-                // The lifter guesses RAX for an indirect call. It cannot stand in
-                // for an XMM return or a different physical result register.
-                if (!target.IsVoid && (call.Operands[1] is not LocalVariable result
-                    || result.Register.Name != convention.ReturnRegister(target).Name)) continue;
+                // The lifter guesses RAX for an indirect call. For floating returns (xmm0),
+                // accept the linked UnknownValue xmm0 placeholder emitted right after IndirectCall.
+                if (!target.IsVoid)
+                {
+                    var expectedRetName = convention.ReturnRegister(target).Name;
+                    if (call.Operands[1] is LocalVariable result && result.Register.Name == expectedRetName)
+                    {
+                        // exact match
+                    }
+                    else if (expectedRetName == "xmm0"
+                        && homes.TryGetValue(call, out var callHome)
+                        && callHome.Instructions.IndexOf(call) is var callPos && callPos >= 0 && callPos + 1 < callHome.Instructions.Count
+                        && callHome.Instructions[callPos + 1] is { OpCode: OpCode.UnknownValue, Operands: [LocalVariable xmmSlot, _] } unk
+                        && ReferenceEquals(unk.NativeValueProducer, call)
+                        && xmmSlot.Register.Name == "xmm0")
+                    {
+                        xmmReturnPlaceholder = unk;
+                        xmmReturnSlot = xmmSlot;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
             }
             var expected = convention.ResolveForManaged(target);
             // A local typed as MethodInfo is not sufficient evidence, and an
@@ -115,30 +138,39 @@ internal static class NativeMethodInfoDispatchRecovery
             if (rebound.Operands.Count < 2 + count) continue;
             if (!target.IsStatic && !Compatible(rebound.Operands[2], target.DeclaringType)) continue;
             var addressedToType = new List<(LocalVariable Local, TypeAnalysisContext ElementType, LocalVariable? ByRefAlias)>();
+            var rewrittenArgs = new List<(int OpIndex, IOperand Replacement)>();
             var paramsOk = true;
             for (var pIdx = 0; pIdx < target.Parameters.Count; pIdx++)
             {
-                var argOp = rebound.Operands[2 + (target.IsStatic ? 0 : 1) + pIdx];
+                var argOpIndex = 2 + (target.IsStatic ? 0 : 1) + pIdx;
+                var argOp = rebound.Operands[argOpIndex];
                 var expectedType = target.Parameters[pIdx].ParameterType;
                 if (Compatible(argOp, expectedType)
                     || NativeSharedCallRecovery.ScalarIntegerInput(method, call, argOp, expectedType))
                     continue;
                 if (expectedType is ByRefTypeAnalysisContext expectedByRef
-                    && (!expectedByRef.ElementType.IsValueType || MetadataValueProof.IsClosedClassToken(expectedByRef.ElementType))
-                    && UnwrapAddressOf(argOp, call) is { } unwrapped)
+                    && (!expectedByRef.ElementType.IsValueType || MetadataValueProof.IsClosedClassToken(expectedByRef.ElementType)))
                 {
-                    var (addressed, alias) = unwrapped;
-                    if (addressed.Type != null && SameType(addressed.Type, expectedByRef.ElementType))
+                    if (UnwrapAddressOf(argOp, call) is { } unwrapped)
                     {
-                        if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
-                        continue;
+                        var (addressed, alias) = unwrapped;
+                        if (addressed.Type != null && SameType(addressed.Type, expectedByRef.ElementType))
+                        {
+                            if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                            continue;
+                        }
+                        if ((addressed.Type == null
+                                || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
+                                || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
+                            && OnlyZeroInitialized(addressed))
+                        {
+                            addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                            continue;
+                        }
                     }
-                    if ((addressed.Type == null
-                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
-                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
-                        && OnlyZeroInitialized(addressed))
+                    if (TryMatchArrayElementAddress(argOp, call, expectedByRef.ElementType, pointerSize) is { } elemAddr)
                     {
-                        addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                        rewrittenArgs.Add((argOpIndex, elemAddr));
                         continue;
                     }
                 }
@@ -187,6 +219,8 @@ internal static class NativeMethodInfoDispatchRecovery
                     }
                 }
             }
+            foreach (var (opIdx, replacement) in rewrittenArgs)
+                rebound.SetOperand(opIdx, replacement);
             rebound.SetOperand(0, target);
             if (isTail && target.IsVoid)
             {
@@ -196,6 +230,21 @@ internal static class NativeMethodInfoDispatchRecovery
             else
             {
                 if (tailResult != null) method.Locals.Add(tailResult);
+                if (xmmReturnSlot != null && xmmReturnPlaceholder != null)
+                {
+                    var oldRax = rebound.Operands[1];
+                    rebound.SetOperand(1, xmmReturnSlot);
+                    xmmReturnSlot.Type = target.ReturnType;
+                    if (oldRax is LocalVariable oldRaxLocal)
+                    {
+                        xmmReturnPlaceholder.SetOperands(oldRaxLocal, new StringLiteral("unused integer return register of a floating call"));
+                    }
+                    else
+                    {
+                        xmmReturnPlaceholder.OpCode = OpCode.Nop;
+                        xmmReturnPlaceholder.SetOperands();
+                    }
+                }
                 call.OpCode = OpCode.Call;
             }
             call.SetOperands(rebound.Operands.ToList());
@@ -222,6 +271,116 @@ internal static class NativeMethodInfoDispatchRecovery
         bool Dominates(Instruction producer, Instruction consumer) => homes[producer] == homes[consumer]
             ? homes[producer].Instructions.IndexOf(producer) < homes[consumer].Instructions.IndexOf(consumer)
             : dominators.Dominates(homes[producer], homes[consumer]);
+
+        AddressOf? TryMatchArrayElementAddress(IOperand operand, Instruction consumer, TypeAnalysisContext expectedElem, int ptrSize)
+        {
+            var cur = operand;
+            var curConsumer = consumer;
+            var visited = new HashSet<LocalVariable>();
+            while (cur is LocalVariable copy && visited.Add(copy) && definitions.TryGetValue(copy, out var copyDef)
+                && copyDef is { OpCode: OpCode.Move, Operands: [_, LocalVariable next] } && Dominates(copyDef, curConsumer))
+            {
+                cur = next;
+                curConsumer = copyDef;
+            }
+
+            LocalVariable? arrLocal = null;
+            IOperand? offsetExpr = null;
+            Instruction? addDef = null;
+
+            if (cur is LocalVariable addrLocal && definitions.TryGetValue(addrLocal, out var def)
+                && def is { OpCode: OpCode.Add, Operands: [_, var lhs, var rhs] } && Dominates(def, curConsumer))
+            {
+                addDef = def;
+                if (lhs is LocalVariable { Type: SzArrayTypeAnalysisContext } lArr) { arrLocal = lArr; offsetExpr = rhs; }
+                else if (rhs is LocalVariable { Type: SzArrayTypeAnalysisContext } rArr) { arrLocal = rArr; offsetExpr = lhs; }
+            }
+            if (arrLocal == null || offsetExpr == null || addDef == null)
+                return null;
+            var arrType = (SzArrayTypeAnalysisContext)arrLocal.Type!;
+            if (!SameType(arrType.ElementType, expectedElem))
+                return null;
+
+            long stride;
+            if (!arrType.ElementType.IsValueType)
+            {
+                stride = ptrSize;
+            }
+            else
+            {
+                var elemSize = TypeSizes.UnboxedSize(arrType.ElementType, ptrSize);
+                if (elemSize <= 0) return null;
+                stride = elemSize;
+            }
+            var elementsOffset = 4L * ptrSize;
+
+            if (!TryEvalAffine(offsetExpr, addDef, out var idxOp, out var scale, out var bias, 0))
+                return null;
+            if (scale == stride && bias == elementsOffset && idxOp != null)
+                return new AddressOf(new ArrayAccess(arrLocal, idxOp));
+            if (idxOp == null && scale == 0 && bias >= elementsOffset && (bias - elementsOffset) % stride == 0)
+                return new AddressOf(new ArrayAccess(arrLocal, new Immediate((bias - elementsOffset) / stride)));
+            return null;
+
+            bool TryEvalAffine(IOperand expr, Instruction exprConsumer, out IOperand? indexOperand, out long a, out long b, int depth)
+            {
+                indexOperand = null;
+                a = 0;
+                b = 0;
+                if (depth > 10) return false;
+                if (expr is Immediate imm) { b = imm.Value; return true; }
+                if (expr is not LocalVariable v) return false;
+                if (!definitions.TryGetValue(v, out var d) || !Dominates(d, exprConsumer))
+                {
+                    indexOperand = v;
+                    a = 1;
+                    return true;
+                }
+                switch (d.OpCode)
+                {
+                    case OpCode.Move when d.Operands.Count == 2:
+                        return TryEvalAffine(d.Operands[1], d, out indexOperand, out a, out b, depth + 1);
+                    case OpCode.IntegerInsert when d.Operands is [_, _, var src, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }]:
+                        return TryEvalAffine(src, d, out indexOperand, out a, out b, depth + 1);
+                    case OpCode.IntegerExtract when d.Operands is [_, var src, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }]:
+                        return TryEvalAffine(src, d, out indexOperand, out a, out b, depth + 1);
+                    case OpCode.Add when d.Operands is [_, var l, var r]:
+                        if (!TryEvalAffine(l, d, out var li, out var la, out var lb, depth + 1)) return false;
+                        if (!TryEvalAffine(r, d, out var ri, out var ra, out var rb, depth + 1)) return false;
+                        if (li != null && ri != null)
+                        {
+                            if (!ReferenceEquals(li, ri)) return false;
+                            indexOperand = li;
+                            a = la + ra;
+                            b = lb + rb;
+                            return true;
+                        }
+                        indexOperand = li ?? ri;
+                        a = li != null ? la : ra;
+                        b = lb + rb;
+                        return true;
+                    case OpCode.Multiply when d.Operands is [_, var ml, Immediate mImm]:
+                        if (!TryEvalAffine(ml, d, out indexOperand, out a, out b, depth + 1)) return false;
+                        a *= mImm.Value;
+                        b *= mImm.Value;
+                        return true;
+                    case OpCode.Multiply when d.Operands is [_, Immediate mImm2, var mr]:
+                        if (!TryEvalAffine(mr, d, out indexOperand, out a, out b, depth + 1)) return false;
+                        a *= mImm2.Value;
+                        b *= mImm2.Value;
+                        return true;
+                    case OpCode.ShiftLeft when d.Operands is [_, var sl, Immediate { Value: >= 0 and <= 12 } sImm]:
+                        if (!TryEvalAffine(sl, d, out indexOperand, out a, out b, depth + 1)) return false;
+                        a <<= (int)sImm.Value;
+                        b <<= (int)sImm.Value;
+                        return true;
+                    default:
+                        indexOperand = v;
+                        a = 1;
+                        return true;
+                }
+            }
+        }
 
         (LocalVariable Target, LocalVariable? Alias)? UnwrapAddressOf(IOperand operand, Instruction consumer)
         {

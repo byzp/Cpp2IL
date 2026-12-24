@@ -71,6 +71,21 @@ internal static class NativeStackByRefLocals
                 continue;
             }
 
+            if (ins.Operands[0] is Immediate exactAddr && exactAddr.UnsignedValue != 0
+                && !method.AppContext.MethodsByAddress.ContainsKey(exactAddr.UnsignedValue)
+                && NativeOutlinedHelperRecovery.GetExactLtcgClone(method.AppContext, exactAddr.UnsignedValue) is { } exactClone)
+            {
+                var hasStructByRef = (!exactClone.IsStatic && exactClone.DeclaringType is { IsValueType: true, IsEnumType: false } dt
+                    && NativeScalarValueLayout.Width(dt) == null)
+                    || exactClone.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } et }
+                        && NativeScalarValueLayout.Width(et) == null);
+                if (hasStructByRef)
+                {
+                    calls.Add((ins, exactClone, true));
+                    continue;
+                }
+            }
+
             // Shared generic calls with value-type receiver or ByRef<TStruct> parameters
             // (e.g. List<T>.Enumerator.MoveNext, ReadOnlySpan<T>.ToArray, AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>)
             // have raw register layouts; recover their concrete target via the hidden MethodInfo* register.

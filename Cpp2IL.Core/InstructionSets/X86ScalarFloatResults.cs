@@ -25,7 +25,8 @@ internal static class X86ScalarFloatResults
         IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
         ISet<int>? nonReturning = null,
         ISet<int>? lane0OnlyReads = null,
-        ISet<int>? packedSinglePairs = null)
+        ISet<int>? packedSinglePairs = null,
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null)
     {
         var startRegister = body[conversion].Op0Register.GetFullRegister();
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
@@ -72,6 +73,19 @@ internal static class X86ScalarFloatResults
                     }
                     continue;
                 }
+                if (icallSites != null && icallSites.TryGetValue(index, out var tailIcall))
+                {
+                    var regName = XmmRegName(register);
+                    var icallArgs = new X64CallingConventionResolver().ResolveForManaged(tailIcall);
+                    for (var p = 0; p < tailIcall.Parameters.Count; p++)
+                    {
+                        var slot = p + (tailIcall.IsStatic ? 0 : 1);
+                        if (slot < icallArgs.Length && icallArgs[slot] is ISIL.Register arg && arg.Name == regName
+                            && FloatingWidth(tailIcall.Parameters[p].ParameterType.FullName) != width)
+                            return false;
+                    }
+                    continue;
+                }
                 return false;
             }
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall
@@ -79,6 +93,23 @@ internal static class X86ScalarFloatResults
             {
                 if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64))
                 {
+                    if (instruction.FlowControl == FlowControl.IndirectCall
+                        && icallSites != null && icallSites.TryGetValue(index, out var icallTarget))
+                    {
+                        var regName = XmmRegName(register);
+                        var icallArgs = new X64CallingConventionResolver().ResolveForManaged(icallTarget);
+                        for (var p = 0; p < icallTarget.Parameters.Count; p++)
+                        {
+                            var slot = p + (icallTarget.IsStatic ? 0 : 1);
+                            if (slot < icallArgs.Length && icallArgs[slot] is ISIL.Register arg && arg.Name == regName
+                                && FloatingWidth(icallTarget.Parameters[p].ParameterType.FullName) != width)
+                                return false;
+                        }
+                        if (register == Register.XMM0.GetFullRegister() && FloatingWidth(icallTarget.ReturnType.FullName) is { } retW)
+                            width = System.Math.Min(width, retW);
+                        pending.Enqueue((index + 1, register, width));
+                        continue;
+                    }
                     // On Win64, callee-saved XMM6..XMM15 are not ABI argument registers and are preserved across indirect calls.
                     if (instruction.FlowControl == FlowControl.IndirectCall
                         && context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
@@ -227,6 +258,11 @@ internal static class X86ScalarFloatResults
         bool ValidReturn(Register reg, int width) => reg != Register.XMM0.GetFullRegister()
             || FloatingWidth(context.ReturnType.FullName) is not { } returned || returned <= width;
     }
+
+    private static string XmmRegName(Register fullReg) =>
+        fullReg is >= Register.ZMM0 and <= Register.ZMM15
+            ? X86Utils.GetRegisterName((Register)((int)Register.XMM0 + (int)fullReg - (int)Register.ZMM0))
+            : X86Utils.GetRegisterName(fullReg);
 
     private static int? FloatingWidth(string type) => type switch { "System.Single" => 32, "System.Double" => 64, _ => null };
 

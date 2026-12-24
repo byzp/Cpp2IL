@@ -31,7 +31,9 @@ internal static class NativeStackValueArguments
             : [];
         var calls = graph.Instructions
             .Where(instruction => (instruction.IsCall && (instruction.NativeArgumentRegisters == null
-                    || (instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate imm && NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(method.AppContext, imm.UnsignedValue) != null)))
+                    || (instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate imm
+                        && (NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(method.AppContext, imm.UnsignedValue) != null
+                            || NativeOutlinedHelperRecovery.GetExactLtcgClone(method.AppContext, imm.UnsignedValue) != null))))
                 || (instruction.OpCode == OpCode.IndirectCall && indirectTargets.ContainsKey(instruction)))
             .Select(instruction => (Call: instruction, Target: instruction.OpCode == OpCode.IndirectCall
                 ? indirectTargets[instruction] : Target(instruction, method)))
@@ -411,6 +413,7 @@ internal static class NativeStackValueArguments
         MethodAnalysisContext target => target,
         Immediate address when method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var targets) && targets.Count == 1 => targets[0],
         Immediate address when NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(method.AppContext, address.UnsignedValue) is { } clone => clone,
+        Immediate address when NativeOutlinedHelperRecovery.GetExactLtcgClone(method.AppContext, address.UnsignedValue) is { } exactClone => exactClone,
         _ => null,
     };
 

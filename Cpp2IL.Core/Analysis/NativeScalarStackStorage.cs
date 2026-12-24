@@ -79,33 +79,56 @@ internal static class NativeScalarStackStorage
             }
             if (group.Select(access => (access.Offset, access.WidthBits, access.IsFloatingPoint)).Distinct().Count() < 2
                 && !boxes.Values.Any(slot => slot.Offset >= start && (long)slot.Offset + slot.WidthBits / 8 <= end)) continue;
+            var ignoreDeadNonScalarWrites = false;
             if (group.Any(access => access.WidthBits is not (8 or 16 or 32 or 64)))
             {
-                // Skip warning if no byte in [start .. end) is ever READ anywhere in the CFG (pure dead stores).
-                var anyRead = false;
-                foreach (var ins in graph.Instructions)
+                if (end - start is > 0 and <= 4096
+                    && !HasNonScalarByteReachingRead(graph, start, end, addresses))
                 {
-                    for (var oi = 0; oi < ins.Operands.Count; oi++)
-                    {
-                        if (oi == 0 && ins.OpCode == OpCode.Move) continue;
-                        var op = ins.Operands[oi];
-                        if (op is StackOffset so)
-                        {
-                            var w = System.Math.Max(1, so.WidthBits / 8);
-                            if (so.Offset < end && (long)so.Offset + w > start) { anyRead = true; break; }
-                        }
-                        else if (op is AddressOf { Target: StackOffset ao } && ao.Offset < end && (long)ao.Offset + 1 > start)
-                        { anyRead = true; break; }
-                    }
-                    if (anyRead) break;
+                    // Every non-scalar access in [start..end) is a provably dead write-only store
+                    // (e.g. zero-init `movdqu` fully overwritten by scalar writes before any read).
+                    // Strip those dead non-scalar accesses and check whether remaining scalar accesses
+                    // still overlap.
+                    var scalarGroup = group.Where(access => access.WidthBits is 8 or 16 or 32 or 64).ToList();
+                    if (scalarGroup.Select(access => (access.Offset, access.WidthBits, access.IsFloatingPoint)).Distinct().Count() < 2
+                        && !boxes.Values.Any(slot => slot.Offset >= start && (long)slot.Offset + slot.WidthBits / 8 <= end))
+                        continue;
+                    ignoreDeadNonScalarWrites = true;
                 }
-                if (anyRead)
-                    method.AddWarning("Overlapping native stack storage has an unrecovered non-scalar access");
-                continue;
+                else
+                {
+                    // Skip warning if no byte in [start .. end) is ever READ anywhere in the CFG (pure dead stores).
+                    var anyRead = false;
+                    foreach (var blk in graph.Blocks)
+                    {
+                        for (var ii = 0; ii < blk.Instructions.Count; ii++)
+                        {
+                            var ins = blk.Instructions[ii];
+                            for (var oi = 0; oi < ins.Operands.Count; oi++)
+                            {
+                                if (oi == 0 && ins.OpCode == OpCode.Move) continue;
+                                var op = ins.Operands[oi];
+                                if (op is StackOffset so)
+                                {
+                                    var w = System.Math.Max(1, so.WidthBits / 8);
+                                    if (so.Offset < end && (long)so.Offset + w > start) { anyRead = true; break; }
+                                }
+                                else if (op is AddressOf { Target: StackOffset ao } && ao.Offset < end && (long)ao.Offset + 1 > start
+                                    && !IsCardTableOnlyAddress(blk, ii, ins, oi))
+                                { anyRead = true; break; }
+                            }
+                            if (anyRead) break;
+                        }
+                        if (anyRead) break;
+                    }
+                    if (anyRead)
+                        method.AddWarning("Overlapping native stack storage has an unrecovered non-scalar access");
+                    continue;
+                }
             }
             if (end - start is <= 0 or > 4096) throw new DecompilerException("Cannot bound overlapping native scalar stack storage");
             var size = (int)(end - start);
-            if (!RequiresByteStorage(graph, method, start, end, boxes, addresses, out var boundOperands)) continue;
+            if (!RequiresByteStorage(graph, method, start, end, boxes, addresses, ignoreDeadNonScalarWrites, out var boundOperands)) continue;
             var name = "native_scalar_stack_" + (start < 0 ? "m" + (-(long)start).ToString("X") : start.ToString("X"));
             regions.Add(new Region(start, size, new Register(null, name) { IsStorage = true, LocalStorageSizeBytes = size }, boundOperands));
         }
@@ -166,32 +189,212 @@ internal static class NativeScalarStackStorage
         internal static readonly DefShape Uninit = new(0, 0, false, true, null, -1);
     }
 
+    // Recognizes inlined Boehm GC card-marking `lea reg, [rsp+off]; shr reg, 12`, which never
+    // dereferences or passes the stack address to a callee.
+    private static bool IsCardTableOnlyAddress(Block block, int insIdx, Instruction ins, int opIdx)
+    {
+        if (opIdx != 1 || ins is not { OpCode: OpCode.Move, Operands: [Register addrReg, AddressOf { Target: StackOffset }] })
+            return false;
+        for (var k = insIdx + 1; k < block.Instructions.Count; k++)
+        {
+            var next = block.Instructions[k];
+            if (next.OpCode == OpCode.Nop) continue;
+            if (next is { OpCode: OpCode.IntegerExtract, Operands: [Register extDst, Register extSrc, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+                && extSrc.Number == addrReg.Number)
+            {
+                addrReg = extDst;
+                continue;
+            }
+            if (next is { OpCode: OpCode.ShiftRightUnsigned, Operands: [Register shrDst, Register shrSrc, Immediate { Value: 12 }] }
+                && shrSrc.Number == addrReg.Number && (shrDst.Number == addrReg.Number || !HasRegisterReadInBlock(block, k + 1, addrReg.Number)))
+                return true;
+            return false;
+        }
+        return false;
+    }
+
+    private static bool HasRegisterReadInBlock(Block block, int fromIdx, int regNum)
+    {
+        for (var k = fromIdx; k < block.Instructions.Count; k++)
+        {
+            var ins = block.Instructions[k];
+            if (ins.OpCode == OpCode.Nop) continue;
+            for (var i = 0; i < ins.Operands.Count; i++)
+            {
+                if (i == 0 && ins.OpCode == OpCode.Move) continue;
+                if (ReferencesReg(ins.Operands[i], regNum)) return true;
+            }
+            if (ins.Destination is Register d && d.Number == regNum) return false;
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Return) return false;
+        }
+        return false;
+    }
+
+    private static bool ReferencesReg(IOperand op, int regNum) => op switch
+    {
+        Register r => r.Number == regNum,
+        AddressOf a => ReferencesReg(a.Target, regNum),
+        MemoryOperand m => (m.Base != null && ReferencesReg(m.Base, regNum)) || (m.Index != null && ReferencesReg(m.Index, regNum)),
+        _ => false,
+    };
+
+    // Byte-level reaching-definition liveness check over cyclic CFGs for non-scalar stores in [start..end).
+    // Returns false ONLY when every non-scalar access in [start..end) is a write-only Move whose written
+    // bytes can never reach any read or non-card-table address escape.
+    private static bool HasNonScalarByteReachingRead(ISILControlFlowGraph graph, int start, long end,
+        Dictionary<Instruction, Dictionary<int, int>> addresses)
+    {
+        var size = (int)(end - start);
+        foreach (var block in graph.Blocks)
+        {
+            for (var ii = 0; ii < block.Instructions.Count; ii++)
+            {
+                var ins = block.Instructions[ii];
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    var op = ins.Operands[oi];
+                    if (op is StackOffset s && s.Offset < end && (long)s.Offset + System.Math.Max(1, s.WidthBits / 8) > start
+                        && s.WidthBits is not (8 or 16 or 32 or 64))
+                    {
+                        if (oi != 0 || ins.OpCode != OpCode.Move) return true;
+                    }
+                    else if (op is AddressOf { Target: StackOffset ao } && ao.Offset >= start && ao.Offset < end
+                        && !IsCardTableOnlyAddress(block, ii, ins, oi))
+                    {
+                        return true;
+                    }
+                    else if (op is MemoryOperand mem && StackAccess(mem, addresses[ins]) is { } alias
+                        && alias.Offset < end && (long)alias.Offset + System.Math.Max(1, alias.WidthBits / 8) > start)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        var blockOuts = graph.Blocks.ToDictionary(b => b, _ => new bool[size]);
+        var queue = new Queue<Block>(graph.Blocks);
+        var queued = new HashSet<Block>(graph.Blocks);
+        var visits = 0;
+
+        while (queue.Count > 0)
+        {
+            if (++visits > 200000) return true;
+            var block = queue.Dequeue();
+            queued.Remove(block);
+
+            var state = new bool[size];
+            if (block != graph.EntryBlock)
+            {
+                foreach (var pred in block.Predecessors)
+                {
+                    var predOut = blockOuts[pred];
+                    for (var b = 0; b < size; b++) state[b] |= predOut[b];
+                }
+            }
+
+            foreach (var ins in block.Instructions)
+                StepNonScalarWrite(ins, state, start, end, size);
+
+            var existing = blockOuts[block];
+            var same = true;
+            for (var b = 0; b < size; b++)
+                if (existing[b] != state[b]) { same = false; break; }
+            if (same) continue;
+            blockOuts[block] = state;
+            foreach (var succ in block.Successors)
+                if (queued.Add(succ)) queue.Enqueue(succ);
+        }
+
+        foreach (var block in graph.Blocks)
+        {
+            var state = new bool[size];
+            if (block != graph.EntryBlock)
+            {
+                foreach (var pred in block.Predecessors)
+                {
+                    var predOut = blockOuts[pred];
+                    for (var b = 0; b < size; b++) state[b] |= predOut[b];
+                }
+            }
+
+            foreach (var ins in block.Instructions)
+            {
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    if (oi == 0 && ins.OpCode == OpCode.Move) continue;
+                    if (ins.Operands[oi] is not StackOffset readSlot) continue;
+                    var readBytes = System.Math.Max(1, readSlot.WidthBits / 8);
+                    if (readSlot.Offset >= end || (long)readSlot.Offset + readBytes <= start) continue;
+                    var lo = System.Math.Max(0, readSlot.Offset - start);
+                    var hi = (int)System.Math.Min(size, (long)readSlot.Offset + readBytes - start);
+                    for (var b = lo; b < hi; b++)
+                        if (state[b]) return true;
+                }
+                StepNonScalarWrite(ins, state, start, end, size);
+            }
+        }
+
+        return false;
+
+        static void StepNonScalarWrite(Instruction ins, bool[] state, int s, long e, int sz)
+        {
+            if (ins.Destination is not StackOffset writeSlot) return;
+            var writeBytes = System.Math.Max(1, writeSlot.WidthBits / 8);
+            if (writeSlot.Offset >= e || (long)writeSlot.Offset + writeBytes <= s) return;
+            var isNonScalar = writeSlot.WidthBits is not (8 or 16 or 32 or 64);
+            var lo = System.Math.Max(0, writeSlot.Offset - s);
+            var hi = (int)System.Math.Min(sz, (long)writeSlot.Offset + writeBytes - s);
+            for (var b = lo; b < hi; b++) state[b] = isNonScalar;
+        }
+    }
+
     // Per-web (def-use connected component) byte-storage partitioning:
-    // - When boxed, address-taken, or pointer-aliased, returns true with boundOperands = null (bind all).
-    // - Otherwise runs reaching-definition dataflow + Union-Find over def-use webs; only webs with
-    //   mismatched width/offset/FP or uninitialized reads are bound to byte storage, leaving dataflow-disjoint
-    //   single-shape webs (e.g. a dead or separate managed-ref spill sharing the same stack offset) untouched.
+    // - When an unprovable address escape or pointer alias overlaps [start, end), returns true with boundOperands = null (bind all).
+    // - Otherwise runs reaching-definition dataflow + Union-Find over def-use webs (including boxes and
+    //   proven bounded scalar AddressOf calls on their exact byte ranges); only webs with mismatched
+    //   width/offset/FP, uninitialized reads, boxes, or scalar AddressOf escapes are bound to byte storage,
+    //   leaving dataflow-disjoint single-shape webs (e.g. a managed-ref spill sharing the same stack offset) untouched.
     private static bool RequiresByteStorage(ISILControlFlowGraph graph, MethodAnalysisContext method,
         int start, long end, Dictionary<Instruction, StackOffset> boxes, Dictionary<Instruction, Dictionary<int, int>> addresses,
+        bool ignoreDeadNonScalarWrites,
         out HashSet<(Instruction, int)>? boundOperands)
     {
         boundOperands = null;
         var size = (int)(end - start);
-        if (boxes.Values.Any(slot => slot.Offset < end && (long)slot.Offset + slot.WidthBits / 8 > start))
-            return true;
 
-        foreach (var instruction in graph.Instructions)
+        var boundedAddrs = new Dictionary<(Instruction, int), (int Offset, int WidthBytes)>();
+        foreach (var block in graph.Blocks)
         {
-            foreach (var operand in instruction.Operands)
+            for (var ii = 0; ii < block.Instructions.Count; ii++)
             {
-                if (operand is AddressOf { Target: StackOffset addrSlot } && addrSlot.Offset >= start && addrSlot.Offset < end)
-                    return true;
-                if (operand is MemoryOperand mem && StackAccess(mem, addresses[instruction]) is { } alias
-                    && alias.Offset < end && (long)alias.Offset + System.Math.Max(1, alias.WidthBits / 8) > start)
-                    return true;
-                if (operand is StackOffset s && s.Offset < end && (long)s.Offset + System.Math.Max(1, s.WidthBits / 8) > start
-                    && s.WidthBits is not (8 or 16 or 32 or 64))
-                    return true;
+                var instruction = block.Instructions[ii];
+                for (var oi = 0; oi < instruction.Operands.Count; oi++)
+                {
+                    var operand = instruction.Operands[oi];
+                    if (operand is AddressOf { Target: StackOffset addrSlot } && addrSlot.Offset >= start && addrSlot.Offset < end)
+                    {
+                        if (oi == 3 && boxes.ContainsKey(instruction))
+                            continue;
+                        if (IsCardTableOnlyAddress(block, ii, instruction, oi))
+                            continue;
+                        if (TryProveBoundedScalarAddress(method, block, ii, instruction, oi, addrSlot, start, end, boxes, out var escapeWidth))
+                        {
+                            boundedAddrs[(instruction, oi)] = (addrSlot.Offset, escapeWidth);
+                            continue;
+                        }
+                        return true;
+                    }
+                    if (operand is MemoryOperand mem && StackAccess(mem, addresses[instruction]) is { } alias
+                        && alias.Offset < end && (long)alias.Offset + System.Math.Max(1, alias.WidthBits / 8) > start)
+                        return true;
+                    if (operand is StackOffset s && s.Offset < end && (long)s.Offset + System.Math.Max(1, s.WidthBits / 8) > start
+                        && s.WidthBits is not (8 or 16 or 32 or 64))
+                    {
+                        if (ignoreDeadNonScalarWrites && oi == 0 && instruction.OpCode == OpCode.Move) continue;
+                        return true;
+                    }
+                }
             }
         }
 
@@ -252,8 +455,19 @@ internal static class NativeScalarStackStorage
 
             foreach (var ins in block.Instructions)
             {
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    if (boundedAddrs.TryGetValue((ins, oi), out var ba))
+                    {
+                        var weakDef = new DefShape(ba.Offset, ba.WidthBytes * 8, false, false, ins, oi);
+                        for (var b = ba.Offset - start; b < ba.Offset - start + ba.WidthBytes; b++)
+                            state[b].Add(weakDef);
+                    }
+                }
                 if (ins.Destination is StackOffset writeSlot)
                 {
+                    if (ignoreDeadNonScalarWrites && writeSlot.WidthBits is not (8 or 16 or 32 or 64))
+                        continue;
                     var writeBytes = writeSlot.WidthBits / 8;
                     if (writeSlot.Offset < end && (long)writeSlot.Offset + writeBytes > start)
                     {
@@ -316,11 +530,46 @@ internal static class NativeScalarStackStorage
 
             foreach (var ins in block.Instructions)
             {
+                if (boxes.TryGetValue(ins, out var boxed)
+                    && boxed.Offset >= start && (long)boxed.Offset + boxed.WidthBits / 8 <= end)
+                {
+                    var boxOcc = (ins, 3);
+                    Find(boxOcc);
+                    MarkNeed(boxOcc);
+                    var boxBytes = boxed.WidthBits / 8;
+                    for (var b = boxed.Offset - start; b < boxed.Offset - start + boxBytes; b++)
+                    {
+                        foreach (var def in state[b])
+                        {
+                            if (def.Writer != null) Union(boxOcc, (def.Writer, def.WriteOpIdx));
+                            else if (!def.IsUninitialized) anyParamOverlap = true;
+                        }
+                    }
+                }
+
                 for (var idx = 0; idx < ins.Operands.Count; idx++)
                 {
+                    if (boundedAddrs.TryGetValue((ins, idx), out var ba))
+                    {
+                        var addrOcc = (ins, idx);
+                        Find(addrOcc);
+                        MarkNeed(addrOcc);
+                        var weakDef = new DefShape(ba.Offset, ba.WidthBytes * 8, false, false, ins, idx);
+                        for (var b = ba.Offset - start; b < ba.Offset - start + ba.WidthBytes; b++)
+                        {
+                            foreach (var def in state[b])
+                            {
+                                if (def.Writer != null) Union(addrOcc, (def.Writer, def.WriteOpIdx));
+                                else if (!def.IsUninitialized) anyParamOverlap = true;
+                            }
+                            state[b].Add(weakDef);
+                        }
+                        continue;
+                    }
                     if (ins.Operands[idx] is not StackOffset readSlot) continue;
                     var isWriteOnly = idx == 0 && ins.OpCode == OpCode.Move;
                     if (isWriteOnly) continue;
+                    if (ignoreDeadNonScalarWrites && readSlot.WidthBits is not (8 or 16 or 32 or 64)) continue;
                     var readBytes = readSlot.WidthBits / 8;
                     if (readSlot.Offset >= end || (long)readSlot.Offset + readBytes <= start) continue;
                     if (readSlot.Offset < start || (long)readSlot.Offset + readBytes > end) return true;
@@ -342,6 +591,8 @@ internal static class NativeScalarStackStorage
 
                 if (ins.Destination is StackOffset writeSlot)
                 {
+                    if (ignoreDeadNonScalarWrites && writeSlot.WidthBits is not (8 or 16 or 32 or 64))
+                        continue;
                     var writeBytes = writeSlot.WidthBits / 8;
                     if (writeSlot.Offset < end && (long)writeSlot.Offset + writeBytes > start)
                     {
@@ -366,6 +617,147 @@ internal static class NativeScalarStackStorage
         // keep full-region binding so entry parameter seeding stays consistent.
         if (anyParamOverlap) return true;
         boundOperands = selected;
+        return true;
+    }
+
+    // Proves that an `AddressOf(StackOffset)` operand flows exclusively into a direct managed call
+    // accepting a known scalar ByRef<TScalar> or scalar value-type `this` parameter whose exact byte
+    // width lies within [start, end).
+    private static bool TryProveBoundedScalarAddress(MethodAnalysisContext method, Block block, int insIdx,
+        Instruction ins, int opIdx, StackOffset addrSlot, int start, long end,
+        Dictionary<Instruction, StackOffset> boxes, out int widthBytes)
+    {
+        widthBytes = 0;
+        if (ins.IsCall)
+            return TryMatchScalarCallArgWidth(method, ins, opIdx, addrSlot.Offset, start, end, out widthBytes);
+
+        if (opIdx != 1 || ins is not { OpCode: OpCode.Move, Operands: [Register addrReg, AddressOf { Target: StackOffset }] })
+            return false;
+
+        var isVolatile = addrReg.Name is "rax" or "rcx" or "rdx" or "r8" or "r9" or "r10" or "r11";
+        var matchedWidth = 0;
+        var killed = false;
+        for (var k = insIdx + 1; k < block.Instructions.Count; k++)
+        {
+            var next = block.Instructions[k];
+            if (next.OpCode == OpCode.Nop) continue;
+            if (next.IsCall)
+            {
+                var argStart = next.OpCode == OpCode.Call ? 2 : 1;
+                var usedInCall = false;
+                for (var oi = argStart; oi < next.Operands.Count; oi++)
+                {
+                    if (next.Operands[oi] is Register r && r.Number == addrReg.Number)
+                    {
+                        if (oi == 3 && boxes.TryGetValue(next, out var boxedSlot)
+                            && boxedSlot.Offset == addrSlot.Offset
+                            && boxedSlot.WidthBits is 8 or 16 or 32 or 64
+                            && addrSlot.Offset >= start && (long)addrSlot.Offset + boxedSlot.WidthBits / 8 <= end)
+                        {
+                            matchedWidth = System.Math.Max(matchedWidth, boxedSlot.WidthBits / 8);
+                            usedInCall = true;
+                            continue;
+                        }
+                        if (!TryMatchScalarCallArgWidth(method, next, oi, addrSlot.Offset, start, end, out var w))
+                            return false;
+                        matchedWidth = System.Math.Max(matchedWidth, w);
+                        usedInCall = true;
+                    }
+                    else if (ReferencesReg(next.Operands[oi], addrReg.Number))
+                    {
+                        return false;
+                    }
+                }
+                if (isVolatile || (next.Destination is Register dr && dr.Number == addrReg.Number))
+                {
+                    killed = true;
+                    break;
+                }
+                if (!usedInCall) continue;
+                continue;
+            }
+            for (var oi = 0; oi < next.Operands.Count; oi++)
+            {
+                if (oi == 0 && next.OpCode == OpCode.Move) continue;
+                if (ReferencesReg(next.Operands[oi], addrReg.Number))
+                    return false;
+            }
+            if (next.Destination is Register dest && dest.Number == addrReg.Number)
+            {
+                killed = true;
+                break;
+            }
+            if (next.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Return)
+                return false;
+        }
+
+        if (!killed || matchedWidth == 0) return false;
+        widthBytes = matchedWidth;
+        return true;
+    }
+
+    private static bool TryMatchScalarCallArgWidth(MethodAnalysisContext method, Instruction call, int opIdx,
+        int addrOffset, int start, long end, out int widthBytes)
+    {
+        widthBytes = 0;
+        if (call.Operands.Count == 0) return false;
+        MethodAnalysisContext? target = call.Operands[0] as MethodAnalysisContext;
+        if (target == null && call.Operands[0] is Immediate addr
+            && method.AppContext.MethodsByAddress.TryGetValue(addr.UnsignedValue, out var candidates)
+            && candidates.Count == 1)
+            target = candidates[0];
+        if (target == null) return false;
+
+        var argStart = call.OpCode == OpCode.Call ? 2 : 1;
+        var slotIdx = opIdx - argStart;
+        if (slotIdx < 0) return false;
+
+        TypeAnalysisContext? expectedElem = null;
+        if (call.NativeArgumentRegisters == null)
+        {
+            if (!target.IsStatic && slotIdx == 0)
+            {
+                if (target.DeclaringType is { IsValueType: true } dt) expectedElem = dt;
+            }
+            else
+            {
+                var pIdx = slotIdx - (target.IsStatic ? 0 : 1);
+                if (pIdx >= 0 && pIdx < target.Parameters.Count
+                    && target.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext byRef)
+                    expectedElem = byRef.ElementType;
+            }
+        }
+        else if (slotIdx < call.NativeArgumentRegisters.Count
+            && method.AppContext.InstructionSet.CallingConventionResolver is { } conv)
+        {
+            var regName = call.NativeArgumentRegisters[slotIdx];
+            var expectedOps = conv.ResolveForManaged(target);
+            var managedCount = target.Parameters.Count + (target.IsStatic ? 0 : 1);
+            for (var mIdx = 0; mIdx < managedCount && mIdx < expectedOps.Length; mIdx++)
+            {
+                if (expectedOps[mIdx] is Register er && er.Name == regName)
+                {
+                    if (!target.IsStatic && mIdx == 0)
+                    {
+                        if (target.DeclaringType is { IsValueType: true } dt) expectedElem = dt;
+                    }
+                    else
+                    {
+                        var pIdx = mIdx - (target.IsStatic ? 0 : 1);
+                        if (pIdx >= 0 && pIdx < target.Parameters.Count
+                            && target.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext byRef)
+                            expectedElem = byRef.ElementType;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (expectedElem == null || NativeScalarValueLayout.Width(expectedElem) is not { } w || w is not (1 or 2 or 4 or 8))
+            return false;
+        if (addrOffset < start || (long)addrOffset + w > end)
+            return false;
+        widthBytes = w;
         return true;
     }
 

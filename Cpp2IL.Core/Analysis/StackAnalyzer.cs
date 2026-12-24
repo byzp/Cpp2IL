@@ -631,17 +631,23 @@ public class StackAnalyzer
             }
         }
 
-        // Remove dead prologue frame-pointer setup instructions (`lea rbp, [rsp-disp]` -> `Move rbp, &stack[...]`)
-        // whose `rbp` value has zero remaining reachable reads after all frame-relative accesses were rewritten,
-        // preventing mid-frame bias offsets from triggering false escape checks inside struct value-argument regions.
+        // Remove dead prologue frame-pointer setup instructions (`lea rbp, [rsp-disp]` -> `Move rbp, &stack[...]`
+        // and `mov rax, rsp` -> `Move rax, rsp`) whose register has zero remaining reachable reads after all
+        // frame-relative accesses were rewritten, preventing false escape checks in NativeStackCallArguments/ValueArguments.
         foreach (var entryBlock in entrySuccessors)
         {
             for (var idx = 0; idx < entryBlock.Instructions.Count; idx++)
             {
                 var setup = entryBlock.Instructions[idx];
-                if (setup is not { OpCode: OpCode.Move, Operands: [Register { Name: "rbp" } rbpReg, AddressOf { Target: StackOffset }] })
+                Register? setupReg = setup switch
+                {
+                    { OpCode: OpCode.Move, Operands: [Register { Name: "rbp" } rbpReg, AddressOf { Target: StackOffset }] } => rbpReg,
+                    { OpCode: OpCode.Move, Operands: [Register { Name: not "rsp" } fpReg, Register { Name: "rsp" }] } => fpReg,
+                    _ => null,
+                };
+                if (setupReg == null)
                     continue;
-                if (!HasReachableRegisterRead(entryBlock, idx + 1, rbpReg.Number))
+                if (!HasReachableRegisterRead(entryBlock, idx + 1, setupReg.Value.Number))
                 {
                     setup.OpCode = OpCode.Nop;
                     setup.SetOperands();

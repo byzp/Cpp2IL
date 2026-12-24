@@ -78,10 +78,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
-        var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
+        var icallSites = X86NativeIcallSites.Find(native, context);
+        var packedSinglePairs = X86PackedSinglePairs.Find(native, context, icallSites);
         var localFloat4Packs = X86LocalFloat4Pack.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
             (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var localFloat4Lane0Starts, dispatches, nonReturning);
-        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs);
+        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs, icallSites);
         var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand));
         Func<Instruction, bool>? constantCode = null;
         if (context.UnderlyingPointer != 0)
@@ -91,7 +92,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 : _ => false;
         var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
         var scalarShuffleInputs = X86ScalarShuffleInputs.Find(native, context, packedSinglePairs);
-        var scalarLaneShuffles = X86ScalarLaneShuffle.Find(native, context, packedSinglePairs, dispatches, nonReturning);
+        var scalarLaneShuffles = X86ScalarLaneShuffle.Find(native, context, packedSinglePairs, dispatches, nonReturning, icallSites);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
         var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning, new HashSet<int>(scalarLaneShuffles.Keys), dispatches);
         var scalarVectorLanes = X86ScalarVectorLanes.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
@@ -156,7 +157,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             {
                 var start = instructions.Count;
                 if (X86ScalarFloatResults.OutputPrecision(native[index].Mnemonic) is { } conversionPrecision
-                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs))
+                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs, icallSites))
                     Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
                         new ISIL.StringLiteral("Unproven upper SIMD conversion lanes: " + FormatInstruction(native[index]))), native[index].IP);
                 else
@@ -400,6 +401,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         {
             var call = Add(source.IP, ISIL.OpCode.IndirectCall, ConvertOperand(source, 0), new ISIL.Register(null, "rax") /* return value */);
             CallingConventions.AddUnmanagedArguments(call, context.AppContext, source.IP);
+            if (!context.AppContext.Binary.is32Bit)
+            {
+                // On 64-bit x86, xmm0 is volatile and holds floating-point return values.
+                // Emitting a linked UnknownValue gives SSA a distinct xmm0 version per indirect
+                // call; DeadCodeEliminator drops it automatically when the call does not return in xmm0.
+                Add(source.IP, ISIL.OpCode.UnknownValue, new ISIL.Register(null, "xmm0"),
+                    new ISIL.StringLiteral("floating return register of an indirect call")).NativeValueProducer = call;
+            }
         }
         
         // Preserve all the argument registers as we don't know which ones are used

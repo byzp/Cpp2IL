@@ -32,6 +32,19 @@ internal static class CallResultRecovery
                 unknown.OpCode = OpCode.Nop;
                 unknown.SetOperands();
             }
+            else if (call is { OpCode: OpCode.Call, HasNativeReturnBuffer: false, Operands: [_, LocalVariable oldResult, ..] }
+                && !target.IsVoid
+                && target.AppContext.InstructionSet.CallingConventionResolver?.ReturnRegister(target) is { Name: "xmm0" }
+                && oldResult.Register.Name != "xmm0"
+                && index + 1 < block.Instructions.Count
+                && block.Instructions[index + 1] is { OpCode: OpCode.UnknownValue, Operands: [LocalVariable xmmSlot, _] } xmmUnknown
+                && ReferenceEquals(xmmUnknown.NativeValueProducer, call)
+                && xmmSlot.Register.Name == "xmm0")
+            {
+                call.SetOperand(1, xmmSlot);
+                xmmSlot.Type = target.ReturnType;
+                xmmUnknown.SetOperands(oldResult, new StringLiteral("unused integer return register of a floating call"));
+            }
         }
     }
 }

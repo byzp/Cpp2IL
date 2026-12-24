@@ -17,7 +17,8 @@ internal static class X86ScalarLaneShuffle
         MethodAnalysisContext context,
         ISet<int> packedSinglePairs,
         IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
-        ISet<int>? nonReturningCalls = null)
+        ISet<int>? nonReturningCalls = null,
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null)
     {
         var result = new Dictionary<int, List<ISIL.Instruction>>();
         if (body.Count == 0 || body.Count > 32768) return result;
@@ -55,7 +56,7 @@ internal static class X86ScalarLaneShuffle
             }
 
             if (!OnlyObservesLane0(body, index, ins.Op0Register.GetFullRegister(), context, packedSinglePairs,
-                    dispatches, nonReturningCalls, byIp, isWin64, pe, regInputs, info))
+                    dispatches, nonReturningCalls, icallSites, byIp, isWin64, pe, regInputs, info))
                 continue;
 
             var dstName = X86Utils.GetRegisterName(ins.Op0Register);
@@ -86,6 +87,7 @@ internal static class X86ScalarLaneShuffle
         ISet<int> packedSinglePairs,
         IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches,
         ISet<int>? nonReturningCalls,
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites,
         Dictionary<ulong, int> byIp,
         bool isWin64,
         PE? pe,
@@ -136,6 +138,23 @@ internal static class X86ScalarLaneShuffle
             if (use.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
                 if (!isWin64) return false;
+                if (use.FlowControl == FlowControl.IndirectCall
+                    && icallSites != null && icallSites.TryGetValue(cur, out var icallTarget))
+                {
+                    // Check every volatile alias against the resolved icall's managed signature.
+                    // Keep alias live across the call (strictly sound even if the icall leaves upper lanes untouched).
+                    foreach (var alias in aliases)
+                    {
+                        var xmm = ToVolatileXmm(alias);
+                        if (xmm == Register.None) continue;
+                        if (!IsUnusedOrSingleParamOf(context, icallTarget, xmm))
+                            return false;
+                    }
+                    if (nonReturningCalls?.Contains(cur) == true) continue;
+                    if (cur + 1 >= body.Count) return false;
+                    Push(cur + 1, aliases);
+                    continue;
+                }
                 var volatileToRemove = new List<Register>();
                 foreach (var alias in aliases)
                 {
@@ -144,6 +163,7 @@ internal static class X86ScalarLaneShuffle
                     if (use.FlowControl == FlowControl.Call && use.Op0Kind == OpKind.NearBranch64
                         && (xmm is Register.XMM4 or Register.XMM5
                             || regInputs?.DoesNotRead(use.NearBranchTarget, xmm) == true
+                            || X86RegisterInputs.SemanticCallDoesNotRead(context.AppContext, use.NearBranchTarget, xmm)
                             || IsUniqueSingleArg(context, use.NearBranchTarget, xmm)))
                     {
                         volatileToRemove.Add(alias);
@@ -275,17 +295,32 @@ internal static class X86ScalarLaneShuffle
                 Push(cur + 1, nextAliases);
                 return true;
             }
-            if (use.FlowControl == FlowControl.IndirectBranch && dispatches != null)
+            if (use.FlowControl == FlowControl.IndirectBranch)
             {
-                foreach (var dispatch in dispatches.Values)
+                if (icallSites != null && icallSites.TryGetValue(cur, out var tailIcall))
                 {
-                    if (dispatch.Lookup + 2 != cur) continue;
-                    foreach (var targetIp in dispatch.Targets.Append(dispatch.DefaultTarget))
+                    if (!isWin64) return false;
+                    foreach (var alias in nextAliases)
                     {
-                        if (!byIp.TryGetValue(targetIp, out var target)) return false;
-                        Push(target, nextAliases);
+                        var xmm = ToVolatileXmm(alias);
+                        if (xmm == Register.None) return false;
+                        if (!IsUnusedOrSingleParamOf(context, tailIcall, xmm))
+                            return false;
                     }
                     return true;
+                }
+                if (dispatches != null)
+                {
+                    foreach (var dispatch in dispatches.Values)
+                    {
+                        if (dispatch.Lookup + 2 != cur) continue;
+                        foreach (var targetIp in dispatch.Targets.Append(dispatch.DefaultTarget))
+                        {
+                            if (!byIp.TryGetValue(targetIp, out var target)) return false;
+                            Push(target, nextAliases);
+                        }
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -306,6 +341,20 @@ internal static class X86ScalarLaneShuffle
                 if (existing.Count != before && queued.Add(target)) queue.Enqueue(target);
             }
         }
+    }
+
+    private static bool IsUnusedOrSingleParamOf(MethodAnalysisContext context, MethodAnalysisContext target, Register xmm)
+    {
+        var paramOps = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(target);
+        var regName = X86Utils.GetRegisterName(xmm);
+        var startOffset = target.IsStatic ? 0 : 1;
+        for (var i = 0; i < target.Parameters.Count; i++)
+        {
+            var slot = startOffset + i;
+            if (slot < paramOps.Count && paramOps[slot] is ISIL.Register r && r.Name == regName)
+                return target.Parameters[i].ParameterType.FullName == "System.Single";
+        }
+        return true;
     }
 
     private static bool IsUniqueSingleArg(MethodAnalysisContext context, ulong targetVa, Register xmm)

@@ -9,7 +9,8 @@ namespace Cpp2IL.Core.InstructionSets;
 
 internal static class X86PackedSinglePairsControlFlow
 {
-    internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context)
+    internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context,
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null)
     {
         var candidates = new HashSet<int>();
         if (body.Count == 0 || body.Count > 32768 || context.AppContext.Binary.is32Bit
@@ -156,6 +157,21 @@ internal static class X86PackedSinglePairsControlFlow
                     if (!isWin64) return false;
                     if (aliases.Any(IsWin64VolatileXmm))
                     {
+                        if (instruction.FlowControl == FlowControl.IndirectCall
+                            && icallSites != null && icallSites.TryGetValue(index, out var icallTarget))
+                        {
+                            var icallParams = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(icallTarget);
+                            foreach (var alias in aliases.Where(IsWin64VolatileXmm))
+                            {
+                                var xmmReg = (Register)((int)Register.XMM0 + (int)alias.GetFullRegister() - (int)Register.ZMM0);
+                                var regName = X86Utils.GetRegisterName(xmmReg);
+                                if (icallParams.Any(op => op is ISIL.Register r && r.Name == regName))
+                                    return false;
+                            }
+                            aliases.RemoveWhere(IsWin64VolatileXmm);
+                            foreach (var successor in successors[index]) Push(successor, aliases);
+                            continue;
+                        }
                         if (instruction.FlowControl != FlowControl.Call
                             || instruction.Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64))
                             return false;
@@ -168,6 +184,7 @@ internal static class X86PackedSinglePairsControlFlow
                             var xmmReg = (Register)((int)Register.XMM0 + (int)alias.GetFullRegister() - (int)Register.ZMM0);
                             if (xmmReg is Register.XMM4 or Register.XMM5) continue;
                             if (regInputs?.DoesNotRead(targetVa, xmmReg) == true) continue;
+                            if (X86RegisterInputs.SemanticCallDoesNotRead(context.AppContext, targetVa, xmmReg)) continue;
                             if (hasMethods)
                             {
                                 var regName = X86Utils.GetRegisterName(xmmReg);

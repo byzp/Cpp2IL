@@ -169,7 +169,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || address == keys.il2cpp_value_box || address == keys.il2cpp_vm_object_box
                 || address == keys.il2cpp_array_new_specific || address == keys.il2cpp_vm_array_new_specific
                 || address == keys.SzArrayNew
-                || address == keys.il2cpp_resolve_icall) return true;
+                || address == keys.il2cpp_resolve_icall || address == keys.InternalCalls_Resolve) return true;
             // A completely matched checked access has two input slots for a
             // load and three for a store. Its bounds exception and GC barrier
             // remain effects; extra registers are not managed array inputs.

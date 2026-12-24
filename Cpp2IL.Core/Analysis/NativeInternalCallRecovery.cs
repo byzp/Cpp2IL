@@ -241,6 +241,15 @@ internal static class NativeInternalCallRecovery
         }
         convention.AddNativeReturnBuffer(dispatchIns, resolvedMethod);
 
+        // Remove any linked floating-return placeholder emitted after the original IndirectCall.
+        if (!isTailCall && callIdx + 1 < callBlock.Instructions.Count
+            && callBlock.Instructions[callIdx + 1] is { OpCode: OpCode.UnknownValue } linkedUnk
+            && ReferenceEquals(linkedUnk.NativeValueProducer, dispatchIns))
+        {
+            linkedUnk.OpCode = OpCode.Nop;
+            linkedUnk.SetOperands();
+        }
+
         if (isTailCall)
         {
             // Append Return immediately after the converted tail call.

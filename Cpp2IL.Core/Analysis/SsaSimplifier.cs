@@ -21,23 +21,47 @@ public static class SsaSimplifier
         // through that pointer; never forward their pre-call values or forward reads of them.
         var addressed = CollectAddressedLocals(cfg);
 
+        // Count definitions per local so any non-SSA / multi-defined local (e.g. unversioned temp
+        // written more than once) is never forwarded as if it were single-assignment.
+        var defCounts = new Dictionary<LocalVariable, int>();
+        foreach (var block in cfg.Blocks)
+            foreach (var instruction in block.Instructions)
+                if (instruction.Destination is LocalVariable written)
+                    defCounts[written] = defCounts.TryGetValue(written, out var c) ? c + 1 : 1;
+
         // dest -> value for every forwardable copy/constant. SSA's single-assignment property means a
         // local is defined at most once, so there is never a conflicting entry for the same key.
         var forwarded = new Dictionary<LocalVariable, IOperand>();
 
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
+            {
                 if (instruction.OpCode == OpCode.Move
                     && instruction.Operands[0] is LocalVariable dest
                     // Addressable storage deliberately stays mutable instead
                     // of receiving SSA versions. Calls can write through it.
                     && !dest.Register.IsStorage
                     && dest.Name != "returnBuffer"
-                    && dest.Register.Version != -1
+                    && defCounts.TryGetValue(dest, out var dc) && dc == 1
                     && !addressed.Contains(dest)
                     && !parameterLocals.Contains(dest)
                     && IsForwardable(instruction.Operands[1], addressed))
+                {
                     forwarded[dest] = instruction.Operands[1];
+                }
+                else if (instruction.OpCode == OpCode.Phi
+                    && instruction.Operands.Count >= 2
+                    && instruction.Operands[0] is LocalVariable phiDest
+                    && !phiDest.Register.IsStorage
+                    && phiDest.Name != "returnBuffer"
+                    && defCounts.TryGetValue(phiDest, out var pdc) && pdc == 1
+                    && !addressed.Contains(phiDest)
+                    && !parameterLocals.Contains(phiDest)
+                    && TryGetTrivialPhiValue(instruction, phiDest, addressed) is { } phiVal)
+                {
+                    forwarded[phiDest] = phiVal;
+                }
+            }
 
         if (forwarded.Count == 0)
             return;
@@ -53,12 +77,12 @@ public static class SsaSimplifier
                 ReplaceUses(instruction, resolved);
 
         // A forwarded local is dead now - unless a use could not take its value (a constant cannot be
-        // a memory base/index, so such a use keeps the original local). Drop the defining Move only
+        // a memory base/index, so such a use keeps the original local). Drop the defining Move/Phi only
         // once the local truly has no reads left; the leftover nops are cleared by SsaForm.Remove.
         var reads = CollectReadLocals(cfg);
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
-                if (instruction.OpCode == OpCode.Move
+                if (instruction.OpCode is OpCode.Move or OpCode.Phi
                     && instruction.Operands[0] is LocalVariable dest
                     && forwarded.ContainsKey(dest)
                     && !reads.Contains(dest))
@@ -67,6 +91,28 @@ public static class SsaSimplifier
                     instruction.SetOperands();
                 }
     }
+
+    private static IOperand? TryGetTrivialPhiValue(Instruction phi, LocalVariable dest, HashSet<LocalVariable> addressed)
+    {
+        IOperand? unique = null;
+        for (var i = 1; i < phi.Operands.Count; i++)
+        {
+            var op = phi.Operands[i];
+            if (ReferenceEquals(op, dest)) continue;
+            if (!IsForwardable(op, addressed)) return null;
+            if (unique == null) unique = op;
+            else if (!SamePhiOperand(unique, op)) return null;
+        }
+        return unique;
+    }
+
+    private static bool SamePhiOperand(IOperand a, IOperand b) => (a, b) switch
+    {
+        (LocalVariable la, LocalVariable lb) => ReferenceEquals(la, lb),
+        (Immediate ia, Immediate ib) => ia.Value == ib.Value,
+        (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
+        _ => ReferenceEquals(a, b),
+    };
 
     // Follows local-to-local copies to the end of the chain. The visited set guards against a cycle a
     // malformed graph could present; a well-formed SSA graph (definitions dominate uses) has none.

@@ -10,10 +10,11 @@ namespace Cpp2IL.Core.InstructionSets;
 // scalar interpretation of the result is observed.
 internal static class X86PackedSinglePairs
 {
-    internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context)
+    internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context,
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null)
     {
         if (body.Any(instruction => instruction.FlowControl is not (FlowControl.Next or FlowControl.Return)))
-            return X86PackedSinglePairsControlFlow.Find(body, context);
+            return X86PackedSinglePairsControlFlow.Find(body, context, icallSites);
         var result = new HashSet<int>();
         var pe = context.AppContext.Binary as LibCpp2IL.PE.PE;
         if (context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(context.UnderlyingPointer))) return result;

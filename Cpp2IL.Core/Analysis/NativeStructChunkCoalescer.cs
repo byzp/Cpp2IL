@@ -171,6 +171,9 @@ internal static class NativeStructChunkCoalescer
                 }
                 foreach (var cluster in storeClusters)
                 {
+                    if (cluster.DestOwner.Type == null && cluster.DestOwner.Register.IsStorage
+                        && cluster.DestOwner.Register.Name.StartsWith("native_stack_wide_"))
+                        cluster.DestOwner.Type = elemType;
                     for (var s = 0; s < cluster.Stores.Count - 1; s++)
                     {
                         cluster.Stores[s].OpCode = OpCode.Nop;
@@ -218,7 +221,7 @@ internal static class NativeStructChunkCoalescer
                         || !triedPhiSets.Add(firstPhiDest))
                         continue;
 
-                    if (!TryResolveDest(firstStore, destLocal, body, pos, allDefs, ptrSize, out var destInfo))
+                    if (!TryResolveDest(firstStore, destLocal, body, pos, allDefs, ptrSize, null, 0, 0, graph, out var destInfo))
                         continue;
                     if (!IsValidWholeValueType(destInfo.Type, ptrSize, out var size, out var isClosedGenericOrAuto))
                         continue;
@@ -523,7 +526,8 @@ internal static class NativeStructChunkCoalescer
                 var ins = body[pos];
                 if (consumedStores.Contains(ins) || !chunkByStore.TryGetValue(ins, out var firstInfo))
                     continue;
-                if (!TryResolveDest(firstInfo.StoreMem, firstInfo.DestLocal, body, pos, allDefs, ptrSize, out var destInfo))
+                if (!TryResolveDest(firstInfo.StoreMem, firstInfo.DestLocal, body, pos, allDefs, ptrSize,
+                        elemType, size, chunks[firstInfo.ChunkIdx].RelOffset, graph, out var destInfo))
                     return false;
                 if (destInfo.Type.FullName != elemType.FullName)
                     return false;
@@ -683,6 +687,10 @@ internal static class NativeStructChunkCoalescer
         int position,
         Dictionary<LocalVariable, Instruction?> allDefs,
         int ptrSize,
+        TypeAnalysisContext? expectedElemType,
+        int expectedSize,
+        long firstChunkRelOffset,
+        ISILControlFlowGraph graph,
         out DestInfo info)
     {
         info = null!;
@@ -691,6 +699,16 @@ internal static class NativeStructChunkCoalescer
         var destType = destination.Type ?? (isReturnBufferAlias ? resolvedDest.Type : null);
         LocalVariable? addFieldOwner = null;
         long addFieldBaseOffset = 0;
+
+        if (destType == null && !firstStore.IsLocalStorage
+            && destination.Register.IsStorage && destination.Register.Name.StartsWith("native_stack_wide_")
+            && expectedElemType != null && expectedSize > 0
+            && firstStore.Addend == firstChunkRelOffset
+            && AllWideStorageAccessesWithinBounds(graph, destination, expectedSize))
+        {
+            info = new DestInfo(destination, expectedElemType, 0, true, false, destination);
+            return true;
+        }
 
         if (destType == null && !firstStore.IsLocalStorage
             && allDefs.TryGetValue(destination, out var destDef)
@@ -765,6 +783,23 @@ internal static class NativeStructChunkCoalescer
                 ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
                 : destination;
         info = new DestInfo(dstOp, type, baseOffset, isStorageLocal, isReturnBufferAlias, addFieldOwner ?? destination);
+        return true;
+    }
+
+    private static bool AllWideStorageAccessesWithinBounds(ISILControlFlowGraph graph, LocalVariable wideLocal, int size)
+    {
+        foreach (var ins in graph.Instructions)
+        {
+            foreach (var op in ins.Operands)
+            {
+                if (op is MemoryOperand m && ReferenceEquals(m.Base, wideLocal))
+                {
+                    if (m.Index != null || m.Scale != 0) return false;
+                    var w = Math.Max(1, m.WidthBits / 8);
+                    if (m.Addend < 0 || m.Addend + w > size) return false;
+                }
+            }
+        }
         return true;
     }
 
