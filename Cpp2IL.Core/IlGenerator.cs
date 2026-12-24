@@ -988,8 +988,13 @@ public static class IlGenerator
                     throw new DecompilerException("Cannot recover scalar register bits in floating arithmetic");
                 var pointerDifference = LocalVariables.IsNativePointerDifference(instruction);
                 var pointerDifference32 = pointerDifference && context.AppContext.Binary.is32Bit;
-                var integer64 = !hasFloatConversion && (scalarArithmetic || enumArithmetic || pointerDifference && !pointerDifference32
-                    || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2]));
+                var pointerArithmetic = !hasFloatConversion && !pointerDifference
+                    && LocalVariables.TryGetNativePointerArithmeticType(instruction) != null;
+                var leftIsPointer = pointerArithmetic && DestinationType(instruction.Operands[1]) is PointerTypeAnalysisContext;
+                var rightIsPointer = pointerArithmetic && DestinationType(instruction.Operands[2]) is PointerTypeAnalysisContext;
+                var integer64 = !hasFloatConversion && !pointerArithmetic && (scalarArithmetic || enumArithmetic || pointerDifference && !pointerDifference32
+                    || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2])
+                    || isNumericOp && DestinationType(instruction.Operands[0])?.FullName is "System.Int64" or "System.UInt64");
                 var comparisonType = !hasFloatConversion && instruction.OpCode is (OpCode.CheckEqual or OpCode.CheckNotEqual)
                     ? DestinationType(instruction.Operands[1]) ?? DestinationType(instruction.Operands[2]) : null;
                 if (comparisonType is GenericParameterTypeAnalysisContext)
@@ -1007,6 +1012,8 @@ public static class IlGenerator
                 }
                 else if (pointerDifference32)
                     instructions.Add(CilOpCodes.Conv_I4);
+                else if (pointerArithmetic && !leftIsPointer)
+                    instructions.Add(CilOpCodes.Conv_I);
                 else if (integer64)
                     instructions.Add(CilOpCodes.Conv_I8);
                 if (scalarArithmetic && IsNativeScalarAggregate(instruction.Operands[2]))
@@ -1021,6 +1028,8 @@ public static class IlGenerator
                 }
                 else if (pointerDifference32)
                     instructions.Add(CilOpCodes.Conv_I4);
+                else if (pointerArithmetic && !rightIsPointer)
+                    instructions.Add(CilOpCodes.Conv_I);
                 else if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned)
                     instructions.Add(CilOpCodes.Conv_I4);
                 else if (integer64)
@@ -2082,7 +2091,7 @@ public static class IlGenerator
                 {
                     if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out _)
                         || ((expectedType is GenericInstanceTypeAnalysisContext
-                                || ((expectedType.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+                                || (NativeStackValueArguments.HasNestedAutoOrGenericLayout(expectedType)
                                     && (Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) > 16
                                         || NativeReferenceValueCopies.ContainsReferences(expectedType))))
                             && NativeStackValueArguments.IsManagedWholeValueLayout(expectedType)))

@@ -514,6 +514,21 @@ public static class LocalVariables
                         // and must not replace the register's physical type.
                         changed |= SetExactReturnType(vector, layout);
                     break;
+                case OpCode.Box:
+                    if (instruction.Operands is [LocalVariable boxedDest, ..])
+                        changed |= SetTypeIfUnknown(boxedDest, method.AppContext.SystemTypes.SystemObjectType);
+                    break;
+                case OpCode.IntegerInsert:
+                    // A partial-width write (e.g. `mov eax, 0; seto al`) preserves upper integer bits of its
+                    // previous value; if the previous value is defined by a full-width immediate/zero write
+                    // and left untyped, type it as Int64 without ever typing uninitialized registers.
+                    if (instruction.Operands is [_, LocalVariable { Type: null } prevInt, _, Immediate { Value: < 32 }, _]
+                        && singleDefLocals.Contains(prevInt)
+                        && method.ControlFlowGraph!.Instructions.Any(def => ReferenceEquals(def.Destination, prevInt)
+                            && (def is { OpCode: OpCode.Move, Operands: [_, Immediate] }
+                                || def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })))
+                        changed |= SetTypeIfUnknown(prevInt, method.AppContext.SystemTypes.SystemInt64Type);
+                    break;
                 case OpCode.Move:
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals);
                     break;
@@ -584,6 +599,9 @@ public static class LocalVariables
             return SetTypeIfUnknown(destination, method.AppContext.Binary.is32Bit
                 ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type);
 
+        if (TryGetNativePointerArithmeticType(instruction) is { } pointerType)
+            return SetTypeIfUnknown(destination, pointerType);
+
         if ((FloatOperandType(left, method) ?? FloatOperandType(right, method)) is not { } floatType)
             return false;
 
@@ -593,8 +611,44 @@ public static class LocalVariables
     internal static bool IsNativePointerDifference(Instruction instruction) => instruction is { OpCode: OpCode.Subtract, Operands: [_, var left, var right] }
         && PointerOperand(left) && PointerOperand(right);
 
-    private static bool PointerOperand(IOperand operand) => operand is LocalVariable { Type: PointerTypeAnalysisContext }
-        or FieldReference { Field.FieldType: PointerTypeAnalysisContext };
+    internal static PointerTypeAnalysisContext? TryGetNativePointerArithmeticType(Instruction instruction)
+    {
+        if (instruction is not { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var left, var right] })
+            return null;
+        var leftPtr = PointerOperandType(left);
+        var rightPtr = PointerOperandType(right);
+        if (leftPtr != null && rightPtr == null && IsIntegerOffsetOperand(right))
+            return leftPtr;
+        if (instruction.OpCode == OpCode.Add && rightPtr != null && leftPtr == null && IsIntegerOffsetOperand(left))
+            return rightPtr;
+        return null;
+
+        static bool IsIntegerOffsetOperand(IOperand op) => op switch
+        {
+            Immediate => true,
+            LocalVariable { Type: null } => true,
+            LocalVariable { Type: { } t } => IsIntegerOffsetType(t),
+            FieldReference { Field.FieldType: { } t } => IsIntegerOffsetType(t),
+            _ => false,
+        };
+
+        static bool IsIntegerOffsetType(TypeAnalysisContext t)
+        {
+            if (t.IsEnumType && t.EnumUnderlyingType is { } u) t = u;
+            return t.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+                or "System.IntPtr" or "System.UIntPtr" or "System.Char";
+        }
+    }
+
+    private static bool PointerOperand(IOperand operand) => PointerOperandType(operand) != null;
+
+    private static PointerTypeAnalysisContext? PointerOperandType(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: PointerTypeAnalysisContext ptr } => ptr,
+        FieldReference { Field.FieldType: PointerTypeAnalysisContext ptr } => ptr,
+        _ => null,
+    };
 
     // An integer operand makes the result an integer. Excludes bool operands so flag logic stays boolean.
     private static bool PropagateIntegerResult(Instruction instruction, MethodAnalysisContext method)
@@ -603,12 +657,22 @@ public static class LocalVariables
             return false;
 
         TypeAnalysisContext? resultType = null;
+        var allImmediate = instruction.Operands.Count > 1;
         for (var i = 1; i < instruction.Operands.Count; i++)
+        {
+            if (instruction.Operands[i] is not Immediate)
+                allImmediate = false;
             if (IntegerResultType(instruction.Operands[i], method) is { } integerType)
             {
                 if (integerType.FullName == "System.Int64") return SetTypeIfUnknown(destination, integerType);
                 resultType = integerType;
             }
+        }
+
+        if (resultType == null && allImmediate)
+            resultType = method.AppContext.Binary.is32Bit
+                ? method.AppContext.SystemTypes.SystemInt32Type
+                : method.AppContext.SystemTypes.SystemInt64Type;
 
         return SetTypeIfUnknown(destination, resultType);
     }

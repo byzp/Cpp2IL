@@ -299,9 +299,16 @@ public class StackAnalyzer
             return;
 
         var entrySet = new HashSet<Block>(entrySuccessors);
-        var outputs = graph.Blocks.ToDictionary(b => b, _ => new Dictionary<string, int>());
-        var queue = new Queue<Block>(graph.Blocks);
-        var queued = new HashSet<Block>(graph.Blocks);
+        // Standard Kildall forward must-dataflow: unvisited blocks are TOP (absent from `outputs`),
+        // not BOTTOM (`{}`), so loop-invariant frame pointers (`lea rbp, [rsp-disp]`) survive loop headers.
+        var outputs = new Dictionary<Block, Dictionary<string, int>>
+        {
+            [graph.EntryBlock] = new Dictionary<string, int>(),
+        };
+        var queue = new Queue<Block>();
+        var queued = new HashSet<Block>();
+        foreach (var succ in entrySuccessors)
+            if (queued.Add(succ)) queue.Enqueue(succ);
         var visits = 0;
 
         while (queue.Count > 0)
@@ -316,8 +323,8 @@ public class StackAnalyzer
             foreach (var instruction in block.Instructions)
                 StepFrameState(instruction, state, isEntry);
 
-            var prev = outputs[block];
-            if (state.Count == prev.Count && state.All(p => prev.TryGetValue(p.Key, out var v) && v == p.Value))
+            if (outputs.TryGetValue(block, out var prev)
+                && state.Count == prev.Count && state.All(p => prev.TryGetValue(p.Key, out var v) && v == p.Value))
                 continue;
             outputs[block] = state;
             foreach (var succ in block.Successors)
@@ -386,17 +393,25 @@ public class StackAnalyzer
         {
             if (blk == g.EntryBlock || blk.Predecessors.Count == 0)
                 return new Dictionary<string, int>();
-            var first = outs[blk.Predecessors[0]];
-            if (first.Count == 0) return new Dictionary<string, int>();
-            var s = new Dictionary<string, int>(first);
-            for (var p = 1; p < blk.Predecessors.Count && s.Count > 0; p++)
+            Dictionary<string, int>? s = null;
+            for (var p = 0; p < blk.Predecessors.Count; p++)
             {
-                var predOut = outs[blk.Predecessors[p]];
-                foreach (var pair in s.ToArray())
-                    if (!predOut.TryGetValue(pair.Key, out var val) || val != pair.Value)
-                        s.Remove(pair.Key);
+                if (!outs.TryGetValue(blk.Predecessors[p], out var predOut))
+                    continue;
+                if (s == null)
+                {
+                    if (predOut.Count == 0) return new Dictionary<string, int>();
+                    s = new Dictionary<string, int>(predOut);
+                }
+                else
+                {
+                    foreach (var pair in s.ToArray())
+                        if (!predOut.TryGetValue(pair.Key, out var val) || val != pair.Value)
+                            s.Remove(pair.Key);
+                    if (s.Count == 0) return s;
+                }
             }
-            return s;
+            return s ?? new Dictionary<string, int>();
         }
 
         void StepFrameState(Instruction instruction, Dictionary<string, int> state, bool isEntry)

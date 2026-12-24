@@ -67,18 +67,21 @@ internal static class NativeReferenceValueCopies
             {
                 if (body[position] is not { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable destination, Index: null, Scale: 0 } firstStore, _] })
                     continue;
-                if (destination.Type == null) continue;
+                var resolvedDest = destination.Register.IsStorage ? destination : Resolve(destination) as LocalVariable ?? destination;
+                var isReturnBufferAlias = resolvedDest.Name == "returnBuffer";
+                var destType = destination.Type ?? (isReturnBufferAlias ? resolvedDest.Type : null);
+                if (destType == null) continue;
 
                 // Determine destination target:
-                //  (1) whole local value storage / IsStorage / ByRef<T> (baseOffset = 0, targetField = null)
+                //  (1) whole local value storage / IsStorage / ByRef<T> / returnBuffer alias (baseOffset = 0, targetField = null)
                 //  (2) >8B struct field inside a typed class/struct/ByRef owner (baseOffset = field.Offset, targetField != null)
                 TypeAnalysisContext? type = null;
                 long baseOffset = 0;
                 FieldAnalysisContext? targetField = null;
-                var isStorageLocal = firstStore.IsLocalStorage || destination.Register.IsStorage || destination.Name == "returnBuffer";
-                if (isStorageLocal || destination.Type is ByRefTypeAnalysisContext { ElementType.IsValueType: true })
+                var isStorageLocal = firstStore.IsLocalStorage || destination.Register.IsStorage || isReturnBufferAlias;
+                if (isStorageLocal || destType is ByRefTypeAnalysisContext { ElementType.IsValueType: true })
                 {
-                    var candidate = destination.Type is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destination.Type;
+                    var candidate = destType is ByRefTypeAnalysisContext byRefDest ? byRefDest.ElementType : destType;
                     if (candidate.IsValueType && !candidate.IsEnumType)
                     {
                         var candidateSize = TypeSizes.UnboxedSize(candidate, ptrSize);
@@ -90,7 +93,7 @@ internal static class NativeReferenceValueCopies
                 if (type == null && !firstStore.IsLocalStorage)
                 {
                     // Check if firstStore writes into a >8B struct field of a class/struct/ByRef owner!
-                    var ownerType = destination.Type is ByRefTypeAnalysisContext b ? b.ElementType : destination.Type;
+                    var ownerType = destType is ByRefTypeAnalysisContext b ? b.ElementType : destType;
                     if (ownerType != null && ownerType is not (GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext or PointerTypeAnalysisContext))
                     {
                         var matched = FindContainingStructField(ownerType, firstStore.Addend, ptrSize);
@@ -106,7 +109,7 @@ internal static class NativeReferenceValueCopies
 
                 int size;
                 var isClosedGenericOrAuto = type is GenericInstanceTypeAnalysisContext
-                    || ((type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+                    || (NativeStackValueArguments.HasNestedAutoOrGenericLayout(type)
                         && (TypeSizes.UnboxedSize(type, ptrSize) > 16 || ContainsReferences(type)));
                 if (isClosedGenericOrAuto)
                 {
@@ -130,6 +133,7 @@ internal static class NativeReferenceValueCopies
                 }
 
                 var stores = new List<Instruction>(); var reads = new List<Instruction>();
+                var nonZeroFieldStores = new List<Instruction>();
                 var covered = new bool[size];
                 LocalVariable? sourceValue = null;
                 long sourceBaseOffset = 0;
@@ -158,7 +162,7 @@ internal static class NativeReferenceValueCopies
                             if (sourceValue != null) { valid = false; break; }
                             zero = true;
                         }
-                        else if (origin is LocalVariable vector && definitions.TryGetValue(vector, out var load)
+                        else if (nonZeroFieldStores.Count == 0 && origin is LocalVariable vector && definitions.TryGetValue(vector, out var load)
                             && load is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0 } memory] }
                             && memory.WidthBits == store.WidthBits
                             && memory.RequiredAlignment == 0
@@ -193,10 +197,18 @@ internal static class NativeReferenceValueCopies
                             sourceValue = owner; sourceBaseOffset = curSrcBase; sourceField = curSrcField;
                             reads.Add(load);
                         }
+                        else if (isStorageLocal && targetField == null && sourceValue == null && widthBytes <= 8
+                            && !DeadCodeEliminator.UsedLocals(instruction).Contains(destination))
+                        {
+                            // Explicit scalar/reference field write combined with zero-initialization of all
+                            // remaining bytes of the struct (e.g. MSVC `movdqu [enum+8], 0; mov [enum+0], list`).
+                            nonZeroFieldStores.Add(instruction);
+                        }
                         else { valid = false; break; }
                         stores.Add(instruction);
                         if (covered.All(bit => bit))
                         {
+                            if (nonZeroFieldStores.Count > 0 && !zero) { valid = false; break; }
                             // Require at least 2 chunks OR a >16B / local-storage / zero-init / closed-generic-or-AutoLayout store
                             // so ordinary single-chunk 16B ByRef moves (including non-generic SequentialLayout DictionaryEntry)
                             // stay on their existing paths.
@@ -205,7 +217,7 @@ internal static class NativeReferenceValueCopies
                             // The source must stay stable and the partially
                             // written destination must remain unobserved.
                             var cluster = body.Skip(firstRead).Take(end - firstRead + 1).ToArray();
-                            if (cluster.Any(i => !stores.Contains(i) && !reads.Contains(i) && !PrivateIndependent(i, destination, sourceValue)))
+                            if (cluster.Any(i => !stores.Contains(i) && !reads.Contains(i) && !PrivateIndependent(i, destination, sourceValue, isReturnBufferAlias)))
                             { valid = false; break; }
                             var clobberedSpeculativeUses = new List<(Instruction Call, int OpIdx)>();
                             foreach (var read in reads)
@@ -232,13 +244,32 @@ internal static class NativeReferenceValueCopies
                             if (!valid) break;
                             foreach (var (specCall, opIdx) in clobberedSpeculativeUses)
                                 specCall.SetOperand(opIdx, new VectorZeroLiteral());
-                            foreach (var removed in stores.Concat(reads)) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
-                            instruction.OpCode = OpCode.Move;
+
                             IOperand dstOp = targetField != null
                                 ? new FieldReference(targetField, destination, targetField.Offset)
-                                : destination.Type is ByRefTypeAnalysisContext
-                                    ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
-                                    : destination;
+                                : isReturnBufferAlias
+                                    ? resolvedDest
+                                    : destination.Type is ByRefTypeAnalysisContext
+                                        ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
+                                        : destination;
+
+                            if (nonZeroFieldStores.Count > 0)
+                            {
+                                // Rewrite into whole-struct `initobj` at the earliest store position, followed
+                                // by the explicit non-zero scalar/reference field store(s) in original order.
+                                var kept = nonZeroFieldStores.Select(s => new Instruction(s.Index, OpCode.Move, s.Operands[0], s.Operands[1])).ToList();
+                                foreach (var removed in stores) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
+                                var firstIdx = block.Instructions.IndexOf(stores[0]);
+                                stores[0].OpCode = OpCode.Move;
+                                stores[0].SetOperands(dstOp, new VectorZeroLiteral());
+                                if (firstIdx >= 0)
+                                    block.Instructions.InsertRange(firstIdx + 1, kept);
+                                changed = true; position = end;
+                                break;
+                            }
+
+                            foreach (var removed in stores.Concat(reads)) { removed.OpCode = OpCode.Nop; removed.SetOperands(); }
+                            instruction.OpCode = OpCode.Move;
                             IOperand srcOp = zero
                                 ? new VectorZeroLiteral()
                                 : sourceField != null
@@ -249,7 +280,7 @@ internal static class NativeReferenceValueCopies
                             break;
                         }
                     }
-                    else if (!PrivateIndependent(instruction, destination, sourceValue)) { valid = false; break; }
+                    else if (!PrivateIndependent(instruction, destination, sourceValue, isReturnBufferAlias)) { valid = false; break; }
                 }
             }
         }
@@ -300,6 +331,7 @@ internal static class NativeReferenceValueCopies
                 more = false;
                 foreach (var instruction in graph.Instructions)
                     if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable copied, LocalVariable source] }
+                        && !copied.Register.IsStorage && copied.Name != "returnBuffer"
                         && aliases.Contains(source)) more |= aliases.Add(copied);
             }
             foreach (var instruction in graph.Instructions)
@@ -390,7 +422,7 @@ internal static class NativeReferenceValueCopies
         return true;
     }
 
-    private static bool PrivateIndependent(Instruction instruction, LocalVariable destination, LocalVariable? source)
+    private static bool PrivateIndependent(Instruction instruction, LocalVariable destination, LocalVariable? source, bool isReturnBufferAlias = false)
     {
         if (instruction.OpCode == OpCode.Nop) return true;
         if (instruction.IsCall || !instruction.IsFallThrough || instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented) return false;
@@ -399,7 +431,7 @@ internal static class NativeReferenceValueCopies
         // pointer between load and store) does not read any byte contents of `destination`.
         if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable copiedRef] }
             && ReferenceEquals(copiedRef, destination)
-            && (destination.Type is ByRefTypeAnalysisContext || destination.Name == "returnBuffer"))
+            && (destination.Type is ByRefTypeAnalysisContext || destination.Name == "returnBuffer" || isReturnBufferAlias))
             return true;
         if (instruction.Operands.Skip(1).OfType<LocalVariable>().Any(read => read == destination)) return false;
         // Keep pure register/literal/address calculations (including format StringLiterals loaded

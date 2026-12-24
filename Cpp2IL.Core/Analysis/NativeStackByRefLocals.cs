@@ -129,7 +129,7 @@ internal static class NativeStackByRefLocals
         // same-block 128-bit `movaps/movups/movdqa` (e.g. ValueTuple<Ref, int> built at [rsp+20h] and copied
         // Reverse-propagate stack-to-stack struct copies (>=16B, single or multi-chunk, including
         // zero-propagated chunks such as 24B List<T>.Enumerator / 40B Dictionary<K,V>.Enumerator copies).
-        var reverseCopies = FindReverseStructCopies(graph, regions, TryAddOffsetCandidate);
+        var reverseCopies = FindReverseStructCopies(method, graph, regions, rawTargetMap, TryAddOffsetCandidate);
 
         // Validate all candidate regions in a single pass over graph.Instructions (O(N * log R) / O(N) instead of O(R * N)).
         var validRegions = FilterValidRegions(method, graph, states, rawTargetMap, boxCallMap, regions);
@@ -137,9 +137,10 @@ internal static class NativeStackByRefLocals
 
         // Replace verified reverse struct stack copies with whole-struct `Move destStorage, srcStorage` before rewriting accesses.
         var validSet = new HashSet<Region>(validRegions);
-        foreach (var (deadLoads, stores, srcRegion, dstRegion) in reverseCopies)
+        foreach (var (deadLoads, speculativeClears, stores, srcRegion, dstRegion) in reverseCopies)
         {
             if (!validSet.Contains(srcRegion) || !validSet.Contains(dstRegion)) continue;
+            foreach (var (specCall, opIdx) in speculativeClears) specCall.SetOperand(opIdx, new VectorZeroLiteral());
             foreach (var load in deadLoads) { load.OpCode = OpCode.Nop; load.SetOperands(); }
             for (var s = 0; s < stores.Count - 1; s++) { stores[s].OpCode = OpCode.Nop; stores[s].SetOperands(); }
             var last = stores[^1];
@@ -232,10 +233,13 @@ internal static class NativeStackByRefLocals
         }
     }
 
-    private static List<(List<Instruction> DeadLoads, List<Instruction> Stores, Region Src, Region Dst)> FindReverseStructCopies(
-        ISILControlFlowGraph graph, List<Region> regions, System.Func<int, TypeAnalysisContext, Region?> addAtOffset)
+    private static List<(List<Instruction> DeadLoads, List<(Instruction Call, int OpIdx)> SpeculativeClears, List<Instruction> Stores, Region Src, Region Dst)> FindReverseStructCopies(
+        MethodAnalysisContext method, ISILControlFlowGraph graph, List<Region> regions,
+        Dictionary<Instruction, MethodAnalysisContext> rawTargetMap,
+        System.Func<int, TypeAnalysisContext, Region?> addAtOffset)
     {
-        var copies = new List<(List<Instruction>, List<Instruction>, Region, Region)>();
+        var copies = new List<(List<Instruction>, List<(Instruction, int)>, List<Instruction>, Region, Region)>();
+        var convention = method.AppContext.InstructionSet.CallingConventionResolver;
         var initial = regions.Where(r => r.Size >= 16 && r.Size <= 256).ToArray();
         if (initial.Length == 0) return copies;
         var claimedStores = new HashSet<Instruction>();
@@ -282,6 +286,7 @@ internal static class NativeStackByRefLocals
                 // whose corresponding slice `[srcStart + relOff .. +w)` was also proven zero in the same call-free segment.
                 int? srcStart = null;
                 var deadLoads = new List<Instruction>();
+                var speculativeClears = new List<(Instruction, int)>();
                 var zeroChunks = new List<(int RelOff, int WidthBytes, int StoreIdx)>();
                 var valid = true;
                 var lastStoreIdx = chunkStores[^1].StoreIdx;
@@ -316,10 +321,33 @@ internal static class NativeStackByRefLocals
                     else if (srcStart.Value != matchedSrcOff) { valid = false; break; }
 
                     // Ensure `vecReg` is not read after `storeIdx` in this block before being overwritten (so load can be nopped).
+                    // Ignore speculative Win64 volatile XMM arguments (`xmm0..xmm5`) on known calls whose ABI does not read `vecReg`.
                     var usedAfter = false;
+                    var isVolatileXmm = vecReg.Name is "xmm0" or "xmm1" or "xmm2" or "xmm3" or "xmm4" or "xmm5";
                     for (var j = storeIdx + 1; j < insns.Count; j++)
                     {
                         var aft = insns[j];
+                        if (isVolatileXmm && aft.IsCall && aft.Operands.Count > 0)
+                        {
+                            var callee = aft.Operands[0] as MethodAnalysisContext;
+                            if (callee == null && rawTargetMap.TryGetValue(aft, out var rt)) callee = rt;
+                            if (callee == null && aft.Operands[0] is Immediate addr
+                                && method.AppContext.MethodsByAddress.TryGetValue(addr.UnsignedValue, out var cands) && cands.Count == 1)
+                                callee = cands[0];
+                            if (callee != null && convention != null)
+                            {
+                                var expected = convention.ResolveForManaged(callee);
+                                var takesVecReg = expected.Any(e => e is Register er && er.Name == vecReg.Name);
+                                if (!takesVecReg)
+                                {
+                                    var argStart = aft.OpCode == OpCode.Call ? 2 : 1;
+                                    for (var oi = argStart; oi < aft.Operands.Count; oi++)
+                                        if (aft.Operands[oi] is Register r && r.Number == vecReg.Number)
+                                            speculativeClears.Add((aft, oi));
+                                    break; // Win64 call clobbers volatile xmm0..xmm5
+                                }
+                            }
+                        }
                         if (aft.Operands.Any(o => o is Register r && r.Number == vecReg.Number && !ReferenceEquals(o, aft.Destination)))
                         { usedAfter = true; break; }
                         if (aft.Destination is Register ad && ad.Number == vecReg.Number) break;
@@ -354,7 +382,7 @@ internal static class NativeStackByRefLocals
                 {
                     var storesList = chunkStores.Select(c => c.Store).ToList();
                     foreach (var s in storesList) claimedStores.Add(s);
-                    copies.Add((deadLoads, storesList, srcRegion, dstRegion));
+                    copies.Add((deadLoads, speculativeClears, storesList, srcRegion, dstRegion));
                     i = lastStoreIdx;
                 }
             }

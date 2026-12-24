@@ -188,9 +188,9 @@ public class Il2CppMethodDefinition : ReadableClass
 
     public Il2CppGenericContainer? GenericContainer => genericContainerIndex.IsNull ? null : OwningContext.Metadata.GetGenericContainerFromIndex(genericContainerIndex);
     
-    public bool IsUnmanagedCallersOnly => (iflags & 0xF000) != 0;
-    
-    public MethodImplAttributes MethodImplAttributes => (MethodImplAttributes)(iflags & ~0xF000);
+    public bool IsUnmanagedCallersOnly => (iflags & 0x8000) != 0;
+
+    public MethodImplAttributes MethodImplAttributes => (MethodImplAttributes)(iflags & ~0xE000);
 
     public override string? ToString()
     {

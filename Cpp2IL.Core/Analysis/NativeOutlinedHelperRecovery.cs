@@ -93,6 +93,14 @@ internal static class NativeOutlinedHelperRecovery
         return Caches.GetValue(app, _ => new AppCache()).ListGetItem.GetOrAdd(address, va => ProveOutlinedListGetItem(app, va));
     }
 
+    private static bool HasValidNativeArgumentLayout(ISIL.Instruction call)
+    {
+        if (call.NativeArgumentRegisters is not { Count: > 0 } regs) return false;
+        var argBase = call.OpCode == OpCode.Call ? 2 : 1;
+        var stackCount = call.NativeStackArgumentOffsets?.Count ?? 0;
+        return call.Operands.Count == argBase + regs.Count + stackCount;
+    }
+
     private static bool TryRecoverListGetItem(MethodAnalysisContext method, ISIL.Instruction call, ulong targetVa,
         X64CallingConventionResolver convention, AppCache cache)
     {
@@ -100,11 +108,18 @@ internal static class NativeOutlinedHelperRecovery
             return false;
         if (!cache.ListGetItem.GetOrAdd(targetVa, va => ProveOutlinedListGetItem(method.AppContext, va)))
             return false;
-        if (!convention.HasRawArgumentLayout(call, method.AppContext))
+        if (!HasValidNativeArgumentLayout(call))
             return false;
 
-        // Raw layout: Operands[2] = rcx (List<T>), Operands[3] = rdx (int index).
-        if (call.Operands[2] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext listGit } listLocal)
+        var regs = call.NativeArgumentRegisters!;
+        var rcxPos = regs.IndexOf("rcx");
+        var rdxPos = regs.IndexOf("rdx");
+        if (rcxPos < 0 || rdxPos < 0)
+            return false;
+
+        // Look up rcx (List<T>) and rdx (int index) by register name so earlier CallArgumentTrimmer
+        // passes (e.g. inside WriteBarrierRecovery removing unread r8/r9) do not break recovery.
+        if (call.Operands[2 + rcxPos] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext listGit } listLocal)
             return false;
         if (listGit.GenericType.FullName != "System.Collections.Generic.List`1" || listGit.GenericArguments.Count != 1)
             return false;
@@ -112,7 +127,7 @@ internal static class NativeOutlinedHelperRecovery
         if (elemType.IsValueType || !MetadataValueProof.IsClosedClassToken(elemType))
             return false;
 
-        var indexOp = call.Operands[3];
+        var indexOp = call.Operands[2 + rdxPos];
         if (!NativeMethodInfoDispatchRecovery.Compatible(indexOp, method.AppContext.SystemTypes.SystemInt32Type)
             && !NativeSharedCallRecovery.DwordInput(method, call, indexOp))
             return false;
@@ -139,7 +154,7 @@ internal static class NativeOutlinedHelperRecovery
         if (resolved == null || ReferenceEquals(resolved, method) || resolved.IsAbstract || convention.ReturnsViaHiddenBuffer(resolved))
             return false;
 
-        if (!convention.HasRawArgumentLayout(call, method.AppContext))
+        if (!HasValidNativeArgumentLayout(call))
             return false;
 
         var totalArgs = (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;

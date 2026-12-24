@@ -182,7 +182,13 @@ public static class MetadataResolver
                     continue;
                 }
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable wideDstBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } wideDstMem, LocalVariable wideVecSrc]
-                    && TrySplitCoalescedWideFieldSpanTransfer(block, ref instIdx, instruction, wideDstBase, wideDstMem, wideVecSrc, definitions, method))
+                    && TrySplitCoalescedWideFieldSpanTransfer(block, ref instIdx, instruction, wideDstBase, wideDstMem.Addend, wideVecSrc, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [FieldReference { Field: NativeAggregateFieldAnalysisContext, Local: LocalVariable wideAggBase, Offset: var wideAggOff }, LocalVariable wideAggSrc]
+                    && TrySplitCoalescedWideFieldSpanTransfer(block, ref instIdx, instruction, wideAggBase, wideAggOff, wideAggSrc, definitions, method))
                 {
                     changed = true;
                     continue;
@@ -274,7 +280,7 @@ public static class MetadataResolver
     // scalar leaf field spans (e.g., `movups xmm0, [serializableColor+10h]` reading R/G/B/A followed by
     // `movups [minMaxGradient+28h], xmm0` writing Color.r/g/b/a) into aliasing-safe field-by-field managed moves.
     private static bool TrySplitCoalescedWideFieldSpanTransfer(Block block, ref int storeIdx, Instruction storeIns,
-        LocalVariable dstBase, MemoryOperand dstMem, LocalVariable vecReg,
+        LocalVariable dstBase, long dstAddend, LocalVariable vecReg,
         Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
     {
         if (dstBase.Type == null) return false;
@@ -340,18 +346,18 @@ public static class MetadataResolver
         // (either whole ByRef/Pointer to a 16B struct at offset 0, or a 16B struct field at its exact offset),
         // leave them for NativeAggregateFieldAnalysisContext so full emitted layout proofs still run.
         if (IsWhole16ByteAggregateAccess(srcBase, srcMem.Addend, ptrSize)
-            && IsWhole16ByteAggregateAccess(dstBase, dstMem.Addend, ptrSize))
+            && IsWhole16ByteAggregateAccess(dstBase, dstAddend, ptrSize))
             return false;
 
         if (!TryCollectContiguousScalarLeaves(srcBase.Type, srcMem.Addend, 16, ptrSize, out var srcLeaves)) return false;
-        if (!TryCollectContiguousScalarLeaves(dstBase.Type, dstMem.Addend, 16, ptrSize, out var dstLeaves)) return false;
+        if (!TryCollectContiguousScalarLeaves(dstBase.Type, dstAddend, 16, ptrSize, out var dstLeaves)) return false;
 
         // Require matching relative offsets, widths, and scalar types (or float/int exact match).
         if (srcLeaves.Count != dstLeaves.Count || srcLeaves.Count < 2) return false;
         for (var i = 0; i < srcLeaves.Count; i++)
         {
             var sRel = srcLeaves[i].AbsoluteOffset - srcMem.Addend;
-            var dRel = dstLeaves[i].AbsoluteOffset - dstMem.Addend;
+            var dRel = dstLeaves[i].AbsoluteOffset - dstAddend;
             if (sRel != dRel || srcLeaves[i].WidthBytes != dstLeaves[i].WidthBytes
                 || srcLeaves[i].LeafType.FullName != dstLeaves[i].LeafType.FullName)
                 return false;
@@ -544,7 +550,7 @@ public static class MetadataResolver
             if (!byRef.ElementType.IsValueType) return false;
             owner = byRef.ElementType;
         }
-        if (owner is ReferencedTypeAnalysisContext) return false;
+        if (owner is ReferencedTypeAnalysisContext and not GenericInstanceTypeAnalysisContext) return false;
         if (owner.GenericParameters.Count != 0) return false;
         if (staticOwner == null && (owner.IsEnumType || owner.FullName is "System.IntPtr" or "System.UIntPtr"
             || owner.Type is >= Il2CppTypeEnum.IL2CPP_TYPE_BOOLEAN and <= Il2CppTypeEnum.IL2CPP_TYPE_R8))
@@ -1506,7 +1512,7 @@ public static class MetadataResolver
         foreach (var instruction in instructions)
             CountReads(instruction, 1);
         foreach (var lookup in instructions)
-            if (lookup.IsRuntimeDispatchLookup && lookup is { OpCode: OpCode.Move, Destination: LocalVariable destination }
+            if (lookup.IsRuntimeDispatchLookup && lookup is { OpCode: OpCode.Move or OpCode.IntegerInsert, Destination: LocalVariable destination }
                 && (!uses.TryGetValue(destination, out var count) || count == 0))
             {
                 CountReads(lookup, -1);

@@ -175,6 +175,9 @@ public static class KeyFunctionRecovery
         if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext boxedType, var value, ..])
             return;
 
+        if (result is LocalVariable resultLocal)
+            resultLocal.Type ??= boxedType.AppContext.SystemTypes.SystemObjectType;
+
         instruction.OpCode = OpCode.Box;
         instruction.SetOperands(result, boxedType, value);
     }

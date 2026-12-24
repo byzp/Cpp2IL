@@ -347,6 +347,7 @@ internal static class MetadataInitializationFlagRecovery
         && (instruction.Mnemonic == Mnemonic.Nop
             || instruction.Mnemonic is Mnemonic.Mov or Mnemonic.Lea or Mnemonic.Movzx or Mnemonic.Movsx or Mnemonic.Movsxd
                 or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movdqa or Mnemonic.Movdqu
+                or Mnemonic.Movq or Mnemonic.Movd
                 && (instruction.Op0Kind == OpKind.Register
-                    || instruction.Op0Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP && instruction.MemoryIndex == Register.None));
+                    || instruction.Op0Kind == OpKind.Memory && instruction.MemoryBase != Register.RIP));
 }

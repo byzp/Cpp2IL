@@ -354,6 +354,29 @@ public static class InterfaceDispatchRecovery
         else
             head.AddInstruction(new Instruction(-1, OpCode.Jump, merge));
 
+        // Mark dead interface-table prologue loads in `head` (reading klass->interface_offsets_count
+        // or klass->interfaceOffsets) as runtime dispatch lookups so RemoveUnusedVirtualDispatchLookups
+        // cleans them and converts the now-unused `klass = [receiver]` into `NullCheck receiver`.
+        var klassIdx = head.Instructions.IndexOf(klassDefinition);
+        if (klassIdx >= 0)
+        {
+            for (var hi = klassIdx + 1; hi < head.Instructions.Count; hi++)
+            {
+                var hIns = head.Instructions[hi];
+                var mem = hIns switch
+                {
+                    { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand m] } => m,
+                    { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, MemoryOperand m, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] } => m,
+                    _ => (MemoryOperand?)null,
+                };
+                if (mem is { Base: LocalVariable mBase, Index: null, Scale: 0 }
+                    && ReferenceEquals(mBase, match.KlassLocal)
+                    && (mBase.Type is RuntimeClassTypeAnalysisContext)
+                    && (mem.Value.Addend == 0x12A || mem.Value.Addend == 0xB0 || mem.Value.Addend == 0x9E || mem.Value.Addend == 0x58))
+                    hIns.IsRuntimeDispatchLookup = true;
+            }
+        }
+
         head.CalculateBlockType();
 
         merge.Predecessors.RemoveAll(region.Contains);

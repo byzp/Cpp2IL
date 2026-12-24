@@ -58,7 +58,8 @@ internal static class NativeStackValueArguments
                 if (receiverSize is <= 8 or > 4096 || receiverStart >= 0 || (long)receiverStart + receiverSize > 0)
                     throw new DecompilerException("Cannot prove private native value constructor storage");
                 if (receiver is GenericInstanceTypeAnalysisContext
-                    || (receiver.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout)
+                    || (receiver.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+                    || HasNestedAutoOrGenericLayout(receiver))
                 {
                     if (!IsManagedWholeValueLayout(receiver)) continue;
                 }
@@ -88,7 +89,8 @@ internal static class NativeStackValueArguments
                     throw new DecompilerException("Cannot prove a private native value argument copy");
                 }
                 if (type is GenericInstanceTypeAnalysisContext
-                    || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout)
+                    || (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+                    || HasNestedAutoOrGenericLayout(type))
                 {
                     if (!IsManagedWholeValueLayout(type)) continue;
                 }
@@ -382,7 +384,22 @@ internal static class NativeStackValueArguments
     // managed transfers (return buffer binding, value argument binding, whole-struct copy,
     // initobj) where individual padding bytes are never observed and field accesses resolve
     // via managed ldfld/stfld rather than raw byte punning.
+    internal static bool HasNestedAutoOrGenericLayout(TypeAnalysisContext type)
+        => HasNestedAutoOrGenericLayout(type, new HashSet<TypeAnalysisContext>());
+
+    private static bool HasNestedAutoOrGenericLayout(TypeAnalysisContext type, HashSet<TypeAnalysisContext> visited)
+    {
+        if (!type.IsValueType || type.IsEnumType || !visited.Add(type)) return false;
+        if (type is GenericInstanceTypeAnalysisContext) return true;
+        if ((type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout) return true;
+        return type.Fields.Any(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0
+            && f.FieldType.IsValueType && HasNestedAutoOrGenericLayout(f.FieldType, visited));
+    }
+
     internal static bool IsManagedWholeValueLayout(TypeAnalysisContext type)
+        => IsManagedWholeValueLayout(type, new HashSet<TypeAnalysisContext>());
+
+    private static bool IsManagedWholeValueLayout(TypeAnalysisContext type, HashSet<TypeAnalysisContext> active)
     {
         if (!type.IsValueType || type.IsEnumType) return false;
         var ptrSize = type.AppContext.Binary.PointerSizeBytes;
@@ -392,26 +409,37 @@ internal static class NativeStackValueArguments
             return MetadataValueProof.IsClosedClassToken(type)
                 && GenericInstanceFieldLayout.ComputeUnboxedLayout(type, ptrSize) is { } layout && layout.Size == size;
         if (type.GenericParameters.Count == 0
-            && (type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout
+            && ((type.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.AutoLayout || HasNestedAutoOrGenericLayout(type))
             && type.BaseType?.FullName == "System.ValueType")
         {
-            var fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
-            if (fields.Length == 0) return false;
-            var occupied = new bool[size];
-            foreach (var f in fields)
+            if (!active.Add(type)) return false;
+            try
             {
-                if (f.Offset < 0) return false;
-                var w = NativeScalarValueLayout.Width(f.FieldType)
-                    ?? (NativeReferenceValueCopies.IsReference(f.FieldType) ? ptrSize
-                        : f.FieldType.IsValueType && TypeSizes.UnboxedSize(f.FieldType, ptrSize) is var u && u > 0 ? (int?)u : null);
-                if (w is null or <= 0 || f.Offset + w.Value > size) return false;
-                for (var b = f.Offset; b < f.Offset + w.Value; b++)
+                var fields = type.Fields.Where(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0).ToArray();
+                if (fields.Length == 0) return false;
+                var occupied = new bool[size];
+                foreach (var f in fields)
                 {
-                    if (occupied[b]) return false;
-                    occupied[b] = true;
+                    if (f.Offset < 0) return false;
+                    int? w;
+                    if (NativeScalarValueLayout.Width(f.FieldType) is { } sw) w = sw;
+                    else if (NativeReferenceValueCopies.IsReference(f.FieldType)) w = ptrSize;
+                    else if (f.FieldType.IsValueType && TypeSizes.UnboxedSize(f.FieldType, ptrSize) is var u && u > 0)
+                    {
+                        if (u > 8 && !IsManagedWholeValueLayout(f.FieldType, active)) return false;
+                        w = (int)u;
+                    }
+                    else return false;
+                    if (w is null or <= 0 || f.Offset + w.Value > size) return false;
+                    for (var b = f.Offset; b < f.Offset + w.Value; b++)
+                    {
+                        if (occupied[b]) return false;
+                        occupied[b] = true;
+                    }
                 }
+                return true;
             }
-            return true;
+            finally { active.Remove(type); }
         }
         try
         {
