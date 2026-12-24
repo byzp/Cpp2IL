@@ -23,15 +23,21 @@ namespace Cpp2IL.Core.Analysis;
 internal static class NativeOutlinedHelperRecovery
 {
     internal sealed record OutlinedStaticGetter(TypeAnalysisContext OwnerType, FieldAnalysisContext Field, MethodAnalysisContext? UniqueGetter);
+    internal sealed record OutlinedIcallWrapper(MethodAnalysisContext IcallMethod, int ForwardedManagedSlots, IReadOnlyDictionary<int, long> ConstantSlots);
+    internal sealed record OutlinedRgctxTailWrapper(MethodAnalysisContext Target, TypeAnalysisContext? CctorType, IReadOnlyDictionary<int, OutlinedArgSource> ArgMap);
+    internal sealed record OutlinedArgSource(string? CallerRegName, IOperand? ConstantOperand);
 
     private sealed class AppCache
     {
         internal readonly ConcurrentDictionary<ulong, bool> ListGetItem = new();
         internal readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> OutlinedIcall = new();
+        internal readonly ConcurrentDictionary<ulong, OutlinedIcallWrapper?> OutlinedIcallEx = new();
         internal readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> TailWrapper = new();
+        internal readonly ConcurrentDictionary<ulong, OutlinedRgctxTailWrapper?> RgctxTailWrapper = new();
         internal readonly ConcurrentDictionary<ulong, OutlinedStaticGetter?> StaticGetter = new();
         internal readonly ConcurrentDictionary<ulong, bool> VirtInvoker0 = new();
         internal readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> MathHelper = new();
+        internal readonly ConcurrentDictionary<ulong, ConcreteGenericMethodAnalysisContext?> LtcgClone = new();
     }
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, AppCache> Caches = new();
@@ -75,6 +81,12 @@ internal static class NativeOutlinedHelperRecovery
                 continue;
             }
 
+            if (TryRecoverRgctxTailWrapper(method, cfg, call, targetVa, convention, cache))
+            {
+                changed = true;
+                continue;
+            }
+
             if (TryRecoverDirectTarget(method, call, targetVa, convention, cache))
             {
                 changed = true;
@@ -95,6 +107,20 @@ internal static class NativeOutlinedHelperRecovery
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
             return false;
         return Caches.GetValue(app, _ => new AppCache()).StaticGetter.GetOrAdd(address, va => ProveOutlinedStaticGetter(app, va)) != null;
+    }
+
+    internal static OutlinedIcallWrapper? GetOutlinedInternalCallEx(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
+            return null;
+        return Caches.GetValue(app, _ => new AppCache()).OutlinedIcallEx.GetOrAdd(address, va => ProveOutlinedInternalCallEx(app, va));
+    }
+
+    internal static ConcreteGenericMethodAnalysisContext? GetLtcgConstantMethodInfoClone(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
+            return null;
+        return Caches.GetValue(app, _ => new AppCache()).LtcgClone.GetOrAdd(address, va => ProveLtcgConstantMethodInfoClone(app, va));
     }
 
     internal static MethodAnalysisContext? GetOutlinedInternalCall(ApplicationAnalysisContext app, ulong address)
@@ -176,7 +202,8 @@ internal static class NativeOutlinedHelperRecovery
     {
         var resolved = cache.OutlinedIcall.GetOrAdd(targetVa, va => ProveOutlinedInternalCall(method.AppContext, va))
             ?? cache.TailWrapper.GetOrAdd(targetVa, va => ProveTailForwardingWrapper(method.AppContext, va))
-            ?? cache.MathHelper.GetOrAdd(targetVa, va => ProveUcrtPowf(method.AppContext, va));
+            ?? cache.MathHelper.GetOrAdd(targetVa, va => ProveUcrtPowf(method.AppContext, va))
+            ?? (MethodAnalysisContext?)cache.LtcgClone.GetOrAdd(targetVa, va => ProveLtcgConstantMethodInfoClone(method.AppContext, va));
         if (resolved == null || ReferenceEquals(resolved, method) || resolved.IsAbstract || convention.ReturnsViaHiddenBuffer(resolved))
             return false;
 
@@ -791,6 +818,558 @@ internal static class NativeOutlinedHelperRecovery
             if (pow != null) return pow;
         }
         return null;
+    }
+
+    // Generalized outlined internal-call wrapper prover (supports arg-saving across InternalCalls_Resolve
+    // and trailing constant argument injection, e.g. `Transform::SetParent(Transform)` -> `SetParent(Transform, true)`).
+    private static OutlinedIcallWrapper? ProveOutlinedInternalCallEx(ApplicationAnalysisContext app, ulong address)
+    {
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        if (keys.InternalCalls_Resolve == 0) return null;
+
+        var body = DecodeLinear(app, address, 128);
+        if (body == null || body.Count < 11 || body.Count > 36) return null;
+
+        var savedFromSlot = new Dictionary<NativeReg, int>(); // callee-saved reg -> incoming Win64 slot (0=rcx, 1=rdx, 2=r8, 3=r9)
+        var resolveIdx = -1;
+        ulong cacheAddr = 0;
+        ulong nameVa = 0;
+        ulong dispAddr = 0;
+        ulong throwAddr = 0;
+
+        for (var i = 0; i < body.Count; i++)
+        {
+            var ins = body[i];
+            if (ins.Mnemonic == Mnemonic.Call && ins.Op0Kind == OpKind.NearBranch64 && ins.NearBranchTarget == keys.InternalCalls_Resolve)
+            {
+                resolveIdx = i;
+                break;
+            }
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register.GetSize() == 8 && ins.Op1Register.GetSize() == 8)
+            {
+                var srcSlot = ins.Op1Register switch
+                {
+                    NativeReg.RCX => 0, NativeReg.RDX => 1, NativeReg.R8 => 2, NativeReg.R9 => 3, _ => -1,
+                };
+                if (srcSlot >= 0 && ins.Op0Register is NativeReg.RBX or NativeReg.RBP or NativeReg.RSI or NativeReg.RDI
+                    or NativeReg.R12 or NativeReg.R13 or NativeReg.R14 or NativeReg.R15)
+                    savedFromSlot[ins.Op0Register] = srcSlot;
+            }
+            else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Register == NativeReg.RAX && ins.IsIPRelativeMemoryOperand)
+                cacheAddr = ins.IPRelativeMemoryAddress;
+            else if (ins.Mnemonic == Mnemonic.Jne && ins.Op0Kind == OpKind.NearBranch64 && dispAddr == 0)
+                dispAddr = ins.NearBranchTarget;
+            else if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Register == NativeReg.RCX && ins.IsIPRelativeMemoryOperand)
+                nameVa = ins.IPRelativeMemoryAddress;
+        }
+        if (resolveIdx < 4 || cacheAddr == 0 || nameVa == 0 || dispAddr == 0) return null;
+
+        // After `call InternalCalls_Resolve`: `test rax, rax; je throwAddr; mov [cacheAddr], rax`
+        if (resolveIdx + 3 >= body.Count) return null;
+        if (body[resolveIdx + 1].Mnemonic != Mnemonic.Test || body[resolveIdx + 1].Op0Register != NativeReg.RAX) return null;
+        if (body[resolveIdx + 2].Mnemonic != Mnemonic.Je || body[resolveIdx + 2].Op0Kind != OpKind.NearBranch64) return null;
+        throwAddr = body[resolveIdx + 2].NearBranchTarget;
+        if (body[resolveIdx + 3].Mnemonic != Mnemonic.Mov || !body[resolveIdx + 3].IsIPRelativeMemoryOperand
+            || body[resolveIdx + 3].IPRelativeMemoryAddress != cacheAddr || body[resolveIdx + 3].Op1Register != NativeReg.RAX)
+            return null;
+
+        // Verify throwAddr throws MissingMethodException(nameVa).
+        var throwBody = DecodeLinear(app, throwAddr, 48);
+        if (throwBody == null || throwBody.Count < 5) return null;
+        if (throwBody[0].Mnemonic != Mnemonic.Lea || throwBody[0].Op0Register != NativeReg.RCX
+            || !throwBody[0].IsIPRelativeMemoryOperand || throwBody[0].IPRelativeMemoryAddress != nameVa) return null;
+        if (throwBody[1].Mnemonic != Mnemonic.Call || throwBody[1].Op0Kind != OpKind.NearBranch64
+            || X86ExceptionHelpers.GetMessageFactory(app, throwBody[1].NearBranchTarget) is not
+            { FullTypeName: "System.MissingMethodException", Kind: X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage })
+            return null;
+        if (throwBody[4].Mnemonic != Mnemonic.Call || throwBody[4].Op0Kind != OpKind.NearBranch64) return null;
+        var raiseVa = throwBody[4].NearBranchTarget;
+        if (raiseVa != keys.il2cpp_raise_exception && raiseVa != keys.il2cpp_vm_exception_raise
+            && raiseVa != keys.il2cpp_codegen_raise_exception && X86ExceptionHelpers.GetStackResetRaiser(app, raiseVa) == null)
+            return null;
+
+        var name = ThrowHelperRecovery.ReadReadOnlyCStringAtVirtualAddress(app, nameVa, 1024);
+        if (name == null || name.Length == 0) return null;
+        var icall = KeyFunctionRecovery.ResolveInternalCallName(app, name);
+        if (icall == null || icall.IsAbstract) return null;
+        if (app.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(icall) == true) return null;
+
+        // Walk dispatch block from `dispAddr` up to `jmp rax`.
+        var dispIdx = body.FindIndex(i => i.IP == dispAddr);
+        if (dispIdx < 0 || dispIdx != resolveIdx + 4) return null;
+
+        var forwardedSlots = new HashSet<int>();
+        var constSlots = new Dictionary<int, long>();
+        var sawJmpRax = false;
+        for (var i = dispIdx; i < body.Count; i++)
+        {
+            var ins = body[i];
+            if (ins.Mnemonic == Mnemonic.Jmp && ins.Op0Kind == OpKind.Register && ins.Op0Register == NativeReg.RAX)
+            { sawJmpRax = true; break; }
+            if (ins.FlowControl != FlowControl.Next) return null;
+            if (ins.Mnemonic == Mnemonic.Pop || ins.Mnemonic == Mnemonic.Add && ins.Op0Register == NativeReg.RSP) continue;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Memory
+                && ins.MemoryBase == NativeReg.RSP) continue; // callee-saved restore
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register)
+            {
+                var dstSlot = ins.Op0Register.GetFullRegister() switch
+                {
+                    NativeReg.RCX => 0, NativeReg.RDX => 1, NativeReg.R8 => 2, NativeReg.R9 => 3, _ => -1,
+                };
+                if (dstSlot < 0) return null;
+                if (ins.Op1Kind == OpKind.Register && savedFromSlot.TryGetValue(ins.Op1Register.GetFullRegister(), out var srcSlot) && srcSlot == dstSlot)
+                    forwardedSlots.Add(dstSlot);
+                else if (ins.Op1Kind.IsImmediate())
+                    constSlots[dstSlot] = unchecked((long)ins.GetImmediate(1));
+                else return null;
+            }
+            else if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register)
+            {
+                var dstSlot = ins.Op0Register.GetFullRegister() switch
+                {
+                    NativeReg.RCX => 0, NativeReg.RDX => 1, NativeReg.R8 => 2, NativeReg.R9 => 3, _ => -1,
+                };
+                if (dstSlot < 0) return null;
+                constSlots[dstSlot] = 0;
+            }
+            else return null;
+        }
+        if (!sawJmpRax) return null;
+
+        var totalSlots = (icall.IsStatic ? 0 : 1) + icall.Parameters.Count;
+        var forwardedCount = 0;
+        while (forwardedCount < totalSlots && forwardedSlots.Contains(forwardedCount)) forwardedCount++;
+        for (var s = forwardedCount; s < totalSlots; s++)
+            if (!constSlots.ContainsKey(s)) return null;
+
+        return new OutlinedIcallWrapper(icall, forwardedCount, constSlots);
+    }
+
+    // Generalized outlined RGCTX tail-forwarding wrapper (e.g. `0x18002D570`: optional metadata/cctor guard,
+    // constant metadata-usage arg injection, `[methodInfo+0x38]` RGCTX lookup, indirect `jmp [mi+0/8]`).
+    private static bool TryRecoverRgctxTailWrapper(MethodAnalysisContext method, Graphs.ISILControlFlowGraph cfg,
+        ISIL.Instruction call, ulong targetVa, X64CallingConventionResolver convention, AppCache cache)
+    {
+        var wrapper = cache.RgctxTailWrapper.GetOrAdd(targetVa, va => ProveRgctxTailWrapper(method.AppContext, va));
+        if (wrapper == null || ReferenceEquals(wrapper.Target, method) || wrapper.Target.IsAbstract
+            || convention.ReturnsViaHiddenBuffer(wrapper.Target))
+            return false;
+        if (!HasValidNativeArgumentLayout(call)) return false;
+
+        var target = wrapper.Target;
+        var totalArgs = (target.IsStatic ? 0 : 1) + target.Parameters.Count;
+        if (wrapper.ArgMap.Count != totalArgs) return false;
+
+        if (target.IsVoid)
+        {
+            if (call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable retLocal
+                && cfg.Instructions.Any(i => !ReferenceEquals(i, call) && DeadCodeEliminator.UsedLocals(i).Contains(retLocal)))
+                return false;
+        }
+        else if (call.OpCode != OpCode.Call || call.Operands[1] is not LocalVariable result
+            || result.Register.Name != convention.ReturnRegister(target).Name)
+            return false;
+
+        var argBase = call.OpCode == OpCode.Call ? 2 : 1;
+        var regs = call.NativeArgumentRegisters!;
+        var mapped = new List<IOperand>(totalArgs);
+        for (var slot = 0; slot < totalArgs; slot++)
+        {
+            if (!wrapper.ArgMap.TryGetValue(slot, out var src)) return false;
+            IOperand op;
+            if (src.ConstantOperand != null)
+            {
+                op = src.ConstantOperand;
+            }
+            else if (src.CallerRegName != null)
+            {
+                var pos = regs.IndexOf(src.CallerRegName);
+                if (pos < 0 || argBase + pos >= call.Operands.Count) return false;
+                op = call.Operands[argBase + pos];
+            }
+            else return false;
+
+            var expectedType = !target.IsStatic && slot == 0
+                ? target.DeclaringType!
+                : target.Parameters[slot - (target.IsStatic ? 0 : 1)].ParameterType;
+            if (!NativeMethodInfoDispatchRecovery.Compatible(op, expectedType)
+                && !NativeSharedCallRecovery.ScalarIntegerInput(method, call, op, expectedType))
+                return false;
+            mapped.Add(op);
+        }
+
+        if (wrapper.CctorType != null && wrapper.CctorType.Methods.Any(m => m.Name == ".cctor")
+            && !ObjectAllocationRecovery.IsInitializedBefore(method, call, wrapper.CctorType))
+        {
+            var blk = cfg.FindBlockByInstruction(call);
+            var idx = blk?.Instructions.IndexOf(call) ?? -1;
+            if (blk != null && idx >= 0)
+                blk.Instructions.Insert(idx, new ISIL.Instruction(call.Index, OpCode.RunClassConstructor, wrapper.CctorType));
+        }
+
+        if (target.IsVoid)
+        {
+            call.OpCode = OpCode.CallVoid;
+            var ops = new List<IOperand>(1 + mapped.Count) { target };
+            ops.AddRange(mapped);
+            call.SetOperands(ops);
+        }
+        else
+        {
+            var res = (LocalVariable)call.Operands[1];
+            var ops = new List<IOperand>(2 + mapped.Count) { target, res };
+            ops.AddRange(mapped);
+            call.SetOperands(ops);
+            res.Type = target.ReturnType;
+        }
+        call.NativeArgumentRegisters = null;
+        call.NativeStackArgumentOffsets = null;
+        return true;
+    }
+
+    private static OutlinedRgctxTailWrapper? ProveRgctxTailWrapper(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.MetadataVersion is < 29 or > 31.1f) return null;
+        var cctorInit = X86ClassInitHelpers.GetInitializer(app);
+        if (cctorInit == null) return null;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        var body = DecodeLinear(app, address, 192);
+        if (body == null || body.Count < 10 || body.Count > 48) return null;
+        var last = body[^1];
+        if (last.Mnemonic != Mnemonic.Jmp || last.Op0Kind != OpKind.Register) return null;
+        var jmpReg = last.Op0Register.GetFullRegister();
+
+        // Symbolically simulate register values across the linear stub (skipping verified metadata/cctor guards).
+        var regVal = new Dictionary<NativeReg, object>
+        {
+            [NativeReg.RCX] = "rcx", [NativeReg.RDX] = "rdx", [NativeReg.R8] = "r8", [NativeReg.R9] = "r9",
+        };
+        TypeAnalysisContext? cctorType = null;
+
+        for (var i = 0; i < body.Count - 1; i++)
+        {
+            var ins = body[i];
+            if (ins.Mnemonic is Mnemonic.Push or Mnemonic.Pop) continue;
+            if (ins.Mnemonic is Mnemonic.Sub or Mnemonic.Add && ins.Op0Register == NativeReg.RSP) continue;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Memory && ins.MemoryBase == NativeReg.RSP) continue;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory && ins.MemoryBase == NativeReg.RSP) continue;
+            if (ins.HasLockPrefix && ins.Mnemonic == Mnemonic.Or && ins.MemoryBase == NativeReg.RSP) continue;
+
+            // Skip proven metadata-init guard: `cmp [flag], 0; ... jne target` with `call initMeta`
+            if (ins.Mnemonic == Mnemonic.Cmp && ins.IsIPRelativeMemoryOperand && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0)
+                continue;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.IsIPRelativeMemoryOperand && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 1)
+                continue;
+            if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Register == NativeReg.RCX && ins.IsIPRelativeMemoryOperand
+                && i + 1 < body.Count && body[i + 1].Mnemonic == Mnemonic.Call
+                && (body[i + 1].NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata
+                    || body[i + 1].NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata_inline))
+            { i++; continue; }
+            if (ins.Mnemonic == Mnemonic.Jne && ins.Op0Kind == OpKind.NearBranch64) continue;
+            if (ins.Mnemonic == Mnemonic.Cmp && ins.Op0Kind == OpKind.Memory && (long)ins.MemoryDisplacement64 == cctorInit.CompletedOffset
+                && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0) continue;
+            if (ins.Mnemonic == Mnemonic.Call && ins.Op0Kind == OpKind.NearBranch64 && X86ClassInitHelpers.IsClassInitializer(app, ins.NearBranchTarget))
+            {
+                if (regVal.TryGetValue(NativeReg.RCX, out var ct) && ct is TypeAnalysisContext tCtx)
+                    cctorType = tCtx;
+                continue;
+            }
+            if (ins.FlowControl != FlowControl.Next) return null;
+
+            if (ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsxd && ins.Op0Kind == OpKind.Register)
+            {
+                var dst = ins.Op0Register.GetFullRegister();
+                if (ins.Op1Kind == OpKind.Register)
+                {
+                    var src = ins.Op1Register.GetFullRegister();
+                    if (regVal.TryGetValue(src, out var sv)) regVal[dst] = sv;
+                    else regVal.Remove(dst);
+                }
+                else if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8)
+                {
+                    var va = ins.IPRelativeMemoryAddress;
+                    object? resolvedGlobal = null;
+                    if (app.LibCpp2IlContext.GetMethodGlobalByAddress(va) is { IsValid: true } mu
+                        && app.ResolveContextForMethod(mu) is { } mc)
+                        resolvedGlobal = mc;
+                    else if (app.LibCpp2IlContext.GetRawTypeGlobalByAddress(va) is { Type: MetadataUsageType.TypeInfo, IsValid: true } tu
+                        && app.ResolveIl2CppType(tu.AsType()) is { } tc)
+                        resolvedGlobal = tc;
+                    else if (app.LibCpp2IlContext.GetLiteralByAddress(va) is { } strLit)
+                        resolvedGlobal = new StringLiteral(strLit);
+                    if (resolvedGlobal != null) regVal[dst] = resolvedGlobal;
+                    else regVal.Remove(dst);
+                }
+                else if (ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == NativeReg.None && ins.MemorySize.GetSize() == 8
+                    && regVal.TryGetValue(ins.MemoryBase.GetFullRegister(), out var baseVal))
+                {
+                    var disp = checked((long)ins.MemoryDisplacement64);
+                    if (baseVal is MethodAnalysisContext ownerMi && disp == 0x38)
+                        regVal[dst] = new RgctxBox(ownerMi, null);
+                    else if (baseVal is TypeAnalysisContext ownerTy && disp == 0xC0)
+                        regVal[dst] = new RgctxBox(null, ownerTy);
+                    else if (baseVal is RgctxBox box && disp >= 0 && disp % 8 == 0)
+                    {
+                        var slot = (int)(disp / 8);
+                        var entry = box.Method != null
+                            ? RgctxResolver.ResolveMethodEntry(box.Method, slot)
+                            : RgctxResolver.ResolveTypeEntry(box.Type!, slot);
+                        if (entry is RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } rm })
+                            regVal[dst] = rm;
+                        else regVal.Remove(dst);
+                    }
+                    else if (baseVal is MethodAnalysisContext targetMi && disp is 0 or 8)
+                        regVal[dst] = new TargetFuncPtr(targetMi, disp);
+                    else regVal.Remove(dst);
+                }
+                else if (ins.Op1Kind.IsImmediate())
+                {
+                    regVal[dst] = new Immediate(unchecked((long)ins.GetImmediate(1)));
+                }
+                else regVal.Remove(dst);
+            }
+            else if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register)
+            {
+                regVal[ins.Op0Register.GetFullRegister()] = new Immediate(0);
+            }
+            else return null;
+        }
+
+        if (!regVal.TryGetValue(jmpReg, out var fnObj) || fnObj is not TargetFuncPtr fp) return null;
+        var target = fp.Method;
+        if (target.UnderlyingPointer == 0 || target.IsAbstract || target.DeclaringType == null
+            || target.GenericParameters.Count != 0 || !MetadataValueProof.IsClosedClassToken(target.DeclaringType)
+            || target is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }
+            || target.IsVirtual && !target.IsFinal
+            || !target.IsStatic && target.DeclaringType.IsValueType)
+            return null;
+        if (fp.Offset == 8 && (target.DeclaringType.IsValueType
+            || target is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration.AdjustorThunkPtr: not 0 }))
+            return null;
+
+        var totalArgs = (target.IsStatic ? 0 : 1) + target.Parameters.Count;
+        if (totalArgs > 3) return null; // hidden MethodInfo* sits in slot totalArgs (<= 3 = r9)
+        var argRegs = new[] { NativeReg.RCX, NativeReg.RDX, NativeReg.R8, NativeReg.R9 };
+        // Verify hidden MethodInfo* slot holds `target`!
+        if (!regVal.TryGetValue(argRegs[totalArgs], out var miObj) || !ReferenceEquals(miObj, target))
+            return null;
+
+        var argMap = new Dictionary<int, OutlinedArgSource>();
+        for (var s = 0; s < totalArgs; s++)
+        {
+            if (!regVal.TryGetValue(argRegs[s], out var v)) return null;
+            if (v is string regName) argMap[s] = new OutlinedArgSource(regName, null);
+            else if (v is IOperand constOp) argMap[s] = new OutlinedArgSource(null, constOp);
+            else return null;
+        }
+        return new OutlinedRgctxTailWrapper(target, cctorType, argMap);
+    }
+
+    private sealed class RgctxBox(MethodAnalysisContext? m, TypeAnalysisContext? t)
+    {
+        internal readonly MethodAnalysisContext? Method = m;
+        internal readonly TypeAnalysisContext? Type = t;
+    }
+
+    private sealed class TargetFuncPtr(MethodAnalysisContext m, long off)
+    {
+        internal readonly MethodAnalysisContext Method = m;
+        internal readonly long Offset = off;
+    }
+
+    // Recognizer D: MSVC LTCG constant-MethodInfo* specialized generic clones
+    // (`0x18000BD30` List<int>..ctor, `0x1803C0940` SetStruct<bool>, `0x1803C08D0` SetStruct<float>,
+    //  `0x180013E20` Enumerable.ToList<long>, `0x18002C750` RepeatedField<float>.Equals,
+    //  `0x180016100` List<object>.Add, `0x18000BE50` List<int>.Add, etc.).
+    private static ConcreteGenericMethodAnalysisContext? ProveLtcgConstantMethodInfoClone(ApplicationAnalysisContext app, ulong cloneVa)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe || app.MetadataVersion is < 29 or > 31.1f) return null;
+        if (app.MethodsByAddress.ContainsKey(cloneVa)) return null;
+        if (app.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention) return null;
+
+        // Step 1: Scan entry linear block (up to 24 insns) for `mov miReg, [slotVa]` resolving to a closed ConcreteGenericMethod.
+        var entry = DecodeLinear(app, cloneVa, 128);
+        if (entry == null || entry.Count < 4) return null;
+
+        ulong slotVa = 0;
+        NativeReg miReg = NativeReg.None;
+        ConcreteGenericMethodAnalysisContext? candidate = null;
+        var limit = Math.Min(entry.Count, 24);
+        for (var i = 0; i < limit; i++)
+        {
+            var ins = entry[i];
+            if (i > 0 && ins.FlowControl != FlowControl.Next) break;
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() == 8
+                && ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8)
+            {
+                var va = ins.IPRelativeMemoryAddress;
+                if (app.LibCpp2IlContext.GetMethodGlobalByAddress(va) is { IsValid: true } mu
+                    && app.ResolveContextForMethod(mu) is ConcreteGenericMethodAnalysisContext cgm
+                    && !cgm.IsPartialInstantiation && !cgm.IsAbstract && cgm.DeclaringType != null
+                    && MetadataValueProof.IsClosedClassToken(cgm.DeclaringType)
+                    && !convention.ReturnsViaHiddenBuffer(cgm))
+                {
+                    slotVa = va;
+                    miReg = ins.Op0Register;
+                    candidate = cgm;
+                    break;
+                }
+            }
+        }
+        if (candidate == null || slotVa == 0 || miReg == NativeReg.None) return null;
+
+        var isValInst = !candidate.IsStatic && candidate.DeclaringType!.IsValueType;
+        var orig = RuntimeGenericMethodResolution.Resolve(candidate.BaseMethodContext,
+            candidate.TypeGenericParameters.ToArray(), candidate.MethodGenericParameters.ToArray(),
+            allowValueTypeReceiver: isValInst);
+        if (orig == null || orig.UnderlyingPointer == 0 || orig.UnderlyingPointer == cloneVa) return null;
+
+        // Decode bounded CFGs of both cloneVa and orig.UnderlyingPointer and compare structural invariants!
+        var cloneCfg = DecodeBoundedFunction(pe, cloneVa, 256);
+        var origCfg = DecodeBoundedFunction(pe, orig.UnderlyingPointer, 256);
+        if (cloneCfg == null || origCfg == null) return null;
+
+        // Step 2: Verify `cloneVa` actually uses `miReg` for its OWN RGCTX (`[miReg+0x38]` or `[miReg+0x20] -> [+0xC0]`).
+        var usesSelfRgctx = false;
+        foreach (var ins in cloneCfg.Instructions)
+        {
+            if (ins.Mnemonic == Mnemonic.Mov && ins.Op1Kind == OpKind.Memory && ins.MemoryIndex == NativeReg.None
+                && ins.MemorySize.GetSize() == 8 && ins.MemoryBase == miReg
+                && ins.MemoryDisplacement64 is 0x38 or 0x20)
+            {
+                usesSelfRgctx = true;
+                break;
+            }
+        }
+        if (!usesSelfRgctx) return null;
+
+        // Step 3: Structural equivalence checks between cloneVa and origVa!
+        // (a) Instruction count within comparable budget.
+        var diff = Math.Abs(cloneCfg.Instructions.Count - origCfg.Instructions.Count);
+        if (diff > Math.Max(20, origCfg.Instructions.Count / 3)) return null;
+
+        // (b) Direct external call targets (excluding metadata-init & class-init helpers) MUST be a subset of origVa's calls,
+        //     and no extra user managed calls may exist in cloneVa.
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        bool IsBenignRuntimeHelper(ulong va) =>
+            va == keys.il2cpp_codegen_initialize_runtime_metadata
+            || va == keys.il2cpp_codegen_initialize_runtime_metadata_inline
+            || X86ClassInitHelpers.IsClassInitializer(app, va)
+            || X86ClassInitHelpers.IsMetadataInitializer(app, va)
+            || X86ClassInitHelpers.IsMetadataInitializer2Arg(app, va);
+
+        var origCalls = new HashSet<ulong>(origCfg.ExternalCalls.Where(va => !IsBenignRuntimeHelper(va)));
+        var cloneCalls = new HashSet<ulong>(cloneCfg.ExternalCalls.Where(va => !IsBenignRuntimeHelper(va)));
+        // Allow cloneCalls to omit a call (e.g. constant-folded branch) or match exactly, NEVER add an extra external call!
+        if (!cloneCalls.IsSubsetOf(origCalls)) return null;
+
+        // (c) RIP-relative global data accesses: every global in cloneVa MUST be in origVa OR be `slotVa` itself
+        //     OR be a 1-byte metadata-init flag OR a known GC write-barrier global!
+        var barrier = WriteBarrierRecovery.GetBarrierInfo(app);
+        foreach (var g in cloneCfg.DataGlobals)
+        {
+            if (g == slotVa || origCfg.DataGlobals.Contains(g)) continue;
+            if (g == barrier.FlagAddress || g == barrier.BitmapAddress) continue;
+            // Allow 1-byte metadata-init flags (loaded/stored by cmp/mov byte).
+            if (cloneCfg.ByteFlagGlobals.Contains(g)) continue;
+            return null;
+        }
+
+        // (d) Indirect call/jump presence must agree (prevents confusing a direct call wrapper with an RGCTX-dispatch body).
+        if (cloneCfg.IndirectDispatchCount > origCfg.IndirectDispatchCount + 1) return null;
+
+        return candidate;
+    }
+
+    private sealed class BoundedNativeCfg
+    {
+        internal readonly List<NativeIns> Instructions = [];
+        internal readonly HashSet<ulong> ExternalCalls = [];
+        internal readonly HashSet<ulong> DataGlobals = [];
+        internal readonly HashSet<ulong> ByteFlagGlobals = [];
+        internal int IndirectDispatchCount;
+    }
+
+    private static BoundedNativeCfg? DecodeBoundedFunction(PE pe, ulong entryVa, int maxInsns)
+    {
+        var result = new BoundedNativeCfg();
+        var visited = new HashSet<ulong>();
+        var queue = new Queue<ulong>();
+        queue.Enqueue(entryVa);
+        var minVa = entryVa;
+        var maxVa = entryVa + 0x4000;
+
+        while (queue.Count > 0 && result.Instructions.Count < maxInsns)
+        {
+            var va = queue.Dequeue();
+            while (visited.Add(va) && result.Instructions.Count < maxInsns)
+            {
+                if (!pe.TryReadReadOnlyExecutableBytes(va, 15, out var bytes) || bytes.Length == 0)
+                    return null;
+                var dec = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+                dec.IP = va;
+                var ins = dec.Decode();
+                if (ins.IsInvalid || !pe.TryReadReadOnlyExecutableBytes(va, ins.Length, out _))
+                    return null;
+                result.Instructions.Add(ins);
+
+                if (ins.IsIPRelativeMemoryOperand && ins.Mnemonic != Mnemonic.Lea)
+                {
+                    result.DataGlobals.Add(ins.IPRelativeMemoryAddress);
+                    if (ins.MemorySize.GetSize() == 1)
+                        result.ByteFlagGlobals.Add(ins.IPRelativeMemoryAddress);
+                }
+                else if (ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand)
+                {
+                    result.DataGlobals.Add(ins.IPRelativeMemoryAddress);
+                }
+
+                switch (ins.FlowControl)
+                {
+                    case FlowControl.Next:
+                        va = ins.NextIP;
+                        break;
+                    case FlowControl.Call:
+                        if (ins.Op0Kind == OpKind.NearBranch64)
+                            result.ExternalCalls.Add(ins.NearBranchTarget);
+                        va = ins.NextIP;
+                        break;
+                    case FlowControl.IndirectCall:
+                        result.IndirectDispatchCount++;
+                        va = ins.NextIP;
+                        break;
+                    case FlowControl.IndirectBranch:
+                        result.IndirectDispatchCount++;
+                        goto nextBlock;
+                    case FlowControl.ConditionalBranch:
+                        if (ins.Op0Kind == OpKind.NearBranch64 && ins.NearBranchTarget >= minVa && ins.NearBranchTarget < maxVa)
+                            queue.Enqueue(ins.NearBranchTarget);
+                        va = ins.NextIP;
+                        break;
+                    case FlowControl.UnconditionalBranch:
+                        if (ins.Op0Kind == OpKind.NearBranch64)
+                        {
+                            if (ins.NearBranchTarget >= minVa && ins.NearBranchTarget < maxVa)
+                                queue.Enqueue(ins.NearBranchTarget);
+                            else
+                                result.ExternalCalls.Add(ins.NearBranchTarget);
+                        }
+                        goto nextBlock;
+                    case FlowControl.Return:
+                    case FlowControl.Interrupt:
+                    case FlowControl.Exception:
+                        goto nextBlock;
+                    default:
+                        return null;
+                }
+            }
+            nextBlock:;
+        }
+        if (result.Instructions.Count >= maxInsns) return null;
+        return result;
     }
 
     private static List<NativeIns>? DecodeLinear(ApplicationAnalysisContext app, ulong address, int maxBytes)

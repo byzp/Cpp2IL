@@ -178,6 +178,18 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         if (NativeOutlinedHelperRecovery.IsOutlinedStaticGetter(app, address)
             && register is Register.RCX or Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)
             return true;
+        if (NativeOutlinedHelperRecovery.GetOutlinedInternalCallEx(app, address) is { } icallEx)
+        {
+            var slot = register switch
+            {
+                Register.RCX or Register.XMM0 => 0,
+                Register.RDX or Register.XMM1 => 1,
+                Register.R8 or Register.XMM2 => 2,
+                Register.R9 or Register.XMM3 => 3,
+                _ => -1,
+            };
+            if (slot >= icallEx.ForwardedManagedSlots) return true;
+        }
         if (register is Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
             && (X86ClassInitHelpers.IsMetadataInitializer(app, address)
                 || X86ClassInitHelpers.IsClassInitializer(app, address)
@@ -189,6 +201,15 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             && X86ClassInitHelpers.IsMetadataInitializer2Arg(app, address)) return true;
         if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) != null
             || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address))) return true;
+        if (NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(app, address) is { } ltcgClone
+            && app.InstructionSet.CallingConventionResolver is Utils.X64CallingConventionResolver ltcgResolver)
+        {
+            var ltcgName = register.ToString().ToLowerInvariant();
+            var ltcgArgs = ltcgResolver.ResolveForManaged(ltcgClone);
+            // Exclude trailing MethodInfo* (baked into clone) and check if `register` is a real managed parameter.
+            if (!ltcgArgs.Take(Math.Max(0, ltcgArgs.Length - 1)).Any(arg => arg is ISIL.Register r && r.Name == ltcgName))
+                return true;
+        }
         if (register is Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
             && X86InterfaceInvoker.ForApplication(app)?.Describe(address) is { } ifaceInvoker)
         {

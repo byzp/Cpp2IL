@@ -46,7 +46,7 @@ internal static class NativeScalarStackStorage
             if (arguments == null) method.RemoveExtraData(NativeStackValueArguments.TypesKey); else method.PutExtraData(NativeStackValueArguments.TypesKey, arguments);
         }
     }
-    private sealed record Region(int Start, int Size, Register Storage)
+    private sealed record Region(int Start, int Size, Register Storage, HashSet<(Instruction, int)>? BoundOperands = null)
     {
         internal long End => (long)Start + Size;
     }
@@ -105,9 +105,9 @@ internal static class NativeScalarStackStorage
             }
             if (end - start is <= 0 or > 4096) throw new DecompilerException("Cannot bound overlapping native scalar stack storage");
             var size = (int)(end - start);
-            if (!RequiresByteStorage(graph, method, start, end, boxes, addresses)) continue;
+            if (!RequiresByteStorage(graph, method, start, end, boxes, addresses, out var boundOperands)) continue;
             var name = "native_scalar_stack_" + (start < 0 ? "m" + (-(long)start).ToString("X") : start.ToString("X"));
-            regions.Add(new Region(start, size, new Register(null, name) { IsStorage = true, LocalStorageSizeBytes = size }));
+            regions.Add(new Region(start, size, new Register(null, name) { IsStorage = true, LocalStorageSizeBytes = size }, boundOperands));
         }
         if (regions.Count == 0) return;
         method.PutExtraData(SizesKey, regions.ToDictionary(region => region.Storage.Name, region => region.Size));
@@ -129,6 +129,7 @@ internal static class NativeScalarStackStorage
             {
                 var region = regions.FirstOrDefault(candidate => stack.Offset >= candidate.Start && stack.Offset < candidate.End);
                 if (region == null) continue;
+                if (region.BoundOperands != null && !region.BoundOperands.Contains((instruction, index))) continue;
                 var memory = Access(region, stack);
                 instruction.SetOperand(index, addressed != null ? new AddressOf(memory) : memory);
             }
@@ -160,18 +161,21 @@ internal static class NativeScalarStackStorage
         graph.EntryBlock.Instructions.InsertRange(0, seeds);
     }
 
-    private readonly record struct DefShape(int Offset, int WidthBits, bool IsFloatingPoint, bool IsUninitialized)
+    private readonly record struct DefShape(int Offset, int WidthBits, bool IsFloatingPoint, bool IsUninitialized, Instruction? Writer = null, int WriteOpIdx = -1)
     {
-        internal static readonly DefShape Uninit = new(0, 0, false, true);
+        internal static readonly DefShape Uninit = new(0, 0, false, true, null, -1);
     }
 
-    // Returns false when every read in [start, end) strictly observes a single reaching
-    // write of the exact same (Offset, WidthBits, IsFloatingPoint) shape with no AddressOf,
-    // boxing, or pointer alias — proving that distinct lifetimes (e.g. reused outgoing call
-    // stack slots across IFix branches) do NOT require byte-punned Int64 storage!
+    // Per-web (def-use connected component) byte-storage partitioning:
+    // - When boxed, address-taken, or pointer-aliased, returns true with boundOperands = null (bind all).
+    // - Otherwise runs reaching-definition dataflow + Union-Find over def-use webs; only webs with
+    //   mismatched width/offset/FP or uninitialized reads are bound to byte storage, leaving dataflow-disjoint
+    //   single-shape webs (e.g. a dead or separate managed-ref spill sharing the same stack offset) untouched.
     private static bool RequiresByteStorage(ISILControlFlowGraph graph, MethodAnalysisContext method,
-        int start, long end, Dictionary<Instruction, StackOffset> boxes, Dictionary<Instruction, Dictionary<int, int>> addresses)
+        int start, long end, Dictionary<Instruction, StackOffset> boxes, Dictionary<Instruction, Dictionary<int, int>> addresses,
+        out HashSet<(Instruction, int)>? boundOperands)
     {
+        boundOperands = null;
         var size = (int)(end - start);
         if (boxes.Values.Any(slot => slot.Offset < end && (long)slot.Offset + slot.WidthBits / 8 > start))
             return true;
@@ -248,29 +252,13 @@ internal static class NativeScalarStackStorage
 
             foreach (var ins in block.Instructions)
             {
-                // Check reads overlapping [start, end)
-                for (var idx = 0; idx < ins.Operands.Count; idx++)
-                {
-                    if (ins.Operands[idx] is not StackOffset readSlot) continue;
-                    var isWriteOnly = idx == 0 && ins.OpCode == OpCode.Move;
-                    if (isWriteOnly) continue;
-                    var readBytes = readSlot.WidthBits / 8;
-                    if (readSlot.Offset >= end || (long)readSlot.Offset + readBytes <= start) continue;
-                    if (readSlot.Offset < start || (long)readSlot.Offset + readBytes > end) return true;
-                    var expected = new DefShape(readSlot.Offset, readSlot.WidthBits, readSlot.IsFloatingPoint, false);
-                    for (var b = readSlot.Offset - start; b < readSlot.Offset - start + readBytes; b++)
-                        if (state[b].Count != 1 || !state[b].Contains(expected))
-                            return true;
-                }
-
-                // Apply strong write overwrite
                 if (ins.Destination is StackOffset writeSlot)
                 {
                     var writeBytes = writeSlot.WidthBits / 8;
                     if (writeSlot.Offset < end && (long)writeSlot.Offset + writeBytes > start)
                     {
                         if (writeSlot.Offset < start || (long)writeSlot.Offset + writeBytes > end) return true;
-                        var shape = new DefShape(writeSlot.Offset, writeSlot.WidthBits, writeSlot.IsFloatingPoint, false);
+                        var shape = new DefShape(writeSlot.Offset, writeSlot.WidthBits, writeSlot.IsFloatingPoint, false, ins, 0);
                         for (var b = writeSlot.Offset - start; b < writeSlot.Offset - start + writeBytes; b++)
                             state[b] = [shape];
                     }
@@ -286,7 +274,99 @@ internal static class NativeScalarStackStorage
                 if (queued.Add(succ)) queue.Enqueue(succ);
         }
 
-        return false;
+        // Build Union-Find connected components over all stack-access occurrences overlapping [start, end).
+        var parent = new Dictionary<(Instruction, int), (Instruction, int)>();
+        var webNeedsByteStorage = new Dictionary<(Instruction, int), bool>();
+
+        (Instruction, int) Find((Instruction, int) x)
+        {
+            if (!parent.TryGetValue(x, out var p)) { parent[x] = x; return x; }
+            if (p.Equals(x)) return x;
+            return parent[x] = Find(p);
+        }
+
+        void Union((Instruction, int) a, (Instruction, int) b)
+        {
+            var ra = Find(a);
+            var rb = Find(b);
+            if (ra.Equals(rb)) return;
+            parent[rb] = ra;
+            var need = (webNeedsByteStorage.TryGetValue(ra, out var na) && na)
+                || (webNeedsByteStorage.TryGetValue(rb, out var nb) && nb);
+            webNeedsByteStorage[ra] = need;
+        }
+
+        void MarkNeed((Instruction, int) x) => webNeedsByteStorage[Find(x)] = true;
+
+        var anyParamOverlap = false;
+        foreach (var block in graph.Blocks)
+        {
+            HashSet<DefShape>[] state;
+            if (block == graph.EntryBlock || block.Predecessors.Count == 0)
+            {
+                state = CloneState(entryState);
+            }
+            else
+            {
+                state = EmptyState();
+                foreach (var pred in block.Predecessors)
+                    for (var b = 0; b < size; b++)
+                        state[b].UnionWith(blockOuts[pred][b]);
+            }
+
+            foreach (var ins in block.Instructions)
+            {
+                for (var idx = 0; idx < ins.Operands.Count; idx++)
+                {
+                    if (ins.Operands[idx] is not StackOffset readSlot) continue;
+                    var isWriteOnly = idx == 0 && ins.OpCode == OpCode.Move;
+                    if (isWriteOnly) continue;
+                    var readBytes = readSlot.WidthBits / 8;
+                    if (readSlot.Offset >= end || (long)readSlot.Offset + readBytes <= start) continue;
+                    if (readSlot.Offset < start || (long)readSlot.Offset + readBytes > end) return true;
+                    var occ = (ins, idx);
+                    Find(occ);
+                    for (var b = readSlot.Offset - start; b < readSlot.Offset - start + readBytes; b++)
+                    {
+                        if (state[b].Count == 0) { MarkNeed(occ); continue; }
+                        foreach (var def in state[b])
+                        {
+                            if (def.Writer != null) Union(occ, (def.Writer, def.WriteOpIdx));
+                            else if (!def.IsUninitialized) anyParamOverlap = true;
+                            if (def.IsUninitialized || def.Offset != readSlot.Offset
+                                || def.WidthBits != readSlot.WidthBits || def.IsFloatingPoint != readSlot.IsFloatingPoint)
+                                MarkNeed(occ);
+                        }
+                    }
+                }
+
+                if (ins.Destination is StackOffset writeSlot)
+                {
+                    var writeBytes = writeSlot.WidthBits / 8;
+                    if (writeSlot.Offset < end && (long)writeSlot.Offset + writeBytes > start)
+                    {
+                        if (writeSlot.Offset < start || (long)writeSlot.Offset + writeBytes > end) return true;
+                        var wOcc = (ins, 0);
+                        Find(wOcc);
+                        var shape = new DefShape(writeSlot.Offset, writeSlot.WidthBits, writeSlot.IsFloatingPoint, false, ins, 0);
+                        for (var b = writeSlot.Offset - start; b < writeSlot.Offset - start + writeBytes; b++)
+                            state[b] = [shape];
+                    }
+                }
+            }
+        }
+
+        var selected = new HashSet<(Instruction, int)>();
+        foreach (var occ in parent.Keys)
+            if (webNeedsByteStorage.TryGetValue(Find(occ), out var need) && need)
+                selected.Add(occ);
+
+        if (selected.Count == 0) return false;
+        // If an incoming stack parameter overlaps this region and is read in a byte-storage web,
+        // keep full-region binding so entry parameter seeding stays consistent.
+        if (anyParamOverlap) return true;
+        boundOperands = selected;
+        return true;
     }
 
     private static MemoryOperand Access(Region region, StackOffset slot)
