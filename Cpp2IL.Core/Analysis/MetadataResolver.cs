@@ -278,6 +278,13 @@ public static class MetadataResolver
                     changed = true;
                     continue;
                 }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable wideAggDst, Index: null, Scale: 0, RequiredAlignment: 0 } wideAggMem, LocalVariable packedStackSrc]
+                    && wideAggMem.WidthBits is 64 or 128 && wideAggDst.Type != null
+                    && TryUnpackUntypedStackPackStore(block, ref instIdx, instruction, wideAggDst, wideAggMem, packedStackSrc, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable wideDstBase, Index: null, Scale: 0, IsLocalStorage: false, WidthBits: 128, RequiredAlignment: 0 } wideDstMem, LocalVariable wideVecSrc]
                     && TrySplitCoalescedWideFieldSpanTransfer(block, ref instIdx, instruction, wideDstBase, wideDstMem.Addend, wideVecSrc, definitions, method))
                 {
@@ -1103,6 +1110,161 @@ public static class MetadataResolver
         block.Instructions.InsertRange(storeIdx + 1, fieldStores);
         storeIdx += fieldStores.Count;
         return true;
+    }
+
+    // Unpacks a 64-bit or 128-bit store `Move [dstLocal+dstOff], packReg` whose source `packReg` was loaded
+    // from an untyped private stack pack (`native_stack_wide_*` / `native_scalar_stack_*`, `srcLocal.Type == null`)
+    // built from narrower non-overlapping constituent stores (e.g. MSVC assembling a 24B `FilteringSettings` field
+    // via a 16B stack temp + 8B stack temp). Replaces the wide store with the constituent narrower stores onto
+    // `dstLocal` so existing field/constant-split passes resolve each member cleanly.
+    private static bool TryUnpackUntypedStackPackStore(Block block, ref int storeIdx, Instruction storeIns,
+        LocalVariable dstLocal, MemoryOperand dstMem, LocalVariable packedSrc,
+        Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (dstLocal.Type == null || !definitions.TryGetValue(packedSrc, out var loadIns)) return false;
+        var widthBits = dstMem.WidthBits;
+        var widthBytes = widthBits / 8;
+        if (widthBits is not (64 or 128)) return false;
+        if (loadIns is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable srcLocal, Index: null, Scale: 0 } srcMem] }
+            || srcMem.WidthBits != widthBits || !srcLocal.Register.IsStorage || srcLocal.Type != null)
+            return false;
+        if (!srcLocal.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal)
+            && !srcLocal.Register.Name.StartsWith("native_scalar_stack_", System.StringComparison.Ordinal))
+            return false;
+
+        // Avoid unpacking a single whole 16-byte aggregate store when the destination itself is a single 16B struct.
+        if (widthBytes == 16 && dstMem.Addend == 0)
+        {
+            var dstElem = dstLocal.Type is ByRefTypeAnalysisContext br ? br.ElementType : dstLocal.Type;
+            if (dstElem.IsValueType && TypeSizes.UnboxedSize(dstElem, method.AppContext.Binary.PointerSizeBytes) == 16)
+                return false;
+        }
+
+        var loadIdx = block.Instructions.IndexOf(loadIns);
+        if (loadIdx < 0 || loadIdx >= storeIdx) return false;
+        for (var k = loadIdx + 1; k < storeIdx; k++)
+        {
+            var mid = block.Instructions[k];
+            if (mid.IsCall || mid.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+            if (mid.Destination is MemoryOperand { Base: LocalVariable mb } && ReferenceEquals(mb, dstLocal))
+                return false;
+        }
+
+        var srcStart = srcMem.Addend;
+        var srcEnd = srcStart + widthBytes;
+        var covered = new bool[widthBytes];
+        var subWrites = new List<(Instruction Ins, long RelOff, int WidthBytes, int WidthBits, bool IsFp, IOperand Value)>();
+        for (var k = loadIdx - 1; k >= 0; k--)
+        {
+            var prev = block.Instructions[k];
+            if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
+            if (prev is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable wb, Index: null, Scale: 0 } wm, var wv] }
+                && ReferenceEquals(wb, srcLocal) && wm.Addend >= srcStart && wm.Addend < srcEnd)
+            {
+                var w = wm.WidthBits / 8;
+                var rel = wm.Addend - srcStart;
+                if (wm.WidthBits is not (8 or 16 or 32 or 64) || w >= widthBytes || rel + w > widthBytes) return false;
+                var already = false;
+                for (var b = (int)rel; b < rel + w; b++) if (covered[b]) { already = true; break; }
+                if (already) continue;
+                for (var b = (int)rel; b < rel + w; b++) covered[b] = true;
+                subWrites.Add((prev, rel, w, wm.WidthBits, wm.IsFloatingPoint, wv));
+                if (covered.All(x => x)) break;
+            }
+            else if (prev.Operands.Any(o => o is MemoryOperand { Base: LocalVariable ob } om
+                && ReferenceEquals(ob, srcLocal) && om.Addend < srcEnd && om.Addend + System.Math.Max(1, om.WidthBits / 8) > srcStart))
+            {
+                return false;
+            }
+        }
+        if (subWrites.Count < 2 || !covered.All(x => x)) return false;
+
+        // Verify that every sub-write maps cleanly onto non-reference managed field boundaries (or reference field with ref/null value)
+        // on `dstLocal.Type` so we never split a field or forge reference bits.
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var staticOwner = (dstLocal.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
+        var dstOwner = staticOwner ?? (dstLocal.Type is ByRefTypeAnalysisContext brDst ? brDst.ElementType : dstLocal.Type);
+        if (staticOwner != null || dstOwner is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext or PointerTypeAnalysisContext)
+            return false;
+
+        subWrites.Sort((a, b) => a.RelOff.CompareTo(b.RelOff));
+        foreach (var sw in subWrites)
+        {
+            var absStart = dstMem.Addend + sw.RelOff;
+            var absEnd = absStart + sw.WidthBytes;
+            var matched = false;
+            foreach (var root in WalkTypeHierarchyFields(dstOwner))
+            {
+                if (root.IsStatic || (root.Attributes & FieldAttributes.Literal) != 0 || root.Offset < 0) continue;
+                var rSz = NativeFieldSpanAnalysisContext.Width(root.FieldType)
+                    ?? (root.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(root.FieldType, ptrSize) : ptrSize);
+                if (rSz is null or <= 0) continue;
+                if (absStart >= root.Offset && absEnd <= root.Offset + rSz.Value)
+                {
+                    if ((root.Attributes & FieldAttributes.InitOnly) != 0
+                        && !((method.Name is ".ctor" or ".cctor") && method.DeclaringType != null
+                            && NativeMethodInfoDispatchRecovery.SameType(method.DeclaringType, root.DeclaringType)))
+                        return false;
+                    var leaves = new List<ConstantLeafField>();
+                    if (!CollectConstantLeaves(root, root.FieldType, 0, root.Offset, absStart, absEnd, ptrSize, leaves, allowReferences: false))
+                        return false;
+                    if (leaves.Count == 0) return false;
+                    leaves.Sort((a, b) => a.AbsoluteOffset.CompareTo(b.AbsoluteOffset));
+                    if (leaves[0].AbsoluteOffset != absStart || leaves[^1].AbsoluteOffset + leaves[^1].WidthBytes != absEnd)
+                        return false;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+
+        var cfg = method.ControlFlowGraph!;
+        var hasOtherPackedUses = cfg.Instructions.Any(other => !ReferenceEquals(other, storeIns) && !ReferenceEquals(other, loadIns)
+            && DeadCodeEliminator.UsedLocals(other).Contains(packedSrc));
+        if (!hasOtherPackedUses)
+        {
+            var hasOtherSrcReads = cfg.Instructions.Any(other => !ReferenceEquals(other, loadIns)
+                && !subWrites.Any(w => ReferenceEquals(w.Ins, other))
+                && DeadCodeEliminator.UsedLocals(other).Contains(srcLocal));
+            loadIns.OpCode = OpCode.Nop;
+            loadIns.SetOperands();
+            if (!hasOtherSrcReads)
+            {
+                foreach (var sw in subWrites)
+                {
+                    sw.Ins.OpCode = OpCode.Nop;
+                    sw.Ins.SetOperands();
+                }
+            }
+        }
+
+        var unpacked = new List<Instruction>(subWrites.Count);
+        foreach (var sw in subWrites)
+        {
+            var subMem = new MemoryOperand(dstLocal, addend: dstMem.Addend + sw.RelOff)
+            {
+                WidthBits = sw.WidthBits,
+                IsFloatingPoint = sw.IsFp,
+                IsLocalStorage = dstMem.IsLocalStorage,
+            };
+            unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, subMem, sw.Value));
+        }
+        storeIns.OpCode = OpCode.Nop;
+        storeIns.SetOperands();
+        block.Instructions.InsertRange(storeIdx + 1, unpacked);
+        // Leave storeIdx pointing at the Nop so the loop immediately visits every unpacked sub-store in Pass 1!
+        return true;
+    }
+
+    private static IEnumerable<FieldAnalysisContext> WalkTypeHierarchyFields(TypeAnalysisContext type)
+    {
+        for (var cur = type; cur != null; cur = cur.BaseType)
+        {
+            foreach (var f in cur.Fields)
+                yield return f;
+        }
     }
 
     // Narrows a 64-bit store covering a 4-byte scalar struct field + 4 bytes of trailing struct

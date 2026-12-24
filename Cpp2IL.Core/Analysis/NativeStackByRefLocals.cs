@@ -30,6 +30,7 @@ internal static class NativeStackByRefLocals
 
         var calls = new List<(Instruction Call, MethodAnalysisContext Target, bool IsRawGeneric)>();
         var boxCalls = new List<(Instruction Call, TypeAnalysisContext BoxedType)>();
+        var storageSeq = 0;
         Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>>? methodInfoStates = null;
         Dictionary<Instruction, Dictionary<int, TypeAnalysisContext>>? typeStates = null;
         var keys = method.AppContext.GetOrCreateKeyFunctionAddresses();
@@ -269,11 +270,12 @@ internal static class NativeStackByRefLocals
             var overlaps = regions.Where(r => r.Start < (long)startOff + size && startOff < r.End).ToList();
             if (overlaps.Count > 0)
             {
+                var exactMatch = overlaps.FirstOrDefault(r => r.Start == startOff && r.Size == size && r.Type.FullName == elemType.FullName);
+                if (exactMatch != null) return exactMatch;
+
                 if (overlaps.Count == 1)
                 {
                     var existing = overlaps[0];
-                    if (existing.Start == startOff && existing.Size == size && existing.Type.FullName == elemType.FullName)
-                        return existing;
                     // Inner nested field already contained inside an enclosing struct region (e.g. `<>t__builder` inside async state machine `d__10`).
                     if (startOff >= existing.Start && (long)startOff + size <= existing.End
                         && HasExactNestedFieldAtOffset(existing.Type, startOff - existing.Start, elemType, 0))
@@ -285,15 +287,14 @@ internal static class NativeStackByRefLocals
                 {
                     foreach (var inner in overlaps) regions.Remove(inner);
                 }
-                else
-                {
-                    foreach (var ov in overlaps) regions.Remove(ov);
-                    return null;
-                }
+                // Otherwise keep both overlapping candidates with distinct storage names so FilterValidRegions
+                // can test CFG-component scoping or sequential kill-separated lifetime splitting (MSVC stack coloring).
             }
 
+            var baseName = "native_stack_byref_" + (-startOff).ToString("X");
+            var storageName = regions.Any(r => r.Storage.Name == baseName) ? baseName + "_" + (++storageSeq) : baseName;
             var created = new Region(startOff, checked((int)size), elemType,
-                new Register(null, "native_stack_byref_" + (-startOff).ToString("X")) { IsStorage = true });
+                new Register(null, storageName) { IsStorage = true });
             regions.Add(created);
             return created;
         }
@@ -917,17 +918,26 @@ internal static class NativeStackByRefLocals
         }
 
         var result = new List<Region>();
+        var unresolvedOverlaps = new HashSet<Region>();
+        for (var i = 0; i < regions.Count; i++)
+        for (var j = i + 1; j < regions.Count; j++)
+        {
+            if (regions[i].Start < regions[j].End && regions[j].Start < regions[i].End)
+            {
+                unresolvedOverlaps.Add(regions[i]);
+                unresolvedOverlaps.Add(regions[j]);
+            }
+        }
+
+        // Non-overlapping regions go through the standard validation + CFG-component scoping.
         foreach (var region in regions)
         {
+            if (unresolvedOverlaps.Contains(region)) continue;
             if (conflictBlocks[region].Count == 0)
             {
                 result.Add(region);
                 continue;
             }
-            // CFG-component scoping: when MSVC stack-colored the same frame slot across two mutually
-            // unreachable CFG subgraphs (e.g. a Ray lifetime on the normal branch vs an Il2CppFakeBox
-            // on the throw branch), keep `region` scoped strictly to the weakly connected reachability
-            // component of its matching seed blocks if ZERO conflict blocks reach or are reachable from it.
             var seeds = seedBlocks[region];
             var touching = touchingBlocks[region];
             if (seeds.Count == 0 || touching.Count > 128) continue;
@@ -939,7 +949,185 @@ internal static class NativeStackByRefLocals
                 result.Add(region);
             }
         }
+
+        // Overlapping candidate clusters (MSVC stack coloring of two distinct byref struct lifetimes in the same slot):
+        // resolve each cluster by either mutually-unreachable CFG components or acyclic kill-separated sequential lifetimes.
+        var processedClusters = new HashSet<Region>();
+        foreach (var anchor in regions)
+        {
+            if (!unresolvedOverlaps.Contains(anchor) || !processedClusters.Add(anchor)) continue;
+            var cluster = new List<Region> { anchor };
+            var cq = new Queue<Region>();
+            cq.Enqueue(anchor);
+            while (cq.Count > 0)
+            {
+                var cur = cq.Dequeue();
+                foreach (var other in unresolvedOverlaps)
+                {
+                    if (cur.Start < other.End && other.Start < cur.End && processedClusters.Add(other))
+                    {
+                        cluster.Add(other);
+                        cq.Enqueue(other);
+                    }
+                }
+            }
+            TryResolveOverlappingCluster(cluster, graph, states, seedBlocks, touchingBlocks, conflictBlocks, result);
+        }
+
         return result;
+
+        static void TryResolveOverlappingCluster(
+            List<Region> cluster,
+            ISILControlFlowGraph cfg,
+            Dictionary<Instruction, Dictionary<int, int>> addrStates,
+            Dictionary<Region, HashSet<Graphs.Block>> seedsMap,
+            Dictionary<Region, HashSet<Graphs.Block>> touchMap,
+            Dictionary<Region, HashSet<Graphs.Block>> conflictMap,
+            List<Region> output)
+        {
+            // Support clean 2-way (or k-way) disjoint-block partition where every lifetime starts with a proven
+            // full-region overwrite (kill) before any read/byref-use, OR mutually-unreachable CFG components.
+            var allTouching = new HashSet<Graphs.Block>();
+            foreach (var r in cluster)
+            {
+                if (seedsMap[r].Count == 0 || touchMap[r].Count > 128) return;
+                allTouching.UnionWith(touchMap[r]);
+            }
+
+            // First try pure CFG-component scoping (mutually unreachable lifetimes).
+            var compValid = true;
+            var comps = new Dictionary<Region, HashSet<Graphs.Block>>();
+            foreach (var r in cluster)
+            {
+                var comp = ComputeReachabilityComponent(touchMap[r], seedsMap[r]);
+                if (comp.Overlaps(conflictMap[r])) { compValid = false; break; }
+                comps[r] = comp;
+            }
+            if (compValid)
+            {
+                var disjoint = true;
+                for (var i = 0; i < cluster.Count && disjoint; i++)
+                for (var j = i + 1; j < cluster.Count; j++)
+                    if (comps[cluster[i]].Overlaps(comps[cluster[j]])) { disjoint = false; break; }
+                if (disjoint)
+                {
+                    foreach (var r in cluster) { r.AllowedBlocks = comps[r]; output.Add(r); }
+                    return;
+                }
+            }
+
+            // Second: kill-separated sequential lifetimes (strictly for 2 overlapping regions A -> B with acyclic
+            // ordering and a full-region overwrite of B on every entry into B's partition).
+            if (cluster.Count != 2) return;
+            var r0 = cluster[0];
+            var r1 = cluster[1];
+            // A block that is a seed for BOTH regions mixes lifetimes within one block — reject.
+            if (seedsMap[r0].Overlaps(seedsMap[r1])) return;
+
+            // Identify blocks that perform a full-region overwrite (kill) of a region BEFORE any read or AddressOf of it.
+            var killBlocks0 = new HashSet<Graphs.Block>(allTouching.Where(b => BlockStartsWithFullKill(b, r0, addrStates)));
+            var killBlocks1 = new HashSet<Graphs.Block>(allTouching.Where(b => BlockStartsWithFullKill(b, r1, addrStates)));
+
+            // Try both orderings (first -> second): first = A, second = B where B is killed before use.
+            if (TryPartitionSequential(r0, r1, killBlocks1) || TryPartitionSequential(r1, r0, killBlocks0))
+                return;
+
+            bool TryPartitionSequential(Region first, Region second, HashSet<Graphs.Block> secondKills)
+            {
+                if (secondKills.Count == 0) return false;
+                // Walk forward from `secondKills` to find all blocks reachable from `second`'s kill(s):
+                // that forms `second`'s candidate zone `zoneB`.
+                var zoneB = new HashSet<Graphs.Block>();
+                var q = new Queue<Graphs.Block>();
+                foreach (var kb in secondKills)
+                    if (zoneB.Add(kb)) q.Enqueue(kb);
+                while (q.Count > 0)
+                {
+                    var cur = q.Dequeue();
+                    foreach (var s in cur.Successors)
+                        if (zoneB.Add(s)) q.Enqueue(s);
+                }
+
+                // Every seed of `second` must lie inside `zoneB`, and NO seed of `first` may lie inside `zoneB`
+                // (proving `second` never reaches back to `first` — strictly acyclic A -> B!).
+                if (!seedsMap[second].IsSubsetOf(zoneB)) return false;
+                if (seedsMap[first].Overlaps(zoneB)) return false;
+
+                // Every path from the CFG entry to any seed of `second` MUST pass through a block in `secondKills`
+                // (proving no live byte from `first` can leak into `second` without full-region overwrite!).
+                var reachableWithoutKill = new HashSet<Graphs.Block>();
+                var eq = new Queue<Graphs.Block>();
+                if (!secondKills.Contains(cfg.EntryBlock) && reachableWithoutKill.Add(cfg.EntryBlock))
+                    eq.Enqueue(cfg.EntryBlock);
+                while (eq.Count > 0)
+                {
+                    var cur = eq.Dequeue();
+                    foreach (var s in cur.Successors)
+                        if (!secondKills.Contains(s) && reachableWithoutKill.Add(s))
+                            eq.Enqueue(s);
+                }
+                if (seedsMap[second].Overlaps(reachableWithoutKill)) return false;
+
+                var allowedB = new HashSet<Graphs.Block>(touchMap[second].Where(b => zoneB.Contains(b)));
+                var allowedA = new HashSet<Graphs.Block>(touchMap[first].Where(b => !zoneB.Contains(b)));
+                if (allowedA.Count == 0 || allowedB.Count == 0) return false;
+                if (allowedA.Overlaps(conflictMap[first]) || allowedB.Overlaps(conflictMap[second])) return false;
+
+                first.AllowedBlocks = allowedA;
+                second.AllowedBlocks = allowedB;
+                output.Add(first);
+                output.Add(second);
+                return true;
+            }
+        }
+
+        static bool BlockStartsWithFullKill(Graphs.Block blk, Region reg, Dictionary<Instruction, Dictionary<int, int>> addrStates)
+        {
+            var killed = new bool[reg.Size];
+            foreach (var ins in blk.Instructions)
+            {
+                if (ins.OpCode == OpCode.Nop) continue;
+                // Check if `ins` reads or takes the address of any byte inside [reg.Start..reg.End) BEFORE it is killed.
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    if (oi == 0 && ins.OpCode == OpCode.Move && ins.Operands[0] is StackOffset or MemoryOperand)
+                        continue;
+                    var op = ins.Operands[oi];
+                    var addr = op as AddressOf;
+                    var slot = (addr?.Target ?? op) as StackOffset?;
+                    if (slot is { } s)
+                    {
+                        var w = addr != null ? 1 : System.Math.Max(1, s.WidthBits / 8);
+                        if (s.Offset < reg.End && (long)s.Offset + w > reg.Start)
+                            return false;
+                    }
+                    else if (op is MemoryOperand { Base: Register br } m && addrStates[ins].TryGetValue(br.Number, out var bo))
+                    {
+                        var abs = (long)bo + m.Addend;
+                        var w = System.Math.Max(1, m.WidthBits / 8);
+                        if (abs < reg.End && abs + w > reg.Start)
+                            return false;
+                    }
+                }
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall)
+                    return false;
+                if (ins is { OpCode: OpCode.Move, Operands: [StackOffset dst, _] })
+                {
+                    var w = dst.WidthBits / 8;
+                    if (w > 0 && dst.Offset >= reg.Start && (long)dst.Offset + w <= reg.End)
+                    {
+                        for (var b = dst.Offset - reg.Start; b < dst.Offset - reg.Start + w; b++)
+                            killed[b] = true;
+                        if (killed.All(x => x)) return true;
+                    }
+                    else if (dst.Offset < reg.End && (long)dst.Offset + System.Math.Max(1, w) > reg.Start)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
 
         static HashSet<Graphs.Block> ComputeReachabilityComponent(HashSet<Graphs.Block> touching, HashSet<Graphs.Block> seeds)
         {

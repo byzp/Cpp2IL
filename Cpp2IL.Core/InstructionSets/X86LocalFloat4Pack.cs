@@ -29,7 +29,8 @@ internal static class X86LocalFloat4Pack
     {
         var result = new Dictionary<int, List<ISIL.Instruction>>();
         lane0OnlyStarts = [];
-        if (body.Count == 0 || body.Count > 32768 || !body.Any(ins => ins.Mnemonic == Mnemonic.Shufps))
+        if (body.Count == 0 || body.Count > 32768
+            || !body.Any(ins => ins.Mnemonic is Mnemonic.Shufps or Mnemonic.Mulps or Mnemonic.Addps or Mnemonic.Subps or Mnemonic.Divps))
             return result;
 
         var byIp = new Dictionary<ulong, int>(body.Count);
@@ -306,8 +307,314 @@ internal static class X86LocalFloat4Pack
             claimed.UnionWith(allIndices);
         }
 
+        // Second pass: recover 4-float packed SIMD arithmetic chains (e.g. `Color * float * float`:
+        // `movups xmm1, [base+off]; movss tmp, [src]; shufps tmp, tmp, 0; mulps xmm1, tmp; ...; movups/movdqa [dst], xmm1`),
+        // allowing intervening unrelated conditional null-check branches whose taken target never reads `packReg`
+        // and dead copies of `packReg` whose destination is dead after the copy.
+        RecoverPackedFloat4Arithmetic(body, context, convertScalarFloatOperand, dispatches, nonReturningCalls,
+            byIp, branchTargets, isWin64, regInputs, info, claimed, result, ref snapCount);
+
         return result;
     }
+
+    private static void RecoverPackedFloat4Arithmetic(
+        IReadOnlyList<Instruction> body,
+        MethodAnalysisContext context,
+        Func<Instruction, int, ISIL.IOperand> convertScalarFloatOperand,
+        IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches,
+        ISet<int>? nonReturningCalls,
+        Dictionary<ulong, int> byIp,
+        HashSet<int> branchTargets,
+        bool isWin64,
+        X86RegisterInputs? regInputs,
+        InstructionInfoFactory info,
+        HashSet<int> claimed,
+        Dictionary<int, List<ISIL.Instruction>> result,
+        ref int snapCount)
+    {
+        if (!body.Any(ins => ins.Mnemonic is Mnemonic.Mulps or Mnemonic.Addps or Mnemonic.Subps or Mnemonic.Divps))
+            return;
+
+        for (var start = 0; start < body.Count; start++)
+        {
+            if (claimed.Contains(start)) continue;
+            var first = body[start];
+            if (first.IsInvalid || first.SegmentPrefix is Register.FS or Register.GS) continue;
+
+            Register packReg;
+            bool isZeroStart;
+            if (first.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                && first.Op0Kind == OpKind.Register && first.Op0Register.GetSize() == 16
+                && first.Op1Kind == OpKind.Memory && first.MemorySize.GetSize() == 16
+                && first.MemoryIndex == Register.None && first.MemoryBase != Register.None)
+            {
+                packReg = first.Op0Register.GetFullRegister();
+                isZeroStart = false;
+            }
+            else if (first.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                && first.Op0Kind == OpKind.Register && first.Op1Kind == OpKind.Register
+                && first.Op0Register == first.Op1Register && first.Op0Register.GetSize() == 16)
+            {
+                packReg = first.Op0Register.GetFullRegister();
+                isZeroStart = true;
+            }
+            else
+            {
+                continue;
+            }
+
+            // Track broadcast scalar temps: reg -> (movssIdx, shufIdx, scalarReg, usedByPackedOp)
+            var broadcasts = new Dictionary<Register, (int MovssIdx, int ShufIdx, ISIL.Register ScalarSnap, bool Consumed)>();
+            var pendingMovss = new Dictionary<Register, int>();
+            var arithOps = new List<(int OpIdx, ISIL.OpCode Op, ISIL.Register? BroadcastSnap, Instruction? MemIns)>();
+            var deadCopies = new List<(int CopyIdx, Register DeadReg)>();
+            var stores = new List<int>();
+            var consumedBroadcasts = new List<(int MovssIdx, int ShufIdx, Register Reg, ISIL.Register Snap)>();
+            var endIdx = start;
+            var valid = true;
+
+            for (var cur = start + 1; cur < body.Count; cur++)
+            {
+                if (branchTargets.Contains(cur) || claimed.Contains(cur)) { valid = stores.Count > 0; break; }
+                var ins = body[cur];
+                if (ins.IsInvalid || ins.SegmentPrefix is Register.FS or Register.GS) { valid = false; break; }
+
+                // Allow conditional branch inside the chain ONLY when `packReg` and all live broadcasts are dead on the taken target.
+                if (ins.FlowControl == FlowControl.ConditionalBranch)
+                {
+                    if (ins.Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64)
+                        || !byIp.TryGetValue(ins.NearBranchTarget, out var takenIdx)
+                        || !IsRegisterDeadAt(body, takenIdx, packReg, context, dispatches, nonReturningCalls, byIp, isWin64, regInputs, info))
+                    {
+                        valid = stores.Count > 0;
+                        break;
+                    }
+                    // Clear unconsumed broadcast tracking across branches to stay conservative.
+                    pendingMovss.Clear();
+                    broadcasts.Clear();
+                    continue;
+                }
+
+                if (ins.FlowControl != FlowControl.Next) { valid = stores.Count > 0; break; }
+
+                var usedAll = info.GetInfo(ins).GetUsedRegisters();
+                var touchesPack = usedAll.Any(u => u.Register.GetFullRegister() == packReg);
+
+                // Track `movss tmp, src` (scalar load/copy into tmp != packReg) and `shufps tmp, tmp, 0` (4-lane broadcast).
+                if (!touchesPack)
+                {
+                    if (ins.Mnemonic == Mnemonic.Movss
+                        && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() == 16
+                        && (ins.Op1Kind == OpKind.Memory && ins.MemorySize.GetSize() == 4
+                            || ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() != packReg))
+                    {
+                        var tmp = ins.Op0Register.GetFullRegister();
+                        broadcasts.Remove(tmp);
+                        pendingMovss[tmp] = cur;
+                        continue;
+                    }
+                    if (ins.Mnemonic == Mnemonic.Shufps
+                        && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                        && ins.Op0Register == ins.Op1Register && ins.Immediate8 == 0
+                        && pendingMovss.TryGetValue(ins.Op0Register.GetFullRegister(), out var movssIdx))
+                    {
+                        var tmp = ins.Op0Register.GetFullRegister();
+                        pendingMovss.Remove(tmp);
+                        var snap = new ISIL.Register(null, "TEMP_FLOAT4_BCAST_" + ++snapCount);
+                        broadcasts[tmp] = (movssIdx, cur, snap, false);
+                        continue;
+                    }
+                    // Any other write to a tracked broadcast/movss register invalidates that tracking entry.
+                    foreach (var u in usedAll)
+                    {
+                        if (u.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        {
+                            var full = u.Register.GetFullRegister();
+                            pendingMovss.Remove(full);
+                            broadcasts.Remove(full);
+                        }
+                    }
+                    continue;
+                }
+
+                // Store of 128-bit `packReg` to memory.
+                if (ins.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                    && ins.Op0Kind == OpKind.Memory && ins.MemorySize.GetSize() == 16
+                    && ins.MemoryIndex == Register.None && ins.MemoryBase != Register.None
+                    && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == packReg)
+                {
+                    if (arithOps.Count == 0) { valid = false; break; }
+                    stores.Add(cur);
+                    endIdx = cur;
+                    continue;
+                }
+
+                // Dead copy `movups/movaps deadReg, packReg` (e.g. speculative copy before a call that doesn't read deadReg).
+                if (ins.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                    && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetSize() == 16
+                    && ins.Op1Kind == OpKind.Register && ins.Op1Register.GetFullRegister() == packReg
+                    && ins.Op0Register.GetFullRegister() != packReg)
+                {
+                    var copyDst = ins.Op0Register.GetFullRegister();
+                    if (IsRegisterDeadAfter(body, cur, copyDst, context, dispatches, nonReturningCalls, byIp, isWin64, regInputs, info))
+                    {
+                        deadCopies.Add((cur, copyDst));
+                        endIdx = cur;
+                        continue;
+                    }
+                }
+
+                // If we already emitted store(s) and `packReg` is completely overwritten, stop cleanly.
+                if (stores.Count > 0)
+                {
+                    var packUses = usedAll.Where(u => u.Register.GetFullRegister() == packReg).ToArray();
+                    var onlyWritesFull = packUses.All(u => u.Access == OpAccess.Write && u.Register.GetSize() >= 16)
+                        || (ins.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                            && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register && ins.Op0Register == ins.Op1Register);
+                    if (onlyWritesFull) { endIdx = cur - 1; break; }
+                    valid = false;
+                    break;
+                }
+
+                // Packed 4-lane IEEE 754 float arithmetic: `mulps/addps/subps/divps packReg, bcastReg|m128`
+                var isilOp = ins.Mnemonic switch
+                {
+                    Mnemonic.Addps => ISIL.OpCode.Add,
+                    Mnemonic.Subps => ISIL.OpCode.Subtract,
+                    Mnemonic.Mulps => ISIL.OpCode.Multiply,
+                    Mnemonic.Divps => ISIL.OpCode.Divide,
+                    _ => ISIL.OpCode.Invalid,
+                };
+                if (isilOp != ISIL.OpCode.Invalid
+                    && ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == packReg)
+                {
+                    if (ins.Op1Kind == OpKind.Register && broadcasts.TryGetValue(ins.Op1Register.GetFullRegister(), out var bc))
+                    {
+                        var bcReg = ins.Op1Register.GetFullRegister();
+                        if (!bc.Consumed)
+                        {
+                            broadcasts[bcReg] = (bc.MovssIdx, bc.ShufIdx, bc.ScalarSnap, true);
+                            consumedBroadcasts.Add((bc.MovssIdx, bc.ShufIdx, bcReg, bc.ScalarSnap));
+                        }
+                        arithOps.Add((cur, isilOp, bc.ScalarSnap, null));
+                        continue;
+                    }
+                    if (ins.Op1Kind == OpKind.Memory && ins.MemorySize.GetSize() == 16
+                        && ins.MemoryIndex == Register.None && ins.MemoryBase != Register.None)
+                    {
+                        arithOps.Add((cur, isilOp, null, ins));
+                        continue;
+                    }
+                }
+
+                valid = false;
+                break;
+            }
+
+            if (!valid || arithOps.Count == 0 || stores.Count == 0)
+                continue;
+
+            // Verify `packReg` is completely dead after `endIdx` AND every consumed broadcast register is dead after its last use.
+            if (!IsRegisterDeadAfter(body, endIdx, packReg, context, dispatches, nonReturningCalls, byIp, isWin64, regInputs, info))
+                continue;
+
+            var broadcastsSafe = true;
+            foreach (var (_, shufIdx, bcReg, _) in consumedBroadcasts)
+            {
+                // Find the last arithOp that uses `bcReg`
+                var lastUse = shufIdx;
+                foreach (var a in arithOps)
+                    if (body[a.OpIdx].Op1Kind == OpKind.Register && body[a.OpIdx].Op1Register.GetFullRegister() == bcReg)
+                        lastUse = a.OpIdx;
+                if (!IsRegisterDeadAfter(body, lastUse, bcReg, context, dispatches, nonReturningCalls, byIp, isWin64, regInputs, info))
+                {
+                    broadcastsSafe = false;
+                    break;
+                }
+            }
+            if (!broadcastsSafe) continue;
+
+            var allIndices = new HashSet<int> { start };
+            foreach (var (movssIdx, shufIdx, _, _) in consumedBroadcasts) { allIndices.Add(movssIdx); allIndices.Add(shufIdx); }
+            foreach (var a in arithOps) allIndices.Add(a.OpIdx);
+            foreach (var (copyIdx, _) in deadCopies) allIndices.Add(copyIdx);
+            foreach (var stIdx in stores) allIndices.Add(stIdx);
+            if (allIndices.Any(claimed.Contains)) continue;
+
+            // Emit 4 scalar float accumulator registers L0..L3 at `start`.
+            var accRegs = new ISIL.Register[4];
+            var startRows = new List<ISIL.Instruction>(4);
+            for (var li = 0; li < 4; li++)
+            {
+                accRegs[li] = new ISIL.Register(null, "TEMP_FLOAT4_ACC_" + ++snapCount);
+                if (isZeroStart)
+                    startRows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move, accRegs[li], new ISIL.FloatLiteral(0f)));
+                else
+                    startRows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move, accRegs[li],
+                        MakeFloat32Mem(first.MemoryBase, unchecked((long)first.MemoryDisplacement64 + li * 4))));
+            }
+            result[start] = startRows;
+
+            foreach (var (movssIdx, shufIdx, _, snap) in consumedBroadcasts)
+            {
+                var srcOp = convertScalarFloatOperand(body[movssIdx], 1);
+                result[movssIdx] = [new ISIL.Instruction(-1, ISIL.OpCode.Move, snap, srcOp)];
+                result[shufIdx] = [new ISIL.Instruction(-1, ISIL.OpCode.Nop)];
+            }
+
+            foreach (var (opIdx, isilOp, bcastSnap, memIns) in arithOps)
+            {
+                var rows = new List<ISIL.Instruction>(8);
+                for (var li = 0; li < 4; li++)
+                {
+                    ISIL.IOperand rhs;
+                    if (bcastSnap != null)
+                    {
+                        rhs = bcastSnap;
+                    }
+                    else
+                    {
+                        var rhsTmp = new ISIL.Register(null, "TEMP_FLOAT4_RHS_" + ++snapCount);
+                        rows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move, rhsTmp,
+                            MakeFloat32Mem(memIns!.Value.MemoryBase, unchecked((long)memIns.Value.MemoryDisplacement64 + li * 4))));
+                        rhs = rhsTmp;
+                    }
+                    rows.Add(new ISIL.Instruction(-1, isilOp, accRegs[li], accRegs[li], rhs));
+                }
+                result[opIdx] = rows;
+            }
+
+            foreach (var (copyIdx, _) in deadCopies)
+                result[copyIdx] = [new ISIL.Instruction(-1, ISIL.OpCode.Nop)];
+
+            foreach (var stIdx in stores)
+            {
+                var stIns = body[stIdx];
+                var stRows = new List<ISIL.Instruction>(4);
+                for (var li = 0; li < 4; li++)
+                    stRows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move,
+                        MakeFloat32Mem(stIns.MemoryBase, unchecked((long)stIns.MemoryDisplacement64 + li * 4)),
+                        accRegs[li]));
+                result[stIdx] = stRows;
+            }
+
+            claimed.UnionWith(allIndices);
+        }
+    }
+
+    private static bool IsRegisterDeadAt(
+        IReadOnlyList<Instruction> body,
+        int startIndex,
+        Register targetReg,
+        MethodAnalysisContext context,
+        IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches,
+        ISet<int>? nonReturningCalls,
+        Dictionary<ulong, int> byIp,
+        bool isWin64,
+        X86RegisterInputs? regInputs,
+        InstructionInfoFactory info)
+        => startIndex >= 0 && startIndex < body.Count
+            && IsRegisterDeadAfter(body, startIndex - 1, targetReg, context, dispatches, nonReturningCalls, byIp, isWin64, regInputs, info);
 
     private static ISIL.IOperand MakeFloat32Mem(Register memBase, long disp) =>
         memBase == Register.RSP
