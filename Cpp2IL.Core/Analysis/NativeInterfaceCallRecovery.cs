@@ -251,24 +251,38 @@ internal static class NativeInterfaceCallRecovery
                 operand = rawOperand;
                 return true;
             }
-            // Support zero-initialized or already-typed stack locals passed by address (directly or via Move alias)
-            // to a managed ref/out reference-type parameter (e.g. IDictionary<K,V>.TryGetValue).
-            if (paramType is ByRefTypeAnalysisContext expectedByRef && !expectedByRef.ElementType.IsValueType
-                && UnwrapAddressOf(rawOperand, call, definitions, homes, dominators) is { } unwrapped)
+            // Support zero-initialized or already-typed stack locals (and scalar local-storage MemoryOperands)
+            // passed by address (directly or via Move alias) to managed ref/out parameters (e.g. TryGetValue).
+            if (paramType is ByRefTypeAnalysisContext expectedByRef)
             {
-                var (addressed, alias) = unwrapped;
-                if (addressed.Type != null && NativeMethodInfoDispatchRecovery.SameType(addressed.Type, expectedByRef.ElementType))
+                var elemType = expectedByRef.ElementType;
+                if (NativeScalarValueLayout.Width(elemType) is { } scalarWidth)
                 {
-                    if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
-                    operand = rawOperand;
-                    return true;
+                    if (TryMatchScalarLocalStorageAddress(rawOperand, call, scalarWidth, definitions, homes, dominators))
+                    {
+                        operand = rawOperand;
+                        return true;
+                    }
                 }
-                if ((addressed.Type == null || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type))
-                    && OnlyZeroInitialized(method.ControlFlowGraph!, addressed))
+                if ((!elemType.IsValueType || NativeScalarValueLayout.Width(elemType) != null)
+                    && UnwrapAddressOf(rawOperand, call, definitions, homes, dominators) is { } unwrapped)
                 {
-                    addressedToType.Add((addressed, expectedByRef.ElementType, alias));
-                    operand = rawOperand;
-                    return true;
+                    var (addressed, alias) = unwrapped;
+                    if (addressed.Type != null && NativeMethodInfoDispatchRecovery.SameType(addressed.Type, elemType))
+                    {
+                        if (alias != null) addressedToType.Add((addressed, elemType, alias));
+                        operand = rawOperand;
+                        return true;
+                    }
+                    if ((addressed.Type == null
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
+                        && OnlyZeroInitialized(method.ControlFlowGraph!, addressed))
+                    {
+                        addressedToType.Add((addressed, elemType, alias));
+                        operand = rawOperand;
+                        return true;
+                    }
                 }
             }
             return false;
@@ -337,6 +351,28 @@ internal static class NativeInterfaceCallRecovery
             consumer = def;
         }
         return null;
+    }
+
+    private static bool TryMatchScalarLocalStorageAddress(IOperand operand, Instruction consumer, int scalarWidth,
+        Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Graphs.Block> homes, Graphs.DominatorInfo dominators)
+    {
+        var current = operand;
+        var seen = new HashSet<LocalVariable>();
+        while (true)
+        {
+            if (current is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: LocalVariable storageLocal, Index: null, Scale: 0 } mem })
+                return storageLocal.Register.LocalStorageSizeBytes > 0
+                    && mem.Addend >= 0 && mem.Addend + scalarWidth <= storageLocal.Register.LocalStorageSizeBytes;
+            if (current is not LocalVariable local || !seen.Add(local)
+                || !definitions.TryGetValue(local, out var def)
+                || def is not { OpCode: OpCode.Move, Operands: [_, var src] })
+                return false;
+            var domOk = homes.TryGetValue(def, out var defBlk) && homes.TryGetValue(consumer, out var conBlk)
+                && (defBlk == conBlk ? defBlk.Instructions.IndexOf(def) < conBlk.Instructions.IndexOf(consumer) : dominators.Dominates(defBlk, conBlk));
+            if (!domOk) return false;
+            current = src;
+            consumer = def;
+        }
     }
 
     private static bool OnlyZeroInitialized(Graphs.ISILControlFlowGraph cfg, LocalVariable local)

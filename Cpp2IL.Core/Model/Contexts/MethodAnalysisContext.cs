@@ -460,6 +460,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SsaSimplifier.Run(this);
             DeadCodeEliminator.Run(this);
             NativeReferenceValueCopies.Run(this);
+            LocalVariables.ResolveTypesAndFields(this);
+            SsaSimplifier.Run(this);
         }
 
         KeyFunctionRecovery.Run(this);
@@ -470,13 +472,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             SsaSimplifier.Run(this);
             DeadCodeEliminator.Run(this);
         }
-        var castRecovered = HierarchyIsInstRecovery.Run(this);
-        castRecovered |= SealedIsInstRecovery.Run(this);
-        castRecovered |= InlinedIsInstRecovery.Run(this);
-        castRecovered |= CastClassRecovery.Run(this);
-        castRecovered |= UnboxRecovery.Run(this);
-        if (castRecovered)
+        for (var castPass = 0; castPass < 4; castPass++)
         {
+            var castRecovered = HierarchyIsInstRecovery.Run(this);
+            castRecovered |= SealedIsInstRecovery.Run(this);
+            castRecovered |= InlinedIsInstRecovery.Run(this);
+            castRecovered |= CastClassRecovery.Run(this);
+            castRecovered |= UnboxRecovery.Run(this);
+            if (!castRecovered) break;
             LocalVariables.ResolveTypesAndFields(this);
             SsaSimplifier.Run(this);
         }

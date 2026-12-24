@@ -266,15 +266,30 @@ internal static class NativeStackByRefLocals
                 catch (DecompilerException) { return null; }
             }
 
-            var existing = regions.FirstOrDefault(r => r.Start < (long)startOff + size && startOff < r.End);
-            if (existing != null)
+            var overlaps = regions.Where(r => r.Start < (long)startOff + size && startOff < r.End).ToList();
+            if (overlaps.Count > 0)
             {
-                if (existing.Start != startOff || existing.Size != size || existing.Type.FullName != elemType.FullName)
+                if (overlaps.Count == 1)
                 {
-                    regions.Remove(existing);
+                    var existing = overlaps[0];
+                    if (existing.Start == startOff && existing.Size == size && existing.Type.FullName == elemType.FullName)
+                        return existing;
+                    // Inner nested field already contained inside an enclosing struct region (e.g. `<>t__builder` inside async state machine `d__10`).
+                    if (startOff >= existing.Start && (long)startOff + size <= existing.End
+                        && HasExactNestedFieldAtOffset(existing.Type, startOff - existing.Start, elemType, 0))
+                        return existing;
+                }
+                // Enclosing struct region containing one or more inner nested-field regions (e.g. `d__10` enclosing `<>t__builder`).
+                if (overlaps.All(r => r.Start >= startOff && r.End <= (long)startOff + size
+                    && HasExactNestedFieldAtOffset(elemType, r.Start - startOff, r.Type, 0)))
+                {
+                    foreach (var inner in overlaps) regions.Remove(inner);
+                }
+                else
+                {
+                    foreach (var ov in overlaps) regions.Remove(ov);
                     return null;
                 }
-                return existing;
             }
 
             var created = new Region(startOff, checked((int)size), elemType,
@@ -820,8 +835,7 @@ internal static class NativeStackByRefLocals
                             if (pOff != region.Start)
                             {
                                 var rel = pOff - region.Start;
-                                var matchedField = expected != null ? FindExactFieldAtOffset(region.Type, rel) : null;
-                                if (matchedField == null || !NativeMethodInfoDispatchRecovery.SameType(matchedField.FieldType, expected!))
+                                if (expected == null || !HasExactNestedFieldAtOffset(region.Type, rel, expected, 0))
                                     conflictBlocks[region].Add(block);
                                 continue;
                             }
@@ -963,7 +977,7 @@ internal static class NativeStackByRefLocals
 
         static FieldAnalysisContext? FindExactFieldAtOffset(TypeAnalysisContext owner, long relOffset)
         {
-            if (relOffset <= 0) return null;
+            if (relOffset < 0) return null;
             if (owner is GenericInstanceTypeAnalysisContext git)
                 return MetadataValueProof.IsClosedClassToken(git) ? GenericInstanceFieldLayout.FindFieldAtOffset(git, relOffset) : null;
             return owner.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == relOffset);
@@ -990,5 +1004,42 @@ internal static class NativeStackByRefLocals
             }
             return false;
         }
+    }
+
+    private static bool HasExactNestedFieldAtOffset(TypeAnalysisContext owner, long relOffset, TypeAnalysisContext expectedType, int depth)
+    {
+        if (relOffset < 0 || depth > 8) return false;
+        if (relOffset == 0 && NativeMethodInfoDispatchRecovery.SameType(owner, expectedType)) return true;
+        var ptrSize = owner.AppContext.Binary.PointerSizeBytes;
+        if (owner is GenericInstanceTypeAnalysisContext git)
+        {
+            if (!MetadataValueProof.IsClosedClassToken(git)) return false;
+            var ownerSz = TypeSizes.UnboxedSize(git, ptrSize);
+            if (ownerSz <= 0 || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, relOffset, relOffset + 1, out var hits))
+                return false;
+            foreach (var (f, fOff, fSz) in hits)
+            {
+                if (fOff == relOffset && NativeMethodInfoDispatchRecovery.SameType(f.FieldType, expectedType))
+                    return true;
+                if (f.FieldType.IsValueType && !f.FieldType.IsEnumType && fOff <= relOffset && relOffset < fOff + fSz
+                    && HasExactNestedFieldAtOffset(f.FieldType, relOffset - fOff, expectedType, depth + 1))
+                    return true;
+            }
+            return false;
+        }
+        foreach (var f in owner.Fields)
+        {
+            if (f.IsStatic || (f.Attributes & System.Reflection.FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+            if (f.Offset == relOffset && NativeMethodInfoDispatchRecovery.SameType(f.FieldType, expectedType))
+                return true;
+            if (f.FieldType.IsValueType && !f.FieldType.IsEnumType && f.Offset <= relOffset)
+            {
+                var fSz = TypeSizes.UnboxedSize(f.FieldType, ptrSize);
+                if (fSz > 0 && relOffset < f.Offset + fSz
+                    && HasExactNestedFieldAtOffset(f.FieldType, relOffset - f.Offset, expectedType, depth + 1))
+                    return true;
+            }
+        }
+        return false;
     }
 }

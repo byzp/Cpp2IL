@@ -260,7 +260,8 @@ public static class MetadataResolver
                 }
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable storeBase, Index: null, Scale: 0, IsLocalStorage: false } storeMem, var storeSrc]
                     && storeMem.WidthBits is 16 or 32 or 64 or 128 && storeMem.RequiredAlignment == 0
-                    && (TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
+                    && (TryCoalesceAdjacentZeroFieldStores(block, ref instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
+                        || TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
                         || TryNarrowConstantZeroOverTrailingPadding(instruction, storeBase, storeMem, storeSrc, definitions, method)
                         || TryNarrowTrailingPadding64BitStore(block, instruction, storeBase, storeMem, storeSrc, definitions, method)))
                 {
@@ -1270,6 +1271,104 @@ public static class MetadataResolver
         return true;
     }
 
+    // Coalesces adjacent same-block all-zero stores on the same `storeBase` (e.g. `movdqu [sm+18h], xmm0; mov [sm+28h], 0`
+    // zeroing `<>4__this` [8B] + `<>u__1` [16B UniTask.Awaiter]) into whole-field zero stores (`null` / `initobj`),
+    // avoiding slicing into private nested fields of `<>u__1`.
+    private static bool TryCoalesceAdjacentZeroFieldStores(Block block, ref int startIdx, Instruction firstIns,
+        LocalVariable storeBase, MemoryOperand firstMem, IOperand firstSrc,
+        Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (storeBase.Type == null) return false;
+        if (!TryResolveConstantBits(firstSrc, firstMem.WidthBits, definitions, out var lo0, out var hi0) || lo0 != 0 || hi0 != 0)
+            return false;
+
+        var staticOwner = (storeBase.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
+        var owner = staticOwner ?? (storeBase.Type is ByRefTypeAnalysisContext br ? br.ElementType : storeBase.Type);
+        if (staticOwner != null || !owner.IsValueType || owner.IsEnumType || owner is GenericInstanceTypeAnalysisContext)
+            return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var ownerSize = TypeSizes.UnboxedSize(owner, ptrSize);
+        if (ownerSize <= 0) return false;
+
+        var firstW = firstMem.WidthBits / 8;
+        if (firstMem.Addend < 0 || firstMem.Addend + firstW > ownerSize) return false;
+
+        var group = new List<(Instruction Ins, long Start, long End)> { (firstIns, firstMem.Addend, firstMem.Addend + firstW) };
+        var spanStart = firstMem.Addend;
+        var spanEnd = firstMem.Addend + firstW;
+
+        for (var k = startIdx + 1; k < block.Instructions.Count && k <= startIdx + 12; k++)
+        {
+            var cur = block.Instructions[k];
+            if (cur.OpCode == OpCode.Nop) continue;
+            if (cur.IsCall || !cur.IsFallThrough || cur.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier) break;
+            if (cur is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable cb, Index: null, Scale: 0, IsLocalStorage: false, RequiredAlignment: 0 } cm, var cs] }
+                && ReferenceEquals(cb, storeBase) && cm.WidthBits is 8 or 16 or 32 or 64 or 128
+                && TryResolveConstantBits(cs, cm.WidthBits, definitions, out var lo, out var hi) && lo == 0 && hi == 0)
+            {
+                var cw = cm.WidthBits / 8;
+                if (cm.Addend >= 0 && cm.Addend + cw <= ownerSize
+                    && (cm.Addend == spanEnd || cm.Addend + cw == spanStart))
+                {
+                    group.Add((cur, cm.Addend, cm.Addend + cw));
+                    spanStart = System.Math.Min(spanStart, cm.Addend);
+                    spanEnd = System.Math.Max(spanEnd, cm.Addend + cw);
+                    continue;
+                }
+                break;
+            }
+            if (DeadCodeEliminator.UsedLocals(cur).Contains(storeBase)) break;
+            if (cur.Destination is MemoryOperand) break;
+        }
+        if (group.Count < 2) return false;
+
+        // Every instance field overlapping [spanStart..spanEnd) must be COMPLETELY contained in [spanStart..spanEnd)
+        // AND at least one contained field must be a composite struct (otherwise single-store splitting suffices).
+        var matchedFields = new List<(FieldAnalysisContext Field, long Size)>();
+        var hasComposite = false;
+        foreach (var f in owner.Fields)
+        {
+            if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+            var fSz = NativeScalarValueLayout.Width(f.FieldType)
+                ?? (f.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(f.FieldType, ptrSize) : ptrSize);
+            if (fSz is null or <= 0)
+            {
+                if (f.Offset >= spanStart && f.Offset < spanEnd) return false;
+                continue;
+            }
+            if (f.Offset >= spanEnd || f.Offset + fSz.Value <= spanStart) continue;
+            if (f.Offset < spanStart || f.Offset + fSz.Value > spanEnd) return false;
+            if ((f.Attributes & FieldAttributes.InitOnly) != 0
+                && !((method.Name is ".ctor" or ".cctor") && method.DeclaringType != null && NativeMethodInfoDispatchRecovery.SameType(method.DeclaringType, f.DeclaringType)))
+                return false;
+            if (f.FieldType.IsValueType && NativeScalarValueLayout.Width(f.FieldType) == null)
+                hasComposite = true;
+            matchedFields.Add((f, fSz.Value));
+        }
+        if (matchedFields.Count == 0 || !hasComposite) return false;
+
+        matchedFields.Sort((a, b) => a.Field.Offset.CompareTo(b.Field.Offset));
+        var replacements = new List<Instruction>(matchedFields.Count);
+        foreach (var (f, _) in matchedFields)
+        {
+            var isComposite = f.FieldType.IsValueType && NativeScalarValueLayout.Width(f.FieldType) == null;
+            IOperand zVal = isComposite ? new VectorZeroLiteral()
+                : f.FieldType.FullName == "System.Single" ? new FloatLiteral(0f)
+                : f.FieldType.FullName == "System.Double" ? new DoubleLiteral(0d)
+                : new Immediate(0);
+            replacements.Add(new Instruction(firstIns.Index, OpCode.Move, new FieldReference(f, storeBase, f.Offset), zVal));
+        }
+
+        foreach (var (gIns, _, _) in group)
+        {
+            gIns.OpCode = OpCode.Nop;
+            gIns.SetOperands();
+        }
+        block.Instructions.InsertRange(startIdx + 1, replacements);
+        startIdx += replacements.Count;
+        return true;
+    }
+
     private static bool TrySplitCoalescedConstantFieldStore(Block block, int instIdx, Instruction instruction,
         LocalVariable storeBase, MemoryOperand memory, IOperand rawSource,
         Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
@@ -1370,7 +1469,20 @@ public static class MetadataResolver
         }
 
         if (leaves.Count == 0 || (!isAllZero && leaves.Count < 2)) return false;
-        if (isAllZero && leaves.Count == 1 && widthBytes != 16) return false;
+        if (isAllZero && leaves.Count == 1 && widthBytes != 16)
+        {
+            // Allow standalone single-leaf interior all-zero store (e.g. 64-bit zero of 2B nested Int16
+            // + 6B trailing padding inside a composite field) when [start..end) stays strictly inside RootField.
+            var sole = leaves[0];
+            var rootSize = sole.RootField.FieldType.IsValueType
+                ? TypeSizes.UnboxedSize(sole.RootField.FieldType, ptrSize) : ptrSize;
+            if (!(sole.WidthBytes < widthBytes
+                && (sole.ByteOffsetInRoot > 0 || !ReferenceEquals(sole.RootField.FieldType, sole.LeafType))
+                && rootSize > 0
+                && start >= sole.RootField.Offset
+                && end <= sole.RootField.Offset + rootSize))
+                return false;
+        }
         leaves.Sort((a, b) => a.AbsoluteOffset.CompareTo(b.AbsoluteOffset));
 
         if (!isAllZero && (leaves[0].AbsoluteOffset != start || leaves[^1].AbsoluteOffset + leaves[^1].WidthBytes != end))

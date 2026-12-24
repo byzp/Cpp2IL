@@ -144,6 +144,28 @@ internal static class CastClassRecovery
 
         block.Successors.Remove(throwBlock);
         throwBlock.Predecessors.Remove(block);
+
+        // If `okBlock` itself ends with a redundant `if (obj == null) goto throwBlock` (now guaranteed
+        // non-null because `CastClass` succeeded on non-null `obj`), fold that check to unconditional jump!
+        if (okBlock.Successors.Count == 2 && okBlock.Successors.Contains(throwBlock)
+            && okBlock.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } okJump
+            && NullPredicate(okJump.Operands[1], definitions, bits, new HashSet<LocalVariable>()) is { } okNullPred
+            && MetadataValueProof.SameValue(okNullPred.Object, obj, definitions))
+        {
+            var okTarget = JumpTarget(cfg, okJump);
+            var okOther = okTarget != null && okBlock.Successors.Contains(okTarget) ? okBlock.Successors.Single(s => s != okTarget) : null;
+            var okNullBranch = okNullPred.IsNull ? okTarget : okOther;
+            var okNonNullBranch = okNullPred.IsNull ? okOther : okTarget;
+            if (okNullBranch == throwBlock && okNonNullBranch != null)
+            {
+                okBlock.Instructions.RemoveAt(okBlock.Instructions.Count - 1);
+                okBlock.Instructions.Add(new Instruction(okJump.Index, OpCode.Jump, okNonNullBranch));
+                okBlock.Successors.Remove(throwBlock);
+                throwBlock.Predecessors.Remove(okBlock);
+                okBlock.CalculateBlockType();
+            }
+        }
+
         if (throwBlock.Predecessors.Count == 0)
         {
             foreach (var s in throwBlock.Successors) s.Predecessors.Remove(throwBlock);
@@ -153,15 +175,25 @@ internal static class CastClassRecovery
         block.CalculateBlockType();
 
         // In blocks strictly dominated by `okBlock`, `obj` is guaranteed to be an instance of `castType`.
-        // Re-point field/memory/call reads of `obj` in `okBlock`-dominated blocks to `tmp` (which has type `castType`)
-        // so downstream field offsets on the derived class (like `[x+10]` -> `SecT193FieldElement.x`) resolve cleanly!
+        // Re-point field/memory/call reads of `obj` in `okBlock`-dominated blocks (and Phi edges coming
+        // from `okBlock`-dominated predecessors) to `tmp` (which has type `castType`).
         var domAfter = new DominatorInfo(cfg);
         foreach (var domBlock in cfg.Blocks)
         {
-            if (!domAfter.Dominates(okBlock, domBlock)) continue;
+            var blockDominated = domAfter.Dominates(okBlock, domBlock);
             foreach (var ins in domBlock.Instructions)
             {
                 if (ReferenceEquals(ins, isInstDef)) continue;
+                if (ins.OpCode == OpCode.Phi)
+                {
+                    for (var p = 0; p < domBlock.Predecessors.Count && p + 1 < ins.Operands.Count; p++)
+                    {
+                        if (ReferenceEquals(ins.Operands[p + 1], obj) && domAfter.Dominates(okBlock, domBlock.Predecessors[p]))
+                            ins.SetOperand(p + 1, tmp);
+                    }
+                    continue;
+                }
+                if (!blockDominated) continue;
                 for (var opIdx = 0; opIdx < ins.Operands.Count; opIdx++)
                 {
                     if (ins.Operands[opIdx] is MemoryOperand mem)

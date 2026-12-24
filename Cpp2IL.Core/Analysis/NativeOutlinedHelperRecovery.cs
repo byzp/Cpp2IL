@@ -1902,6 +1902,29 @@ internal static class NativeOutlinedHelperRecovery
             call.OpCode = OpCode.CallVoid;
             call.RemoveOperandAt(1);
         }
+        // Directly bind unique non-generic canonical methods because ResolveAll already ran before latePass
+        // and ResolveAmbiguousCalls skips single-target entries.
+        if (targets is [{ } singleTarget]
+            && singleTarget is not ConcreteGenericMethodAnalysisContext
+            && !singleTarget.IsAbstract
+            && method.AppContext.InstructionSet.CallingConventionResolver is { } conv
+            && !conv.ReturnsViaHiddenBuffer(singleTarget))
+        {
+            var retOk = singleTarget.IsVoid
+                ? call.OpCode == OpCode.CallVoid
+                : call.OpCode == OpCode.Call && call.Operands.Count >= 2
+                    && call.Operands[1] is LocalVariable retLoc
+                    && retLoc.Register.Name == conv.ReturnRegister(singleTarget).Name;
+            if (retOk && (call.NativeArgumentRegisters == null || conv.HasCompleteRawArguments(call, singleTarget)))
+            {
+                call.SetOperand(0, singleTarget);
+                if (call.NativeArgumentRegisters != null)
+                    conv.RemapRawArguments(call, singleTarget);
+                if (!singleTarget.IsVoid && call.Operands[1] is LocalVariable typedRet)
+                    typedRet.Type = singleTarget.ReturnType;
+                return true;
+            }
+        }
         call.SetOperand(0, new Immediate(unchecked((long)canonicalVa)));
         return true;
     }

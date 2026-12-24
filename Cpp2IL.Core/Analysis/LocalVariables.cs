@@ -903,6 +903,7 @@ public static class LocalVariables
             DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
             LocalVariable { Type: { FullName: "System.Single" } single } => single,
             LocalVariable { Type: { FullName: "System.Double" } @double } => @double,
+            FieldReference { Field.FieldType: { FullName: "System.Single" or "System.Double" } fieldFloat } => fieldFloat,
             _ => null,
         };
 

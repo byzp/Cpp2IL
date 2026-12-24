@@ -363,7 +363,11 @@ internal static class NativeScalarStackStorage
         boundOperands = null;
         var size = (int)(end - start);
 
-        var boundedAddrs = new Dictionary<(Instruction, int), (int Offset, int WidthBytes)>();
+        // Map address-producing operand `(leaOrCallIns, opIdx)` -> list of consumer sites `(consumer, consumerOpIdx, offset, widthBytes, isReadOnlyBox)`.
+        // Separating `lea` from its consumer prevents a pre-store `lea` (e.g. `lea rdx,[rsp+B0h]; mov [rsp+B0h],eax; call box`)
+        // from falsely unioning with an earlier disjoint spill web killed by the store!
+        var boundedLeaLinks = new Dictionary<(Instruction, int), List<(Instruction Consumer, int ConsumerOpIdx)>>();
+        var boundedConsumers = new Dictionary<(Instruction, int), (int Offset, int WidthBytes, bool IsReadOnlyBox)>();
         foreach (var block in graph.Blocks)
         {
             for (var ii = 0; ii < block.Instructions.Count; ii++)
@@ -378,9 +382,17 @@ internal static class NativeScalarStackStorage
                             continue;
                         if (IsCardTableOnlyAddress(block, ii, instruction, oi))
                             continue;
-                        if (TryProveBoundedScalarAddress(method, block, ii, instruction, oi, addrSlot, start, end, boxes, out var escapeWidth))
+                        if (TryProveBoundedScalarAddress(method, block, ii, instruction, oi, addrSlot, start, end, boxes, out var consumers))
                         {
-                            boundedAddrs[(instruction, oi)] = (addrSlot.Offset, escapeWidth);
+                            var linkList = new List<(Instruction, int)>(consumers.Count);
+                            foreach (var c in consumers)
+                            {
+                                boundedConsumers[(c.Consumer, c.ConsumerOpIdx)] = (c.Offset, c.WidthBytes, c.IsReadOnlyBox);
+                                if (!ReferenceEquals(c.Consumer, instruction) || c.ConsumerOpIdx != oi)
+                                    linkList.Add((c.Consumer, c.ConsumerOpIdx));
+                            }
+                            if (linkList.Count > 0)
+                                boundedLeaLinks[(instruction, oi)] = linkList;
                             continue;
                         }
                         return true;
@@ -457,7 +469,7 @@ internal static class NativeScalarStackStorage
             {
                 for (var oi = 0; oi < ins.Operands.Count; oi++)
                 {
-                    if (boundedAddrs.TryGetValue((ins, oi), out var ba))
+                    if (boundedConsumers.TryGetValue((ins, oi), out var ba) && !ba.IsReadOnlyBox)
                     {
                         var weakDef = new DefShape(ba.Offset, ba.WidthBytes * 8, false, false, ins, oi);
                         for (var b = ba.Offset - start; b < ba.Offset - start + ba.WidthBytes; b++)
@@ -549,7 +561,15 @@ internal static class NativeScalarStackStorage
 
                 for (var idx = 0; idx < ins.Operands.Count; idx++)
                 {
-                    if (boundedAddrs.TryGetValue((ins, idx), out var ba))
+                    if (boundedLeaLinks.TryGetValue((ins, idx), out var linkedConsumers))
+                    {
+                        var leaOcc = (ins, idx);
+                        Find(leaOcc);
+                        MarkNeed(leaOcc);
+                        foreach (var cOcc in linkedConsumers) Union(leaOcc, cOcc);
+                        continue;
+                    }
+                    if (boundedConsumers.TryGetValue((ins, idx), out var ba))
                     {
                         var addrOcc = (ins, idx);
                         Find(addrOcc);
@@ -562,7 +582,7 @@ internal static class NativeScalarStackStorage
                                 if (def.Writer != null) Union(addrOcc, (def.Writer, def.WriteOpIdx));
                                 else if (!def.IsUninitialized) anyParamOverlap = true;
                             }
-                            state[b].Add(weakDef);
+                            if (!ba.IsReadOnlyBox) state[b].Add(weakDef);
                         }
                         continue;
                     }
@@ -625,17 +645,24 @@ internal static class NativeScalarStackStorage
     // width lies within [start, end).
     private static bool TryProveBoundedScalarAddress(MethodAnalysisContext method, Block block, int insIdx,
         Instruction ins, int opIdx, StackOffset addrSlot, int start, long end,
-        Dictionary<Instruction, StackOffset> boxes, out int widthBytes)
+        Dictionary<Instruction, StackOffset> boxes,
+        out List<(Instruction Consumer, int ConsumerOpIdx, int Offset, int WidthBytes, bool IsReadOnlyBox)> consumers)
     {
-        widthBytes = 0;
+        consumers = [];
         if (ins.IsCall)
-            return TryMatchScalarCallArgWidth(method, ins, opIdx, addrSlot.Offset, start, end, out widthBytes);
+        {
+            if (TryMatchScalarCallArgWidth(method, ins, opIdx, addrSlot.Offset, start, end, out var w))
+            {
+                consumers.Add((ins, opIdx, addrSlot.Offset, w, false));
+                return true;
+            }
+            return false;
+        }
 
         if (opIdx != 1 || ins is not { OpCode: OpCode.Move, Operands: [Register addrReg, AddressOf { Target: StackOffset }] })
             return false;
 
         var isVolatile = addrReg.Name is "rax" or "rcx" or "rdx" or "r8" or "r9" or "r10" or "r11";
-        var matchedWidth = 0;
         var killed = false;
         for (var k = insIdx + 1; k < block.Instructions.Count; k++)
         {
@@ -644,7 +671,6 @@ internal static class NativeScalarStackStorage
             if (next.IsCall)
             {
                 var argStart = next.OpCode == OpCode.Call ? 2 : 1;
-                var usedInCall = false;
                 for (var oi = argStart; oi < next.Operands.Count; oi++)
                 {
                     if (next.Operands[oi] is Register r && r.Number == addrReg.Number)
@@ -654,14 +680,12 @@ internal static class NativeScalarStackStorage
                             && boxedSlot.WidthBits is 8 or 16 or 32 or 64
                             && addrSlot.Offset >= start && (long)addrSlot.Offset + boxedSlot.WidthBits / 8 <= end)
                         {
-                            matchedWidth = System.Math.Max(matchedWidth, boxedSlot.WidthBits / 8);
-                            usedInCall = true;
+                            consumers.Add((next, oi, addrSlot.Offset, boxedSlot.WidthBits / 8, true));
                             continue;
                         }
                         if (!TryMatchScalarCallArgWidth(method, next, oi, addrSlot.Offset, start, end, out var w))
                             return false;
-                        matchedWidth = System.Math.Max(matchedWidth, w);
-                        usedInCall = true;
+                        consumers.Add((next, oi, addrSlot.Offset, w, false));
                     }
                     else if (ReferencesReg(next.Operands[oi], addrReg.Number))
                     {
@@ -673,7 +697,6 @@ internal static class NativeScalarStackStorage
                     killed = true;
                     break;
                 }
-                if (!usedInCall) continue;
                 continue;
             }
             for (var oi = 0; oi < next.Operands.Count; oi++)
@@ -691,9 +714,7 @@ internal static class NativeScalarStackStorage
                 return false;
         }
 
-        if (!killed || matchedWidth == 0) return false;
-        widthBytes = matchedWidth;
-        return true;
+        return killed && consumers.Count > 0;
     }
 
     private static bool TryMatchScalarCallArgWidth(MethodAnalysisContext method, Instruction call, int opIdx,
@@ -944,8 +965,12 @@ internal static class NativeScalarStackStorage
                     if (typed?.ContainsKey(alias.Value.Name) == true) continue;
                     throw new DecompilerException("Unregistered native scalar stack address");
                 }
-                // Producing/copying an address is not a read of its bytes.
+                // Producing/copying an address (or dead overwritten Operands[1] of a >=32-bit IntegerInsert)
+                // is not a read of its bytes.
                 if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable) continue;
+                if (instruction.OpCode == OpCode.IntegerInsert && opIdx == 1
+                    && instruction.Operands.Count >= 4 && instruction.Operands[3] is Immediate { Value: >= 32 })
+                    continue;
                 if (alias.Value.Offset < 0 || alias.Value.Offset > size)
                     throw new DecompilerException("Cannot prove a scalar stack address range");
                 if (instruction is { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext boxedType, var value] }
