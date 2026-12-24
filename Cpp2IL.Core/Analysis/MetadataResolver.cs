@@ -222,6 +222,29 @@ public static class MetadataResolver
             for (var instIdx = 0; instIdx < block.Instructions.Count; instIdx++)
             {
                 var instruction = block.Instructions[instIdx];
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable padLocal, Index: null, Scale: 0 } padMem, var padSrc]
+                    && padMem.WidthBits is 8 or 16 or 32 or 64 && padMem.RequiredAlignment == 0
+                    && IsManagedWholeValueLocal(padLocal)
+                    && TryDropPurePaddingZeroStore(instruction, padLocal, padMem, padSrc, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable spanLocal, Index: null, Scale: 0, IsLocalStorage: true } spanMem, _]
+                    && spanLocal.Register.IsNativeValueStorage
+                    && spanLocal.Type?.FullName == "System.ReadOnlySpan`1<System.Char>"
+                    && TryRecoverInlinedStringAsSpan(block, instIdx, spanLocal, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable autoDst, Index: null, Scale: 0, IsLocalStorage: true, WidthBits: 64 } autoMem, LocalVariable packedSrc]
+                    && IsManagedWholeValueLocal(autoDst)
+                    && TrySplitScalarStackPackIntoManagedFields(block, ref instIdx, instruction, autoDst, autoMem, packedSrc, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable storeBase, Index: null, Scale: 0, IsLocalStorage: false } storeMem, var storeSrc]
                     && storeMem.WidthBits is 16 or 32 or 64 or 128 && storeMem.RequiredAlignment == 0
                     && (TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
@@ -268,8 +291,16 @@ public static class MetadataResolver
                 {
                     var operand = instruction.Operands[i];
 
-                    if (operand is not MemoryOperand memory || memory.IsLocalStorage)
+                    if (operand is not MemoryOperand memory)
                         continue;
+
+                    if (memory.IsLocalStorage)
+                    {
+                        if (!(memory.WidthBits is 8 or 16 or 32 or 64
+                            && memory.Index == null && memory.Scale == 0
+                            && memory.Base is LocalVariable storageLocal && IsManagedWholeValueLocal(storageLocal)))
+                            continue;
+                    }
 
                     // Has to be [base (local) + addend (field offset)]
                     if (memory.Index != null || memory.Scale != 0)
@@ -556,6 +587,239 @@ public static class MetadataResolver
             cursor = leaf.AbsoluteOffset + leaf.WidthBytes;
         }
         return cursor <= end;
+    }
+
+    private static bool IsManagedWholeValueLocal(LocalVariable local) =>
+        local.Type is { IsValueType: true, IsEnumType: false } t
+        && (local.Register.IsNativeValueStorage || local.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal))
+        && (t is GenericInstanceTypeAnalysisContext || NativeStackValueArguments.HasNestedAutoOrGenericLayout(t))
+        && NativeStackValueArguments.IsManagedWholeValueLayout(t);
+
+    private static bool TryDropPurePaddingZeroStore(Instruction instruction, LocalVariable local, MemoryOperand mem,
+        IOperand rawSrc, Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (local.Type == null) return false;
+        if (!TryResolveConstantBits(rawSrc, mem.WidthBits, definitions, out var low, out var high) || low != 0 || high != 0)
+            return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var ownerSize = TypeSizes.UnboxedSize(local.Type, ptrSize);
+        var widthBytes = mem.WidthBits / 8;
+        if (ownerSize <= 0 || mem.Addend < 0 || mem.Addend + widthBytes > ownerSize) return false;
+
+        var start = mem.Addend;
+        var end = start + widthBytes;
+        if (local.Type is GenericInstanceTypeAnalysisContext git)
+        {
+            if (!MetadataValueProof.IsClosedClassToken(git)
+                || !GenericInstanceFieldLayout.TryCollectFieldsInRange(git, start, end, out var overlapping))
+                return false;
+            if (overlapping.Count != 0) return false;
+        }
+        else
+        {
+            foreach (var f in local.Type.Fields)
+            {
+                if (f.IsStatic || (f.Attributes & FieldAttributes.Literal) != 0 || f.Offset < 0) continue;
+                var fSz = NativeFieldSpanAnalysisContext.Width(f.FieldType)
+                    ?? (f.FieldType.IsValueType ? (int?)TypeSizes.UnboxedSize(f.FieldType, ptrSize) : ptrSize);
+                if (fSz is null or <= 0) return false;
+                if (f.Offset < end && f.Offset + fSz.Value > start) return false;
+            }
+        }
+
+        instruction.OpCode = OpCode.Nop;
+        instruction.SetOperands();
+        return true;
+    }
+
+    private static bool TryRecoverInlinedStringAsSpan(Block block, int startIdx, LocalVariable spanLocal,
+        Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        // Recognize inlined `System.MemoryExtensions.AsSpan(string)`:
+        //   Move [spanLocal + 0] (64b), &str._firstChar
+        //   Move [spanLocal + 8] (32b), str._stringLength  (in either order, within one call-free segment)
+        Instruction? ptrStore = null;
+        Instruction? lenStore = null;
+        LocalVariable? strFromPtr = null;
+        LocalVariable? strFromLen = null;
+
+        for (var i = startIdx; i < block.Instructions.Count; i++)
+        {
+            var ins = block.Instructions[i];
+            if (ins.IsCall || !ins.IsFallThrough || ins.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier) break;
+            if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable b, Index: null, Scale: 0 } m, var src] }
+                && ReferenceEquals(b, spanLocal))
+            {
+                if (m.Addend == 0 && m.WidthBits == 64 && ptrStore == null
+                    && TryMatchStringFirstCharAddress(src, definitions, out var s1))
+                {
+                    ptrStore = ins;
+                    strFromPtr = s1;
+                }
+                else if (m.Addend == 8 && m.WidthBits == 32 && lenStore == null
+                    && TryMatchStringLength(src, definitions, out var s2))
+                {
+                    lenStore = ins;
+                    strFromLen = s2;
+                }
+                else if (m.Addend == 12 && m.WidthBits == 32
+                    && TryResolveConstantBits(src, 32, definitions, out var padLo, out _) && padLo == 0)
+                {
+                    continue;
+                }
+                else break;
+
+                if (ptrStore != null && lenStore != null) break;
+            }
+            else if (DeadCodeEliminator.UsedLocals(ins).Contains(spanLocal) || ReferenceEquals(ins.Destination, spanLocal))
+            {
+                break;
+            }
+        }
+
+        if (ptrStore == null || lenStore == null || strFromPtr == null || strFromLen == null
+            || !ReferenceEquals(strFromPtr, strFromLen))
+            return false;
+
+        var memExtType = method.AppContext.LibCpp2IlContext.ReflectionCache.GetType("MemoryExtensions", "System");
+        var memExtCtx = memExtType != null ? method.AppContext.ResolveContextForType(memExtType) : null;
+        var asSpan = memExtCtx?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "AsSpan"
+            && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"
+            && m.ReturnType.FullName == "System.ReadOnlySpan`1<System.Char>");
+        if (asSpan == null) return false;
+
+        ptrStore.OpCode = OpCode.Nop;
+        ptrStore.SetOperands();
+        lenStore.OpCode = OpCode.Call;
+        lenStore.SetOperands(asSpan, spanLocal, strFromPtr);
+        lenStore.NativeArgumentRegisters = null;
+        lenStore.NativeStackArgumentOffsets = null;
+        return true;
+
+        static bool TryMatchStringFirstCharAddress(IOperand op, Dictionary<LocalVariable, Instruction> defs, out LocalVariable strLocal)
+        {
+            strLocal = null!;
+            var cur = op;
+            var seen = new HashSet<LocalVariable>();
+            while (cur is LocalVariable lv && seen.Add(lv) && defs.TryGetValue(lv, out var def)
+                && def is { OpCode: OpCode.Move, Operands: [_, var inner] })
+                cur = inner;
+            if (cur is AddressOf { Target: FieldReference { Local: { } owner, Field: { Name: "_firstChar" or "m_firstChar", DeclaringType.FullName: "System.String" } } })
+            {
+                strLocal = owner;
+                return true;
+            }
+            return false;
+        }
+
+        static bool TryMatchStringLength(IOperand op, Dictionary<LocalVariable, Instruction> defs, out LocalVariable strLocal)
+        {
+            strLocal = null!;
+            var cur = op;
+            var seen = new HashSet<LocalVariable>();
+            while (cur is LocalVariable lv && seen.Add(lv) && defs.TryGetValue(lv, out var def))
+            {
+                if (def is { OpCode: OpCode.Move, Operands: [_, var inner] }) { cur = inner; continue; }
+                if (def is { OpCode: OpCode.IntegerExtract, Operands: [_, var eSrc, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+                { cur = eSrc; continue; }
+                if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var iSrc, Immediate { Value: 32 }, Immediate { Value: 0 }] })
+                { cur = iSrc; continue; }
+                break;
+            }
+            if (cur is FieldReference { Local: { } owner, Field: { Name: "_stringLength" or "m_stringLength", DeclaringType.FullName: "System.String" } })
+            {
+                strLocal = owner;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static bool TrySplitScalarStackPackIntoManagedFields(Block block, ref int storeIdx, Instruction storeIns,
+        LocalVariable dstLocal, MemoryOperand dstMem, LocalVariable packedSrc,
+        Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (dstLocal.Type == null || !definitions.TryGetValue(packedSrc, out var loadIns)) return false;
+        if (loadIns is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { IsLocalStorage: true, Base: LocalVariable scalarLocal, Index: null, Scale: 0, WidthBits: 64 } scalarMem] })
+            return false;
+        if (!scalarLocal.Register.Name.StartsWith("native_scalar_stack_", System.StringComparison.Ordinal)) return false;
+
+        var loadIdx = block.Instructions.IndexOf(loadIns);
+        if (loadIdx < 0 || loadIdx >= storeIdx) return false;
+        for (var k = loadIdx + 1; k < storeIdx; k++)
+        {
+            var mid = block.Instructions[k];
+            if (mid.IsCall || mid.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+        }
+        // Require packedSrc to be used ONLY by storeIns.
+        var cfg = method.ControlFlowGraph!;
+        if (cfg.Instructions.Any(other => !ReferenceEquals(other, storeIns) && !ReferenceEquals(other, loadIns)
+            && DeadCodeEliminator.UsedLocals(other).Contains(packedSrc)))
+            return false;
+
+        // Collect same-block non-overlapping scalar writes covering [scalarMem.Addend .. scalarMem.Addend + 8).
+        var srcStart = scalarMem.Addend;
+        var srcEnd = srcStart + 8;
+        var covered = new bool[8];
+        var scalarWrites = new List<(Instruction Ins, long RelOff, int WidthBytes, IOperand Value)>();
+        for (var k = loadIdx - 1; k >= 0; k--)
+        {
+            var prev = block.Instructions[k];
+            if (prev.IsCall || prev.OpCode is OpCode.IndirectCall) break;
+            if (prev is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable wb, Index: null, Scale: 0 } wm, var wv] }
+                && ReferenceEquals(wb, scalarLocal) && wm.Addend >= srcStart && wm.Addend < srcEnd)
+            {
+                var w = wm.WidthBits / 8;
+                var rel = wm.Addend - srcStart;
+                if (wm.WidthBits is not (8 or 16 or 32) || rel + w > 8) break;
+                var already = false;
+                for (var b = (int)rel; b < rel + w; b++) if (covered[b]) { already = true; break; }
+                if (already) continue;
+                for (var b = (int)rel; b < rel + w; b++) covered[b] = true;
+                scalarWrites.Add((prev, rel, w, wv));
+                if (covered.All(x => x)) break;
+            }
+            else if (prev.Operands.Any(o => o is MemoryOperand { IsLocalStorage: true, Base: LocalVariable ob } om
+                && ReferenceEquals(ob, scalarLocal) && om.Addend < srcEnd && om.Addend + System.Math.Max(1, om.WidthBits / 8) > srcStart))
+            {
+                break;
+            }
+        }
+        if (scalarWrites.Count < 2 || !covered.All(x => x)) return false;
+
+        // Match each scalar write 1-to-1 to an exact managed scalar field of dstLocal.Type.
+        scalarWrites.Sort((a, b) => a.RelOff.CompareTo(b.RelOff));
+        var fieldStores = new List<Instruction>(scalarWrites.Count);
+        foreach (var sw in scalarWrites)
+        {
+            var targetOff = dstMem.Addend + sw.RelOff;
+            var fieldRef = FindFieldReference(dstLocal, targetOff, allowInterior: false);
+            if (fieldRef == null || fieldRef.Offset != fieldRef.Field.Offset
+                || NativeScalarValueLayout.Width(fieldRef.Field.FieldType) != sw.WidthBytes)
+                return false;
+            fieldStores.Add(new Instruction(storeIns.Index, OpCode.Move, fieldRef, sw.Value));
+        }
+
+        // Check if scalarLocal has any other reads anywhere in the CFG; if not, NOP its writes too.
+        var hasOtherScalarReads = cfg.Instructions.Any(other => !ReferenceEquals(other, loadIns)
+            && !scalarWrites.Any(w => ReferenceEquals(w.Ins, other))
+            && DeadCodeEliminator.UsedLocals(other).Contains(scalarLocal));
+        loadIns.OpCode = OpCode.Nop;
+        loadIns.SetOperands();
+        if (!hasOtherScalarReads)
+        {
+            foreach (var sw in scalarWrites)
+            {
+                sw.Ins.OpCode = OpCode.Nop;
+                sw.Ins.SetOperands();
+            }
+        }
+        storeIns.OpCode = OpCode.Nop;
+        storeIns.SetOperands();
+        block.Instructions.InsertRange(storeIdx + 1, fieldStores);
+        storeIdx += fieldStores.Count;
+        return true;
     }
 
     // When MSVC zeroes a scalar struct field plus adjacent trailing alignment padding in one

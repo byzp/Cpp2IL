@@ -811,6 +811,23 @@ public static class LocalVariables
                 : storage.Type!.AppContext.SystemTypes.SystemInt64Type);
         }
 
+        if (destination is MemoryOperand { IsLocalStorage: false, WidthBits: 128, Addend: 0, Base: LocalVariable wideStoreDst }
+            && wideStoreDst.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal)
+            && source is LocalVariable { Type: { IsValueType: true, IsEnumType: false } wideSrcType }
+            && Utils.TypeSizes.UnboxedSize(wideSrcType, pointerSize) == 16)
+            return SetTypeIfUnknown(wideStoreDst, wideSrcType);
+
+        if (destination is LocalVariable wideLoadDst
+            && source is MemoryOperand { IsLocalStorage: false, WidthBits: 128, Addend: 0, Base: LocalVariable wideLoadSrc }
+            && wideLoadSrc.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal))
+        {
+            if (wideLoadSrc.Type != null)
+                return SetProducerType(wideLoadDst, wideLoadSrc.Type, singleDefLocals);
+            if (wideLoadDst.Type is { IsValueType: true, IsEnumType: false } wideDstType
+                && Utils.TypeSizes.UnboxedSize(wideDstType, pointerSize) == 16)
+                return SetTypeIfUnknown(wideLoadSrc, wideDstType);
+        }
+
         // Move local, local: copy a known type in whichever direction is missing it (refining forward).
         // Never backward-propagate a concrete destination type onto a shared constant-zero register
         // (e.g. `xor r12d, r12d` zeroing multiple unrelated out locals of different enum/reference types).

@@ -344,13 +344,23 @@ public static class IlGenerator
                         throw new DecompilerException("Native reference value storage requires a complete managed value copy");
                     if (stackStorage.WidthBits == 128)
                     {
-                        if (stackStorage.Base is not LocalVariable { Register.IsNativeValueStorage: true }
+                        if (stackStorage.Base is not LocalVariable { Register.IsNativeValueStorage: true } dstStorageLocal
                             || DestinationType(instruction.Operands[1]) is not { } copiedValue)
                             throw new DecompilerException("Cannot prove native vector value argument storage");
                         if (copiedValue is GenericInstanceTypeAnalysisContext
                             || NativeStackValueArguments.HasNestedAutoOrGenericLayout(copiedValue)
                             || NativeReferenceValueCopies.ContainsReferences(copiedValue))
+                        {
                             NativeAggregateFieldAnalysisContext.CreateWholeValue(copiedValue).RequireManagedLayout();
+                            if (stackStorage.Addend == 0 && dstStorageLocal.Type != null
+                                && NativeMethodInfoDispatchRecovery.SameType(dstStorageLocal.Type, copiedValue)
+                                && Utils.TypeSizes.UnboxedSize(copiedValue, copiedValue.AppContext.Binary.PointerSizeBytes) == 16)
+                            {
+                                LoadOperand(instruction.Operands[1], method, locals, writeLine, dstStorageLocal.Type);
+                                StoreToOperand(dstStorageLocal, method, locals, writeLine);
+                                break;
+                            }
+                        }
                         else
                             NativeAggregateFieldAnalysisContext.Create(copiedValue).RequireManagedLayout();
                         LoadNativeMemoryAddress(stackStorage, method, locals, writeLine, copiedValue);
@@ -2034,6 +2044,16 @@ public static class IlGenerator
             && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
             && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
         {
+            if (scalarBytes.WidthBits == 128 && scalarBytes.Addend == 0
+                && scalarBytes.Base is LocalVariable { Register.IsNativeValueStorage: true, Type: { } wholeSrcType } wholeSrcLocal
+                && NativeMethodInfoDispatchRecovery.SameType(wholeSrcType, expectedType)
+                && Utils.TypeSizes.UnboxedSize(wholeSrcType, wholeSrcType.AppContext.Binary.PointerSizeBytes) == 16
+                && NativeStackValueArguments.IsManagedWholeValueLayout(wholeSrcType))
+            {
+                NativeAggregateFieldAnalysisContext.CreateWholeValue(wholeSrcType).RequireManagedLayout();
+                LoadLocal(wholeSrcLocal, method, locals);
+                return;
+            }
             if (NativeScalarValueLayout.MemoryWidth(expectedType) is { } width)
             {
                 if (scalarBytes.WidthBits != width)
@@ -3142,11 +3162,11 @@ public static class IlGenerator
         if (memory.IsLocalStorage)
         {
             if (memory.Base is not LocalVariable { Type: { } localType } local
-                || NativeLocalStorageSize(local) <= 0
                 || memory.Index != null || memory.Scale != 0)
                 throw new DecompilerException("Cannot prove native scalar local storage");
             if (memory.WidthBits == 128 && memory.Addend == 0
-                && local.Register.IsNativeValueStorage && NativeLocalStorageSize(local) == 16)
+                && local.Register.IsNativeValueStorage
+                && Utils.TypeSizes.UnboxedSize(localType, localType.AppContext.Binary.PointerSizeBytes) == 16)
             {
                 if (localType is GenericInstanceTypeAnalysisContext
                     || NativeStackValueArguments.HasNestedAutoOrGenericLayout(localType)
@@ -3156,6 +3176,8 @@ public static class IlGenerator
                     NativeAggregateFieldAnalysisContext.Create(localType).RequireManagedLayout();
                 return localType;
             }
+            if (NativeLocalStorageSize(local) <= 0)
+                throw new DecompilerException("Cannot prove native scalar local storage");
             if (memory.WidthBits is not (8 or 16 or 32 or 64))
                 throw new DecompilerException("Cannot prove native scalar local storage");
             if (memory.Addend < 0 || memory.Addend + memory.WidthBits / 8 > NativeLocalStorageSize(local))
