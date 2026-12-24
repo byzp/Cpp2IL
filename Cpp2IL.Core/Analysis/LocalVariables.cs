@@ -348,6 +348,7 @@ public static class LocalVariables
             changed |= RgctxResolver.Run(method);
             changed |= PropagateStaticFieldStorage(method);
             changed |= TypeAddressedLocals(method);
+            changed |= TypeAddressedLocalsFromIndirectStores(method);
             changed |= PropagateFromCallParameters(method);
             changed |= PropagateTypesOnce(method, singleDefLocals);
             changed |= DynamicArrayTypeTestRecovery.Run(method);
@@ -793,12 +794,18 @@ public static class LocalVariables
             return SetTypeIfUnknown(pointerToStorage, new PointerTypeAnalysisContext(storageOwner.Type!.AppContext.SystemTypes.SystemByteType));
 
         if (destination is LocalVariable byRefDest
-            && source is AddressOf { Target: LocalVariable { Type: { } addressedType } }
-            && addressedType is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
-                or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
-                or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext
-                or MethodRgctxTableTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
-            return SetTypeIfUnknown(byRefDest, new ByRefTypeAnalysisContext(addressedType));
+            && source is AddressOf { Target: LocalVariable addressedLocal })
+        {
+            if (addressedLocal.Type is { } addressedType
+                && addressedType is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+                    or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                    or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext
+                    or MethodRgctxTableTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
+                return SetTypeIfUnknown(byRefDest, new ByRefTypeAnalysisContext(addressedType));
+            if (addressedLocal.Type == null && byRefDest.Type is ByRefTypeAnalysisContext { ElementType: { } elemType }
+                && !addressedLocal.IsThis && addressedLocal.ParameterIndex == null)
+                return SetTypeIfUnknown(addressedLocal, elemType);
+        }
 
         if (destination is LocalVariable localStorageLoad
             && source is MemoryOperand { IsLocalStorage: true, Base: LocalVariable storage } scalarMemory)
@@ -990,6 +997,128 @@ public static class LocalVariables
             if (ancestors.Contains(cur.FullName))
                 return cur;
         return a.AppContext.SystemTypes.SystemObjectType;
+    }
+
+    // Infers the type of an untyped non-parameter addressed local (e.g. a zero-initialized
+    // `IDisposable` local in a `foreach` finally block) when its address `&target` is captured
+    // into untyped pointer local(s) used exclusively for zero-offset indirect loads/stores whose
+    // typed stored values all agree on one managed type (or reference LCA).
+    private static bool TypeAddressedLocalsFromIndirectStores(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var instructions = cfg.Instructions.ToArray();
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+
+        // Collect all `Move ptr, &target` captures for untyped non-parameter, non-storage targets.
+        var ptrsByTarget = new Dictionary<LocalVariable, List<LocalVariable>>();
+        var multiDef = new HashSet<LocalVariable>();
+        var singleDefs = new Dictionary<LocalVariable, Instruction>();
+        foreach (var ins in instructions)
+        {
+            if (ins.Destination is LocalVariable dst)
+            {
+                if (singleDefs.ContainsKey(dst)) multiDef.Add(dst);
+                else singleDefs[dst] = ins;
+            }
+        }
+        foreach (var m in multiDef) singleDefs.Remove(m);
+
+        foreach (var ins in instructions)
+        {
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable ptr, AddressOf { Target: LocalVariable target }] }
+                && target.Type == null && !target.IsThis && target.ParameterIndex == null
+                && !target.Register.IsNativeValueStorage && target.Register.LocalStorageSizeBytes == 0
+                && !target.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal)
+                && singleDefs.ContainsKey(ptr) && ptr.Type == null)
+            {
+                if (!ptrsByTarget.TryGetValue(target, out var list)) ptrsByTarget[target] = list = [];
+                list.Add(ptr);
+            }
+        }
+        if (ptrsByTarget.Count == 0) return false;
+
+        var changed = false;
+        foreach (var kv in ptrsByTarget)
+        {
+            var target = kv.Key;
+            var ptrs = new HashSet<LocalVariable>(kv.Value);
+
+            // Verify any direct definitions of `target` are strictly constant zero (`Move target, 0`).
+            var directDefsOk = true;
+            foreach (var ins in instructions)
+            {
+                if (ReferenceEquals(ins.Destination, target)
+                    && ins is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] })
+                { directDefsOk = false; break; }
+            }
+            if (!directDefsOk) continue;
+
+            // Verify EVERY use of every `ptr` in `ptrs` is a zero-offset MemoryOperand `[ptr + 0]`,
+            // and collect all typed stored values from `Move [ptr + 0], src`.
+            var allUsesOk = true;
+            var storedTypes = new List<TypeAnalysisContext>();
+            foreach (var ins in instructions)
+            {
+                if (ins.Destination is LocalVariable d && ptrs.Contains(d)) continue;
+                var usesAnyPtr = DeadCodeEliminator.UsedLocals(ins).Any(ptrs.Contains);
+                if (!usesAnyPtr) continue;
+
+                if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null, Scale: 0, Addend: 0, IsLocalStorage: false } stMem, var src] }
+                    && ptrs.Contains(mb) && !KeyFunctionRecovery.ReadLocals(src).Any(ptrs.Contains))
+                {
+                    if (src is Immediate { Value: 0 }) continue;
+                    var srcType = src switch
+                    {
+                        LocalVariable sl => sl.Type,
+                        FieldReference fr => fr.Field.FieldType,
+                        StringLiteral => method.AppContext.SystemTypes.SystemStringType,
+                        FloatLiteral => method.AppContext.SystemTypes.SystemSingleType,
+                        DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
+                        _ => null,
+                    };
+                    if (srcType == null
+                        || srcType is RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+                            or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+                            or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext
+                            or MethodRgctxTableTypeAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                    { allUsesOk = false; break; }
+
+                    var expectedBits = srcType.IsValueType
+                        ? (NativeScalarValueLayout.Width(srcType) is { } w ? w * 8 : 0)
+                        : ptrSize * 8;
+                    var expectedFp = srcType.FullName is "System.Single" or "System.Double";
+                    if (expectedBits == 0 || (stMem.WidthBits != 0 && stMem.WidthBits != expectedBits)
+                        || (stMem.WidthBits != 0 && stMem.IsFloatingPoint != expectedFp))
+                    { allUsesOk = false; break; }
+
+                    storedTypes.Add(srcType);
+                    continue;
+                }
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable lb, Index: null, Scale: 0, Addend: 0, IsLocalStorage: false }] }
+                    && ptrs.Contains(lb))
+                {
+                    continue;
+                }
+                allUsesOk = false;
+                break;
+            }
+            if (!allUsesOk || storedTypes.Count == 0) continue;
+
+            TypeAnalysisContext? inferred = null;
+            if (storedTypes.All(IsSpecificManagedReferenceType))
+            {
+                inferred = storedTypes[0];
+                for (var i = 1; i < storedTypes.Count; i++)
+                    inferred = CommonManagedBaseType(inferred, storedTypes[i]);
+            }
+            else if (storedTypes.All(t => NativeMethodInfoDispatchRecovery.SameType(t, storedTypes[0])))
+            {
+                inferred = storedTypes[0];
+            }
+            if (inferred != null)
+                changed |= SetTypeIfUnknown(target, inferred);
+        }
+        return changed;
     }
 
     private static bool PropagateFromCallParameters(MethodAnalysisContext method)

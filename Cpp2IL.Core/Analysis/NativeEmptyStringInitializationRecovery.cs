@@ -104,6 +104,7 @@ internal static class NativeEmptyStringInitializationRecovery
             bypassEdgeSlots[(guard, bypass)] = matchedSlots;
         }
 
+        var flagProvenSlots = new HashSet<ulong>(bypassEdgeSlots.Values.SelectMany(s => s));
         var incoming = reachable.ToDictionary(block => block, block => block == cfg.EntryBlock ? new HashSet<ulong>() : new HashSet<ulong>(slots.Keys));
         var outgoing = reachable.ToDictionary(block => block, _ => new HashSet<ulong>(slots.Keys));
         var changed = true;
@@ -163,8 +164,10 @@ internal static class NativeEmptyStringInitializationRecovery
                 }
                 else state.Clear();
             }
-            else if (instruction.OpCode is OpCode.IndirectCall or OpCode.Newobj or OpCode.NewException
-                or OpCode.NewArr or OpCode.Box or OpCode.RunClassConstructor) state.Clear();
+            else if (instruction.OpCode == OpCode.IndirectCall) state.Clear();
+            else if (instruction.OpCode is OpCode.Newobj or OpCode.NewException
+                or OpCode.NewArr or OpCode.Box or OpCode.RunClassConstructor)
+                state.IntersectWith(flagProvenSlots);
             if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is MemoryOperand memory)
             {
                 if (memory.Base != null || memory.Index != null || memory.WidthBits <= 0) state.Clear();

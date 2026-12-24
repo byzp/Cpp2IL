@@ -791,8 +791,7 @@ internal static class CastClassRecovery
 
     private static bool IsCastReferenceTarget(TypeAnalysisContext type, MethodAnalysisContext? method = null) =>
         (method != null ? MetadataValueProof.IsValidClassTokenInMethod(type, method) : MetadataValueProof.IsClosedClassToken(type))
-        && !type.IsValueType && KeyFunctionRecovery.IsInstTarget(type)
-        && (type is not GenericParameterTypeAnalysisContext gp || OpenGenericBodyResolution.IsReferenceConstrained(gp));
+        && !type.IsValueType && KeyFunctionRecovery.IsInstTarget(type);
 
     private static bool IsSealedReferenceClass(TypeAnalysisContext type)
     {

@@ -84,7 +84,7 @@ internal static class MetadataValueProof
     internal static bool IsValidClassTokenInMethod(TypeAnalysisContext type, MethodAnalysisContext method) =>
         IsClosedClassToken(type)
         || KeyFunctionRecovery.IsInstTarget(type)
-            && (type is not ReferencedTypeAnalysisContext || type is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext)
+            && (type is not ReferencedTypeAnalysisContext || type is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext or SzArrayTypeAnalysisContext)
             && OnlyOwnedGenericVariables(type, method);
 
     private static bool OnlyOwnedGenericVariables(TypeAnalysisContext type, MethodAnalysisContext method) => type switch
