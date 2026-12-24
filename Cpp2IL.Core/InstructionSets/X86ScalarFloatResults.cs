@@ -23,7 +23,8 @@ internal static class X86ScalarFloatResults
 
     internal static bool CanRepresent(IReadOnlyList<Instruction> body, int conversion, MethodAnalysisContext context, int precision,
         IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
-        ISet<int>? nonReturning = null)
+        ISet<int>? nonReturning = null,
+        ISet<int>? lane0OnlyReads = null)
     {
         var startRegister = body[conversion].Op0Register.GetFullRegister();
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
@@ -137,6 +138,11 @@ internal static class X86ScalarFloatResults
             }
             var used = info.GetInfo(instruction).GetUsedRegisters().Where(used => used.Register.GetFullRegister() == register).ToArray();
             var reads = used.Any(used => used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite);
+            // Proven local 4-float pack starting with a lane-0-only scalar capture: only lane 0 is observed
+            // and the pack register is proven dead after the pack stores.
+            if (reads && width == 32 && lane0OnlyReads?.Contains(index) == true
+                && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == register)
+                continue;
             // Pure full-128-bit overwrite with no read of old bits (e.g., `movss xmm0, [mem]`, `movsd xmm0, [mem]`,
             // `movd xmm0, r32/m32`, `movq xmm0, r64/m64`, `movups xmm0, [mem]`) kills liveness immediately.
             if (!reads && used.Any(u => u.Access == OpAccess.Write && u.Register.GetSize() >= 16))

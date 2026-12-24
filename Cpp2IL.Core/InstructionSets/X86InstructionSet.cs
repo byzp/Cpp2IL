@@ -78,7 +78,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
-        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning);
+        var localFloat4Packs = X86LocalFloat4Pack.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
+            (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var localFloat4Lane0Starts, dispatches, nonReturning);
+        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning, localFloat4Lane0Starts);
         var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand));
         Func<Instruction, bool>? constantCode = null;
         if (context.UnderlyingPointer != 0)
@@ -100,6 +102,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Append(new ISIL.Instruction(-1, ISIL.OpCode.MemoryBarrier), native[index].IP);
             else if (scalarVectorLanes.TryGetValue(index, out var vectorRows))
                 foreach (var row in vectorRows) Append(row, native[index].IP);
+            else if (localFloat4Packs.TryGetValue(index, out var float4Rows))
+                foreach (var row in float4Rows) Append(row, native[index].IP);
             else if (constantAddresses.TryGetValue(index, out var addressBits))
             {
                 var destination = ConvertOperand(native[index], 0);
@@ -152,7 +156,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             {
                 var start = instructions.Count;
                 if (X86ScalarFloatResults.OutputPrecision(native[index].Mnemonic) is { } conversionPrecision
-                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning))
+                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning, localFloat4Lane0Starts))
                     Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
                         new ISIL.StringLiteral("Unproven upper SIMD conversion lanes: " + FormatInstruction(native[index]))), native[index].IP);
                 else
