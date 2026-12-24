@@ -274,17 +274,21 @@ internal static class NativeStackReturnBuffers
                 {
                     if (load.Destination is Register loadReg)
                     {
+                        // Only NOP the load pre-SSA if `loadReg` is DEFINITELY overwritten in this block
+                        // before any read (so live-out callee-saved registers like xmm6 are never corrupted);
+                        // genuinely dead loads are removed cleanly post-SSA by DeadCodeEliminator.
                         var lIdx = System.Array.IndexOf(body, load);
-                        var usedElsewhere = false;
+                        var definitelyOverwritten = false;
                         for (var k = lIdx + 1; k < body.Length; k++)
                         {
                             var cand = body[k];
                             if (storeSet.Contains(cand)) continue;
                             if (cand.Operands.Any(o => o is Register r && r.Number == loadReg.Number && !ReferenceEquals(o, cand.Destination)))
-                            { usedElsewhere = true; break; }
-                            if (cand.Destination is Register dr && dr.Number == loadReg.Number) break;
+                                break;
+                            if (cand.Destination is Register dr && dr.Number == loadReg.Number)
+                            { definitelyOverwritten = true; break; }
                         }
-                        if (!usedElsewhere) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+                        if (definitelyOverwritten) { load.OpCode = OpCode.Nop; load.SetOperands(); }
                     }
                 }
                 foreach (var st in stores) { st.OpCode = OpCode.Nop; st.SetOperands(); }
@@ -455,16 +459,17 @@ internal static class NativeStackReturnBuffers
                     if (load.Destination is Register loadReg)
                     {
                         var lIdx = System.Array.IndexOf(body, load);
-                        var usedElsewhere = false;
+                        var definitelyOverwritten = false;
                         for (var k = lIdx + 1; k < body.Length; k++)
                         {
                             var cand = body[k];
                             if (storeSet.Contains(cand)) continue;
                             if (cand.Operands.Any(o => o is Register r && r.Number == loadReg.Number && !ReferenceEquals(o, cand.Destination)))
-                            { usedElsewhere = true; break; }
-                            if (cand.Destination is Register dr && dr.Number == loadReg.Number) break;
+                                break;
+                            if (cand.Destination is Register dr && dr.Number == loadReg.Number)
+                            { definitelyOverwritten = true; break; }
                         }
-                        if (!usedElsewhere) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+                        if (definitelyOverwritten) { load.OpCode = OpCode.Nop; load.SetOperands(); }
                     }
                 }
                 foreach (var c in chunks) { c.Store.OpCode = OpCode.Nop; c.Store.SetOperands(); }

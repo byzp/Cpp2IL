@@ -40,7 +40,7 @@ internal static class X86ScalarVectorLanes
             var instruction = body[index]; var rows = new List<I.Instruction>();
             var dest = instruction.Op0Kind == OpKind.Register ? X86Utils.GetRegisterName(instruction.Op0Register) : "";
             var source = instruction.Op1Kind == OpKind.Register ? X86Utils.GetRegisterName(instruction.Op1Register) : "";
-            if (instruction.Mnemonic is Mnemonic.Movups or Mnemonic.Movdqu
+            if (instruction.Mnemonic is Mnemonic.Movups or Mnemonic.Movdqu or Mnemonic.Movaps or Mnemonic.Movdqa
                 && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16 && instruction.Op1Kind == OpKind.Memory
                 && instruction.MemorySize.GetSize() == 16)
             {
@@ -75,7 +75,7 @@ internal static class X86ScalarVectorLanes
                 rows.Add(new(-1, I.OpCode.VectorCompose, original, witness, Lane(dest, 0), Lane(dest, 1), Lane(dest, 2), Lane(dest, 3)));
                 witnesses[dest] = witness;
             }
-            else if (instruction.Mnemonic is Mnemonic.Movups or Mnemonic.Movdqu
+            else if (instruction.Mnemonic is Mnemonic.Movups or Mnemonic.Movdqu or Mnemonic.Movaps or Mnemonic.Movdqa
                 && instruction.Op0Kind == OpKind.Memory && instruction.MemorySize.GetSize() == 16 && instruction.Op1Kind == OpKind.Register)
             {
                 if (!available.Contains(source)) throw new DecompilerException("Cannot recover an unavailable complete native SIMD store");

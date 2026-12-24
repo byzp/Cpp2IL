@@ -199,8 +199,12 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                     else if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)
                         && callees.Count > 0 && AllCalleesExpectScalarWidth(callees, xmm, width))
                     {
-                        // Callee consumes ONLY the low scalar lane of `xmm` (exact matching precision);
-                        // keep `alias` live across the call so post-call uses continue to be verified.
+                        // Callee consumes ONLY the low scalar lane of `xmm` (exact matching precision).
+                        // On Win64, if the callee always overwrites `xmm` (or no caller-visible upper bits
+                        // survive), remove `alias` from `aliases`; otherwise keep tracking post-call.
+                        if (regInputs != null && regInputs.DoesNotReadBodyInput(instruction.NearBranchTarget, xmm, out var overwritesAll) && overwritesAll
+                            || AllCalleesOverwriteXmm(context.AppContext, instruction.NearBranchTarget, xmm))
+                            toRemove.Add(alias);
                     }
                     else
                     {
@@ -285,6 +289,40 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                 return false;
         }
         return true;
+    }
+
+    private static bool AllCalleesOverwriteXmm(ApplicationAnalysisContext app, ulong targetVa, Register xmm)
+    {
+        // Prove straight-line/entry-block full 128-bit overwrite of volatile `xmm` (or return without preserving)
+        // in bounded callee body so post-call tracking does not falsely fail at a later indirect call.
+        if (app.Binary is not PE { is32Bit: false } pe || !pe.TryMapVirtualAddressToRaw(targetVa, out var rawOff))
+            return false;
+        var raw = pe.GetRawBinaryContent();
+        if (rawOff < 0 || rawOff >= raw.Length) return false;
+        var len = System.Math.Min(512, raw.Length - (int)rawOff);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(raw.Slice((int)rawOff, len).ToArray()));
+        decoder.IP = targetVa;
+        var endIp = targetVa + (ulong)len;
+        var targetFull = xmm.GetFullRegister();
+        var info = new InstructionInfoFactory();
+        for (var i = 0; i < 64 && decoder.IP < endIp; i++)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid) return false;
+            if (ins.Mnemonic is Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
+                && ins.Op0Register == ins.Op1Register && ins.Op0Register.GetFullRegister() == targetFull)
+                return true;
+            if (ins.Op0Kind == OpKind.Register && ins.Op0Register.GetFullRegister() == targetFull)
+            {
+                var used = info.GetInfo(ins).GetUsedRegisters();
+                var preservesUpper = ins.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd && ins.Op1Kind == OpKind.Register;
+                if (!preservesUpper && used.Any(u => u.Register.GetFullRegister() == targetFull && u.Access == OpAccess.Write && u.Register.GetSize() >= 16))
+                    return true;
+            }
+            if (ins.FlowControl != FlowControl.Next) return false;
+        }
+        return false;
     }
 
     private static void Intersect(Dictionary<Register, int> state, Dictionary<Register, int> other)

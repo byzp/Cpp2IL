@@ -181,6 +181,28 @@ public static class IntegerSliceRecovery
                 }
             }
         }
+        // Also replace proven-zero local operands of IntegerCompareFlag / IntegerTestFlag with Immediate(0)
+        // (e.g. MSVC reusing known-null managed reference register `sil`/`al`/`eax` after `test reg, reg; jne`).
+        foreach (var block in cfg.Blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is not { OpCode: OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag,
+                    Operands: [_, _, _, Immediate { Value: 8 or 16 or 32 or 64 } flagWidth, _] })
+                    continue;
+                for (var oi = 1; oi <= 2; oi++)
+                {
+                    if (instruction.Operands[oi] is not LocalVariable flagLocal) continue;
+                    dominators ??= new DominatorInfo(cfg);
+                    singleDefs ??= MetadataValueProof.Definitions(cfg.Instructions);
+                    if (IsProvenZeroAtBlock(cfg, dominators, singleDefs, flagLocal, block, (int)flagWidth.Value))
+                    {
+                        instruction.SetOperand(oi, new Immediate(0));
+                        changed = true;
+                    }
+                }
+            }
+        }
         return changed;
 
         (IOperand Source, long Offset, bool Exact) Resolve(IOperand source, long width, long bitOffset, long sign)

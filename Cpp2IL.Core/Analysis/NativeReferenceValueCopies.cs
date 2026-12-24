@@ -254,7 +254,7 @@ internal static class NativeReferenceValueCopies
                                 if (widthBytes >= 8 && !zero)
                                 {
                                     forwardedChunks.Add((relOff, widthBytes, origin, end));
-                                    continue;
+                                    goto chunkRecorded;
                                 }
                                 valid = false; break;
                             }
@@ -289,7 +289,7 @@ internal static class NativeReferenceValueCopies
                                 if (widthBytes >= 8 && !zero)
                                 {
                                     forwardedChunks.Add((relOff, widthBytes, origin, end));
-                                    continue;
+                                    goto chunkRecorded;
                                 }
                                 valid = false; break;
                             }
@@ -313,6 +313,7 @@ internal static class NativeReferenceValueCopies
                             nonZeroFieldStores.Add(instruction);
                         }
                         else { valid = false; break; }
+                        chunkRecorded:
                         stores.Add(instruction);
                         if (covered.All(bit => bit))
                         {
@@ -601,22 +602,6 @@ internal static class NativeReferenceValueCopies
         // actual native body provably does not read this Win64 volatile XMM register.
         if (!use.IsCall && use.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
             return false;
-        if (use.IsCall && use.Operands.Count > 0 && use.Operands[0] is MethodAnalysisContext resolvedCallee)
-        {
-            var xmmReg = vector.Register.Name switch
-            {
-                "xmm0" => Iced.Intel.Register.XMM0,
-                "xmm1" => Iced.Intel.Register.XMM1,
-                "xmm2" => Iced.Intel.Register.XMM2,
-                "xmm3" => Iced.Intel.Register.XMM3,
-                "xmm4" => Iced.Intel.Register.XMM4,
-                "xmm5" => Iced.Intel.Register.XMM5,
-                _ => Iced.Intel.Register.None,
-            };
-            if (app == null || resolvedCallee.UnderlyingPointer == 0 || xmmReg == Iced.Intel.Register.None
-                || InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedCallee.UnderlyingPointer, xmmReg) != true)
-                return false;
-        }
 
         var startArg = use.OpCode == OpCode.CallVoid ? 1 : 2;
         for (var i = 0; i < use.Operands.Count; i++)
@@ -633,6 +618,71 @@ internal static class NativeReferenceValueCopies
                 return false;
         }
         if (matchingOpIndices.Count == 0) return false;
+
+        // If `use` itself provably does NOT read the Win64 XMM slot(s) holding `vector`
+        // (e.g. `il2cpp_value_box`, `il2cpp_array_new_specific`, or a resolved managed callee
+        // whose ABI signature does not use that XMM register), then `vector` is provably unread
+        // even without an intervening call!
+        if (app != null && use.IsCall && use.Operands.Count > 0 && use.NativeArgumentRegisters is { } nativeRegs)
+        {
+            var allUnusedAtCallee = true;
+            foreach (var opIdx in matchingOpIndices)
+            {
+                var regSlotIdx = opIdx - startArg;
+                if (regSlotIdx < 0 || regSlotIdx >= nativeRegs.Count) { allUnusedAtCallee = false; break; }
+                var xmmReg = nativeRegs[regSlotIdx] switch
+                {
+                    "xmm0" => Iced.Intel.Register.XMM0,
+                    "xmm1" => Iced.Intel.Register.XMM1,
+                    "xmm2" => Iced.Intel.Register.XMM2,
+                    "xmm3" => Iced.Intel.Register.XMM3,
+                    "xmm4" => Iced.Intel.Register.XMM4,
+                    "xmm5" => Iced.Intel.Register.XMM5,
+                    _ => Iced.Intel.Register.None,
+                };
+                if (xmmReg == Iced.Intel.Register.None) { allUnusedAtCallee = false; break; }
+                if (use.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+                {
+                    if (InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, xmmReg) != true
+                        && !InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, xmmReg))
+                    { allUnusedAtCallee = false; break; }
+                }
+                else if (use.Operands[0] is MethodAnalysisContext resolvedCallee)
+                {
+                    var conv = app.InstructionSet.CallingConventionResolver;
+                    var regName = nativeRegs[regSlotIdx];
+                    var unusedBySig = conv != null && !conv.ResolveForManaged(resolvedCallee)
+                        .Take((resolvedCallee.IsStatic ? 0 : 1) + resolvedCallee.Parameters.Count)
+                        .Any(a => a is Register r && r.Name == regName);
+                    if (!unusedBySig && (resolvedCallee.UnderlyingPointer == 0
+                        || InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedCallee.UnderlyingPointer, xmmReg) != true))
+                    { allUnusedAtCallee = false; break; }
+                }
+                else
+                {
+                    allUnusedAtCallee = false;
+                    break;
+                }
+            }
+            if (allUnusedAtCallee) return true;
+        }
+
+        if (use.IsCall && use.Operands.Count > 0 && use.Operands[0] is MethodAnalysisContext resolvedTarget)
+        {
+            var xmmReg = vector.Register.Name switch
+            {
+                "xmm0" => Iced.Intel.Register.XMM0,
+                "xmm1" => Iced.Intel.Register.XMM1,
+                "xmm2" => Iced.Intel.Register.XMM2,
+                "xmm3" => Iced.Intel.Register.XMM3,
+                "xmm4" => Iced.Intel.Register.XMM4,
+                "xmm5" => Iced.Intel.Register.XMM5,
+                _ => Iced.Intel.Register.None,
+            };
+            if (app == null || resolvedTarget.UnderlyingPointer == 0 || xmmReg == Iced.Intel.Register.None
+                || InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedTarget.UnderlyingPointer, xmmReg) != true)
+                return false;
+        }
 
         // Verify that EVERY path from `read` to `use` passes through at least one intervening call
         // (which clobbers Win64 volatile xmm0..xmm5).

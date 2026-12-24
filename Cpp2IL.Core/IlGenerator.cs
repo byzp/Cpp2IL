@@ -416,7 +416,54 @@ public static class IlGenerator
                     if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
                     {
                         var source = instruction.Operands[1];
-                        if (source is not VectorZeroLiteral && DestinationType(source)?.FullName != aggregate.ValueType.FullName)
+                        if (source is not VectorZeroLiteral && DestinationType(source) is { } aggSrcType
+                            && !NativeMethodInfoDispatchRecovery.SameType(aggSrcType, aggregate.ValueType))
+                        {
+                            // Subcase 1: single-field 16B wrapper wrap/unwrap (e.g. UniTask <-> UniTask+Awaiter, GC-ref-safe).
+                            if (TryGetSingleFieldChainAtZero(aggregate.ValueType, aggSrcType) is { } wrapChain)
+                            {
+                                LoadAggregateAddress(field, method, locals);
+                                for (var ci = 0; ci < wrapChain.Count - 1; ci++)
+                                    instructions.Add(CilOpCodes.Ldflda, wrapChain[ci].ToFieldDescriptor());
+                                LoadOperand(source, method, locals, writeLine, aggSrcType);
+                                instructions.Add(CilOpCodes.Stfld, wrapChain[^1].ToFieldDescriptor());
+                                break;
+                            }
+                            if (TryGetSingleFieldChainAtZero(aggSrcType, aggregate.ValueType) is { } unwrapChain)
+                            {
+                                var wrapTmp = new CilLocalVariable(aggSrcType.ToTypeSignature());
+                                method.CilMethodBody!.LocalVariables.Add(wrapTmp);
+                                LoadOperand(source, method, locals, writeLine, aggSrcType);
+                                instructions.Add(CilOpCodes.Stloc, wrapTmp);
+                                instructions.Add(CilOpCodes.Ldloca, wrapTmp);
+                                for (var ci = 0; ci < unwrapChain.Count - 1; ci++)
+                                    instructions.Add(CilOpCodes.Ldflda, unwrapChain[ci].ToFieldDescriptor());
+                                instructions.Add(CilOpCodes.Ldfld, unwrapChain[^1].ToFieldDescriptor());
+                                StoreToOperand(field, method, locals, writeLine);
+                                break;
+                            }
+                            // Subcase 2: bit-exact dense 16B reference-free aggregate reinterpret (e.g. Vector4 <-> Color).
+                            var ptrSz = aggregate.ValueType.AppContext.Binary.PointerSizeBytes;
+                            if (aggSrcType.IsValueType && !aggSrcType.IsEnumType
+                                && Utils.TypeSizes.UnboxedSize(aggSrcType, ptrSz) == 16
+                                && !NativeReferenceValueCopies.ContainsReferences(aggSrcType)
+                                && !NativeReferenceValueCopies.ContainsReferences(aggregate.ValueType))
+                            {
+                                NativeAggregateFieldAnalysisContext.Create(aggSrcType).RequireManagedLayout();
+                                NativeAggregateFieldAnalysisContext.Create(aggregate.ValueType).RequireManagedLayout();
+                                var srcTmp = new CilLocalVariable(aggSrcType.ToTypeSignature());
+                                method.CilMethodBody!.LocalVariables.Add(srcTmp);
+                                LoadOperand(source, method, locals, writeLine, aggSrcType);
+                                instructions.Add(CilOpCodes.Stloc, srcTmp);
+                                instructions.Add(CilOpCodes.Ldloca, srcTmp);
+                                instructions.Add(CilOpCodes.Conv_U);
+                                instructions.Add(CilOpCodes.Ldobj, aggregate.ValueType.ToTypeSignature().ToTypeDefOrRef());
+                                StoreToOperand(field, method, locals, writeLine);
+                                break;
+                            }
+                            throw new DecompilerException("Cannot prove all native aggregate bits from a scalar source");
+                        }
+                        if (source is not VectorZeroLiteral && DestinationType(source) == null)
                             throw new DecompilerException("Cannot prove all native aggregate bits from a scalar source");
                         LoadOperand(source, method, locals, writeLine, aggregate.ValueType);
                         StoreToOperand(field, method, locals, writeLine);
@@ -2617,7 +2664,25 @@ public static class IlGenerator
 
         bool Input(IOperand operand) => operand is VectorZeroLiteral
             || precision.Value == 32 && operand is FloatLiteral || precision.Value == 64 && operand is DoubleLiteral
-            || DestinationType(operand)?.FullName == type;
+            || DestinationType(operand)?.FullName == type
+            || precision.Value == 32 && DestinationType(operand)?.FullName == "System.Double";
+    }
+
+    private static List<FieldAnalysisContext>? TryGetSingleFieldChainAtZero(TypeAnalysisContext outer, TypeAnalysisContext inner)
+    {
+        var chain = new List<FieldAnalysisContext>();
+        var cur = outer;
+        for (var depth = 0; depth < 6; depth++)
+        {
+            if (!cur.IsValueType || cur.IsEnumType || cur is GenericInstanceTypeAnalysisContext) return null;
+            var instanceFields = cur.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToArray();
+            if (instanceFields.Length != 1 || instanceFields[0].Offset != 0) return null;
+            chain.Add(instanceFields[0]);
+            cur = instanceFields[0].FieldType;
+            if (NativeMethodInfoDispatchRecovery.SameType(cur, inner))
+                return chain;
+        }
+        return null;
     }
 
     private static void LoadFloatingConstantBits(long bits, bool wide, MethodDefinition method)

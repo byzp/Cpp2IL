@@ -98,7 +98,21 @@ internal static class X86ExceptionHelpers
     {
         if (functions.CorlibSlot == 0 || functions.ClassFromName.Count == 0 || functions.ObjectNew.Count == 0 || functions.InitializeObject.Count == 0)
             return null;
-        if (app.Binary is not PE { is32Bit: false } pe || !pe.TryReadReadOnlyExecutableBytes(address, 512, out var bytes) || bytes.Length < 160)
+        if (app.Binary is not PE { is32Bit: false } pe)
+            return null;
+        // Follow up to 4 leading direct jmp thunks without ever walking past Int3/Ret/Jmp into an adjacent function!
+        var seenThunks = new HashSet<ulong>();
+        while (address != 0 && seenThunks.Count < 4 && seenThunks.Add(address))
+        {
+            var head = ReadBody(app, address);
+            if (head is { Count: 1 } && Direct(head[0], Mnemonic.Jmp))
+            {
+                address = head[0].NearBranchTarget;
+                continue;
+            }
+            break;
+        }
+        if (!pe.TryReadReadOnlyExecutableBytes(address, 512, out var bytes) || bytes.Length < 160)
             return null;
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
         decoder.IP = address;
@@ -117,7 +131,11 @@ internal static class X86ExceptionHelpers
         for (var i = 0; i < 120 && decoder.IP < endIp; i++)
         {
             var ins = decoder.Decode();
-            if (ins.IsInvalid) break;
+            if (ins.IsInvalid || ins.Mnemonic is Mnemonic.Int3 or Mnemonic.Ud2) return null;
+            if (ins.FlowControl == FlowControl.UnconditionalBranch
+                && (ins.Op0Kind != OpKind.NearBranch64 || ins.NearBranchTarget < address || ins.NearBranchTarget >= endIp))
+                return null;
+            if (ins.FlowControl == FlowControl.IndirectBranch) return null;
 
             if (RipLoad(ins, Register.RBX) && ins.IPRelativeMemoryAddress == functions.CorlibSlot)
                 sawCorlib = true;
@@ -142,7 +160,7 @@ internal static class X86ExceptionHelpers
                 && ins.MemoryBase == Register.RDI && ins.MemoryIndex == Register.None && ins.MemoryDisplacement64 is >= 8 and <= 64)
                 msgFieldOff = (long)ins.MemoryDisplacement64;
 
-            if (sawInitObj && msgFieldOff > 0 && ins.Mnemonic == Mnemonic.Ret)
+            if (ins.Mnemonic == Mnemonic.Ret)
                 break;
         }
 

@@ -178,6 +178,7 @@ public static class DeadCodeEliminator
     internal static bool MayFault(IOperand operand) => operand switch
     {
         MemoryOperand { IsLocalStorage: true } => false,
+        AddressOf { Target: MemoryOperand { Base: LocalVariable { Register.IsStorage: true }, Index: null, Scale: 0 } } => false,
         MemoryOperand or FieldReference or ArrayAccess or ArrayLength => true,
         AddressOf address => MayFault(address.Target),
         _ => false,

@@ -331,7 +331,7 @@ internal static class NativeStructChunkCoalescer
                             {
                                 if (ReferenceEquals(other, loadIns) || phiSet.Contains(other)) continue;
                                 if (!DeadCodeEliminator.UsedLocals(other).Contains(loadDest)) continue;
-                                if (isWin64VolXmm && NativeReferenceValueCopies.IsSpeculativeClobberedCallUse(graph, pred, loadIns, other, loadDest, out var opIdxs))
+                                if (isWin64VolXmm && NativeReferenceValueCopies.IsSpeculativeClobberedCallUse(graph, pred, loadIns, other, loadDest, out var opIdxs, method.AppContext))
                                 {
                                     foreach (var idx in opIdxs) edgeSpecUses.Add((other, idx));
                                     continue;
@@ -531,7 +531,7 @@ internal static class NativeStructChunkCoalescer
 
                     // Speculative Win64 volatile XMM clobbered call argument
                     if (isWin64VolXmm && defIns != null && defBlk != null
-                        && NativeReferenceValueCopies.IsSpeculativeClobberedCallUse(graph, defBlk, defIns, other, cur, out var opIdxs))
+                        && NativeReferenceValueCopies.IsSpeculativeClobberedCallUse(graph, defBlk, defIns, other, cur, out var opIdxs, method.AppContext))
                     {
                         foreach (var idx in opIdxs) clobberedSpecUses.Add((other, idx));
                         continue;

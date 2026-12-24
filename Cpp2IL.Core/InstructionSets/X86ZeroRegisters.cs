@@ -44,7 +44,10 @@ internal static class X86ZeroRegisters
         while (queue.Count != 0)
         {
             var index = queue.Dequeue(); queued.Remove(index);
-            var zeros = index == 0 || predecessors[index].Count == 0 ? 0 : predecessors[index].Aggregate((1 << Registers.Length) - 1, (mask, previous) => mask & outputs[previous]);
+            var zeros = index == 0 || predecessors[index].Count == 0
+                ? 0
+                : predecessors[index].Aggregate((1 << Registers.Length) - 1,
+                    (mask, previous) => mask & (outputs[previous] | EdgeEstablishedZero(previous, index)));
             inputs[index] = zeros;
             var instruction = body[index];
             var after = zeros;
@@ -70,6 +73,31 @@ internal static class X86ZeroRegisters
         {
             if (next >= body.Count || !reachable[next]) return;
             predecessors[next].Add(previous); successors[previous].Add(next);
+        }
+
+        // Edge-aware zero refinement: on the ZF=1 edge of `test r64, r64; je/jne` or `cmp r64, 0; je/jne`,
+        // all 64 bits of `r64` are proven zero (used by MSVC for `lock or [rsp], esi/ebx` after null checks).
+        int EdgeEstablishedZero(int prev, int next)
+        {
+            if (prev <= 0 || predecessors[prev].Count != 1 || predecessors[prev][0] != prev - 1) return 0;
+            var branch = body[prev];
+            if (branch.Mnemonic is not (Mnemonic.Je or Mnemonic.Jne)) return 0;
+            if (branch.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)) return 0;
+            if (branch.NearBranchTarget == branch.NextIP) return 0;
+            var isTaken = addresses.TryGetValue(branch.NearBranchTarget, out var takenIdx) && takenIdx == next;
+            var isFallthrough = next == prev + 1;
+            var isZeroEdge = (branch.Mnemonic == Mnemonic.Je && isTaken) || (branch.Mnemonic == Mnemonic.Jne && isFallthrough);
+            if (!isZeroEdge) return 0;
+
+            var cmp = body[prev - 1];
+            if (cmp.Mnemonic == Mnemonic.Test && cmp.Op0Kind == OpKind.Register && cmp.Op1Kind == OpKind.Register
+                && cmp.Op0Register == cmp.Op1Register && cmp.Op0Register.GetSize() == 8)
+                return Bit(cmp.Op0Register);
+            if (cmp.Mnemonic == Mnemonic.Cmp && cmp.Op0Kind == OpKind.Register && cmp.Op0Register.GetSize() == 8
+                && (cmp.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64 or OpKind.Immediate64 && cmp.GetImmediate(1) == 0
+                    || cmp.Op1Kind == OpKind.Register && cmp.Op1Register.GetSize() == 8 && Contains(inputs[prev - 1], cmp.Op1Register)))
+                return Bit(cmp.Op0Register);
+            return 0;
         }
     }
 

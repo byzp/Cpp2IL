@@ -81,6 +81,13 @@ internal static class X86ScalarFloatingBitwise
                 var precision = first > 0 ? first : second > 0 ? second : instruction.Mnemonic is Mnemonic.Andpd or Mnemonic.Orpd or Mnemonic.Xorpd ? 64 : 32;
                 if (second >= 0 && (second == 0 || second == precision) || ReadOnlyPackedOperand(instruction, pe))
                 { width = precision; candidate = true; }
+                else if (instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Andps or Mnemonic.Orps
+                    && ((first == 64 && second == 32) || (first == 32 && second == 64)))
+                {
+                    // Single-precision *ps bitwise op on lane 0 of a 64-bit movsd pair with a 32-bit scalar mask.
+                    width = 32;
+                    candidate = true;
+                }
             }
         }
         else if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
