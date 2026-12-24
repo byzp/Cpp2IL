@@ -216,6 +216,14 @@ public static class InterfaceDispatchRecovery
                 local = extSrc;
                 continue;
             }
+            // Unwrap `cdqe` 32->64 sign-extension idiom: Subtract(Xor(And(x, 0xFFFFFFFF), 0x80000000), 0x80000000).
+            if (definition is { OpCode: OpCode.Subtract, Operands: [_, LocalVariable xorLocal, Immediate { Value: 0x80000000L }] }
+                && Definition(definitions, xorLocal) is { OpCode: OpCode.Xor, Operands: [_, LocalVariable andLocal, Immediate { Value: 0x80000000L }] }
+                && Definition(definitions, andLocal) is { OpCode: OpCode.And, Operands: [_, LocalVariable src32, Immediate { Value: 0xFFFFFFFFL }] })
+            {
+                local = src32;
+                continue;
+            }
             return definition;
         }
         return null;

@@ -231,11 +231,12 @@ public static class MetadataResolver
                     continue;
                 }
                 if (instruction.OpCode == OpCode.Move
-                    && ((instruction.Operands is [MemoryOperand { Base: LocalVariable spanLocal, Index: null, Scale: 0, IsLocalStorage: true }, _]
-                            && spanLocal.Register.IsNativeValueStorage
+                    && ((instruction.Operands is [MemoryOperand { Base: LocalVariable spanLocal, Index: null, Scale: 0 } spanMem, _]
+                            && IsManagedWholeValueLocal(spanLocal)
+                            && spanMem.IsLocalStorage == spanLocal.Register.IsNativeValueStorage
                             && spanLocal.Type?.FullName == "System.ReadOnlySpan`1<System.Char>")
                         || (instruction.Operands is [FieldReference { Local: { } spanFieldLocal }, _]
-                            && spanFieldLocal.Register.IsNativeValueStorage
+                            && IsManagedWholeValueLocal(spanFieldLocal)
                             && spanFieldLocal.Type?.FullName == "System.ReadOnlySpan`1<System.Char>"
                             && (spanLocal = spanFieldLocal) != null))
                     && TryRecoverInlinedStringAsSpan(block, instIdx, spanLocal, definitions, method))
@@ -661,6 +662,7 @@ public static class MetadataResolver
         //   Move [spanLocal + 8] (32b), str._stringLength  (in either order, within one call-free segment)
         Instruction? ptrStore = null;
         Instruction? lenStore = null;
+        Instruction? padStore = null;
         LocalVariable? strFromPtr = null;
         LocalVariable? strFromLen = null;
 
@@ -686,6 +688,7 @@ public static class MetadataResolver
                 else if (slotAddend == 12 && slotWidth == 32
                     && TryResolveConstantBits(src, 32, definitions, out var padLo, out _) && padLo == 0)
                 {
+                    padStore = ins;
                     continue;
                 }
                 else break;
@@ -711,6 +714,11 @@ public static class MetadataResolver
 
         ptrStore.OpCode = OpCode.Nop;
         ptrStore.SetOperands();
+        if (padStore != null)
+        {
+            padStore.OpCode = OpCode.Nop;
+            padStore.SetOperands();
+        }
         if (method.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(asSpan) == true)
         {
             lenStore.OpCode = OpCode.CallVoid;
@@ -731,7 +739,8 @@ public static class MetadataResolver
         {
             addend = 0;
             widthBits = 0;
-            if (dstOp is MemoryOperand { IsLocalStorage: true, Base: LocalVariable b, Index: null, Scale: 0 } m
+            if (dstOp is MemoryOperand { Base: LocalVariable b, Index: null, Scale: 0 } m
+                && m.IsLocalStorage == spanLocal.Register.IsNativeValueStorage
                 && ReferenceEquals(b, spanLocal))
             {
                 addend = m.Addend;
@@ -1375,7 +1384,14 @@ public static class MetadataResolver
             if (field.Offset == 0 && field.Field.Offset == 0)
             {
                 var dt = field.Field.DeclaringType;
-                if (dt is GenericInstanceTypeAnalysisContext || field.Local.Register.IsStorage)
+                // Keep non-generic ByRef/Pointer *parameters* (ParameterIndex != null) on strict dense Create(dt)
+                // so MixedAggregateLayoutTests invariants stay enforced; allow CreateWholeValue for non-parameter
+                // locals (e.g. Phi-merged sret UniTask pointers) when IsManagedWholeValueLayout holds.
+                if (dt is GenericInstanceTypeAnalysisContext || field.Local.Register.IsStorage
+                    || (field.Local.ParameterIndex == null && !field.Local.IsThis
+                        && (NativeStackValueArguments.HasNestedAutoOrGenericLayout(dt)
+                            || NativeReferenceValueCopies.ContainsReferences(dt))
+                        && NativeStackValueArguments.IsManagedWholeValueLayout(dt)))
                     return new FieldReference(NativeAggregateFieldAnalysisContext.CreateWholeValue(dt), field.Local, 0);
                 return new FieldReference(NativeAggregateFieldAnalysisContext.Create(dt), field.Local, 0);
             }

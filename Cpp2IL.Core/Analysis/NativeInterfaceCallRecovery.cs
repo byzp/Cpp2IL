@@ -29,7 +29,7 @@ internal static class NativeInterfaceCallRecovery
         {
             if (call.OpCode != OpCode.Call || call.IsVirtualCall || call.IsNonReturning || call.HasNativeReturnBuffer
                 || call.Operands is not [Immediate { UnsignedValue: not 0 } address, LocalVariable result, ..]
-                || !convention.HasRawArgumentLayout(call, method.AppContext)
+                || !HasValidInvokerArgumentLayout(call)
                 || call.Operands.Skip(2).Any(DeadCodeEliminator.MayFault)) continue;
 
             var descriptor = isInvoker != null
@@ -37,20 +37,33 @@ internal static class NativeInterfaceCallRecovery
                 : invoker!.Describe(address.UnsignedValue);
             if (descriptor == null) continue;
 
-            // Complete raw identities:
-            //   Operands[2]=rcx (slot), Operands[3]=rdx (iface), Operands[4]=r8 (receiver), Operands[5]=r9 (arg0),
-            //   Operands[6..9]=xmm0..xmm3 (xmm3 = float arg0), Operands[10..]=captured stack slots (0x20, 0x28, ...).
-            var slot = descriptor.ConstantSlot.HasValue
-                ? (int?)descriptor.ConstantSlot.Value
-                : LowWord(call.Operands[2], definitions, new HashSet<LocalVariable>());
+            // Look up registers by identity in call.NativeArgumentRegisters so CallArgumentTrimmer
+            // pruning unread registers (e.g. r9/xmm0..xmm3 on 0-arg invokers) does not break binding.
+            int? slot;
+            if (descriptor.ConstantSlot.HasValue)
+            {
+                slot = descriptor.ConstantSlot.Value;
+            }
+            else
+            {
+                if (!TryGetRegArg(call, "rcx", out var rcxOp)) continue;
+                slot = LowWord(rcxOp, definitions, new HashSet<LocalVariable>());
+            }
             if (slot == null) continue;
 
-            var type = descriptor.ConstantInterfaceGlobal != 0
-                ? ResolveConstantInterface(method.AppContext, pe, descriptor.ConstantInterfaceGlobal)
-                : MetadataValueProof.ExactType(call.Operands[3], definitions);
+            TypeAnalysisContext? type;
+            if (descriptor.ConstantInterfaceGlobal != 0)
+            {
+                type = ResolveConstantInterface(method.AppContext, pe, descriptor.ConstantInterfaceGlobal);
+            }
+            else
+            {
+                if (!TryGetRegArg(call, "rdx", out var rdxOp)) continue;
+                type = MetadataValueProof.ExactType(rdxOp, definitions, method);
+            }
             if (type == null || !(type.IsInterface || type is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true })) continue;
 
-            var receiver = call.Operands[4];
+            if (!TryGetRegArg(call, "r8", out var receiver)) continue;
             LocalVariable? untypedReceiver = null;
             if (!NativeMethodInfoDispatchRecovery.Compatible(receiver, type))
             {
@@ -115,6 +128,33 @@ internal static class NativeInterfaceCallRecovery
             IntegerCallArgumentRecovery.Run(method);
         }
         return changed;
+    }
+
+    private static bool HasValidInvokerArgumentLayout(Instruction call)
+    {
+        if (call.NativeArgumentRegisters is not { Count: > 0 } regs) return false;
+        var stackCount = call.NativeStackArgumentOffsets?.Count ?? 0;
+        if (call.Operands.Count != 2 + regs.Count + stackCount) return false;
+        if (call.NativeStackArgumentOffsets is { } offsets)
+        {
+            var prev = 0x18;
+            foreach (var off in offsets)
+            {
+                if (off < 0x20 || off % 8 != 0 || off <= prev) return false;
+                prev = off;
+            }
+        }
+        return true;
+    }
+
+    private static bool TryGetRegArg(Instruction call, string regName, out IOperand operand)
+    {
+        operand = null!;
+        if (call.NativeArgumentRegisters is not { } regs) return false;
+        var idx = regs.IndexOf(regName);
+        if (idx < 0 || 2 + idx >= call.Operands.Count) return false;
+        operand = call.Operands[2 + idx];
+        return true;
     }
 
     private static TypeAnalysisContext? ResolveConstantInterface(ApplicationAnalysisContext app, PE pe, ulong va)
@@ -186,16 +226,17 @@ internal static class NativeInterfaceCallRecovery
         switch (fwd.SourceKind)
         {
             case X86InterfaceInvoker.ArgSourceKind.IncomingR9:
-                rawOperand = call.Operands[5];
+                if (!TryGetRegArg(call, "r9", out rawOperand)) return false;
                 break;
             case X86InterfaceInvoker.ArgSourceKind.IncomingXmm3:
-                rawOperand = call.Operands[9];
+                if (!TryGetRegArg(call, "xmm3", out rawOperand)) return false;
                 break;
             case X86InterfaceInvoker.ArgSourceKind.IncomingStack:
-                if (call.NativeStackArgumentOffsets is not { } stackOffsets) return false;
+                if (call.NativeStackArgumentOffsets is not { } stackOffsets || call.NativeArgumentRegisters is not { } regNames) return false;
                 var idx = stackOffsets.IndexOf(fwd.StackOffset);
-                if (idx < 0 || 10 + idx >= call.Operands.Count) return false;
-                rawOperand = call.Operands[10 + idx];
+                var stackOpIdx = 2 + regNames.Count + idx;
+                if (idx < 0 || stackOpIdx >= call.Operands.Count) return false;
+                rawOperand = call.Operands[stackOpIdx];
                 break;
             default:
                 return false;

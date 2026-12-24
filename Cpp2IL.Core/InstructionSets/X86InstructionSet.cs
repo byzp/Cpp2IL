@@ -78,9 +78,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
+        var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         var localFloat4Packs = X86LocalFloat4Pack.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
             (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var localFloat4Lane0Starts, dispatches, nonReturning);
-        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning, localFloat4Lane0Starts);
+        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs);
         var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand));
         Func<Instruction, bool>? constantCode = null;
         if (context.UnderlyingPointer != 0)
@@ -89,7 +90,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     && constantPe.TryReadReadOnlyUnrelocatedBytes(instruction.IP, instruction.Length, out _)
                 : _ => false;
         var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
-        var packedSinglePairs = X86PackedSinglePairs.Find(native, context);
         var scalarShuffleInputs = X86ScalarShuffleInputs.Find(native, context, packedSinglePairs);
         var scalarLaneShuffles = X86ScalarLaneShuffle.Find(native, context, packedSinglePairs, dispatches, nonReturning);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
@@ -156,7 +156,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             {
                 var start = instructions.Count;
                 if (X86ScalarFloatResults.OutputPrecision(native[index].Mnemonic) is { } conversionPrecision
-                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning, localFloat4Lane0Starts))
+                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs))
                     Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
                         new ISIL.StringLiteral("Unproven upper SIMD conversion lanes: " + FormatInstruction(native[index]))), native[index].IP);
                 else

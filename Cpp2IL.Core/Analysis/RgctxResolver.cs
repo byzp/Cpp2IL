@@ -34,9 +34,15 @@ public static class RgctxResolver
 
             var resolved = source.Type switch
             {
-                // MethodInfo::klass - the instance the method belongs to, which is what carries the RGCTX
+                // MethodInfo::klass - the instance the method belongs to, which is what carries the RGCTX.
+                // Self-instantiate open generic declaring types (e.g. `Signal`4+<>c` -> `Signal`4<T,U,V,W>+<>c<T,U,V,W>`)
+                // so downstream metadata-init guard and class-token proofs treat it as a valid in-method type token.
                 RuntimeMethodInfoAnalysisContext info when memory.Addend == klassOffset && info.RepresentedMethod.DeclaringType is { } declaring
-                    => new RuntimeClassTypeAnalysisContext(declaring, declaring.DeclaringAssembly),
+                    => new RuntimeClassTypeAnalysisContext(
+                        declaring.GenericParameters.Count > 0 && declaring is not GenericInstanceTypeAnalysisContext
+                            ? declaring.MakeGenericInstanceType(declaring.GenericParameters.ToArray())
+                            : declaring,
+                        declaring.DeclaringAssembly),
                 
                 RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } owningMethod } when memory.Addend == methodRgctxOffset && HasMethodRgctx(owningMethod)
                     => new MethodRgctxTableTypeAnalysisContext(owningMethod, owningMethod.CustomAttributeAssembly),

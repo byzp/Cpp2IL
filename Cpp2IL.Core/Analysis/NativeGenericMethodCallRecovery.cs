@@ -21,14 +21,13 @@ internal static class NativeGenericMethodCallRecovery
         if (!IsSupported(method.AppContext)) return false;
         var cfg = method.ControlFlowGraph!;
         if (!cfg.Instructions.Any(i => i is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [Immediate { UnsignedValue: not 0 }, ..] })) return false;
-        if (!cfg.Instructions.Any(instruction => instruction.Operands.OfType<RuntimeMethodInfoAnalysisContext>()
-            .Any(info => info.RepresentedMethod is ConcreteGenericMethodAnalysisContext))) return false;
         var convention = method.AppContext.InstructionSet.CallingConventionResolver as X64CallingConventionResolver;
         if (convention == null) return false;
         var definitions = MetadataValueProof.Definitions(cfg.Instructions);
         var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
             .ToDictionary(pair => pair.instruction, pair => pair.block);
         var dominators = new DominatorInfo(cfg);
+        X86RegisterInputs? regInputs = null;
         var changed = false;
         foreach (var call in cfg.Instructions.ToArray())
         {
@@ -37,14 +36,21 @@ internal static class NativeGenericMethodCallRecovery
             var firstArg = call.OpCode == OpCode.Call ? 2 : 1;
             var origins = call.Operands.Skip(firstArg).Select(value => Origin(value, call)).OfType<RuntimeMethodInfoAnalysisContext>()
                 .Select(info => info.RepresentedMethod).OfType<ConcreteGenericMethodAnalysisContext>().Distinct().ToArray();
-            if (origins.Length == 0 && TryUnmergePhiGenericCall(method, cfg, call, address, firstArg, convention, definitions, homes, dominators))
+            if (origins.Length == 0)
             {
-                changed = true;
-                // Recompute maps after CFG modification
-                definitions = MetadataValueProof.Definitions(cfg.Instructions);
-                homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
-                    .ToDictionary(pair => pair.instruction, pair => pair.block);
-                dominators = new DominatorInfo(cfg);
+                if (TryUnmergePhiGenericCall(method, cfg, call, address, firstArg, convention, definitions, homes, dominators))
+                {
+                    changed = true;
+                    definitions = MetadataValueProof.Definitions(cfg.Instructions);
+                    homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
+                        .ToDictionary(pair => pair.instruction, pair => pair.block);
+                    dominators = new DominatorInfo(cfg);
+                    continue;
+                }
+                if (TryRecoverMethodInfoFreeConcreteGenericInstanceCall(method, cfg, call, address.UnsignedValue, firstArg, convention, ref regInputs))
+                {
+                    changed = true;
+                }
                 continue;
             }
             foreach (var original in origins)
@@ -560,6 +566,135 @@ internal static class NativeGenericMethodCallRecovery
             }
             return value as RuntimeMethodInfoAnalysisContext;
         }
+    }
+
+    // Recovers MethodInfo*-free calls to a concrete closed generic instance method (e.g.
+    // `RepeatedField<int>.get_Item(int)` or `List<DubbingSourceProperty>.RemoveAt(int)`) whose
+    // native body is proven NOT to read its trailing MethodInfo* argument register.
+    private static bool TryRecoverMethodInfoFreeConcreteGenericInstanceCall(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph cfg,
+        Instruction call,
+        ulong address,
+        int firstArg,
+        X64CallingConventionResolver convention,
+        ref X86RegisterInputs? regInputs)
+    {
+        if (!method.AppContext.MethodsByAddress.TryGetValue(address, out var atAddress) || atAddress.Count == 0)
+            return false;
+        if (!atAddress.Any(c => c is ConcreteGenericMethodAnalysisContext))
+            return false;
+
+        IOperand? rcxOp = null;
+        if (call.NativeArgumentRegisters is { } regs)
+        {
+            var rcxIdx = regs.IndexOf("rcx");
+            if (rcxIdx >= 0 && firstArg + rcxIdx < call.Operands.Count) rcxOp = call.Operands[firstArg + rcxIdx];
+        }
+        else if (firstArg < call.Operands.Count)
+        {
+            rcxOp = call.Operands[firstArg];
+        }
+        if (rcxOp is not LocalVariable { Type: GenericInstanceTypeAnalysisContext recvGit }
+            || !MetadataValueProof.IsClosedClassToken(recvGit) || recvGit.IsValueType)
+            return false;
+
+        var matched = new List<(ConcreteGenericMethodAnalysisContext Target, Instruction Rebound)>();
+        foreach (var cand in atAddress.OfType<ConcreteGenericMethodAnalysisContext>())
+        {
+            if (cand.IsStatic || cand.IsAbstract || cand.IsPartialInstantiation || cand.MethodGenericParameters.Count != 0)
+                continue;
+            if (cand.DeclaringType == null || !NativeMethodInfoDispatchRecovery.SameType(cand.DeclaringType, recvGit))
+                continue;
+            if (cand.IsVirtual && !cand.IsFinal) continue;
+            if (convention.ReturnsViaHiddenBuffer(cand)) continue;
+            if (cand.IsVoid
+                ? !(call.OpCode == OpCode.CallVoid
+                    || call.OpCode == OpCode.Call && call.Operands[1] is LocalVariable unusedRet
+                        && !cfg.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(unusedRet)))
+                : call.OpCode != OpCode.Call || call.Operands[1] is not LocalVariable result
+                    || result.Register.Name != convention.ReturnRegister(cand).Name)
+                continue;
+
+            var expected = convention.ResolveForManaged(cand);
+            // Prove the trailing hidden MethodInfo* register is never read by `address`.
+            if (expected.LastOrDefault() is not Register hiddenReg) continue;
+            var nativeHidden = hiddenReg.Name switch
+            {
+                "rcx" => Iced.Intel.Register.RCX,
+                "rdx" => Iced.Intel.Register.RDX,
+                "r8" => Iced.Intel.Register.R8,
+                "r9" => Iced.Intel.Register.R9,
+                _ => Iced.Intel.Register.None,
+            };
+            if (nativeHidden == Iced.Intel.Register.None) continue;
+            regInputs ??= X86RegisterInputs.ForApplication(method.AppContext);
+            if (regInputs?.DoesNotRead(address, nativeHidden) != true) continue;
+
+            var managedExpected = expected.Take(expected.Length - 1).ToArray();
+            if (managedExpected.Any(a => a is not Register)) continue;
+            var managedNames = managedExpected.Cast<Register>().Select(r => r.Name).ToArray();
+
+            var rebound = new Instruction(call.Index, cand.IsVoid ? OpCode.CallVoid : OpCode.Call,
+                cand.IsVoid && call.OpCode == OpCode.Call ? [call.Operands[0], .. call.Operands.Skip(2)] : call.Operands.ToList())
+            {
+                NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(),
+                NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList(),
+            };
+            var rFirstArg = rebound.OpCode == OpCode.Call ? 2 : 1;
+
+            if (rebound.NativeArgumentRegisters is { } ids)
+            {
+                if (!managedNames.All(ids.Contains)) continue;
+                var mapped = new List<IOperand>(rFirstArg + managedNames.Length);
+                for (var k = 0; k < rFirstArg; k++) mapped.Add(rebound.Operands[k]);
+                var ok = true;
+                foreach (var req in managedNames)
+                {
+                    var idx = ids.IndexOf(req);
+                    if (idx < 0 || rFirstArg + idx >= rebound.Operands.Count) { ok = false; break; }
+                    mapped.Add(rebound.Operands[rFirstArg + idx]);
+                }
+                if (!ok) continue;
+                rebound.SetOperands(mapped);
+            }
+            else if (rebound.Operands.Count < rFirstArg + managedNames.Length)
+            {
+                continue;
+            }
+            else if (rebound.Operands.Count > rFirstArg + managedNames.Length)
+            {
+                var trimmed = rebound.Operands.Take(rFirstArg + managedNames.Length).ToList();
+                rebound.SetOperands(trimmed);
+            }
+
+            if (rebound.Operands.Count != rFirstArg + 1 + cand.Parameters.Count) continue;
+            if (!NativeMethodInfoDispatchRecovery.Compatible(rebound.Operands[rFirstArg], recvGit)) continue;
+            var paramsOk = true;
+            for (var pi = 0; pi < cand.Parameters.Count; pi++)
+            {
+                var pOp = rebound.Operands[rFirstArg + 1 + pi];
+                if (!NativeMethodInfoDispatchRecovery.Compatible(pOp, cand.Parameters[pi].ParameterType)
+                    && !NativeSharedCallRecovery.ScalarIntegerInput(method, call, pOp, cand.Parameters[pi].ParameterType))
+                { paramsOk = false; break; }
+            }
+            if (!paramsOk) continue;
+
+            rebound.SetOperand(0, cand);
+            rebound.NativeArgumentRegisters = null;
+            rebound.NativeStackArgumentOffsets = null;
+            matched.Add((cand, rebound));
+        }
+
+        if (matched.Count != 1) return false;
+        var (chosen, chosenRebound) = matched[0];
+        call.OpCode = chosenRebound.OpCode;
+        call.SetOperands(chosenRebound.Operands.ToList());
+        call.NativeArgumentRegisters = null;
+        call.NativeStackArgumentOffsets = null;
+        if (!chosen.IsVoid && call.Operands[1] is LocalVariable retLocal)
+            retLocal.Type ??= chosen.ReturnType;
+        return true;
     }
 
     private static bool DerivesFrom(TypeAnalysisContext derived, TypeAnalysisContext ancestor)

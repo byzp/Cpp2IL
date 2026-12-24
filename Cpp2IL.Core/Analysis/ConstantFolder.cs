@@ -41,6 +41,24 @@ public static class ConstantFolder
             && selfFlag.Value is >= (long)IntegerFlag.Zero and <= (long)IntegerFlag.Parity)
             return ToConstant(instruction, selfFlag.Value is (long)IntegerFlag.Zero or (long)IntegerFlag.Parity ? 1 : 0);
 
+        // Fold IntegerTestFlag on two constant immediates (e.g. `test rcx, rcx` where rcx == 0 on all normal paths).
+        if (instruction is { OpCode: OpCode.IntegerTestFlag,
+                Operands: [_, Immediate testA, Immediate testB, Immediate { Value: 8 or 16 or 32 or 64 } testWidth, Immediate testFlag] }
+            && testFlag.Value is >= (long)IntegerFlag.Zero and <= (long)IntegerFlag.Parity)
+        {
+            var mask = testWidth.Value == 64 ? ulong.MaxValue : (1UL << (int)testWidth.Value) - 1UL;
+            var masked = (testA.UnsignedValue & testB.UnsignedValue) & mask;
+            var bit = (IntegerFlag)testFlag.Value switch
+            {
+                IntegerFlag.Zero => masked == 0 ? 1L : 0L,
+                IntegerFlag.Sign => ((masked >> ((int)testWidth.Value - 1)) & 1UL) != 0 ? 1L : 0L,
+                IntegerFlag.Carry or IntegerFlag.Overflow => 0L,
+                IntegerFlag.Parity => (PopCount8((byte)(masked & 0xFF)) & 1) == 0 ? 1L : 0L,
+                _ => -1L,
+            };
+            if (bit >= 0) return ToConstant(instruction, bit);
+        }
+
         if (instruction.Operands.Any(IsFloatingPoint))
             return false;
 
@@ -125,6 +143,13 @@ public static class ConstantFolder
 
     private static bool IsFloatingPoint(IOperand operand) => operand is FloatLiteral or DoubleLiteral
         or LocalVariable { Type.FullName: "System.Single" or "System.Double" };
+
+    private static int PopCount8(byte b)
+    {
+        var count = 0;
+        for (var x = b; x != 0; x &= (byte)(x - 1)) count++;
+        return count;
+    }
 
     // For a commutative op, if one operand is the identity constant, the result is the other operand.
     private static bool Identity(Instruction instruction, long identity)

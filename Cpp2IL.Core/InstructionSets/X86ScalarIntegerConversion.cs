@@ -14,7 +14,8 @@ internal static class X86ScalarIntegerConversion
     internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context,
         IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
         ISet<int>? nonReturning = null,
-        ISet<int>? lane0OnlyReads = null)
+        ISet<int>? lane0OnlyReads = null,
+        ISet<int>? packedSinglePairs = null)
     {
         var result = new HashSet<int>();
         if (body.Count == 0) return result;
@@ -72,7 +73,7 @@ internal static class X86ScalarIntegerConversion
                         || producer.Op1Kind == OpKind.Memory && producer.MemorySize.GetSize() == 4);
                 break;
             }
-            if (initialized && X86ScalarFloatResults.CanRepresent(body, index, context, 32, dispatches, nonReturning, lane0OnlyReads))
+            if (initialized && X86ScalarFloatResults.CanRepresent(body, index, context, 32, dispatches, nonReturning, lane0OnlyReads, packedSinglePairs))
                 result.Add(index);
         }
         return result;

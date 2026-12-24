@@ -162,9 +162,9 @@ internal static class NativeEmptyStringInitializationRecovery
                     // A resolved managed method cannot write an uninitialized native encoded token
                     // back into a registered empty-string slot; keep proven slot initialization facts.
                 }
-                else state.Clear();
+                else state.IntersectWith(flagProvenSlots);
             }
-            else if (instruction.OpCode == OpCode.IndirectCall) state.Clear();
+            else if (instruction.OpCode == OpCode.IndirectCall) state.IntersectWith(flagProvenSlots);
             else if (instruction.OpCode is OpCode.Newobj or OpCode.NewException
                 or OpCode.NewArr or OpCode.Box or OpCode.RunClassConstructor)
                 state.IntersectWith(flagProvenSlots);

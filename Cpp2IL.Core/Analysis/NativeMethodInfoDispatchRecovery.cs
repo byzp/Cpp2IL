@@ -58,8 +58,8 @@ internal static class NativeMethodInfoDispatchRecovery
                     || target is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }))
                 continue;
             // Ordinary CSharp cannot express a non-virtual call to an
-            // overridable method on an arbitrary receiver.
-            if (target.IsVirtual && !target.IsFinal) continue;
+            // overridable method on an arbitrary receiver, except on sealed types (e.g. Delegate.Invoke).
+            if (target.IsVirtual && !target.IsFinal && !target.DeclaringType.IsSealed) continue;
             if (!target.IsStatic && target.DeclaringType.IsValueType) continue;
             // 31.1 changes code registration, retaining the same MethodInfo
             // entry fields as 29/31. Later layouts need independent proof.
@@ -86,7 +86,7 @@ internal static class NativeMethodInfoDispatchRecovery
             // observed write to its entry fields invalidates the binding.
             if (cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand storage, _] }
                 && Origin(storage.Base, instruction, new HashSet<LocalVariable>()) is { } written
-                && ReferenceEquals(written.RepresentedMethod, target))) continue;
+                && SameMethod(written.RepresentedMethod, target))) continue;
             var rawBufferOp = returnsViaBuffer && call.Operands.Count > 2 ? call.Operands[2] : null;
             if (returnsViaBuffer && rawBufferOp == null) continue;
             LocalVariable? tailResult = null;
@@ -157,7 +157,7 @@ internal static class NativeMethodInfoDispatchRecovery
                     || (inputs ??= X86RegisterInputs.ForApplication(method.AppContext))?.DoesNotRead(target.UnderlyingPointer, native) != true) continue;
             }
             else if (Origin(supplied, call, new HashSet<LocalVariable>()) is not { } suppliedInfo
-                || !ReferenceEquals(suppliedInfo.RepresentedMethod, target)) continue;
+                || !SameMethod(suppliedInfo.RepresentedMethod, target)) continue;
             foreach (var (local, elementType, byRefAlias) in addressedToType)
             {
                 var oldType = local.Type;
@@ -201,6 +201,8 @@ internal static class NativeMethodInfoDispatchRecovery
             call.SetOperands(rebound.Operands.ToList());
             call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
             call.NativeStackArgumentOffsets = rebound.NativeStackArgumentOffsets;
+            if (target.IsVirtual && target.DeclaringType.IsSealed)
+                call.IsVirtualCall = true;
             if (returnsViaBuffer && rawBufferOp != null)
             {
                 convention.AddNativeReturnBuffer(call, target);
@@ -386,6 +388,18 @@ internal static class NativeMethodInfoDispatchRecovery
             if (SameType(current, expected)) return true;
             foreach (var parent in current.InterfaceContexts) pending.Push(parent);
         }
+        return false;
+    }
+
+    internal static bool SameMethod(MethodAnalysisContext a, MethodAnalysisContext b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is ConcreteGenericMethodAnalysisContext ca && b is ConcreteGenericMethodAnalysisContext cb)
+            return ReferenceEquals(ca.BaseMethodContext, cb.BaseMethodContext)
+                && ca.TypeGenericParameters.Count == cb.TypeGenericParameters.Count
+                && ca.MethodGenericParameters.Count == cb.MethodGenericParameters.Count
+                && ca.TypeGenericParameters.Zip(cb.TypeGenericParameters, SameType).All(eq => eq)
+                && ca.MethodGenericParameters.Zip(cb.MethodGenericParameters, SameType).All(eq => eq);
         return false;
     }
 

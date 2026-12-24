@@ -16,13 +16,21 @@ internal static class ObjectAllocationRecovery
         var changed = false;
         foreach (var instruction in instructions)
         {
-            if (instruction is { OpCode: OpCode.Newobj, Operands: [LocalVariable directResult, TypeAnalysisContext directType] }
-                && CanAllocate(directType, context))
+            if (instruction is { OpCode: OpCode.Newobj, Operands: [LocalVariable directResult, TypeAnalysisContext rawDirectType] })
             {
-                if (!ReferenceEquals(directResult.Type, directType))
+                var directType = rawDirectType is RuntimeClassTypeAnalysisContext rtc ? rtc.RepresentedType : rawDirectType;
+                if (CanAllocate(directType, context))
                 {
-                    directResult.Type = directType;
-                    changed = true;
+                    if (!ReferenceEquals(rawDirectType, directType))
+                    {
+                        instruction.SetOperand(1, directType);
+                        changed = true;
+                    }
+                    if (!ReferenceEquals(directResult.Type, directType))
+                    {
+                        directResult.Type = directType;
+                        changed = true;
+                    }
                 }
                 continue;
             }
@@ -50,6 +58,7 @@ internal static class ObjectAllocationRecovery
             while (type is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
                 && definition is { OpCode: OpCode.Move, Operands: [_, var source] }) type = source;
         }
+        if (type is RuntimeClassTypeAnalysisContext rtcAlloc) type = rtcAlloc.RepresentedType;
         if (type is not TypeAnalysisContext exact || !CanAllocate(exact, context))
             throw new DecompilerException("Cannot prove an ordinary concrete reference type for object allocation");
         return exact;
@@ -103,7 +112,7 @@ internal static class ObjectAllocationRecovery
 
     internal static bool IsInitializedBefore(MethodAnalysisContext context, Instruction before, TypeAnalysisContext type)
     {
-        if (context.Name == ".cctor" && ReferenceEquals(context.DeclaringType, type)) return true;
+        if (context.Name == ".cctor" && context.DeclaringType is { } decl && SameTypeOrGenericDef(decl, type)) return true;
         var definition = type is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : type;
         if (!definition.Methods.Any(m => m.Name == ".cctor")) return true;
         var block = context.ControlFlowGraph!.FindBlockByInstruction(before);
@@ -115,7 +124,22 @@ internal static class ObjectAllocationRecovery
     // Other types and base types still require proof on every incoming path.
     private static bool IsExecutingOwnInitializer(MethodAnalysisContext context, TypeAnalysisContext type) =>
         context.Name == ".cctor" && context.IsStatic && context.IsVoid && context.Parameters.Count == 0
-        && context.DeclaringType is { } declaring && SameType(declaring, type);
+        && context.DeclaringType is { } declaring && SameTypeOrGenericDef(declaring, type);
+
+    private static bool SameTypeOrGenericDef(TypeAnalysisContext declaring, TypeAnalysisContext type)
+    {
+        if (SameType(declaring, type)) return true;
+        if (declaring.GenericParameters.Count > 0 && type is GenericInstanceTypeAnalysisContext git
+            && ReferenceEquals(git.GenericType, declaring)
+            && git.GenericArguments.Count == declaring.GenericParameters.Count)
+        {
+            for (var i = 0; i < declaring.GenericParameters.Count; i++)
+                if (!SameType(git.GenericArguments[i], declaring.GenericParameters[i]))
+                    return false;
+            return true;
+        }
+        return false;
+    }
 
     internal static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction allocation, TypeAnalysisContext type)
     {

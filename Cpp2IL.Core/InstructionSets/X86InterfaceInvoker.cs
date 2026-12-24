@@ -434,12 +434,12 @@ internal sealed class X86InterfaceInvoker
             var srcVal = env.Get(ins.Op1Register.GetFullRegister());
             if (srcSize == 2)
             {
-                env.Set(dst, srcVal is SymZext16 ? srcVal : new SymZext16(srcVal));
+                env.Set(dst, srcVal is SymZext16 or SymZext8 ? srcVal : new SymZext16(srcVal));
                 return true;
             }
             if (srcSize == 1)
             {
-                env.Set(dst, new SymZext8(srcVal));
+                env.Set(dst, srcVal is SymZext8 ? srcVal : new SymZext8(srcVal));
                 return true;
             }
             return false;
@@ -836,7 +836,9 @@ internal sealed class X86InterfaceInvoker
                 arg = new ForwardedArg(ArgSourceKind.IncomingStack, fStack.CallerStackOffset, fStack.WidthBits, true, false, 0);
                 return true;
             }
-            if (xmmVal is SymInReg { Reg: Register.XMM3 })
+            // Incoming XMM3 is arg0 and can only reach outgoing param0 (XMM1) or param1 (XMM2) via an
+            // explicit move; untouched XMM3 on the fast path must not misclassify outgoing param2 (R9).
+            if (xmm != Register.XMM3 && xmmVal is SymInReg { Reg: Register.XMM3 })
             {
                 arg = new ForwardedArg(ArgSourceKind.IncomingXmm3, 0, 64, true, false, 0);
                 return true;

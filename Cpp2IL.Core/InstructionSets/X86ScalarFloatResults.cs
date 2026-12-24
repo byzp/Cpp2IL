@@ -24,7 +24,8 @@ internal static class X86ScalarFloatResults
     internal static bool CanRepresent(IReadOnlyList<Instruction> body, int conversion, MethodAnalysisContext context, int precision,
         IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
         ISet<int>? nonReturning = null,
-        ISet<int>? lane0OnlyReads = null)
+        ISet<int>? lane0OnlyReads = null,
+        ISet<int>? packedSinglePairs = null)
     {
         var startRegister = body[conversion].Op0Register.GetFullRegister();
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
@@ -119,6 +120,13 @@ internal static class X86ScalarFloatResults
                     pending.Enqueue((index + 1, register, width));
                     continue;
                 }
+                if (X86RegisterInputs.SemanticCallDoesNotRead(context.AppContext, instruction.NearBranchTarget, register))
+                {
+                    if (instruction.FlowControl == FlowControl.UnconditionalBranch || nonReturning?.Contains(index) == true)
+                        continue;
+                    pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
                 return false;
             }
             // Track register-to-register scalar float copies (`movaps/movups/movapd/movupd dst, src`).
@@ -162,6 +170,17 @@ internal static class X86ScalarFloatResults
             if (reads && width == 32 && lane0OnlyReads?.Contains(index) == true
                 && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == register)
                 continue;
+            // Proven packed single pair (`unpcklps op0, op1`): only lane 0 of both operands is observed;
+            // op0's high 64 bits are proven dead by X86PackedSinglePairs, while op1 continues unchanged.
+            if (reads && width == 32 && packedSinglePairs?.Contains(index) == true && instruction.Mnemonic == Mnemonic.Unpcklps)
+            {
+                if (instruction.Op0Register.GetFullRegister() == register) continue;
+                if (instruction.Op1Register.GetFullRegister() == register)
+                {
+                    pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
+            }
             // Pure full-128-bit overwrite with no read of old bits (e.g., `movss xmm0, [mem]`, `movsd xmm0, [mem]`,
             // `movd xmm0, r32/m32`, `movq xmm0, r64/m64`, `movups xmm0, [mem]`) kills liveness immediately.
             if (!reads && used.Any(u => u.Access == OpAccess.Write && u.Register.GetSize() >= 16))

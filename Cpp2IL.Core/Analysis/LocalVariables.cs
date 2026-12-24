@@ -265,9 +265,11 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.AtomicOr, Operands: [LocalVariable updated, _, _, Immediate width] })
                 updated.Type = width.Value == 32 ? method.AppContext.SystemTypes.SystemInt32Type : method.AppContext.SystemTypes.SystemInt64Type;
+        var seedZeroConstants = FindZeroConstantLocals(method.ControlFlowGraph!);
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.IntegerInsert or OpCode.IntegerExtract, Destination: LocalVariable integer }
-                && !(instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }))
+                && !(instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+                && !(instruction is { OpCode: OpCode.IntegerInsert, Operands: [_, _, LocalVariable zSrc, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] } && seedZeroConstants.Contains(zSrc)))
                 integer.Type = method.AppContext.SystemTypes.SystemInt64Type;
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.Int32ToFloatSingle, Destination: LocalVariable convertedSingle })
@@ -501,19 +503,41 @@ public static class LocalVariables
         return changed;
     }
 
+    private static HashSet<LocalVariable> FindZeroConstantLocals(Graphs.ISILControlFlowGraph cfg)
+    {
+        var defCounts = new Dictionary<LocalVariable, int>();
+        foreach (var ins in cfg.Instructions)
+            if (ins.Destination is LocalVariable dst)
+                defCounts[dst] = defCounts.TryGetValue(dst, out var c) ? c + 1 : 1;
+
+        var zeros = new HashSet<LocalVariable>();
+        var more = true;
+        while (more)
+        {
+            more = false;
+            foreach (var ins in cfg.Instructions)
+            {
+                if (ins.Destination is not LocalVariable zLocal || defCounts[zLocal] != 1 || zeros.Contains(zLocal))
+                    continue;
+                if (ins is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or VectorZeroLiteral] }
+                    || (ins is { OpCode: OpCode.Move, Operands: [_, LocalVariable zMove] } && zeros.Contains(zMove))
+                    || (ins is { OpCode: OpCode.Xor, Operands: [_, var xl, var xr] } && ReferenceEquals(xl, xr))
+                    || ins is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }
+                    || (ins is { OpCode: OpCode.IntegerInsert, Operands: [_, _, LocalVariable zIns, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] } && zeros.Contains(zIns)))
+                {
+                    zeros.Add(zLocal);
+                    more = true;
+                }
+            }
+        }
+        return zeros;
+    }
+
     // A single propagation sweep over every move and phi. Returns whether it filled in any type.
     private static bool PropagateTypesOnce(MethodAnalysisContext method, HashSet<LocalVariable> singleDefLocals)
     {
         var changed = false;
-        var zeroConstants = new HashSet<LocalVariable>();
-        foreach (var ins in method.ControlFlowGraph!.Instructions)
-        {
-            if (ins.Destination is LocalVariable zLocal && singleDefLocals.Contains(zLocal)
-                && (ins is { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or VectorZeroLiteral] }
-                    || ins is { OpCode: OpCode.Xor, Operands: [_, var xl, var xr] } && ReferenceEquals(xl, xr)
-                    || ins is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate { Value: 0 }, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }))
-                zeroConstants.Add(zLocal);
-        }
+        var zeroConstants = FindZeroConstantLocals(method.ControlFlowGraph!);
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -545,7 +569,7 @@ public static class LocalVariables
                     changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals, zeroConstants);
                     break;
                 case OpCode.Phi:
-                    changed |= PropagatePhi(instruction, singleDefLocals);
+                    changed |= PropagatePhi(instruction, singleDefLocals, zeroConstants);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
@@ -818,6 +842,11 @@ public static class LocalVariables
                 : storage.Type!.AppContext.SystemTypes.SystemInt64Type);
         }
 
+        if (destination is MemoryOperand { IsLocalStorage: true, WidthBits: 128, Addend: 0, Base: LocalVariable storageDst }
+            && storageDst.Register.IsNativeValueStorage && storageDst.Type != null
+            && source is LocalVariable storageSrc && !zeroConstants.Contains(storageSrc))
+            return SetTypeIfUnknown(storageSrc, storageDst.Type);
+
         if (destination is MemoryOperand { IsLocalStorage: false, WidthBits: 128, Addend: 0, Base: LocalVariable wideStoreDst }
             && wideStoreDst.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal)
             && source is LocalVariable { Type: { IsValueType: true, IsEnumType: false } wideSrcType }
@@ -923,7 +952,7 @@ public static class LocalVariables
     // A phi joins distinct incoming values. Its result is not evidence of the
     // type of an unknown incoming value: physical registers can be reused for
     // unrelated types on different paths.
-    private static bool PropagatePhi(Instruction phi, HashSet<LocalVariable> singleDefLocals)
+    private static bool PropagatePhi(Instruction phi, HashSet<LocalVariable> singleDefLocals, HashSet<LocalVariable> zeroConstants)
     {
         if (phi.Operands[0] is not LocalVariable destination)
             return false;
@@ -931,15 +960,19 @@ public static class LocalVariables
         var changed = false;
 
         // Forward: an untyped phi result takes the lowest common ancestor (LCA) of all typed
-        // reference inputs (or the unique value type when all typed inputs agree).
+        // reference inputs (or the unique value type when all typed inputs agree), treating
+        // constant-zero locals/immediates as polymorphic null when paired with reference inputs.
         if (destination.Type == null)
         {
             TypeAnalysisContext? firstType = null;
             TypeAnalysisContext? lcaRef = null;
-            var allRefs = true;
+            var allRefsOrZero = true;
             for (var i = 1; i < phi.Operands.Count; i++)
             {
-                if (phi.Operands[i] is not LocalVariable { Type: { } inputType }) continue;
+                var op = phi.Operands[i];
+                if (op is Immediate { Value: 0 }) continue;
+                if (op is not LocalVariable { Type: { } inputType } lv) continue;
+                if (zeroConstants.Contains(lv)) continue;
                 firstType ??= inputType;
                 if (IsSpecificManagedReferenceType(inputType))
                 {
@@ -947,16 +980,16 @@ public static class LocalVariables
                 }
                 else
                 {
-                    allRefs = false;
+                    allRefsOrZero = false;
                 }
             }
-            var chosen = allRefs && lcaRef != null ? lcaRef : firstType;
+            var chosen = allRefsOrZero && lcaRef != null ? lcaRef : firstType;
             if (chosen != null)
                 changed = SetTypeIfUnknown(destination, chosen);
         }
         else if (!destination.IsThis && destination.ParameterIndex == null
             && singleDefLocals.Contains(destination)
-            && !destination.Type.IsValueType)
+            && (!destination.Type.IsValueType || destination.Type.FullName == "System.Int64"))
         {
             TypeAnalysisContext? common = null;
             var allAgree = true;
@@ -964,10 +997,10 @@ public static class LocalVariables
             {
                 var op = phi.Operands[i];
                 if (op is Immediate { Value: 0 }) continue;
+                if (op is LocalVariable zLv && zeroConstants.Contains(zLv)) continue;
                 if (op is LocalVariable { Type: { } t } && IsSpecificManagedReferenceType(t))
                 {
-                    if (common == null) common = t;
-                    else if (!NativeMethodInfoDispatchRecovery.SameType(common, t)) { allAgree = false; break; }
+                    common = common == null ? t : CommonManagedBaseType(common, t);
                 }
                 else
                 {
@@ -977,7 +1010,7 @@ public static class LocalVariables
             }
             if (allAgree && common != null
                 && !NativeMethodInfoDispatchRecovery.SameType(destination.Type, common)
-                && IsStrictManagedSubtype(common, destination.Type))
+                && (destination.Type.FullName == "System.Int64" || IsStrictManagedSubtype(common, destination.Type)))
             {
                 destination.Type = common;
                 changed = true;
