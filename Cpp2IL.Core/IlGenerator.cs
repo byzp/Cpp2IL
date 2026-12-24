@@ -966,7 +966,7 @@ public static class IlGenerator
                 {
                     var parameterType = targetMethod.Parameters[i].ParameterType;
 
-                    LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
+                    LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType, allowZeroDefaultRefStruct: true);
                 }
 
                 if (constrainedType != null)
@@ -2065,6 +2065,12 @@ public static class IlGenerator
         }
     }
 
+    private static bool TryRequireReferenceCompleteLayout(TypeAnalysisContext type)
+    {
+        try { NativeReferenceValueCopies.RequireCompleteLayout(type); return true; }
+        catch (DecompilerException) { return false; }
+    }
+
     private static bool IsExceptionType(TypeAnalysisContext type)
     {
         var seen = new HashSet<TypeAnalysisContext>();
@@ -2075,7 +2081,7 @@ public static class IlGenerator
 
     private static void LoadOperand(IOperand operand, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
-        TypeAnalysisContext? expectedType = null)
+        TypeAnalysisContext? expectedType = null, bool allowZeroDefaultRefStruct = false)
     {
         var instructions = method.CilMethodBody!.Instructions;
 
@@ -2213,6 +2219,19 @@ public static class IlGenerator
             if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(expectedType, true, out var regPlan))
             {
                 EmitLoadAutoLayoutFromBits(operand, expectedType, regPlan, method, locals, writeLine);
+                return;
+            }
+            if (allowZeroDefaultRefStruct && operand is Immediate { Value: 0 }
+                && Utils.TypeSizes.UnboxedSize(expectedType, expectedType.AppContext.Binary.PointerSizeBytes) is 1 or 2 or 4 or 8
+                && NativeReferenceValueCopies.ContainsReferences(expectedType)
+                && (NativeStackValueArguments.IsManagedWholeValueLayout(expectedType)
+                    || TryRequireReferenceCompleteLayout(expectedType)))
+            {
+                var defLocal = new CilLocalVariable(expectedType.ToTypeSignature());
+                method.CilMethodBody!.LocalVariables.Add(defLocal);
+                instructions.Add(CilOpCodes.Ldloca, defLocal);
+                instructions.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Ldloc, defLocal);
                 return;
             }
             throw new DecompilerException("Cannot recover a native scalar value from integer bits with an unproven layout");
