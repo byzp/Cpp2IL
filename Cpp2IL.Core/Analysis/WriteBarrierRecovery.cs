@@ -158,8 +158,14 @@ public static class WriteBarrierRecovery
             if (!validOwner) continue;
             var after = homes[address];
             if (stores.Any(store => store.Operands[0] is FieldReference written
-                && SameField(written.Field, field.Field) && MetadataValueProof.SameValue(written.Local, field.Local, defs)
-                && written.Offset == field.Offset && (homes[store].block == after.block
+                && MetadataValueProof.SameValue(written.Local, field.Local, defs)
+                && ((SameField(written.Field, field.Field) && written.Offset == field.Offset)
+                    || (written.Field is NativeAggregateFieldAnalysisContext writtenAgg
+                        && writtenAgg.StorageField != null
+                        && field.Field is NativeScalarFieldAccessAnalysisContext scalarField
+                        && SameField(writtenAgg.StorageField, scalarField.Storage)
+                        && field.Offset >= written.Offset && field.Offset < written.Offset + 16))
+                && (homes[store].block == after.block
                     ? homes[store].index < after.index : dominators.Dominates(homes[store].block, after.block))))
                 // The original application write already established this exact
                 // field address (or threw). Preserve that write; only its later,
@@ -490,9 +496,20 @@ public static class WriteBarrierRecovery
         var hops = 0;
 
         while (hops++ < 8 && operand is LocalVariable local
-            && definitions.TryGetValue(local, out var definition)
-            && definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable inner] })
-            operand = inner;
+            && definitions.TryGetValue(local, out var definition))
+        {
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable or FieldReference] })
+            {
+                operand = definition.Operands[1];
+                continue;
+            }
+            if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, LocalVariable or FieldReference, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+            {
+                operand = definition.Operands[2];
+                continue;
+            }
+            break;
+        }
 
         return operand;
     }
@@ -504,11 +521,14 @@ public static class WriteBarrierRecovery
             return true;
 
         // Reads of application storage can throw or influence a result, even when
-        // the instruction only assigns a scratch register. Only runtime data is allowed.
+        // the instruction only assigns a scratch register. Only runtime data (or non-faulting
+        // value-type local field reloads) is allowed.
         foreach (var operand in instruction.Operands)
             if (operand is MemoryOperand memory
                 ? !IsFlagValue(memory, barrier.FlagAddress, definitions) && !TryBitmapAddress(memory, definitions, barrier.BitmapAddress, out _)
-                : DeadCodeEliminator.MayFault(operand))
+                : operand is FieldReference { Field.IsStatic: false, Local.Type.IsValueType: true } && instruction.Destination is LocalVariable
+                    ? false
+                    : DeadCodeEliminator.MayFault(operand))
                 return false;
 
         switch (instruction.OpCode)

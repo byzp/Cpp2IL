@@ -250,6 +250,13 @@ public static class MetadataResolver
                     changed = true;
                     continue;
                 }
+                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable constValDst, Index: null, Scale: 0, IsLocalStorage: true, WidthBits: 128, Addend: 0 } constValMem, var constValSrc]
+                    && constValDst.Register.IsNativeValueStorage && constValDst.Type is { IsValueType: true, IsEnumType: false }
+                    && TryLowerConstant128IntoValueStorage(block, ref instIdx, instruction, constValDst, constValSrc, definitions, method))
+                {
+                    changed = true;
+                    continue;
+                }
                 if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable storeBase, Index: null, Scale: 0, IsLocalStorage: false } storeMem, var storeSrc]
                     && storeMem.WidthBits is 16 or 32 or 64 or 128 && storeMem.RequiredAlignment == 0
                     && (TrySplitCoalescedConstantFieldStore(block, instIdx, instruction, storeBase, storeMem, storeSrc, definitions, method)
@@ -1151,8 +1158,55 @@ public static class MetadataResolver
         return true;
     }
 
+    private static bool TryLowerConstant128IntoValueStorage(Block block, ref int storeIdx, Instruction storeIns,
+        LocalVariable dstLocal, IOperand rawSrc, Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
+    {
+        if (dstLocal.Type == null) return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        if (TypeSizes.UnboxedSize(dstLocal.Type, ptrSize) != 16) return false;
+        var pe = method.AppContext.Binary as LibCpp2IL.PE.PE;
+        if (!TryResolveConstantBits(rawSrc, 128, definitions, out var lowBits, out var highBits, pe))
+            return false;
+        if (lowBits == 0 && highBits == 0)
+        {
+            storeIns.SetOperands(dstLocal, new VectorZeroLiteral());
+            return true;
+        }
+        // Only split non-zero 128-bit .rdata constants into dense reference-free scalar leaves (e.g. Color, Vector4, Quaternion, Rect, Guid).
+        if (dstLocal.Type is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext
+            || dstLocal.Type.GenericParameters.Count != 0
+            || NativeReferenceValueCopies.ContainsReferences(dstLocal.Type))
+            return false;
+        if (!TryCollectContiguousScalarLeaves(dstLocal.Type, 0, 16, ptrSize, out var leaves) || leaves.Count == 0)
+            return false;
+        var lowered = new List<Instruction>(leaves.Count);
+        foreach (var leaf in leaves)
+        {
+            var bits = ExtractConstantBits(lowBits, highBits, (int)leaf.AbsoluteOffset, leaf.WidthBytes);
+            IOperand literal;
+            if (leaf.LeafType.FullName == "System.Single" && leaf.WidthBytes == 4)
+                literal = new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes((uint)bits), 0));
+            else if (leaf.LeafType.FullName == "System.Double" && leaf.WidthBytes == 8)
+                literal = new DoubleLiteral(System.BitConverter.Int64BitsToDouble(unchecked((long)bits)));
+            else
+                literal = new Immediate(unchecked((long)bits));
+            var subMem = new MemoryOperand(dstLocal, addend: leaf.AbsoluteOffset)
+            {
+                IsLocalStorage = true,
+                WidthBits = leaf.WidthBytes * 8,
+                IsFloatingPoint = leaf.LeafType.FullName is "System.Single" or "System.Double",
+            };
+            lowered.Add(new Instruction(storeIns.Index, OpCode.Move, subMem, literal));
+        }
+        storeIns.OpCode = OpCode.Nop;
+        storeIns.SetOperands();
+        block.Instructions.InsertRange(storeIdx + 1, lowered);
+        storeIdx += lowered.Count;
+        return true;
+    }
+
     private static bool TryResolveConstantBits(IOperand operand, int widthBits, Dictionary<LocalVariable, Instruction> definitions,
-        out ulong lowBits, out ulong highBits)
+        out ulong lowBits, out ulong highBits, LibCpp2IL.PE.PE? pe = null)
     {
         lowBits = 0; highBits = 0;
         var seen = new HashSet<LocalVariable>();
@@ -1168,7 +1222,7 @@ public static class MetadataResolver
                 {
                     if (insW.Value == 32)
                     {
-                        if (TryResolveConstantBits(insSrc, 32, definitions, out var subLow, out _))
+                        if (TryResolveConstantBits(insSrc, 32, definitions, out var subLow, out _, pe))
                         {
                             lowBits = subLow & 0xFFFFFFFFUL;
                             highBits = 0;
@@ -1197,6 +1251,19 @@ public static class MetadataResolver
                 lowBits = unchecked((ulong)System.BitConverter.DoubleToInt64Bits(dbl.Value)); highBits = 0; return true;
             case FloatLiteral flt when widthBits == 32:
                 lowBits = unchecked((uint)System.BitConverter.ToInt32(System.BitConverter.GetBytes(flt.Value), 0)); highBits = 0; return true;
+            case MemoryOperand { Base: null, Index: null, Scale: 0 } roMem
+                when pe != null && roMem.WidthBits == widthBits && widthBits is 32 or 64 or 128
+                && pe.TryReadReadOnlyUnrelocatedBytes(unchecked((ulong)roMem.Addend), widthBits / 8, out var roBytes):
+                if (widthBits == 32)
+                    lowBits = System.BitConverter.ToUInt32(roBytes, 0);
+                else if (widthBits == 64)
+                    lowBits = System.BitConverter.ToUInt64(roBytes, 0);
+                else
+                {
+                    lowBits = System.BitConverter.ToUInt64(roBytes, 0);
+                    highBits = System.BitConverter.ToUInt64(roBytes, 8);
+                }
+                return true;
             default:
                 return false;
         }

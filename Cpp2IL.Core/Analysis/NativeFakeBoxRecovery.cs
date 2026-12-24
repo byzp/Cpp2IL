@@ -1,12 +1,17 @@
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using Iced.Intel;
 using LibCpp2IL;
 using LibCpp2IL.PE;
+using Instruction = Cpp2IL.Core.ISIL.Instruction;
+using MemoryOperand = Cpp2IL.Core.ISIL.MemoryOperand;
+using Register = Cpp2IL.Core.ISIL.Register;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -142,6 +147,15 @@ internal static class NativeFakeBoxRecovery
                 if (klassStore == null || monitorStore == null || payloadStore == null || boxedType == null
                     || ((StackOffset)payloadStore.Operands[0]).WidthBits != payloadWidth * 8)
                 {
+                    // Fallback: recognize an outlined `Il2CppFakeBox<W>` constructor call immediately before `call`
+                    // (e.g. `lea rcx, [rsp+20h]; mov rdx, typeInfo; lea r8, [rsp+50h]; call Il2CppFakeBox<4B>::.ctor`).
+                    if (TryRecoverOutlinedFakeBox(method, graph, block, ref callIdx, call, thisIdx, baseOff,
+                            states, blockInTypes, blockInConsts, ref boxCounter))
+                    {
+                        StepRegValues(method.AppContext, call, regTypes, regConsts);
+                        segmentStart = callIdx + 1;
+                        continue;
+                    }
                     StepRegValues(method.AppContext, call, regTypes, regConsts);
                     segmentStart = callIdx + 1;
                     continue;
@@ -224,11 +238,26 @@ internal static class NativeFakeBoxRecovery
     {
         if (ins.IsCall || ins.OpCode is OpCode.IndirectCall)
         {
+            // Recognize `il2cpp_codegen_initialize_runtime_metadata[_inline](&slot)` returning `TypeInfo*` in `rax`.
+            TypeAnalysisContext? returnedType = null;
+            if (ins.IsCall && ins.Operands.Count >= 3 && ins.OpCode == OpCode.Call)
+            {
+                var isMetaInit = false;
+                if (ins.Operands[0] is StringLiteral { Value: "il2cpp_codegen_initialize_runtime_metadata" or "il2cpp_codegen_initialize_runtime_metadata_inline" })
+                    isMetaInit = true;
+                else if (ins.Operands[0] is Immediate { UnsignedValue: var callVa }
+                    && InstructionSets.X86RuntimeMetadataProtocol.Get(app) is { } proto
+                    && (callVa == proto.Initializer || (proto.InlineThunk != 0 && callVa == proto.InlineThunk)))
+                    isMetaInit = true;
+                if (isMetaInit && ResolveIntConst(ins.Operands[2], regConsts) is { } slotAddr && slotAddr > 0)
+                    returnedType = ResolveMetadataInitSlotType(app, unchecked((ulong)slotAddr));
+            }
             // Kill all Win64 volatile GPRs across calls, keeping callee-saved GPRs intact.
             var dropT = regTypes.Keys.Where(k => !Win64CalleeSavedGprs.Contains(k)).ToArray();
             foreach (var k in dropT) regTypes.Remove(k);
             var dropC = regConsts.Keys.Where(k => !Win64CalleeSavedGprs.Contains(k)).ToArray();
             foreach (var k in dropC) regConsts.Remove(k);
+            if (returnedType != null) regTypes["rax"] = returnedType;
             return;
         }
         if (ins is { OpCode: OpCode.Move, Operands: [Register dst, var src] })
@@ -318,6 +347,184 @@ internal static class NativeFakeBoxRecovery
         static bool DictEqualVal(Dictionary<string, long> a, Dictionary<string, long> b)
             => a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var v) && v == kv.Value);
     }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ApplicationAnalysisContext, System.Collections.Concurrent.ConcurrentDictionary<ulong, int?>> OutlinedCtorCache = new();
+
+    private static bool TryRecoverOutlinedFakeBox(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        Block block,
+        ref int callIdx,
+        Instruction call,
+        int thisIdx,
+        int baseOff,
+        Dictionary<Instruction, Dictionary<int, int>> states,
+        Dictionary<Block, Dictionary<string, TypeAnalysisContext>> blockInTypes,
+        Dictionary<Block, Dictionary<string, long>> blockInConsts,
+        ref int fakeBoxCounter)
+    {
+        var ctorIdx = -1;
+        for (var k = callIdx - 1; k >= 0; k--)
+        {
+            var cur = block.Instructions[k];
+            if (cur.IsCall) { ctorIdx = k; break; }
+            if (cur.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                return false;
+        }
+        if (ctorIdx < 0) return false;
+
+        var candCtor = block.Instructions[ctorIdx];
+        if (candCtor is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [Immediate { UnsignedValue: var ctorVa }, ..] }
+            || method.AppContext.MethodsByAddress.ContainsKey(ctorVa)
+            || MatchOutlinedFakeBoxCtor(method.AppContext, ctorVa) is not { } outlinedWidth
+            || candCtor.NativeArgumentRegisters is not { Count: >= 3 } ctorRegs
+            || ctorRegs[0] != "rcx" || ctorRegs[1] != "rdx" || ctorRegs[2] != "r8")
+            return false;
+
+        var ctorArgStart = candCtor.OpCode == OpCode.Call ? 2 : 1;
+        if (candCtor.Operands.Count < ctorArgStart + 3
+            || NativeStackReturnBuffers.Address(candCtor.Operands[ctorArgStart], states[candCtor]) != baseOff)
+            return false;
+
+        var ctorTypes = new Dictionary<string, TypeAnalysisContext>(blockInTypes.TryGetValue(block, out var bt) ? bt : []);
+        var ctorConsts = new Dictionary<string, long>(blockInConsts.TryGetValue(block, out var bc) ? bc : []);
+        for (var k = 0; k < ctorIdx; k++)
+            StepRegValues(method.AppContext, block.Instructions[k], ctorTypes, ctorConsts);
+
+        var t = ResolveTypeInfo(method.AppContext, candCtor.Operands[ctorArgStart + 1], ctorTypes);
+        var srcPayloadAddr = NativeStackReturnBuffers.Address(candCtor.Operands[ctorArgStart + 2], states[candCtor]);
+        if (t == null || !t.IsValueType || !MetadataValueProof.IsClosedClassToken(t)
+            || NativeScalarValueLayout.Width(t) != outlinedWidth
+            || srcPayloadAddr is not { } srcOff || srcOff >= 0
+            || (long)baseOff + 16 + outlinedWidth > 0
+            || (srcOff < (long)baseOff + 16 + outlinedWidth && (long)srcOff + outlinedWidth > baseOff))
+            return false;
+
+        var allowed = new HashSet<Instruction> { candCtor, call };
+        Instruction? ctorAddrMove = null;
+        for (var k = ctorIdx - 1; k >= 0; k--)
+        {
+            var pre = block.Instructions[k];
+            if (pre.IsCall || !pre.IsFallThrough) break;
+            if (pre is { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset s }] } && s.Offset == baseOff)
+            { ctorAddrMove = pre; allowed.Add(pre); break; }
+        }
+        Instruction? callAddrMove = null;
+        for (var k = callIdx - 1; k > ctorIdx; k--)
+        {
+            var pre = block.Instructions[k];
+            if (pre is { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset s }] } && s.Offset == baseOff)
+            { callAddrMove = pre; allowed.Add(pre); break; }
+        }
+        if (!RegionIsPrivate(graph, states, baseOff, (long)baseOff + 16 + outlinedWidth, allowed))
+            return false;
+
+        var id = ++fakeBoxCounter;
+        var payloadReg = new Register(null, "fakebox_payload_" + id) { IsStorage = true };
+        var boxedReg = new Register(null, "fakebox_obj_" + id);
+        var srcSlot = new StackOffset(srcOff)
+        {
+            WidthBits = outlinedWidth * 8,
+            IsFloatingPoint = t.FullName is "System.Single" or "System.Double",
+        };
+        if (ctorAddrMove != null) { ctorAddrMove.OpCode = OpCode.Nop; ctorAddrMove.SetOperands(); }
+        if (callAddrMove != null) { callAddrMove.OpCode = OpCode.Nop; callAddrMove.SetOperands(); }
+        candCtor.OpCode = OpCode.Move;
+        candCtor.SetOperands(payloadReg, srcSlot);
+        candCtor.NativeArgumentRegisters = null;
+        candCtor.NativeStackArgumentOffsets = null;
+
+        var boxIns = new Instruction(call.Index, OpCode.Box, boxedReg, t, new AddressOf(payloadReg));
+        block.Instructions.Insert(callIdx, boxIns);
+        callIdx++;
+        call.SetOperand(thisIdx, boxedReg);
+        return true;
+    }
+
+    private static int? MatchOutlinedFakeBoxCtor(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe) return null;
+        return OutlinedCtorCache.GetValue(app, _ => new()).GetOrAdd(address, va =>
+        {
+            // Exact 6-instruction outlined Il2CppFakeBox<W> constructor:
+            //   mov [rcx], rdx
+            //   mov qword ptr [rcx+8], -1
+            //   mov eax/ax/al/rax, [r8]
+            //   mov [rcx+10h], eax/ax/al/rax
+            //   mov rax, rcx
+            //   ret
+            if (!pe.TryReadReadOnlyExecutableBytes(va, 32, out var bytes) || bytes.Length < 16) return null;
+            var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
+            decoder.IP = va;
+            var insns = new List<Iced.Intel.Instruction>(8);
+            for (var i = 0; i < 8 && decoder.IP < va + (ulong)bytes.Length; i++)
+            {
+                var ins = decoder.Decode();
+                if (ins.IsInvalid) return null;
+                insns.Add(ins);
+                if (ins.FlowControl == Iced.Intel.FlowControl.Return) break;
+            }
+            if (insns.Count != 6 || insns[5].Mnemonic != Iced.Intel.Mnemonic.Ret) return null;
+            // 0: mov [rcx], rdx
+            if (insns[0].Mnemonic != Iced.Intel.Mnemonic.Mov || insns[0].Op0Kind != Iced.Intel.OpKind.Memory
+                || insns[0].MemoryBase != Iced.Intel.Register.RCX || insns[0].MemoryIndex != Iced.Intel.Register.None
+                || insns[0].MemoryDisplacement64 != 0 || insns[0].Op1Kind != Iced.Intel.OpKind.Register
+                || insns[0].Op1Register != Iced.Intel.Register.RDX)
+                return null;
+            // 1: mov qword ptr [rcx+8], -1
+            if (insns[1].Mnemonic != Iced.Intel.Mnemonic.Mov || insns[1].Op0Kind != Iced.Intel.OpKind.Memory
+                || insns[1].MemoryBase != Iced.Intel.Register.RCX || insns[1].MemoryIndex != Iced.Intel.Register.None
+                || insns[1].MemoryDisplacement64 != 8 || insns[1].MemorySize != Iced.Intel.MemorySize.UInt64
+                || !insns[1].Op1Kind.IsImmediate() || unchecked((long)insns[1].GetImmediate(1)) != -1)
+                return null;
+            // 2: mov reg, [r8]  (or movzx)
+            if (insns[2].Mnemonic is not (Iced.Intel.Mnemonic.Mov or Iced.Intel.Mnemonic.Movzx)
+                || insns[2].Op0Kind != Iced.Intel.OpKind.Register || insns[2].Op1Kind != Iced.Intel.OpKind.Memory
+                || insns[2].MemoryBase != Iced.Intel.Register.R8 || insns[2].MemoryIndex != Iced.Intel.Register.None
+                || insns[2].MemoryDisplacement64 != 0)
+                return null;
+            var loadWidth = insns[2].MemorySize.GetSize();
+            if (loadWidth is not (1 or 2 or 4 or 8)) return null;
+            var tmpRegFull = insns[2].Op0Register.GetFullRegister();
+            // 3: mov [rcx+10h], reg (matching loadWidth)
+            if (insns[3].Mnemonic != Iced.Intel.Mnemonic.Mov || insns[3].Op0Kind != Iced.Intel.OpKind.Memory
+                || insns[3].MemoryBase != Iced.Intel.Register.RCX || insns[3].MemoryIndex != Iced.Intel.Register.None
+                || insns[3].MemoryDisplacement64 != 0x10 || insns[3].MemorySize.GetSize() != loadWidth
+                || insns[3].Op1Kind != Iced.Intel.OpKind.Register
+                || insns[3].Op1Register.GetFullRegister() != tmpRegFull)
+                return null;
+            // 4: mov rax, rcx
+            if (insns[4].Mnemonic != Iced.Intel.Mnemonic.Mov || insns[4].Op0Kind != Iced.Intel.OpKind.Register
+                || insns[4].Op0Register != Iced.Intel.Register.RAX || insns[4].Op1Kind != Iced.Intel.OpKind.Register
+                || insns[4].Op1Register != Iced.Intel.Register.RCX)
+                return null;
+            return loadWidth;
+        });
+    }
+
+    private static TypeAnalysisContext? ResolveMetadataInitSlotType(ApplicationAnalysisContext app, ulong slotVa)
+    {
+        if (app.LibCpp2IlContext.GetRawTypeGlobalByAddress(slotVa) is { Type: MetadataUsageType.TypeInfo, IsValid: true } directUsage)
+            return app.ResolveIl2CppType(directUsage.AsType());
+        if (app.Binary is PE pe && pe.TryReadUnrelocatedWritableImageBytes(slotVa, 8, out var raw) && raw.Length == 8)
+        {
+            var encoded = System.BitConverter.ToUInt64(raw, 0);
+            if (encoded != 0 && encoded <= uint.MaxValue)
+            {
+                var usage = MetadataUsage.DecodeMetadataUsage(encoded, slotVa, app.LibCpp2IlContext);
+                if (usage is { Type: MetadataUsageType.TypeInfo, IsValid: true })
+                    return app.ResolveIl2CppType(usage.AsType());
+            }
+        }
+        return null;
+    }
+
+    private static long? ResolveIntConst(IOperand operand, Dictionary<string, long> regConsts) => operand switch
+    {
+        Immediate imm => imm.Value,
+        Register r when regConsts.TryGetValue(r.Name, out var v) => v,
+        _ => null,
+    };
 
     private static TypeAnalysisContext? ResolveTypeInfo(ApplicationAnalysisContext app, IOperand operand, Dictionary<string, TypeAnalysisContext> regTypes)
     {

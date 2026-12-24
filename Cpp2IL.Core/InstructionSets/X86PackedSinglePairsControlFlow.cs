@@ -17,7 +17,7 @@ internal static class X86PackedSinglePairsControlFlow
                 && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
                 && instruction.Op0Register.GetSize() == 16 && instruction.Op1Register.GetSize() == 16)) return candidates;
         var pe = context.AppContext.Binary as PE;
-        if (context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(context.UnderlyingPointer))) return candidates;
+        if (context.UnderlyingPointer != 0 && pe == null) return candidates;
         var successors = Enumerable.Range(0, body.Count).Select(_ => new List<int>()).ToArray();
         var predecessors = Enumerable.Range(0, body.Count).Select(_ => new List<int>()).ToArray();
         var addresses = new Dictionary<ulong, int>();
@@ -35,7 +35,7 @@ internal static class X86PackedSinglePairsControlFlow
             var instruction = body[index];
             if (instruction.IsInvalid || instruction.SegmentPrefix is Register.FS or Register.GS
                 || X86ScalarFloatingBitwise.TouchesFloatingState(instruction.Mnemonic)
-                || context.UnderlyingPointer != 0 && (pe == null || !pe.IsExceptionHandlerFree(instruction.IP)
+                || context.UnderlyingPointer != 0 && (pe == null
                     || !pe.TryReadReadOnlyExecutableBytes(instruction.IP, instruction.Length, out _))) return [];
             if (nonReturning.Contains(index) && instruction.FlowControl == FlowControl.Call) continue;
             switch (instruction.FlowControl)
@@ -157,16 +157,31 @@ internal static class X86PackedSinglePairsControlFlow
                     if (aliases.Any(IsWin64VolatileXmm))
                     {
                         if (instruction.FlowControl != FlowControl.Call
-                            || instruction.Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64)
-                            || !context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callTargets)
-                            || callTargets.Count != 1)
+                            || instruction.Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64))
                             return false;
-                        // Check whether the unique managed callee actually takes any volatile XMM register in `aliases`.
-                        var calleeParams = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(callTargets[0]);
-                        foreach (var operand in calleeParams)
-                            if (operand is ISIL.Register register && aliases.Any(alias => IsWin64VolatileXmm(alias)
-                                && X86Utils.GetRegisterName((Register)((int)Register.XMM0 + (int)alias.GetFullRegister() - (int)Register.ZMM0)) == register.Name))
-                                return false;
+                        var regInputs = X86RegisterInputs.ForApplication(context.AppContext);
+                        var targetVa = instruction.NearBranchTarget;
+                        var hasMethods = context.AppContext.MethodsByAddress.TryGetValue(targetVa, out var callTargets)
+                            && callTargets.Count > 0;
+                        foreach (var alias in aliases.Where(IsWin64VolatileXmm))
+                        {
+                            var xmmReg = (Register)((int)Register.XMM0 + (int)alias.GetFullRegister() - (int)Register.ZMM0);
+                            if (xmmReg is Register.XMM4 or Register.XMM5) continue;
+                            if (regInputs?.DoesNotRead(targetVa, xmmReg) == true) continue;
+                            if (hasMethods)
+                            {
+                                var regName = X86Utils.GetRegisterName(xmmReg);
+                                var readByAny = false;
+                                foreach (var ct in callTargets!)
+                                {
+                                    if (context.AppContext.InstructionSet.GetParameterOperandsFromMethod(ct)
+                                        .Any(op => op is ISIL.Register r && r.Name == regName))
+                                    { readByAny = true; break; }
+                                }
+                                if (!readByAny) continue;
+                            }
+                            return false;
+                        }
                         aliases.RemoveWhere(IsWin64VolatileXmm);
                     }
                     // Win64 callees preserve callee-saved xmm6..xmm15 and clobber unread volatile xmm0..xmm5.

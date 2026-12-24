@@ -282,10 +282,22 @@ internal static class NativeMethodInfoDispatchRecovery
 
     internal static bool Compatible(IOperand value, TypeAnalysisContext expected)
     {
-        if (expected is PointerTypeAnalysisContext)
+        if (expected is PointerTypeAnalysisContext expectedPtr)
         {
             var ptrValType = value switch { LocalVariable local => local.Type, FieldReference field => field.Field.FieldType, _ => null };
-            return ptrValType is PointerTypeAnalysisContext || ptrValType?.FullName is "System.IntPtr" or "System.UIntPtr";
+            if (ptrValType is PointerTypeAnalysisContext || ptrValType?.FullName is "System.IntPtr" or "System.UIntPtr")
+                return true;
+            // Allow passing an unmanaged scalar managed pointer `T&` (e.g. `&str._firstChar` `char&`)
+            // to a native `T*` parameter (e.g. `String.JoinCore(char*, ...)`); IlGenerator pins `T&` via `pinned` + `conv.u`.
+            if (ptrValType is ByRefTypeAnalysisContext byRefVal
+                && SameType(byRefVal.ElementType, expectedPtr.ElementType)
+                && NativeScalarValueLayout.Width(expectedPtr.ElementType) != null)
+                return true;
+            if (value is AddressOf { Target: LocalVariable { Type: { } addrT } }
+                && SameType(addrT, expectedPtr.ElementType)
+                && NativeScalarValueLayout.Width(expectedPtr.ElementType) != null)
+                return true;
+            return false;
         }
         if (expected is GenericParameterTypeAnalysisContext expectedGp)
         {

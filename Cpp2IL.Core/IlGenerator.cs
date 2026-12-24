@@ -2027,6 +2027,19 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Box, actualGp.ToTypeSignature().ToTypeDefOrRef());
                 return;
             }
+            if (expectedType is PointerTypeAnalysisContext expectedPtrType
+                && actualOpType is ByRefTypeAnalysisContext actualByRefType
+                && NativeMethodInfoDispatchRecovery.SameType(actualByRefType.ElementType, expectedPtrType.ElementType)
+                && NativeScalarValueLayout.Width(expectedPtrType.ElementType) != null)
+            {
+                var pinnedLocal = new CilLocalVariable(new PinnedTypeSignature(actualByRefType.ElementType.ToTypeSignature().MakeByReferenceType()));
+                method.CilMethodBody!.LocalVariables.Add(pinnedLocal);
+                LoadOperand(operand, method, locals, writeLine, actualByRefType);
+                instructions.Add(CilOpCodes.Stloc, pinnedLocal);
+                instructions.Add(CilOpCodes.Ldloc, pinnedLocal);
+                instructions.Add(CilOpCodes.Conv_U);
+                return;
+            }
             if (expectedType is GenericParameterTypeAnalysisContext expectedGp
                 && actualOpType is { IsValueType: false } and not GenericParameterTypeAnalysisContext)
             {

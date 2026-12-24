@@ -118,7 +118,7 @@ internal static class NativeOutlinedHelperRecovery
         var cache = Caches.GetValue(app, _ => new AppCache());
         return cache.KnownReturnRegister.GetOrAdd(address, va =>
         {
-            if (cache.MathHelper.GetOrAdd(va, a => ProveUcrtPowf(app, a)) is { } math && !math.IsVoid)
+            if (cache.MathHelper.GetOrAdd(va, a => ProveMathHelper(app, a)) is { } math && !math.IsVoid)
                 return convention.ReturnRegister(math);
             if (cache.StaticGetter.GetOrAdd(va, a => ProveOutlinedStaticGetter(app, a)) is { } sg)
             {
@@ -241,7 +241,7 @@ internal static class NativeOutlinedHelperRecovery
     {
         var resolved = cache.OutlinedIcall.GetOrAdd(targetVa, va => ProveOutlinedInternalCall(method.AppContext, va))
             ?? cache.TailWrapper.GetOrAdd(targetVa, va => ProveTailForwardingWrapper(method.AppContext, va))
-            ?? cache.MathHelper.GetOrAdd(targetVa, va => ProveUcrtPowf(method.AppContext, va))
+            ?? cache.MathHelper.GetOrAdd(targetVa, va => ProveMathHelper(method.AppContext, va))
             ?? (MethodAnalysisContext?)cache.LtcgClone.GetOrAdd(targetVa, va => ProveLtcgConstantMethodInfoClone(method.AppContext, va));
         if (resolved == null || ReferenceEquals(resolved, method) || resolved.IsAbstract || convention.ReturnsViaHiddenBuffer(resolved))
             return false;
@@ -806,6 +806,202 @@ internal static class NativeOutlinedHelperRecovery
             || (long)body[6].MemoryDisplacement64 != MetadataResolver.VTableOffset64 + 8) return false;
         if (body[7].Mnemonic != Mnemonic.Jmp || body[7].Op0Kind != OpKind.Register || body[7].Op0Register != NativeReg.R8) return false;
         return true;
+    }
+
+    private static MethodAnalysisContext? ProveMathHelper(ApplicationAnalysisContext app, ulong address) =>
+        ProveUcrtPowf(app, address)
+        ?? ProveUcrtCosf(app, address)
+        ?? ProveUcrtExpf(app, address)
+        ?? ProveIl2CppRoundf(app, address);
+
+    private static MethodAnalysisContext? FindSingleMathMethod(ApplicationAnalysisContext app, string name, int paramCount)
+    {
+        foreach (var asm in app.Assemblies)
+        {
+            var mathf = asm.GetTypeByFullName("UnityEngine.Mathf") ?? asm.GetTypeByFullName("System.MathF");
+            if (mathf == null) continue;
+            var found = mathf.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name && m.Parameters.Count == paramCount
+                && m.Parameters.All(p => p.ParameterType.FullName == "System.Single")
+                && m.ReturnType.FullName == "System.Single");
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    // Recognizer C2: MSVC UCRT `cosf(float)` -> `UnityEngine.Mathf::Cos(float)` (or `System.MathF::Cos`).
+    private static MethodAnalysisContext? ProveUcrtCosf(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe) return null;
+        if (!pe.TryReadReadOnlyExecutableBytes(address, 1024, out var bytes) || bytes.Length < 128) return null;
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        decoder.IP = address;
+
+        var sawInfMask = false;
+        var sawCvtS2D = false;
+        var sawCvtD2S = false;
+        var sawBtr63 = false;
+        var sawPiOver4 = false;
+        var sawTwoOverPi = false;
+        var sawPiOver2Hi = false;
+        var taylorCount = 0;
+        var sawCosQuadrantShift = false;
+        var sawSinfTinyConst = false;
+        var prevAddEax1 = false;
+
+        for (var i = 0; i < 180 && decoder.IP < address + (ulong)bytes.Length; i++)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid) break;
+
+            if (ins.Mnemonic == Mnemonic.Cvtss2sd && ins.Op0Register == NativeReg.XMM0) sawCvtS2D = true;
+            if (ins.Mnemonic == Mnemonic.Cvtsd2ss && ins.Op0Register == NativeReg.XMM0) sawCvtD2S = true;
+            if (ins.Mnemonic == Mnemonic.Btr && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FUL) sawBtr63 = true;
+
+            if (ins.Mnemonic == Mnemonic.Add && ins.Op0Kind == OpKind.Register && ins.Op0Register == NativeReg.EAX
+                && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 1)
+            {
+                prevAddEax1 = true;
+                continue;
+            }
+            if (prevAddEax1 && ins.Mnemonic == Mnemonic.And && ins.Op0Kind == OpKind.Register && ins.Op0Register == NativeReg.EAX
+                && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 2)
+                sawCosQuadrantShift = true;
+            prevAddEax1 = false;
+
+            if (ins.Op1Kind.IsImmediate())
+            {
+                var imm = ins.GetImmediate(1);
+                if (imm == 0x7F800000UL) sawInfMask = true;
+                if (imm == 0x3FE921FB54442D18UL) sawPiOver4 = true;
+                if (imm == 0x3F20000000000000UL) sawSinfTinyConst = true;
+            }
+            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8
+                && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 8, out var raw) && raw.Length == 8)
+            {
+                var bits = BitConverter.ToUInt64(raw, 0);
+                if (bits == 0x3FE921FB54442D18UL) sawPiOver4 = true;
+                else if (bits == 0x3FE45F306DC9C883UL) sawTwoOverPi = true;
+                else if (bits == 0x3FF921FB54400000UL) sawPiOver2Hi = true;
+                else if (bits is 0xBFC5555555555555UL or 0x3F81111111111111UL or 0xBF2A01A01A01A01AUL or 0xBE927E4FB7789F5CUL)
+                    taylorCount++;
+                else if (bits == 0x3F20000000000000UL) sawSinfTinyConst = true;
+            }
+        }
+
+        if (!sawInfMask || !sawCvtS2D || !sawCvtD2S || !sawBtr63 || !sawPiOver4 || !sawTwoOverPi
+            || !sawPiOver2Hi || taylorCount < 2 || !sawCosQuadrantShift || sawSinfTinyConst)
+            return null;
+
+        return FindSingleMathMethod(app, "Cos", 1);
+    }
+
+    // Recognizer C3: MSVC UCRT `expf(float)` -> `UnityEngine.Mathf::Exp(float)` (or `System.MathF::Exp`).
+    private static MethodAnalysisContext? ProveUcrtExpf(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe) return null;
+        if (!pe.TryReadReadOnlyExecutableBytes(address, 512, out var bytes) || bytes.Length < 80) return null;
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        decoder.IP = address;
+
+        var sawCvtS2D = false;
+        var sawCvtD2S = false;
+        var saw64OverLn2 = false;
+        var sawLn2Over64 = false;
+        var sawOneSixth = false;
+        var sawHalf = false;
+        var sawExpBias = false;
+        var sawExpShift = false;
+        var sawMask63 = false;
+
+        for (var i = 0; i < 100 && decoder.IP < address + (ulong)bytes.Length; i++)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid) break;
+
+            if (ins.Mnemonic == Mnemonic.Cvtss2sd && ins.Op0Register == NativeReg.XMM0) sawCvtS2D = true;
+            if (ins.Mnemonic == Mnemonic.Cvtsd2ss && ins.Op0Register == NativeReg.XMM0) sawCvtD2S = true;
+            if (ins.Mnemonic == Mnemonic.Add && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FFUL) sawExpBias = true;
+            if (ins.Mnemonic == Mnemonic.Shl && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x34UL) sawExpShift = true;
+            if (ins.Mnemonic == Mnemonic.And && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FUL) sawMask63 = true;
+
+            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8
+                && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 8, out var raw) && raw.Length == 8)
+            {
+                var bits = BitConverter.ToUInt64(raw, 0);
+                if (bits == 0x40571547652B82FEUL) saw64OverLn2 = true;
+                else if (bits == 0x3F862E42FEFA39EFUL) sawLn2Over64 = true;
+                else if (bits == 0x3FC5555555555555UL) sawOneSixth = true;
+                else if (bits == 0x3FE0000000000000UL) sawHalf = true;
+            }
+        }
+
+        if (!sawCvtS2D || !sawCvtD2S || !saw64OverLn2 || !sawLn2Over64 || !sawOneSixth || !sawHalf
+            || !sawExpBias || !sawExpShift || !sawMask63)
+            return null;
+
+        return FindSingleMathMethod(app, "Exp", 1);
+    }
+
+    // Recognizer C4: IL2CPP `il2cpp_codegen_roundf(float)` -> `UnityEngine.Mathf::Round(float)` (banker's rounding).
+    private static MethodAnalysisContext? ProveIl2CppRoundf(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe) return null;
+        var cfg = DecodeBoundedFunction(pe, address, 64);
+        if (cfg == null || cfg.Instructions.Count < 25) return null;
+
+        var sawCvtS2D = false;
+        var sawZeroCmp = false;
+        var modfCalls = 0;
+        var sawPosHalfD = false;
+        var sawNegHalfD = false;
+        var sawAddOneF = false;
+        var sawSubOneF = false;
+        var sawAddHalfF = false;
+        var sawSubHalfF = false;
+        var sawParityTest = false;
+        var sawFloorOrCeil = false;
+
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ins.Mnemonic == Mnemonic.Cvtss2sd) sawCvtS2D = true;
+            if (ins.Mnemonic is Mnemonic.Comiss or Mnemonic.Ucomiss) sawZeroCmp = true;
+            if (ins.Mnemonic == Mnemonic.Test && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 1) sawParityTest = true;
+
+            if (ins.Mnemonic is Mnemonic.Call or Mnemonic.Jmp && ins.Op0Kind == OpKind.NearBranch64)
+            {
+                var target = ins.NearBranchTarget;
+                if (app.MethodsByAddress.TryGetValue(target, out var targets))
+                {
+                    if (targets.Any(m => m.Name == "ModF" && m.DeclaringType?.FullName == "System.Math"))
+                        modfCalls++;
+                    if (targets.Any(m => m.Name is "Floor" or "Ceiling"))
+                        sawFloorOrCeil = true;
+                }
+            }
+
+            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8
+                && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 8, out var raw8) && raw8.Length == 8)
+            {
+                var bits = BitConverter.ToUInt64(raw8, 0);
+                if (bits == 0x3FE0000000000000UL) sawPosHalfD = true;
+                else if (bits == 0xBFE0000000000000UL) sawNegHalfD = true;
+            }
+            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 4
+                && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 4, out var raw4) && raw4.Length == 4)
+            {
+                var bits = BitConverter.ToUInt32(raw4, 0);
+                if (ins.Mnemonic == Mnemonic.Addss && bits == 0x3F800000U) sawAddOneF = true;
+                else if (ins.Mnemonic == Mnemonic.Subss && bits == 0x3F800000U) sawSubOneF = true;
+                else if (ins.Mnemonic == Mnemonic.Addss && bits == 0x3F000000U) sawAddHalfF = true;
+                else if (ins.Mnemonic == Mnemonic.Subss && bits == 0x3F000000U) sawSubHalfF = true;
+            }
+        }
+
+        if (!sawCvtS2D || !sawZeroCmp || modfCalls < 2 || !sawPosHalfD || !sawNegHalfD
+            || !sawAddOneF || !sawSubOneF || !sawAddHalfF || !sawSubHalfF || !sawParityTest || !sawFloorOrCeil)
+            return null;
+
+        return FindSingleMathMethod(app, "Round", 1);
     }
 
     // Recognizer C: MSVC UCRT `powf(float, float)` -> `UnityEngine.Mathf::Pow(float, float)` (or `System.MathF::Pow`),
