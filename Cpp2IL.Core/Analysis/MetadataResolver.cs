@@ -1582,6 +1582,13 @@ public static class MetadataResolver
             if (NativeGenericMethodCallRecovery.IsSupported(method.AppContext) && singleTargetMethod is ConcreteGenericMethodAnalysisContext)
                 continue;
 
+            // An ICF-folded instance/parameterized target whose entire body is a proven 0-arg static
+            // getter (e.g. Vector2.get_zero() folded into MousePositionDebug.GetMouseClickPosition(float))
+            // must not bind bogus incoming registers as `this`/parameters.
+            if ((!singleTargetMethod.IsStatic || singleTargetMethod.Parameters.Count > 0)
+                && NativeOutlinedHelperRecovery.TryRecoverStaticGetterAt(method, callInstruction, target))
+                continue;
+
             callInstruction.SetOperand(0, singleTargetMethod);
             singleTargetMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, singleTargetMethod);
         }

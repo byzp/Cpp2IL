@@ -141,6 +141,18 @@ internal static class NativeOutlinedHelperRecovery
         });
     }
 
+    internal static bool TryRecoverStaticGetterAt(MethodAnalysisContext method, ISIL.Instruction call, ulong targetVa)
+    {
+        if (method.AppContext.Binary is not PE { is32Bit: false }
+            || method.AppContext.InstructionSet is not X86InstructionSet
+            || method.AppContext.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention)
+            return false;
+        var cfg = method.ControlFlowGraph;
+        if (cfg == null) return false;
+        var cache = Caches.GetValue(method.AppContext, _ => new AppCache());
+        return TryRecoverStaticGetter(method, cfg, call, targetVa, convention, cache);
+    }
+
     internal static bool IsOutlinedStaticGetter(ApplicationAnalysisContext app, ulong address)
     {
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
@@ -668,18 +680,53 @@ internal static class NativeOutlinedHelperRecovery
         idx++;
 
         // `mov/movzx/movsx/movss/movsd retReg, [rS + fieldOff]`
-        var fieldLoad = body[idx];
-        if (fieldLoad.Op0Kind != OpKind.Register || fieldLoad.Op1Kind != OpKind.Memory
-            || fieldLoad.MemoryBase != rS || fieldLoad.MemoryIndex != NativeReg.None)
-            return null;
-        var isFpLoad = fieldLoad.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd;
-        var isIntLoad = fieldLoad.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx;
-        if (!isFpLoad && !isIntLoad) return null;
-        if (isFpLoad && fieldLoad.Op0Register != NativeReg.XMM0) return null;
-        if (isIntLoad && fieldLoad.Op0Register.GetFullRegister() != NativeReg.RAX) return null;
-        var loadWidth = fieldLoad.MemorySize.GetSize();
-        var fieldOff = checked((long)fieldLoad.MemoryDisplacement64);
-        idx++;
+        // OR 8-byte float-pair load: `movss rA, [rS + offA]; movss rB, [rS + offB]; unpcklps rLo, rHi; movq rax, rLo`
+        // (e.g. UnityEngine.Vector2.get_zero() returning Vector2.zeroVector in rax).
+        var isFpLoad = false;
+        var isFloatPairLoad = false;
+        var loadWidth = 0;
+        long fieldOff = 0;
+
+        if (idx + 3 < body.Count
+            && body[idx].Mnemonic == Mnemonic.Movss && body[idx].Op0Kind == OpKind.Register && body[idx].Op1Kind == OpKind.Memory
+            && body[idx].MemoryBase == rS && body[idx].MemoryIndex == NativeReg.None
+            && body[idx + 1].Mnemonic == Mnemonic.Movss && body[idx + 1].Op0Kind == OpKind.Register && body[idx + 1].Op1Kind == OpKind.Memory
+            && body[idx + 1].MemoryBase == rS && body[idx + 1].MemoryIndex == NativeReg.None
+            && body[idx + 2].Mnemonic == Mnemonic.Unpcklps && body[idx + 2].Op0Kind == OpKind.Register && body[idx + 2].Op1Kind == OpKind.Register
+            && body[idx + 3].Mnemonic == Mnemonic.Movq && body[idx + 3].Op0Kind == OpKind.Register && body[idx + 3].Op0Register == NativeReg.RAX
+            && body[idx + 3].Op1Kind == OpKind.Register && body[idx + 3].Op1Register == body[idx + 2].Op0Register)
+        {
+            var r0 = body[idx].Op0Register;
+            var o0 = unchecked((long)body[idx].MemoryDisplacement64);
+            var r1 = body[idx + 1].Op0Register;
+            var o1 = unchecked((long)body[idx + 1].MemoryDisplacement64);
+            var loReg = body[idx + 2].Op0Register;
+            var hiReg = body[idx + 2].Op1Register;
+            long loOff, hiOff;
+            if (loReg == r0 && hiReg == r1) { loOff = o0; hiOff = o1; }
+            else if (loReg == r1 && hiReg == r0) { loOff = o1; hiOff = o0; }
+            else return null;
+            if (hiOff != loOff + 4) return null;
+            isFloatPairLoad = true;
+            loadWidth = 8;
+            fieldOff = loOff;
+            idx += 4;
+        }
+        else
+        {
+            var fieldLoad = body[idx];
+            if (fieldLoad.Op0Kind != OpKind.Register || fieldLoad.Op1Kind != OpKind.Memory
+                || fieldLoad.MemoryBase != rS || fieldLoad.MemoryIndex != NativeReg.None)
+                return null;
+            isFpLoad = fieldLoad.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd;
+            var isIntLoad = fieldLoad.Mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx;
+            if (!isFpLoad && !isIntLoad) return null;
+            if (isFpLoad && fieldLoad.Op0Register != NativeReg.XMM0) return null;
+            if (isIntLoad && fieldLoad.Op0Register.GetFullRegister() != NativeReg.RAX) return null;
+            loadWidth = fieldLoad.MemorySize.GetSize();
+            fieldOff = checked((long)fieldLoad.MemoryDisplacement64);
+            idx++;
+        }
 
         // Epilogue: `[add rsp, frameSize]; ret`
         if (hasFrame)
@@ -705,10 +752,21 @@ internal static class NativeOutlinedHelperRecovery
         if (field == null) return null;
 
         var ft = field.FieldType;
-        var expectedWidth = !ft.IsValueType ? 8 : NativeScalarValueLayout.Width(ft);
-        if (expectedWidth == null || expectedWidth.Value != loadWidth) return null;
-        var fieldIsFp = ft.FullName is "System.Single" or "System.Double";
-        if (fieldIsFp != isFpLoad) return null;
+        if (isFloatPairLoad)
+        {
+            if (!ft.IsValueType || ft.IsEnumType || TypeSizes.UnboxedSize(ft, 8) != 8) return null;
+            var instFields = ft.Fields.Where(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0).OrderBy(f => f.Offset).ToArray();
+            if (instFields.Length != 2 || instFields[0].Offset != 0 || instFields[1].Offset != 4
+                || instFields[0].FieldType.FullName != "System.Single" || instFields[1].FieldType.FullName != "System.Single")
+                return null;
+        }
+        else
+        {
+            var expectedWidth = !ft.IsValueType ? 8 : NativeScalarValueLayout.Width(ft);
+            if (expectedWidth == null || expectedWidth.Value != loadWidth) return null;
+            var fieldIsFp = ft.FullName is "System.Single" or "System.Double";
+            if (fieldIsFp != isFpLoad) return null;
+        }
 
         // Check for a unique 0-arg static getter `get_*` whose backing field matches `field`.
         MethodAnalysisContext? uniqueGetter = null;
@@ -719,7 +777,8 @@ internal static class NativeOutlinedHelperRecovery
                 var propName = m.Name.Substring(4);
                 return field.Name == $"<{propName}>k__BackingField"
                     || field.Name.Equals("_" + propName, StringComparison.OrdinalIgnoreCase)
-                    || field.Name.Equals(propName, StringComparison.OrdinalIgnoreCase);
+                    || field.Name.Equals(propName, StringComparison.OrdinalIgnoreCase)
+                    || (isFloatPairLoad && field.Name.Equals(propName + "Vector", StringComparison.OrdinalIgnoreCase));
             })
             .ToArray();
         if (getterCands.Length == 1)
