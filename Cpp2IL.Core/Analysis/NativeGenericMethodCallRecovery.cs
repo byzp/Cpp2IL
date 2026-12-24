@@ -75,9 +75,38 @@ internal static class NativeGenericMethodCallRecovery
                 else
                 {
                     var expected = convention.ResolveForManaged(target);
-                    if (expected.Any(argument => argument is not Register) || !convention.HasManagedArgumentLayout(rebound, target)
-                        || rebound.NativeArgumentRegisters is not { } identities || identities.Count != expected.Length
-                        || !identities.SequenceEqual(expected.Cast<Register>().Select(register => register.Name))) continue;
+                    if (expected.Any(argument => argument is not Register)
+                        || rebound.NativeArgumentRegisters is not { } identities) continue;
+                    var expectedNames = expected.Cast<Register>().Select(register => register.Name).ToArray();
+                    if (identities.Count == expectedNames.Length
+                        && identities.SequenceEqual(expectedNames)
+                        && convention.HasManagedArgumentLayout(rebound, target))
+                    {
+                        // exact managed argument layout
+                    }
+                    else if (identities.Count > expectedNames.Length
+                        && expectedNames.All(name => identities.Contains(name)))
+                    {
+                        // Remap from trimmed raw register list (e.g. when X86RegisterInputs trimmed r9
+                        // from an unmapped LTCG duplicate before it was matched to its canonical shared body).
+                        var mapped = new List<IOperand>(firstArg + expectedNames.Length);
+                        for (var k = 0; k < firstArg; k++) mapped.Add(rebound.Operands[k]);
+                        var ok = true;
+                        foreach (var reqName in expectedNames)
+                        {
+                            var idx = identities.IndexOf(reqName);
+                            if (idx < 0 || firstArg + idx >= rebound.Operands.Count) { ok = false; break; }
+                            mapped.Add(rebound.Operands[firstArg + idx]);
+                        }
+                        if (!ok) continue;
+                        rebound.SetOperands(mapped);
+                        rebound.NativeArgumentRegisters = expectedNames.ToList();
+                        rebound.NativeStackArgumentOffsets = null;
+                    }
+                    else
+                    {
+                        continue;
+                    }
                 }
                 var count = target.Parameters.Count + (target.IsStatic ? 0 : 1);
                 if (rebound.Operands.Count != firstArg + count + 1

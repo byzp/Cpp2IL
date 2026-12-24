@@ -1439,8 +1439,8 @@ internal static class NativeOutlinedHelperRecovery
             if (origVa != 0 && origVa != targetVa && method.AppContext.MethodsByAddress.ContainsKey(origVa)
                 && cache.ExactDuplicates.GetOrAdd((targetVa, origVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2)))
             {
-                call.SetOperand(0, new Immediate(unchecked((long)origVa)));
-                return true;
+                if (RewriteDuplicateCallTarget(method, call, origVa))
+                    return true;
             }
         }
 
@@ -1485,33 +1485,53 @@ internal static class NativeOutlinedHelperRecovery
             }
             if (matchedVa != 0)
             {
-                call.SetOperand(0, new Immediate(unchecked((long)matchedVa)));
-                return true;
+                return RewriteDuplicateCallTarget(method, call, matchedVa);
             }
         }
 
         return false;
     }
 
+    private static bool RewriteDuplicateCallTarget(MethodAnalysisContext method, ISIL.Instruction call, ulong canonicalVa)
+    {
+        if (!method.AppContext.MethodsByAddress.TryGetValue(canonicalVa, out var targets) || targets.Count == 0)
+            return false;
+        if (targets.All(t => t.IsVoid) && call.OpCode == OpCode.Call)
+        {
+            // Unmapped calls are lifted as `Call target, rax, args...`; convert to CallVoid when the
+            // canonical target is void and the dummy rax destination is unused.
+            if (call.Operands.Count >= 2 && call.Operands[1] is LocalVariable dummyRet
+                && method.ControlFlowGraph!.Instructions.Any(other => !ReferenceEquals(other, call) && DeadCodeEliminator.UsedLocals(other).Contains(dummyRet)))
+                return false;
+            call.OpCode = OpCode.CallVoid;
+            call.RemoveOperandAt(1);
+        }
+        call.SetOperand(0, new Immediate(unchecked((long)canonicalVa)));
+        return true;
+    }
+
     private static bool AreExactCfgDuplicates(PE pe, ulong vaA, ulong vaB)
     {
         var cfgA = DecodeBoundedFunction(pe, vaA, 256);
         var cfgB = DecodeBoundedFunction(pe, vaB, 256);
-        if (cfgA == null || cfgB == null || cfgA.Instructions.Count == 0 || cfgA.Instructions.Count != cfgB.Instructions.Count)
+        if (cfgA == null || cfgB == null) return false;
+        var listA = cfgA.Instructions.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
+        var listB = cfgB.Instructions.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
+        if (listA.Count == 0 || listA.Count != listB.Count)
             return false;
 
-        var idxA = new Dictionary<ulong, int>(cfgA.Instructions.Count);
-        var idxB = new Dictionary<ulong, int>(cfgB.Instructions.Count);
-        for (var i = 0; i < cfgA.Instructions.Count; i++)
+        var idxA = new Dictionary<ulong, int>(listA.Count);
+        var idxB = new Dictionary<ulong, int>(listB.Count);
+        for (var i = 0; i < listA.Count; i++)
         {
-            idxA[cfgA.Instructions[i].IP] = i;
-            idxB[cfgB.Instructions[i].IP] = i;
+            idxA[listA[i].IP] = i;
+            idxB[listB[i].IP] = i;
         }
 
-        for (var i = 0; i < cfgA.Instructions.Count; i++)
+        for (var i = 0; i < listA.Count; i++)
         {
-            var a = cfgA.Instructions[i];
-            var b = cfgB.Instructions[i];
+            var a = listA[i];
+            var b = listB[i];
             if (a.Mnemonic != b.Mnemonic || a.OpCount != b.OpCount || a.FlowControl != b.FlowControl)
                 return false;
             for (var op = 0; op < a.OpCount; op++)

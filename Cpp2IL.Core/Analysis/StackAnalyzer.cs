@@ -95,44 +95,33 @@ public class StackAnalyzer
                 var end = (long)start + widthBytes;
                 if (start >= 0 || end > 0) continue;
 
-                // Collect non-overlapping scalar writes covering [start .. end) before loadIdx in the same call-free segment.
+                // Collect non-overlapping scalar writes covering [start .. end) before loadIdx in the same call-free segment
+                // (or across dominating call-free predecessor chains / non-clobbering diamonds such as inline GC write barriers).
                 // Also support a base 128-bit zero store covering remaining/padding bytes alongside >=1 scalar write
-                // (e.g. inlined `Nullable<TimeSpan>(value)`: `movups [rsp+20h], zero128; mov [rsp+28h], rbx; mov byte [rsp+20h], 1`).
+                // (e.g. inlined `Nullable<TimeSpan>(value)`), and boundary-straddling constant integer writes.
                 var covered = new bool[widthBytes];
-                var writes = new List<(int Idx, Instruction Ins, int RelOff, int WidthBits, bool IsFp, IOperand Value)>();
+                var writes = new List<(int Idx, Instruction? Ins, int RelOff, int WidthBits, bool IsFp, IOperand Value, bool IsConstSlice)>();
                 Instruction? baseZero128 = null;
-                for (var k = loadIdx - 1; k >= 0; k--)
+                var crossBlockOrSliced = false;
+                var hitBlocker = ScanBlockBackward(insns, loadIdx - 1, true, start, end, widthBytes, covered, writes, ref baseZero128, ref crossBlockOrSliced);
+
+                if (!hitBlocker && baseZero128 == null && !covered.All(x => x))
                 {
-                    var prev = insns[k];
-                    if (prev.IsCall || prev.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
-                        break;
-                    if (prev is { OpCode: OpCode.Move, Operands: [StackOffset ws, var wval] }
-                        && ws.Offset >= start && ws.Offset < end)
+                    var curBlk = block;
+                    var visitedPreds = new HashSet<Block> { block };
+                    for (var step = 0; step < 12 && !covered.All(x => x); step++)
                     {
-                        if (ws.Offset == start && ws.WidthBits == packSlot.WidthBits && widthBytes == 16
-                            && (wval is VectorZeroLiteral || IsZeroVectorRegInBlock(insns, k, wval)))
-                        {
-                            baseZero128 = prev;
-                            for (var b = 0; b < widthBytes; b++) covered[b] = true;
-                            break;
-                        }
-                        if (ws.WidthBits is not (8 or 16 or 32 or 64)) break;
-                        var rel = ws.Offset - start;
-                        var wb = ws.WidthBits / 8;
-                        if (rel + wb > widthBytes) break;
-                        var alreadyCovered = false;
-                        for (var b = rel; b < rel + wb; b++) if (covered[b]) { alreadyCovered = true; break; }
-                        if (alreadyCovered) continue;
-                        for (var b = rel; b < rel + wb; b++) covered[b] = true;
-                        writes.Add((k, prev, rel, ws.WidthBits, ws.IsFloatingPoint, wval));
-                        if (covered.All(x => x)) break;
-                    }
-                    else if (prev.Operands.Any(o => o is StackOffset so && so.Offset < end && (long)so.Offset + System.Math.Max(1, so.WidthBits / 8) > start))
-                    {
-                        break;
+                        var nextBlk = FindUniqueDominatingPredecessor(curBlk, start, end);
+                        if (nextBlk == null || !visitedPreds.Add(nextBlk)) break;
+                        crossBlockOrSliced = true;
+                        var blocked = ScanBlockBackward(nextBlk.Instructions, nextBlk.Instructions.Count - 1, false,
+                            start, end, widthBytes, covered, writes, ref baseZero128, ref crossBlockOrSliced);
+                        if (blocked) break;
+                        curBlk = nextBlk;
                     }
                 }
                 if ((baseZero128 == null ? writes.Count < 2 : writes.Count < 1) || !covered.All(x => x)) continue;
+                if (crossBlockOrSliced && baseZero128 != null) continue;
 
                 // Find the unique consuming store `Move [dstBase + dstOff](W*8), vecReg` OR `Move stack[dstOff](W*8), vecReg` after loadIdx.
                 var storeIdx = -1;
@@ -146,7 +135,7 @@ public class StackAnalyzer
                         break;
                     if (storeIdx < 0)
                     {
-                        if (cur is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register, Index: null, Scale: 0, IsLocalStorage: false } dm, Register sr] }
+                        if (cur is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: Register, Index: null, Scale: 0 } dm, Register sr] }
                             && sr.Number == vecReg.Number && dm.WidthBits == packSlot.WidthBits && dm.RequiredAlignment == 0)
                         {
                             storeIdx = j;
@@ -183,52 +172,261 @@ public class StackAnalyzer
                     if (!consumerOk) continue;
                 }
 
-                // Verify [start .. end) never escapes via AddressOf anywhere in the CFG, is never read after
-                // loadIdx in this block before being overwritten, and is never read before being overwritten in any successor.
+                // Verify [start .. end) never escapes via AddressOf anywhere in the CFG (exempting
+                // inline Boehm GC write-barrier card-table shift `lea reg, [stack]; shr reg, 12` which
+                // never dereferences the stack slot).
                 var hasAddressEscape = false;
-                foreach (var ins in graph.Instructions)
+                foreach (var b in graph.Blocks)
                 {
-                    foreach (var op in ins.Operands)
+                    for (var bi = 0; bi < b.Instructions.Count; bi++)
                     {
-                        if (op is AddressOf { Target: StackOffset ao } && ao.Offset < end && (long)ao.Offset + 1 > start)
-                        { hasAddressEscape = true; break; }
+                        var ins = b.Instructions[bi];
+                        foreach (var op in ins.Operands)
+                        {
+                            if (op is AddressOf { Target: StackOffset ao } && ao.Offset < end && (long)ao.Offset + 1 > start)
+                            {
+                                if (ins is { OpCode: OpCode.Move, Operands: [Register addrReg, AddressOf] }
+                                    && IsWriteBarrierCardAddressOnly(b.Instructions, bi, addrReg))
+                                    continue;
+                                hasAddressEscape = true; break;
+                            }
+                        }
+                        if (hasAddressEscape) break;
                     }
                     if (hasAddressEscape) break;
                 }
                 if (hasAddressEscape) continue;
 
-                // Ensure no instruction in `block` between writes[min] and loadIdx reads [start..end) outside writes/loadIdx,
-                // and no instruction after loadIdx reads [start..end) before a full overwrite.
-                if (!StackWindowDeadAfter(block, loadIdx + 1, start, end)) continue;
+                // For the same-block write-forwarding rewrite (which mutates w.Ins), verify [start..end) is dead after loadIdx.
+                // For cross-block / const-sliced unpacking (which keeps all original writes intact and only unpacks
+                // loadIdx + storeIdx into constituent scalar loads/stores), [start..end) remains untouched!
+                if (!crossBlockOrSliced && !StackWindowDeadAfter(block, loadIdx + 1, start, end)) continue;
 
-                // Rewrite: snapshot each scalar write at its original point, nop the wide load (and baseZero128),
-                // and unpack the wide destination store into optional 128-bit zero-init + exact constituent scalar stores!
                 writes.Sort((a, b) => a.RelOff.CompareTo(b.RelOff));
                 var storeIns = insns[storeIdx];
-                var unpacked = new List<Instruction>(writes.Count + (baseZero128 != null ? 1 : 0));
-                if (baseZero128 != null)
+                if (crossBlockOrSliced)
                 {
-                    baseZero128.OpCode = OpCode.Nop;
-                    baseZero128.SetOperands();
-                    var zeroDst = new MemoryOperand(dstMem.Base, addend: dstMem.Addend) { WidthBits = 128 };
-                    unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, zeroDst, new VectorZeroLiteral()));
+                    // Unpack wide load at loadIdx into constituent scalar loads (or sliced constants) into fresh snaps,
+                    // and unpack wide store at storeIdx into constituent scalar stores from those snaps.
+                    var loadUnpacked = new List<Instruction>(writes.Count);
+                    var storeUnpacked = new List<Instruction>(writes.Count);
+                    foreach (var w in writes)
+                    {
+                        var snap = new Register(null, "packed_snap_" + (++snapCounter));
+                        IOperand subSrc = w.IsConstSlice
+                            ? w.Value
+                            : new StackOffset(start + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp };
+                        loadUnpacked.Add(new Instruction(insns[loadIdx].Index, OpCode.Move, snap, subSrc));
+                        IOperand subDst = dstStackSlot is { } ds
+                            ? new StackOffset(ds.Offset + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp }
+                            : new MemoryOperand(dstMem.Base, addend: dstMem.Addend + w.RelOff)
+                            { IsLocalStorage = dstMem.IsLocalStorage, WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp };
+                        storeUnpacked.Add(new Instruction(storeIns.Index, OpCode.Move, subDst, snap));
+                    }
+                    insns[loadIdx].OpCode = OpCode.Nop;
+                    insns[loadIdx].SetOperands();
+                    storeIns.OpCode = OpCode.Nop;
+                    storeIns.SetOperands();
+                    insns.InsertRange(loadIdx + 1, loadUnpacked);
+                    storeIdx += loadUnpacked.Count;
+                    insns.InsertRange(storeIdx + 1, storeUnpacked);
+                    loadIdx = storeIdx + storeUnpacked.Count;
                 }
-                foreach (var w in writes)
+                else
                 {
-                    var snap = new Register(null, "packed_snap_" + (++snapCounter));
-                    w.Ins.SetOperand(0, snap);
-                    IOperand subDst = dstStackSlot is { } ds
-                        ? new StackOffset(ds.Offset + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp }
-                        : new MemoryOperand(dstMem.Base, addend: dstMem.Addend + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp };
-                    unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, subDst, snap));
+                    // Rewrite: snapshot each scalar write at its original point, nop the wide load (and baseZero128),
+                    // and unpack the wide destination store into optional 128-bit zero-init + exact constituent scalar stores!
+                    var unpacked = new List<Instruction>(writes.Count + (baseZero128 != null ? 1 : 0));
+                    if (baseZero128 != null)
+                    {
+                        baseZero128.OpCode = OpCode.Nop;
+                        baseZero128.SetOperands();
+                        var zeroDst = new MemoryOperand(dstMem.Base, addend: dstMem.Addend) { WidthBits = 128 };
+                        unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, zeroDst, new VectorZeroLiteral()));
+                    }
+                    foreach (var w in writes)
+                    {
+                        var snap = new Register(null, "packed_snap_" + (++snapCounter));
+                        w.Ins!.SetOperand(0, snap);
+                        IOperand subDst = dstStackSlot is { } ds
+                            ? new StackOffset(ds.Offset + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp }
+                            : new MemoryOperand(dstMem.Base, addend: dstMem.Addend + w.RelOff)
+                            { IsLocalStorage = dstMem.IsLocalStorage, WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp };
+                        unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, subDst, snap));
+                    }
+                    insns[loadIdx].OpCode = OpCode.Nop;
+                    insns[loadIdx].SetOperands();
+                    storeIns.OpCode = OpCode.Nop;
+                    storeIns.SetOperands();
+                    insns.InsertRange(storeIdx + 1, unpacked);
+                    loadIdx = storeIdx + unpacked.Count;
                 }
-                insns[loadIdx].OpCode = OpCode.Nop;
-                insns[loadIdx].SetOperands();
-                storeIns.OpCode = OpCode.Nop;
-                storeIns.SetOperands();
-                insns.InsertRange(storeIdx + 1, unpacked);
-                loadIdx = storeIdx + unpacked.Count;
             }
+        }
+
+        static bool ScanBlockBackward(
+            List<Instruction> scanInsns,
+            int fromIdx,
+            bool allowBaseZero128,
+            int start,
+            long end,
+            int widthBytes,
+            bool[] covered,
+            List<(int Idx, Instruction? Ins, int RelOff, int WidthBits, bool IsFp, IOperand Value, bool IsConstSlice)> writes,
+            ref Instruction? baseZero128,
+            ref bool crossBlockOrSliced)
+        {
+            for (var k = fromIdx; k >= 0; k--)
+            {
+                var prev = scanInsns[k];
+                if (prev.IsCall || prev.OpCode is OpCode.IndirectCall)
+                    return true;
+                if (prev.OpCode is OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                {
+                    if (allowBaseZero128) return true;
+                    continue; // trailing terminator of a predecessor block
+                }
+                if (prev is { OpCode: OpCode.Move, Operands: [StackOffset ws, var wval] }
+                    && ws.Offset < end && (long)ws.Offset + System.Math.Max(1, ws.WidthBits / 8) > start)
+                {
+                    if (allowBaseZero128 && ws.Offset == start && ws.WidthBits == widthBytes * 8 && widthBytes == 16
+                        && (wval is VectorZeroLiteral || IsZeroVectorRegInBlock(scanInsns, k, wval)))
+                    {
+                        baseZero128 = prev;
+                        for (var b = 0; b < widthBytes; b++) covered[b] = true;
+                        return false;
+                    }
+                    if (ws.WidthBits is not (8 or 16 or 32 or 64)) return true;
+                    var wb = ws.WidthBits / 8;
+                    if (ws.Offset >= start && (long)ws.Offset + wb <= end)
+                    {
+                        var rel = ws.Offset - start;
+                        var alreadyCovered = false;
+                        for (var b = rel; b < rel + wb; b++) if (covered[b]) { alreadyCovered = true; break; }
+                        if (alreadyCovered) continue;
+                        for (var b = rel; b < rel + wb; b++) covered[b] = true;
+                        writes.Add((k, prev, rel, ws.WidthBits, ws.IsFloatingPoint, wval, false));
+                        if (covered.All(x => x)) return false;
+                    }
+                    else if (wval is Immediate imm)
+                    {
+                        // Boundary-straddling constant integer write (e.g. `mov qword ptr [rsp+5Ch], -1`):
+                        // slice the overlapping bytes inside [start..end) if aligned to 1/2/4 bytes.
+                        var ovStart = System.Math.Max(start, ws.Offset);
+                        var ovEnd = System.Math.Min(end, (long)ws.Offset + wb);
+                        var ovLen = (int)(ovEnd - ovStart);
+                        if (ovLen is not (1 or 2 or 4)) return true;
+                        var rel = ovStart - start;
+                        var alreadyCovered = false;
+                        for (var b = rel; b < rel + ovLen; b++) if (covered[b]) { alreadyCovered = true; break; }
+                        if (alreadyCovered) continue;
+                        var shiftBits = (ovStart - ws.Offset) * 8;
+                        var mask = ovLen == 4 ? 0xFFFFFFFFUL : (1UL << (ovLen * 8)) - 1UL;
+                        var slicedBits = (unchecked((ulong)imm.Value) >> shiftBits) & mask;
+                        var slicedVal = ovLen == 4 ? unchecked((long)(int)(uint)slicedBits) : unchecked((long)slicedBits);
+                        for (var b = rel; b < rel + ovLen; b++) covered[b] = true;
+                        crossBlockOrSliced = true;
+                        writes.Add((k, null, rel, ovLen * 8, false, new Immediate(slicedVal), true));
+                        if (covered.All(x => x)) return false;
+                    }
+                    else
+                    {
+                        return true;
+                    }
+                }
+                else if (prev.Operands.Any(o => o is StackOffset so && so.Offset < end && (long)so.Offset + System.Math.Max(1, so.WidthBits / 8) > start))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static Block? FindUniqueDominatingPredecessor(Block block, int start, long end)
+        {
+            if (block.Predecessors.Count == 1)
+                return block.Predecessors[0];
+            if (block.Predecessors.Count != 2)
+                return null;
+            // Handle call-free non-clobbering diamonds (e.g. inline Boehm GC write-barrier branch + CAS loop):
+            // check if one predecessor `dom` is the sole external entry of all paths into the other predecessor.
+            for (var pick = 0; pick < 2; pick++)
+            {
+                var dom = block.Predecessors[pick];
+                var other = block.Predecessors[1 - pick];
+                var region = new HashSet<Block>();
+                var q = new Queue<Block>();
+                q.Enqueue(other);
+                var ok = true;
+                while (q.Count > 0 && ok)
+                {
+                    var cur = q.Dequeue();
+                    if (cur == dom) continue;
+                    if (!region.Add(cur)) continue;
+                    if (region.Count > 8 || cur.Predecessors.Count == 0) { ok = false; break; }
+                    foreach (var ins in cur.Instructions)
+                    {
+                        if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) { ok = false; break; }
+                        if (ins.Destination is StackOffset ws && ws.Offset < end && (long)ws.Offset + System.Math.Max(1, ws.WidthBits / 8) > start)
+                        { ok = false; break; }
+                    }
+                    if (!ok) break;
+                    foreach (var p in cur.Predecessors) q.Enqueue(p);
+                }
+                if (ok && region.Count > 0)
+                    return dom;
+            }
+            return null;
+        }
+
+        static bool IsWriteBarrierCardAddressOnly(List<Instruction> blockInsns, int addrIdx, Register addrReg)
+        {
+            // Inline Boehm GC write barrier computes `lea r8, [stack]; shr r8, 0Ch` in the same block,
+            // lifted by X86InstructionSet.AddIntegerShift as:
+            //   IntegerExtract     TEMP_SHIFT_INPUT, r8, 64, 0, 0
+            //   ShiftRightUnsigned TEMP_SHIFT_RESULT, TEMP_SHIFT_INPUT, 12
+            //   IntegerInsert      r8, r8, TEMP_SHIFT_RESULT, 64, 0
+            // never dereferencing or storing the raw stack address.
+            Register? shiftInput = null;
+            Register? shiftResult = null;
+            for (var i = addrIdx + 1; i < blockInsns.Count; i++)
+            {
+                var ins = blockInsns[i];
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                    return false;
+                if (ins is { OpCode: OpCode.ShiftRight or OpCode.ShiftRightUnsigned, Operands: [Register dst, Register src, Immediate { Value: 12 }] }
+                    && dst.Number == addrReg.Number && src.Number == addrReg.Number)
+                    return true;
+                if (shiftInput == null && ins is { OpCode: OpCode.IntegerExtract, Operands: [Register extDst, Register extSrc, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+                    && extSrc.Number == addrReg.Number)
+                {
+                    shiftInput = extDst;
+                    continue;
+                }
+                if (shiftInput != null && shiftResult == null
+                    && ins is { OpCode: OpCode.ShiftRightUnsigned, Operands: [Register shDst, Register shSrc, Immediate { Value: 12 }] }
+                    && shSrc.Number == shiftInput.Value.Number)
+                {
+                    shiftResult = shDst;
+                    continue;
+                }
+                if (shiftResult != null
+                    && ins is { OpCode: OpCode.IntegerInsert, Operands: [Register insDst, Register insPrev, Register insVal, Immediate { Value: 64 }, Immediate { Value: 0 }] }
+                    && insDst.Number == addrReg.Number && insPrev.Number == addrReg.Number && insVal.Number == shiftResult.Value.Number)
+                    return true;
+                // Any other read or write of addrReg or shiftInput disqualifies it.
+                if (ins.Destination is Register d && d.Number == addrReg.Number) return false;
+                foreach (var op in ins.Operands)
+                {
+                    if (op is Register r && (r.Number == addrReg.Number || (shiftInput != null && r.Number == shiftInput.Value.Number)))
+                        return false;
+                    if (op is MemoryOperand m && ((m.Base is Register mb && mb.Number == addrReg.Number) || (m.Index is Register mi && mi.Number == addrReg.Number)))
+                        return false;
+                    if (op is AddressOf { Target: MemoryOperand am } && ((am.Base is Register ab && ab.Number == addrReg.Number) || (am.Index is Register ai && ai.Number == addrReg.Number)))
+                        return false;
+                }
+            }
+            return false;
         }
 
         static bool IsZeroVectorRegInBlock(List<Instruction> insns, int beforeIdx, IOperand op)

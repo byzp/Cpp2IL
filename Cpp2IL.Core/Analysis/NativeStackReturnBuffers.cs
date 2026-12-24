@@ -118,6 +118,7 @@ internal static class NativeStackReturnBuffers
         }
         NativeReturnBufferInitialization.Verify(method, storageTypes);
         BindLocalStructCopies(method, graph, storageTypes);
+        BindDisjointStructSpills(method, graph, storageTypes);
     }
 
     // Recognizes complete piecewise copies of a bound >8B return buffer into another private
@@ -296,6 +297,163 @@ internal static class NativeStackReturnBuffers
                     {
                         WidthBits = stack.WidthBits, RequiredAlignment = clearedAlign,
                         IsFloatingPoint = stack.IsFloatingPoint, SignExtend = stack.SignExtend, ClearUpper32 = stack.ClearUpper32,
+                    });
+                }
+            }
+        }
+    }
+
+    // Recognizes complete scatter-spills of a bound >8B return buffer into disjoint private stack
+    // slots (e.g. 40B RenderTargetIdentifier spilled to [rbp-68h] (+0,16B), [rbp-58h] (+16,16B),
+    // [rsp+68h] (+32,8B)) and replaces them with one typed storage local so downstream reassembly
+    // becomes a contiguous whole-struct copy.
+    private static void BindDisjointStructSpills(MethodAnalysisContext method, ISILControlFlowGraph graph,
+        Dictionary<string, TypeAnalysisContext> storageTypes)
+    {
+        if (storageTypes.Count == 0) return;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+
+        var storageSizes = new Dictionary<string, (TypeAnalysisContext Type, int Size)>();
+        foreach (var pair in storageTypes)
+        {
+            var sz = TypeSizes.UnboxedSize(pair.Value, ptrSize);
+            if (sz is > 8 and <= 4096)
+                storageSizes[pair.Key] = (pair.Value, (int)sz);
+        }
+        if (storageSizes.Count == 0) return;
+
+        var spillCount = 0;
+        foreach (var block in graph.Blocks)
+        {
+            var body = block.Instructions.ToArray();
+            for (var startIdx = 0; startIdx < body.Length; startIdx++)
+            {
+                if (body[startIdx] is not { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 8 or 16 or 32 or 64 or 128 } firstDest, Register firstSrcReg] })
+                    continue;
+                if (firstDest.Offset >= 0 || (long)firstDest.Offset + firstDest.WidthBits / 8 > 0) continue;
+                var firstLoadIdx = FindChunkLoadInBlock(body, startIdx, firstSrcReg, storageSizes, out var srcStorageOpt, out var firstSrcOff);
+                if (firstLoadIdx < 0 || srcStorageOpt is not { } srcStorage) continue;
+                if (body[firstLoadIdx].Operands[1] is not MemoryOperand firstLoadMem || firstLoadMem.WidthBits != firstDest.WidthBits) continue;
+
+                var (type, size) = storageSizes[srcStorage.Name];
+                if (!NativeStackValueArguments.IsManagedWholeValueLayout(type))
+                {
+                    try { NativeStackValueArguments.RequireStorageLayout(type, emitted: false, allowReferences: true); }
+                    catch (DecompilerException) { continue; }
+                }
+
+                var covered = new bool[size];
+                var chunks = new List<(Instruction Store, Instruction Load, int SlotOff, int SrcOff, int WidthBytes)>();
+                var valid = true;
+
+                for (var cur = startIdx; cur < body.Length; cur++)
+                {
+                    var ins = body[cur];
+                    if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                    { valid = false; break; }
+                    if (ins.Destination is MemoryOperand { Base: Register wb } && wb.Name == srcStorage.Name)
+                    { valid = false; break; }
+
+                    if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 8 or 16 or 32 or 64 or 128 } destSlot, Register srcReg] }
+                        && destSlot.Offset < 0 && (long)destSlot.Offset + destSlot.WidthBits / 8 <= 0)
+                    {
+                        var loadIdx = FindChunkLoadInBlock(body, cur, srcReg, storageSizes, out var curSrcOpt, out var curSrcOff);
+                        if (loadIdx >= 0 && curSrcOpt is { } curSrc && curSrc.Name == srcStorage.Name
+                            && body[loadIdx].Operands[1] is MemoryOperand loadMem && loadMem.WidthBits == destSlot.WidthBits)
+                        {
+                            var w = destSlot.WidthBits / 8;
+                            if (curSrcOff < 0 || curSrcOff + w > size) { valid = false; break; }
+                            // Ensure destination slot doesn't overlap any previously recorded chunk slot.
+                            if (chunks.Any(c => destSlot.Offset < c.SlotOff + c.WidthBytes && c.SlotOff < destSlot.Offset + w))
+                            { valid = false; break; }
+                            for (var b = curSrcOff; b < curSrcOff + w; b++)
+                            {
+                                if (covered[b]) { valid = false; break; }
+                                covered[b] = true;
+                            }
+                            if (!valid) break;
+                            chunks.Add((ins, body[loadIdx], destSlot.Offset, curSrcOff, w));
+                            if (covered.All(x => x)) break;
+                            continue;
+                        }
+                    }
+                }
+
+                if (!valid || chunks.Count < 2 || !covered.All(x => x)) continue;
+
+                // Verify across the ENTIRE CFG that:
+                //  (1) NO other instruction writes any byte overlapping any chunk's stack window,
+                //  (2) NO AddressOf touches any chunk's stack window,
+                //  (3) EVERY read overlapping a chunk's stack window stays strictly inside one chunk window.
+                var storeSet = new HashSet<Instruction>(chunks.Select(c => c.Store));
+                var readsToRewrite = new List<(Instruction Ins, int OpIdx, int SrcDelta, StackOffset OrigSlot)>();
+                var cfgValid = true;
+                foreach (var ins in graph.Instructions)
+                {
+                    if (storeSet.Contains(ins)) continue;
+                    for (var oi = 0; oi < ins.Operands.Count; oi++)
+                    {
+                        var op = ins.Operands[oi];
+                        if (op is AddressOf { Target: StackOffset ao })
+                        {
+                            if (chunks.Any(c => ao.Offset >= c.SlotOff && ao.Offset < c.SlotOff + c.WidthBytes))
+                            { cfgValid = false; break; }
+                            continue;
+                        }
+                        if (op is not StackOffset s) continue;
+                        var sw = System.Math.Max(1, s.WidthBits / 8);
+                        var overlapping = chunks.Where(c => s.Offset < c.SlotOff + c.WidthBytes && c.SlotOff < s.Offset + sw).ToArray();
+                        if (overlapping.Length == 0) continue;
+                        // Reject any write to these stack windows outside our scatter-spill.
+                        if (oi == 0 && ins.Destination is StackOffset)
+                        { cfgValid = false; break; }
+                        if (overlapping.Length != 1 || s.WidthBits <= 0)
+                        { cfgValid = false; break; }
+                        var chunk = overlapping[0];
+                        if (s.Offset < chunk.SlotOff || s.Offset + sw > chunk.SlotOff + chunk.WidthBytes)
+                        { cfgValid = false; break; }
+                        readsToRewrite.Add((ins, oi, chunk.SrcOff + (s.Offset - chunk.SlotOff), s));
+                    }
+                    if (!cfgValid) break;
+                }
+                if (!cfgValid || readsToRewrite.Count == 0) continue;
+
+                var spillStorage = new Register(null, "native_stack_spill_" + ++spillCount) { IsStorage = true };
+                storageTypes[spillStorage.Name] = type;
+                storageSizes[spillStorage.Name] = (type, size);
+                method.PutExtraData(TypesKey, storageTypes);
+
+                // NOP unused chunk loads & scatter stores, replace first store with whole-struct Move spillStorage, srcStorage.
+                foreach (var load in chunks.Select(c => c.Load).Distinct())
+                {
+                    if (load.Destination is Register loadReg)
+                    {
+                        var lIdx = System.Array.IndexOf(body, load);
+                        var usedElsewhere = false;
+                        for (var k = lIdx + 1; k < body.Length; k++)
+                        {
+                            var cand = body[k];
+                            if (storeSet.Contains(cand)) continue;
+                            if (cand.Operands.Any(o => o is Register r && r.Number == loadReg.Number && !ReferenceEquals(o, cand.Destination)))
+                            { usedElsewhere = true; break; }
+                            if (cand.Destination is Register dr && dr.Number == loadReg.Number) break;
+                        }
+                        if (!usedElsewhere) { load.OpCode = OpCode.Nop; load.SetOperands(); }
+                    }
+                }
+                foreach (var c in chunks) { c.Store.OpCode = OpCode.Nop; c.Store.SetOperands(); }
+                chunks[0].Store.OpCode = OpCode.Move;
+                chunks[0].Store.SetOperands(spillStorage, srcStorage);
+
+                foreach (var (rIns, rOi, srcDelta, origSlot) in readsToRewrite)
+                {
+                    var clearedAlign = origSlot.RequiredAlignment != 0 && method.AppContext.Binary is PE { is32Bit: false }
+                        && origSlot.WidthBits == 128 && origSlot.RequiredAlignment == 16 && ((long)origSlot.Offset + 8) % 16 == 0
+                        ? 0 : origSlot.RequiredAlignment;
+                    rIns.SetOperand(rOi, new MemoryOperand(spillStorage, addend: srcDelta)
+                    {
+                        WidthBits = origSlot.WidthBits, RequiredAlignment = clearedAlign,
+                        IsFloatingPoint = origSlot.IsFloatingPoint, SignExtend = origSlot.SignExtend, ClearUpper32 = origSlot.ClearUpper32,
                     });
                 }
             }

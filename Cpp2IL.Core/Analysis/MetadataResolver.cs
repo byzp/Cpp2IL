@@ -431,8 +431,9 @@ public static class MetadataResolver
         if (!TryCollectContiguousScalarLeaves(srcBase.Type, srcMem.Addend, 16, ptrSize, out var srcLeaves)) return false;
         if (!TryCollectContiguousScalarLeaves(dstBase.Type, dstAddend, 16, ptrSize, out var dstLeaves)) return false;
 
-        // Require matching relative offsets, widths, and scalar types (or float/int exact match).
-        if (srcLeaves.Count != dstLeaves.Count || srcLeaves.Count < 2) return false;
+        // Require matching relative offsets, widths, and field types (skipping unoccupied alignment padding).
+        if (srcLeaves.Count != dstLeaves.Count || srcLeaves.Count < 1) return false;
+        if (srcLeaves.Count == 1 && srcLeaves[0].WidthBytes >= 16) return false;
         for (var i = 0; i < srcLeaves.Count; i++)
         {
             var sRel = srcLeaves[i].AbsoluteOffset - srcMem.Addend;
@@ -541,17 +542,20 @@ public static class MetadataResolver
             if (staticOwner != null) break;
         }
 
-        if (leaves.Count < 2) return false;
+        if (leaves.Count < 1) return false;
         leaves.Sort((a, b) => a.AbsoluteOffset.CompareTo(b.AbsoluteOffset));
         long cursor = start;
         foreach (var leaf in leaves)
         {
-            if (leaf.AbsoluteOffset != cursor) return false;
-            if (!leaf.LeafType.IsValueType || NativeScalarValueLayout.Width(leaf.LeafType) != leaf.WidthBytes)
-                return false;
-            cursor += leaf.WidthBytes;
+            // Allow unoccupied alignment-padding gaps (leaf.AbsoluteOffset > cursor) since every field
+            // overlapping [start .. end) was collected; reject any overlapping or out-of-range fields.
+            if (leaf.AbsoluteOffset < cursor || leaf.AbsoluteOffset + leaf.WidthBytes > end) return false;
+            var isScalar = leaf.LeafType.IsValueType && NativeScalarValueLayout.Width(leaf.LeafType) == leaf.WidthBytes;
+            var isRef = !leaf.LeafType.IsValueType && leaf.WidthBytes == ptrSize && NativeReferenceValueCopies.IsReference(leaf.LeafType);
+            if (!isScalar && !isRef) return false;
+            cursor = leaf.AbsoluteOffset + leaf.WidthBytes;
         }
-        return cursor == end;
+        return cursor <= end;
     }
 
     // When MSVC zeroes a scalar struct field plus adjacent trailing alignment padding in one
