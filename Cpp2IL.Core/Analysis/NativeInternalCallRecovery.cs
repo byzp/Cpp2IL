@@ -79,19 +79,33 @@ internal static class NativeInternalCallRecovery
             }
         }
 
+        var hoistedLoads = new List<(Block LoadBlock, int LoadIdx, Register PtrReg)>();
         while (true)
         {
             var matched = false;
             foreach (var slowBlock in graph.Blocks.ToArray())
             {
                 if (!graph.Blocks.Contains(slowBlock)) continue;
-                if (TryRecoverDiamond(method, graph, keys, convention, slowBlock, copyStackState))
+                if (TryRecoverDiamond(method, graph, keys, convention, slowBlock, copyStackState, hoistedLoads))
                 {
                     matched = true;
                     anyChanged = true;
                 }
             }
             if (!matched) break;
+        }
+
+        // After all diamonds are recovered, nop any CSE-hoisted cache loads whose destination register
+        // is now completely dead along every outgoing path.
+        foreach (var (loadBlock, loadIdx, ptrReg) in hoistedLoads)
+        {
+            if (loadIdx >= 0 && loadIdx < loadBlock.Instructions.Count
+                && loadBlock.Instructions[loadIdx].OpCode != OpCode.Nop
+                && IsRegisterDeadAfterCall(loadBlock, loadIdx, ptrReg, null))
+            {
+                loadBlock.Instructions[loadIdx].OpCode = OpCode.Nop;
+                loadBlock.Instructions[loadIdx].SetOperands();
+            }
         }
 
         if (anyChanged)
@@ -108,7 +122,8 @@ internal static class NativeInternalCallRecovery
         BaseKeyFunctionAddresses keys,
         Utils.BaseCallingConventionResolver convention,
         Block slowBlock,
-        Action<Instruction, Instruction> copyStackState)
+        Action<Instruction, Instruction> copyStackState,
+        List<(Block LoadBlock, int LoadIdx, Register PtrReg)> hoistedLoads)
     {
         // slowBlock must have exactly 1 predecessor (checkBlock).
         // Note: ISILControlFlowGraph splits a new block after every Call, so the post-call null test
@@ -140,17 +155,17 @@ internal static class NativeInternalCallRecovery
         if (!TryMatchStoreBlock(storeBlock, out var cacheAddr, out var storePtrReg, out var callBlock, allowSharedStore: true))
             return false;
 
-        // 4. Verify checkBlock: loads ptrReg = [cacheAddr], tests ptrReg == 0 -> slowBlock / callBlock.
+        // 4. Verify checkBlock: loads ptrReg = [cacheAddr] (in checkBlock or hoisted into a dominating block), tests ptrReg == 0 -> slowBlock / callBlock.
         if (!TryMatchCheckBlock(graph, checkBlock, slowBlock, callBlock, cacheAddr, storePtrReg,
-                out var ptrReg, out var loadIdx, out var testStartIdx))
+                out var ptrReg, out var loadBlock, out var loadIdx, out var testStartIdx))
             return false;
 
         // 5. Verify callBlock: either a single 2-pred diamond OR a closed multi-arm tail-merged fan-in
         //    where EVERY predecessor of callBlock is either a checkBlock or a storeBlock for the EXACT SAME
         //    (cacheAddr, ptrReg, resolvedMethod).
-        var matchedChecks = new List<(Block Check, Block Slow, int LoadIdx, int TestStartIdx)>
+        var matchedChecks = new List<(Block Check, Block Slow, Block LoadBlock, int LoadIdx, int TestStartIdx)>
         {
-            (checkBlock, slowBlock, loadIdx, testStartIdx)
+            (checkBlock, slowBlock, loadBlock, loadIdx, testStartIdx)
         };
         var matchedStores = new List<Block> { storeBlock };
 
@@ -175,10 +190,15 @@ internal static class NativeInternalCallRecovery
         Register? retReg = resolvedMethod.IsVoid ? null : convention.ReturnRegister(resolvedMethod);
         if (isTailCall)
         {
-            if (resolvedMethod.IsVoid != method.IsVoid)
-                return false;
-            if (!resolvedMethod.IsVoid)
+            if (method.IsVoid)
             {
+                if (!resolvedMethod.IsVoid && convention.ReturnsViaHiddenBuffer(resolvedMethod))
+                    return false;
+            }
+            else
+            {
+                if (resolvedMethod.IsVoid)
+                    return false;
                 if (retReg!.Value.Name != convention.ReturnRegister(method).Name)
                     return false;
                 if (convention.ReturnsViaHiddenBuffer(resolvedMethod) != convention.ReturnsViaHiddenBuffer(method))
@@ -225,7 +245,7 @@ internal static class NativeInternalCallRecovery
         {
             // Append Return immediately after the converted tail call.
             Instruction retIns;
-            if (resolvedMethod.IsVoid)
+            if (method.IsVoid)
             {
                 retIns = new Instruction(dispatchIns.Index, OpCode.Return);
             }
@@ -251,10 +271,17 @@ internal static class NativeInternalCallRecovery
         }
 
         // 9. Remove cache load + null-test + branch in every matched checkBlock, rewiring directly to callBlock.
-        foreach (var (chk, slw, lIdx, tIdx) in matchedChecks)
+        foreach (var (chk, slw, lBlk, lIdx, tIdx) in matchedChecks)
         {
-            chk.Instructions[lIdx].OpCode = OpCode.Nop;
-            chk.Instructions[lIdx].SetOperands();
+            if (lBlk == chk)
+            {
+                chk.Instructions[lIdx].OpCode = OpCode.Nop;
+                chk.Instructions[lIdx].SetOperands();
+            }
+            else
+            {
+                hoistedLoads.Add((lBlk, lIdx, ptrReg));
+            }
             for (var i = tIdx; i < chk.Instructions.Count - 1; i++)
             {
                 chk.Instructions[i].OpCode = OpCode.Nop;
@@ -487,12 +514,12 @@ internal static class NativeInternalCallRecovery
         long cacheAddr,
         Register ptrReg,
         MethodAnalysisContext resolvedMethod,
-        out List<(Block Check, Block Slow, int LoadIdx, int TestStartIdx)> checks,
+        out List<(Block Check, Block Slow, Block LoadBlock, int LoadIdx, int TestStartIdx)> checks,
         out List<Block> stores)
     {
         checks = [];
         stores = [];
-        var checkMap = new Dictionary<Block, (Block Slow, int LoadIdx, int TestStartIdx)>();
+        var checkMap = new Dictionary<Block, (Block Slow, Block LoadBlock, int LoadIdx, int TestStartIdx)>();
         var storeSet = new HashSet<Block>();
 
         foreach (var pred in callBlock.Predecessors)
@@ -507,10 +534,10 @@ internal static class NativeInternalCallRecovery
             {
                 var otherSucc = pred.Successors.FirstOrDefault(s => s != callBlock);
                 if (otherSucc != null
-                    && TryMatchCheckBlock(graph, pred, otherSucc, callBlock, cacheAddr, ptrReg, out var chkPtr, out var lIdx, out var tIdx)
+                    && TryMatchCheckBlock(graph, pred, otherSucc, callBlock, cacheAddr, ptrReg, out var chkPtr, out var lBlk, out var lIdx, out var tIdx)
                     && chkPtr.Number == ptrReg.Number)
                 {
-                    checkMap[pred] = (otherSucc, lIdx, tIdx);
+                    checkMap[pred] = (otherSucc, lBlk, lIdx, tIdx);
                     continue;
                 }
             }
@@ -525,7 +552,7 @@ internal static class NativeInternalCallRecovery
         foreach (var kv in checkMap)
         {
             var chk = kv.Key;
-            var (slw, lIdx, tIdx) = kv.Value;
+            var (slw, lBlk, lIdx, tIdx) = kv.Value;
             if (slw.Predecessors.Count != 1 || slw.Predecessors[0] != chk) return false;
             if (!TryMatchSlowBlock(method, graph, keys, slw, out var armNameVa, out var armMethod, out var armStore, out var armThrow))
                 return false;
@@ -543,7 +570,7 @@ internal static class NativeInternalCallRecovery
                 cur = cur.Successors[0];
             }
             slowToStoreSource.Add(lastBeforeStore);
-            checks.Add((chk, slw, lIdx, tIdx));
+            checks.Add((chk, slw, lBlk, lIdx, tIdx));
         }
 
         // Every predecessor of every storeBlock in storeSet must come exclusively from one of the verified slow arms.
@@ -607,10 +634,12 @@ internal static class NativeInternalCallRecovery
         long cacheAddr,
         Register expectedPtrReg,
         out Register ptrReg,
+        out Block loadBlock,
         out int loadIdx,
         out int testStartIdx)
     {
         ptrReg = default;
+        loadBlock = checkBlock;
         loadIdx = -1;
         testStartIdx = -1;
 
@@ -629,28 +658,103 @@ internal static class NativeInternalCallRecovery
                 break;
             }
         }
-        if (loadIdx < 0 || ptrReg.Number != expectedPtrReg.Number)
+        if (loadIdx >= 0)
+        {
+            if (ptrReg.Number != expectedPtrReg.Number) return false;
+            if (!TryMatchZeroBranch(graph, checkBlock, ptrReg, loadIdx + 1, out var zeroBlock, out var nonZeroBlock, out testStartIdx))
+                return false;
+            if (zeroBlock != slowBlock || nonZeroBlock != callBlock) return false;
+
+            // Any instructions between loadIdx and testStartIdx must NOT read or write ptrReg and must not call/branch.
+            var foundPtrReg = ptrReg;
+            for (var i = loadIdx + 1; i < testStartIdx; i++)
+            {
+                var ins = insns[i];
+                if (ins.OpCode == OpCode.Nop) continue;
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
+                    return false;
+                if (ins.Operands.Any(o => ReferencesRegister(o, foundPtrReg)))
+                    return false;
+            }
+            return true;
+        }
+
+        // Fallback: CSE-hoisted `mov ptrReg, [cacheAddr]` in a dominating predecessor block!
+        if (!TryMatchZeroBranch(graph, checkBlock, expectedPtrReg, 0, out var hZero, out var hNonZero, out testStartIdx))
+            return false;
+        if (hZero != slowBlock || hNonZero != callBlock)
             return false;
 
-        if (!TryMatchZeroBranch(graph, checkBlock, ptrReg, loadIdx + 1, out var zeroBlock, out var nonZeroBlock, out testStartIdx))
-            return false;
-
-        if (zeroBlock != slowBlock || nonZeroBlock != callBlock)
-            return false;
-
-        // Any instructions between loadIdx and testStartIdx must NOT read or write ptrReg and must not call/branch.
-        var foundPtrReg = ptrReg;
-        for (var i = loadIdx + 1; i < testStartIdx; i++)
+        // Nothing in checkBlock before testStartIdx may read/write expectedPtrReg or call/store to [cacheAddr].
+        for (var i = 0; i < testStartIdx; i++)
         {
             var ins = insns[i];
             if (ins.OpCode == OpCode.Nop) continue;
             if (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
                 return false;
-            if (ins.Operands.Any(o => ReferencesRegister(o, foundPtrReg)))
+            if (ins.Operands.Any(o => ReferencesRegister(o, expectedPtrReg)))
+                return false;
+            if (ins.Destination is MemoryOperand { Base: null, Index: null, Scale: 0 } wm && wm.Addend == cacheAddr)
                 return false;
         }
 
+        var dom = new DominatorInfo(graph);
+        var cur = checkBlock;
+        var hops = 0;
+        while (hops++ < 16 && dom.ImmediateDominators.TryGetValue(cur, out var idom) && idom != null && idom != cur && idom != graph.EntryBlock)
+        {
+            cur = idom;
+            for (var i = cur.Instructions.Count - 1; i >= 0; i--)
+            {
+                var ins = cur.Instructions[i];
+                if (ins is { OpCode: OpCode.Move, Operands: [Register dst, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem] }
+                    && dst.Number == expectedPtrReg.Number && mem.Addend == cacheAddr)
+                {
+                    if (HoistedLoadReachesUnmodified(cur, i, checkBlock, expectedPtrReg, cacheAddr))
+                    {
+                        ptrReg = expectedPtrReg;
+                        loadBlock = cur;
+                        loadIdx = i;
+                        return true;
+                    }
+                    return false;
+                }
+                if (ins.Destination is Register wd && wd.Number == expectedPtrReg.Number) return false;
+                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return false;
+            }
+        }
+        return false;
+    }
+
+    private static bool HoistedLoadReachesUnmodified(Block loadBlock, int loadIdx, Block checkBlock, Register ptrReg, long cacheAddr)
+    {
+        for (var i = loadIdx + 1; i < loadBlock.Instructions.Count; i++)
+            if (ClobbersHoisted(loadBlock.Instructions[i], ptrReg, cacheAddr)) return false;
+
+        // Backward BFS from checkBlock's predecessors back to loadBlock: every path entering checkBlock
+        // from loadBlock must pass only through blocks that do not clobber ptrReg or [cacheAddr].
+        var seen = new HashSet<Block> { loadBlock };
+        var stack = new Stack<Block>();
+        foreach (var pred in checkBlock.Predecessors) stack.Push(pred);
+        while (stack.Count > 0)
+        {
+            var b = stack.Pop();
+            if (!seen.Add(b)) continue;
+            foreach (var ins in b.Instructions)
+                if (ClobbersHoisted(ins, ptrReg, cacheAddr)) return false;
+            if (b.Predecessors.Count == 0) return false;
+            foreach (var pred in b.Predecessors) stack.Push(pred);
+        }
         return true;
+
+        static bool ClobbersHoisted(Instruction ins, Register reg, long cacheAddr)
+        {
+            if (ins.OpCode == OpCode.Nop) return false;
+            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return true;
+            if (ins.Destination is Register wd && wd.Number == reg.Number) return true;
+            if (ins.Destination is MemoryOperand { Base: null, Index: null, Scale: 0 } wm && wm.Addend == cacheAddr) return true;
+            return false;
+        }
     }
 
     private static bool TryMatchZeroBranch(

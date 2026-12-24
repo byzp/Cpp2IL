@@ -128,11 +128,16 @@ public static class DelegateInvokeRecovery
 
         // the receiver register holds invoke_impl_this rather than the delegate itself
         var argBase = invoke.IsVoid ? 1 : 2;
+        var rawBufferOp = returnsViaBuffer && thisSlotOffset == 1 ? call.Operands[argBase] : null;
         call.SetOperand(argBase + thisSlotOffset, delegateLocal);
 
         callingConventions.RemapRawArguments(call, invoke);
         if (returnsViaBuffer)
+        {
             callingConventions.AddNativeReturnBuffer(call, invoke);
+            if (rawBufferOp != null)
+                call.SetOperand(call.Operands.Count - 1, rawBufferOp);
+        }
     }
 
     private static void RewriteTailJumpAsInvoke(MethodAnalysisContext method, Graphs.Block block, int idx,

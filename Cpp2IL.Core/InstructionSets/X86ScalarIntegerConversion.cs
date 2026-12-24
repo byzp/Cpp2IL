@@ -11,15 +11,34 @@ namespace Cpp2IL.Core.InstructionSets;
 // and every surviving use consumes only the low single-precision result.
 internal static class X86ScalarIntegerConversion
 {
-    internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context)
+    internal static HashSet<int> Find(IReadOnlyList<Instruction> body, MethodAnalysisContext context,
+        IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
+        ISet<int>? nonReturning = null)
     {
         var result = new HashSet<int>();
         if (body.Count == 0) return result;
         // Collect all branch target IPs so we never look back across a control-flow merge.
         var branchTargets = new HashSet<ulong>();
-        foreach (var ins in body)
+        var dispatchJumps = new HashSet<int>();
+        if (dispatches != null)
         {
-            if (ins.FlowControl == FlowControl.IndirectBranch) return result;
+            foreach (var d in dispatches.Values)
+            {
+                dispatchJumps.Add(d.Lookup + 2);
+                foreach (var t in d.Targets) branchTargets.Add(t);
+            }
+        }
+        for (var i = 0; i < body.Count; i++)
+        {
+            var ins = body[i];
+            if (ins.FlowControl == FlowControl.IndirectBranch && !dispatchJumps.Contains(i))
+            {
+                // Allow indirect tail-jumps (`jmp reg` where reg is not computed from a jump table),
+                // since an indirect tail-call exits the function rather than branching back into `body`.
+                if (ins.Mnemonic != Mnemonic.Jmp || ins.Op0Kind != OpKind.Register)
+                    return result;
+                continue;
+            }
             if (ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
                 && ins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                 branchTargets.Add(ins.NearBranchTarget);
@@ -52,7 +71,7 @@ internal static class X86ScalarIntegerConversion
                         || producer.Op1Kind == OpKind.Memory && producer.MemorySize.GetSize() == 4);
                 break;
             }
-            if (initialized && X86ScalarFloatResults.CanRepresent(body, index, context, 32))
+            if (initialized && X86ScalarFloatResults.CanRepresent(body, index, context, 32, dispatches, nonReturning))
                 result.Add(index);
         }
         return result;

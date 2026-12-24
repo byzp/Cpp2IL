@@ -21,22 +21,26 @@ internal static class X86ScalarFloatResults
         _ => null
     };
 
-    internal static bool CanRepresent(IReadOnlyList<Instruction> body, int conversion, MethodAnalysisContext context, int precision)
+    internal static bool CanRepresent(IReadOnlyList<Instruction> body, int conversion, MethodAnalysisContext context, int precision,
+        IReadOnlyDictionary<int, X86JumpTableRecovery.Dispatch>? dispatches = null,
+        ISet<int>? nonReturning = null)
     {
-        var register = body[conversion].Op0Register.GetFullRegister();
+        var startRegister = body[conversion].Op0Register.GetFullRegister();
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
             .ToDictionary(group => group.Key, group => group.First().index);
-        var pending = new Queue<(int Index, int Precision)>();
-        var seen = new HashSet<(int, int)>();
+        var dispatchTargets = dispatches?.Values.ToDictionary(d => d.Lookup + 2, d => d.Targets);
+        var registerInputs = X86RegisterInputs.ForApplication(context.AppContext);
+        var pending = new Queue<(int Index, Register Reg, int Precision)>();
+        var seen = new HashSet<(int, Register, int)>();
         var info = new InstructionInfoFactory();
-        pending.Enqueue((conversion + 1, precision));
+        pending.Enqueue((conversion + 1, startRegister, precision));
         while (pending.Count > 0)
         {
             var state = pending.Dequeue();
-            var (index, width) = state;
+            var (index, register, width) = state;
             if (index >= body.Count)
             {
-                if (!ValidReturn(width)) return false;
+                if (!ValidReturn(register, width)) return false;
                 continue;
             }
             if (!seen.Add(state)) continue;
@@ -52,36 +56,81 @@ internal static class X86ScalarFloatResults
                 continue;
             if (instruction.FlowControl == FlowControl.Return)
             {
-                if (!ValidReturn(width)) return false;
+                if (!ValidReturn(register, width)) return false;
                 continue;
+            }
+            if (instruction.FlowControl == FlowControl.IndirectBranch)
+            {
+                if (dispatchTargets != null && dispatchTargets.TryGetValue(index, out var jtTargets))
+                {
+                    foreach (var t in jtTargets)
+                    {
+                        if (!addresses.TryGetValue(t, out var dest)) return false;
+                        pending.Enqueue((dest, register, width));
+                    }
+                    continue;
+                }
+                return false;
             }
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall
                 || instruction.FlowControl == FlowControl.UnconditionalBranch && !addresses.ContainsKey(instruction.NearBranchTarget))
             {
-                if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
-                    || !context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)) return false;
-                foreach (var callee in callees)
+                if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64))
+                    return false;
+                if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees))
                 {
-                    var arguments = new X64CallingConventionResolver().ResolveForManaged(callee);
-                    for (var parameter = 0; parameter < callee.Parameters.Count; parameter++)
+                    var regName = X86Utils.GetRegisterName(register);
+                    foreach (var callee in callees)
                     {
-                        var slot = parameter + (callee.IsStatic ? 0 : 1);
-                        if (slot < arguments.Length && arguments[slot] is ISIL.Register argument
-                            && argument.Name == X86Utils.GetRegisterName(body[conversion].Op0Register)
-                            && FloatingWidth(callee.Parameters[parameter].ParameterType.FullName) != width) return false;
+                        var arguments = new X64CallingConventionResolver().ResolveForManaged(callee);
+                        for (var parameter = 0; parameter < callee.Parameters.Count; parameter++)
+                        {
+                            var slot = parameter + (callee.IsStatic ? 0 : 1);
+                            if (slot < arguments.Length && arguments[slot] is ISIL.Register argument
+                                && argument.Name == regName
+                                && FloatingWidth(callee.Parameters[parameter].ParameterType.FullName) != width) return false;
+                        }
                     }
+                    // The ABI permits a volatile register to be overwritten, but
+                    // does not prove that the actual callee overwrote its upper
+                    // bits. Keep checking uses after the call, including saves.
+                    if (register == Register.XMM0.GetFullRegister())
+                        width = callees.Select(callee => FloatingWidth(callee.ReturnType.FullName) ?? width).Min();
+                    if (instruction.FlowControl == FlowControl.UnconditionalBranch || nonReturning?.Contains(index) == true) continue;
+                    pending.Enqueue((index + 1, register, width));
+                    continue;
                 }
-                // The ABI permits a volatile register to be overwritten, but
-                // does not prove that the actual callee overwrote its upper
-                // bits. Keep checking uses after the call, including saves.
-                if (register == Register.XMM0.GetFullRegister())
-                    width = callees.Select(callee => FloatingWidth(callee.ReturnType.FullName) ?? width).Min();
-                if (instruction.FlowControl == FlowControl.UnconditionalBranch) continue;
-                pending.Enqueue((index + 1, width));
-                continue;
+                // Non-MethodsByAddress direct call: prove via X86RegisterInputs that the callee never reads `register`.
+                if (registerInputs != null && registerInputs.DoesNotReadBodyInput(instruction.NearBranchTarget, register, out var overwritesAll))
+                {
+                    if (overwritesAll || instruction.FlowControl == FlowControl.UnconditionalBranch || nonReturning?.Contains(index) == true)
+                        continue;
+                    pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
+                return false;
+            }
+            // Track register-to-register scalar float copies (`movaps/movups/movapd/movupd dst, src`).
+            if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd or Mnemonic.Movupd
+                && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register)
+            {
+                var dstReg = instruction.Op0Register.GetFullRegister();
+                var srcReg = instruction.Op1Register.GetFullRegister();
+                if (srcReg == register)
+                {
+                    pending.Enqueue((index + 1, dstReg, width));
+                    if (dstReg != register) pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
+                if (dstReg == register)
+                    continue; // full 128-bit overwrite of `register`
             }
             var used = info.GetInfo(instruction).GetUsedRegisters().Where(used => used.Register.GetFullRegister() == register).ToArray();
             var reads = used.Any(used => used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite);
+            // Pure full-128-bit overwrite with no read of old bits (e.g., `movss xmm0, [mem]`, `movsd xmm0, [mem]`,
+            // `movd xmm0, r32/m32`, `movq xmm0, r64/m64`, `movups xmm0, [mem]`) kills liveness immediately.
+            if (!reads && used.Any(u => u.Access == OpAccess.Write && u.Register.GetSize() >= 16))
+                continue;
             var explicitRead = false;
             for (var operand = 0; operand < instruction.OpCount; operand++)
             {
@@ -113,15 +162,15 @@ internal static class X86ScalarFloatResults
             if (instruction.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch)
             {
                 if (!addresses.TryGetValue(instruction.NearBranchTarget, out var target)) return false;
-                pending.Enqueue((target, width));
+                pending.Enqueue((target, register, width));
                 if (instruction.FlowControl == FlowControl.UnconditionalBranch) continue;
             }
             else if (instruction.FlowControl != FlowControl.Next) return false;
-            pending.Enqueue((index + 1, width));
+            pending.Enqueue((index + 1, register, width));
         }
         return true;
 
-        bool ValidReturn(int width) => register != Register.XMM0.GetFullRegister()
+        bool ValidReturn(Register reg, int width) => reg != Register.XMM0.GetFullRegister()
             || FloatingWidth(context.ReturnType.FullName) is not { } returned || returned <= width;
     }
 

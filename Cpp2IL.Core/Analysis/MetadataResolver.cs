@@ -1383,9 +1383,7 @@ public static class MetadataResolver
 
             // A table for a constant class, or a table read from a different
             // object, is not virtual dispatch on this receiver.
-            if (SlotLoad(CopyOrigin(klassLocal)) is not { Addend: 0, Index: null, Scale: 0, Base: LocalVariable originalReceiver }
-                || instruction.Operands.Count < 3 || instruction.Operands[2] is not LocalVariable callReceiver
-                || !ReferenceEquals(CopyOrigin(originalReceiver), CopyOrigin(callReceiver)))
+            if (SlotLoad(CopyOrigin(klassLocal)) is not { Addend: 0, Index: null, Scale: 0, Base: LocalVariable originalReceiver })
                 continue;
 
             var offset = target.Addend - vtableOffset;
@@ -1396,8 +1394,18 @@ public static class MetadataResolver
             if (ResolveVTableSlot(method.AppContext, receiverType, slot) is not { } resolved)
                 continue;
             var convention = resolved.AppContext.InstructionSet.CallingConventionResolver;
+            var returnsViaBuffer = convention != null
+                && convention.ReturnsViaHiddenBuffer(resolved)
+                && convention.HiddenReturnBufferRegister(resolved) != null;
+            var thisSlotOffset = returnsViaBuffer ? 1 : 0;
+
+            if (instruction.Operands.Count <= 2 + thisSlotOffset
+                || instruction.Operands[2 + thisSlotOffset] is not LocalVariable callReceiver
+                || !ReferenceEquals(CopyOrigin(originalReceiver), CopyOrigin(callReceiver)))
+                continue;
+
             if (tail && (resolved.IsStatic || !resolved.IsVirtual || resolved.GenericParameters.Count != 0
-                || convention == null || convention.ReturnsViaHiddenBuffer(resolved)
+                || convention == null || returnsViaBuffer
                 || !convention.HasRawArgumentLayout(instruction, method.AppContext)
                 || !convention.HasCompleteRawArguments(instruction, resolved)
                     && !convention.ResolveForManaged(resolved).Take(resolved.Parameters.Count + 1).All(argument => argument is Register)
@@ -1424,10 +1432,16 @@ public static class MetadataResolver
                 if (tailResult != null) method.Locals.Add(tailResult);
                 instruction.SetOperands([instruction.Operands[0], tailResult ?? (IOperand)new Immediate(0), ..instruction.Operands.Skip(2)]);
             }
+            var rawBufferOp = returnsViaBuffer ? instruction.Operands[2] : null;
             instruction.OpCode = OpCode.Call;
             instruction.IsVirtualCall = true;
             instruction.SetOperand(0, resolved);
             convention?.RemapRawArguments(instruction, resolved);
+            if (returnsViaBuffer && rawBufferOp != null)
+            {
+                convention!.AddNativeReturnBuffer(instruction, resolved);
+                instruction.SetOperand(instruction.Operands.Count - 1, rawBufferOp);
+            }
 
             // the MethodInfo field is also the same method, name it, for cleanliness and so it can
             // serve as a hidden final parameter if needed

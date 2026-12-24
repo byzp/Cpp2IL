@@ -255,6 +255,100 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         }
     }
 
+    private readonly Dictionary<(ulong, Register), (bool Ok, bool Overwrites)> bodyInputCache = [];
+
+    // Like DoesNotRead, but allows RET without reading XMM0 (because the caller
+    // continues tracking XMM0 after the call). Also reports whether every path
+    // unconditionally overwrote all bits of `register`.
+    internal bool DoesNotReadBodyInput(ulong address, Register register, out bool overwritesAll)
+    {
+        overwritesAll = false;
+        register = register.GetFullRegister();
+        if (register != Register.XMM0)
+        {
+            var ok = DoesNotRead(address, register);
+            if (ok)
+            {
+                lock (gate)
+                    overwritesAll = results.TryGetValue((address, register), out var r) && r == Result.Independent;
+            }
+            return ok;
+        }
+        lock (gate)
+        {
+            if (bodyInputCache.TryGetValue((address, register), out var cached))
+            {
+                overwritesAll = cached.Overwrites;
+                return cached.Ok;
+            }
+            if (semanticCallDoesNotRead?.Invoke(address, register) == true)
+            {
+                bodyInputCache[(address, register)] = (true, false);
+                return true;
+            }
+            var pending = new Stack<(ulong Address, ulong Owner)>();
+            pending.Push((address, address));
+            var seen = new HashSet<(ulong, ulong)>();
+            var remaining = Math.Min(maximumInstructions, 256);
+            var preservedOnAnyReturn = false;
+            while (pending.Count > 0)
+            {
+                var (current, owner) = pending.Pop();
+                if (!seen.Add((current, owner))) continue;
+                if (remaining-- <= 0) { bodyInputCache[(address, register)] = (false, false); return false; }
+                if (!instructions.TryGetValue(current, out var decoded)) instructions[current] = decoded = read(current);
+                if (decoded is not { } instruction || instruction.IsInvalid || instruction.IP != current || instruction.NextIP <= current)
+                { bodyInputCache[(address, register)] = (false, false); return false; }
+                if (instruction.Mnemonic is Mnemonic.Fxsave or Mnemonic.Fxsave64 or Mnemonic.Xsave or Mnemonic.Xsave64
+                    or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64 or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaves or Mnemonic.Xsaves64)
+                { bodyInputCache[(address, register)] = (false, false); return false; }
+                if (IsVectorZero(instruction, register)) continue;
+                var fullWrite = false;
+                foreach (var used in info.GetInfo(instruction).GetUsedRegisters())
+                {
+                    if (used.Register.GetFullRegister() != register) continue;
+                    if (used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
+                    { bodyInputCache[(address, register)] = (false, false); return false; }
+                    if (used.Access == OpAccess.Write && instruction.Op0Kind == OpKind.Register
+                        && instruction.Op0Register.GetFullRegister() == register
+                        && used.Register.GetSize() >= 16 && instruction.Op0Register.GetSize() >= 16)
+                        fullWrite = true;
+                }
+                if (fullWrite) continue;
+                switch (instruction.FlowControl)
+                {
+                    case FlowControl.Return:
+                        preservedOnAnyReturn = true;
+                        break;
+                    case FlowControl.Next:
+                        pending.Push((instruction.NextIP, owner));
+                        break;
+                    case FlowControl.UnconditionalBranch:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) { bodyInputCache[(address, register)] = (false, false); return false; }
+                        pending.Push((instruction.NearBranchTarget, Entry(owner, instruction.NearBranchTarget)));
+                        break;
+                    case FlowControl.ConditionalBranch:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) { bodyInputCache[(address, register)] = (false, false); return false; }
+                        pending.Push((instruction.NearBranchTarget, Entry(owner, instruction.NearBranchTarget)));
+                        pending.Push((instruction.NextIP, owner));
+                        break;
+                    case FlowControl.Call:
+                        if (instruction.Op0Kind != OpKind.NearBranch64) { bodyInputCache[(address, register)] = (false, false); return false; }
+                        if (semanticCallDoesNotRead?.Invoke(instruction.NearBranchTarget, register) != true)
+                        { bodyInputCache[(address, register)] = (false, false); return false; }
+                        if (nonReturning?.Invoke(instruction.NearBranchTarget) != true) pending.Push((instruction.NextIP, owner));
+                        break;
+                    default:
+                        bodyInputCache[(address, register)] = (false, false);
+                        return false;
+                }
+            }
+            overwritesAll = !preservedOnAnyReturn;
+            bodyInputCache[(address, register)] = (true, overwritesAll);
+            return true;
+        }
+    }
+
     private bool ClosedNonUse(ulong address, Register register)
     {
         var functions = new Queue<ulong>(); functions.Enqueue(address);

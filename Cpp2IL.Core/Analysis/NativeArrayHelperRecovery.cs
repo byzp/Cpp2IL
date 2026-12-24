@@ -220,6 +220,12 @@ public static class NativeArrayHelperRecovery
                 current = source;
                 continue;
             }
+            // System.Collections.Generic.List<T>._items is a private backing array initialized only
+            // to s_emptyArray or `new T[n]`, so its runtime type is invariantly exact `T[]` (never covariant).
+            if (definitions is [{ OpCode: OpCode.Move, Operands: [_, FieldReference { Field: { Name: "_items", DeclaringType: { } owner } }] }]
+                && (owner is GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" }
+                    || owner.FullName == "System.Collections.Generic.List`1"))
+                return true;
             return false;
         }
         return false;

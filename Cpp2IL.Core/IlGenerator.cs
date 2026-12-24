@@ -795,10 +795,25 @@ public static class IlGenerator
                     throw new DecompilerException("Native return-buffer call disagrees with the resolved signature");
                 if (nativeBufferCall && !instruction.HasNativeReturnBuffer)
                     throw new DecompilerException("Cannot recover a native structure return without its hidden buffer");
-                var importedMethod = nativeBufferCall ? NativeReturnBufferMethods.GetDescriptor(targetMethod) : targetMethod.ToMethodDescriptor();
+                var useDirectManagedStore = nativeBufferCall && (
+                    (targetMethod is ConcreteGenericMethodAnalysisContext cgm && !NativeReturnBufferMethods.UsesBuffer(cgm.BaseMethodContext))
+                    || targetMethod.GetExtraData<string>("NativeReturnBufferUnavailable") != null);
+                var importedMethod = nativeBufferCall && !useDirectManagedStore
+                    ? NativeReturnBufferMethods.GetDescriptor(targetMethod)
+                    : targetMethod.ToMethodDescriptor();
                 if (targetMethod.Name == ".ctor" && instruction.OpCode == OpCode.Call && instruction.Operands[1] is LocalVariable constructorResult
                     && context.ControlFlowGraph!.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(constructorResult)))
                     throw new DecompilerException("Cannot recover an observed void constructor result");
+
+                CilLocalVariable? directBufferAddr = null;
+                if (useDirectManagedStore)
+                {
+                    directBufferAddr = new CilLocalVariable(targetMethod.ReturnType.ToTypeSignature().MakeByReferenceType());
+                    method.CilMethodBody!.LocalVariables.Add(directBufferAddr);
+                    LoadOperand(instruction.NativeReturnBuffer!, method, locals, writeLine, new ByRefTypeAnalysisContext(targetMethod.ReturnType));
+                    instructions.Add(CilOpCodes.Stloc, directBufferAddr);
+                    instructions.Add(CilOpCodes.Ldloc, directBufferAddr);
+                }
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
                 TypeAnalysisContext? constrainedType = null;
@@ -828,7 +843,7 @@ public static class IlGenerator
                         throw new DecompilerException("Cannot recover instance call with a missing receiver");
                 }
 
-                if (nativeBufferCall)
+                if (nativeBufferCall && !useDirectManagedStore)
                     LoadOperand(instruction.NativeReturnBuffer!, method, locals, writeLine, new ByRefTypeAnalysisContext(targetMethod.ReturnType));
 
                 // Load normal params
@@ -852,7 +867,16 @@ public static class IlGenerator
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
                 // signature we later resolved, so go by the signature and balance the stack
-                if (!targetMethod.IsVoid)
+                if (useDirectManagedStore)
+                {
+                    instructions.Add(CilOpCodes.Stobj, targetMethod.ReturnType.ToTypeSignature().ToTypeDefOrRef());
+                    if (instruction.OpCode == OpCode.Call)
+                    {
+                        instructions.Add(CilOpCodes.Ldloc, directBufferAddr!);
+                        StoreToOperand(instruction.Operands[1], method, locals, writeLine);
+                    }
+                }
+                else if (!targetMethod.IsVoid)
                 {
                     if (instruction.OpCode == OpCode.Call)
                         StoreToOperand(instruction.Operands[1], method, locals, writeLine);

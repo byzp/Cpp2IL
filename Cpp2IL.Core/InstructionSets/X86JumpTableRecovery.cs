@@ -21,7 +21,7 @@ internal static class X86JumpTableRecovery
         var boundaries = new HashSet<ulong>(body.Select(i => i.IP));
         for (var lookup = 2; lookup + 2 < body.Count; lookup++)
         {
-            var load = body[lookup]; var add = body[lookup + 1]; var jump = body[lookup + 2]; var image = body[lookup - 1];
+            var load = body[lookup]; var add = body[lookup + 1]; var jump = body[lookup + 2];
             if (load.Mnemonic != Mnemonic.Mov || load.Op0Kind != OpKind.Register || load.Op0Register.GetSize() != 4
                 || load.Op1Kind != OpKind.Memory || load.MemorySize.GetSize() != 4 || load.MemoryIndexScale != 4
                 || load.SegmentPrefix != Register.None
@@ -30,11 +30,28 @@ internal static class X86JumpTableRecovery
                 || jump.Mnemonic != Mnemonic.Jmp || jump.Op0Kind != OpKind.Register || jump.Op0Register != add.Op0Register
                 || load.MemoryBase == add.Op0Register || load.MemoryBase == load.MemoryIndex)
                 continue;
-            var adjacentImage = Image(image, load.MemoryBase);
+            // Accept `lea base, [image]` and `cdqe` (when index == RAX) in either order immediately before `lookup`.
+            // Note: line 31 already guarantees MemoryBase != MemoryIndex, so `cdqe` cannot clobber MemoryBase.
+            var cursor = lookup - 1;
+            Instruction? foundImage = null;
+            var extendedAfterGuard = false;
+            for (var step = 0; step < 2 && cursor >= 0; step++)
+            {
+                if (foundImage == null && Image(body[cursor], load.MemoryBase))
+                {
+                    foundImage = body[cursor];
+                    cursor--;
+                }
+                else if (!extendedAfterGuard && body[cursor].Mnemonic == Mnemonic.Cdqe && load.MemoryIndex == Register.RAX)
+                {
+                    extendedAfterGuard = true;
+                    cursor--;
+                }
+                else break;
+            }
+            var adjacentImage = foundImage != null;
             if (!adjacentImage && (!windows64HoistedImage || !Nonvolatile(load.MemoryBase))) continue;
-            var branch = lookup - (adjacentImage ? 2 : 1);
-            var extendedAfterGuard = body[branch].Mnemonic == Mnemonic.Cdqe && load.MemoryIndex == Register.RAX;
-            if (extendedAfterGuard) branch--;
+            var branch = cursor;
             if (branch < 1 || body[branch].Mnemonic != Mnemonic.Ja || body[branch].Op0Kind != OpKind.NearBranch64) continue;
             var compare = body[branch - 1];
             if (compare.Mnemonic != Mnemonic.Cmp || compare.Op0Kind != OpKind.Register || compare.Op0Register.GetSize() != 4
@@ -67,7 +84,7 @@ internal static class X86JumpTableRecovery
                 && i.NearBranchTarget > body[guardStart].IP && i.NearBranchTarget <= jump.IP)) continue;
             var count = checked((int)compare.GetImmediate(1) + 1);
             if ((!adjacentImage || needsHoistedIndexProof) && count > 4096) continue;
-            var images = adjacentImage ? new[] { image } : body.Where(candidate => Image(candidate, load.MemoryBase)).ToArray();
+            var images = adjacentImage ? new[] { foundImage!.Value } : body.Where(candidate => Image(candidate, load.MemoryBase)).ToArray();
             // Different possible constants need separate state proofs. Avoid
             // choosing a base merely because one table happens to look valid.
             if (images.Length == 0 || images.Select(candidate => candidate.IPRelativeMemoryAddress).Distinct().Count() != 1) continue;

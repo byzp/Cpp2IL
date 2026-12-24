@@ -78,7 +78,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         native = frame.Native;
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
-        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context);
+        var scalarIntegerConversions = X86ScalarIntegerConversion.Find(native, context, dispatches, nonReturning);
         var vectorByteShifts = X86VectorByteShifts.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand));
         Func<Instruction, bool>? constantCode = null;
         if (context.UnderlyingPointer != 0)
@@ -147,7 +147,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             {
                 var start = instructions.Count;
                 if (X86ScalarFloatResults.OutputPrecision(native[index].Mnemonic) is { } conversionPrecision
-                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision))
+                    && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning))
                     Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
                         new ISIL.StringLiteral("Unproven upper SIMD conversion lanes: " + FormatInstruction(native[index]))), native[index].IP);
                 else

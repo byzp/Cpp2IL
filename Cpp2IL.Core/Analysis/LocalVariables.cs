@@ -346,8 +346,8 @@ public static class LocalVariables
             changed |= RgctxResolver.Run(method);
             changed |= PropagateStaticFieldStorage(method);
             changed |= TypeAddressedLocals(method);
-            changed |= PropagateTypesOnce(method, singleDefLocals);
             changed |= PropagateFromCallParameters(method);
+            changed |= PropagateTypesOnce(method, singleDefLocals);
             changed |= DynamicArrayTypeTestRecovery.Run(method);
         }
     }
@@ -888,7 +888,15 @@ public static class LocalVariables
             if (instruction.NativeReturnBuffer is { } nativeBuffer && Addressed(nativeBuffer) is { } bufferValue)
             {
                 if (bufferValue.Register.Name.StartsWith("stack_") && !bufferValue.Register.IsStorage)
-                    throw new DecompilerException("Native stack return buffer was not bound before SSA");
+                {
+                    // Post-SSA virtual/delegate calls returning a >8B struct via hidden return buffer
+                    // were still IndirectCall during pre-SSA NativeStackReturnBuffers.Bind. Safely
+                    // promote the stack local to storage ONLY when it is used solely via AddressOf
+                    // (no direct scalar reads/writes) and no other stack_* local overlaps its byte extent.
+                    if (!instruction.IsVirtualCall || !CanPromotePostSsaStackReturnBuffer(method, bufferValue, calledMethod.ReturnType))
+                        throw new DecompilerException("Native stack return buffer was not bound before SSA");
+                    bufferValue.Register.IsStorage = true;
+                }
                 changed |= SetTypeIfUnknown(bufferValue, calledMethod.ReturnType);
             }
 
@@ -957,6 +965,48 @@ public static class LocalVariables
             return false;
         destination.Type = type;
         return true;
+    }
+
+    private static bool CanPromotePostSsaStackReturnBuffer(MethodAnalysisContext method, LocalVariable bufferValue, TypeAnalysisContext returnType)
+    {
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var size = TypeSizes.UnboxedSize(returnType, ptrSize);
+        if (size is <= 8 or > 4096) return false;
+        if (!TryParseStackLocalOffset(bufferValue.Register.Name, out var start)) return false;
+        var end = start + size;
+        // Verify bufferValue itself has NO direct reads or writes (only AddressOf) anywhere in the CFG.
+        foreach (var ins in method.ControlFlowGraph!.Instructions)
+        {
+            if (ReferenceEquals(ins.Destination, bufferValue)) return false;
+            foreach (var op in ins.Operands)
+            {
+                if (ReferenceEquals(op, bufferValue)) return false;
+                if (op is MemoryOperand mem && ReferenceEquals(mem.Base, bufferValue)) return false;
+            }
+        }
+        // Verify no other distinct stack_* local overlaps (start .. end).
+        foreach (var other in method.Locals)
+        {
+            if (ReferenceEquals(other, bufferValue) || other.Register.Name == bufferValue.Register.Name) continue;
+            if (!TryParseStackLocalOffset(other.Register.Name, out var otherOff)) continue;
+            if (otherOff >= start && otherOff < end) return false;
+        }
+        return true;
+
+        static bool TryParseStackLocalOffset(string name, out long offset)
+        {
+            offset = 0;
+            if (!name.StartsWith("stack_")) return false;
+            var hex = name.Substring(6);
+            var neg = hex.StartsWith("-");
+            if (neg) hex = hex.Substring(1);
+            var underscore = hex.IndexOf('_');
+            if (underscore >= 0) hex = hex.Substring(0, underscore);
+            if (!long.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var mag))
+                return false;
+            offset = neg ? -mag : mag;
+            return true;
+        }
     }
 
     private static void PropagateFromParameters(MethodAnalysisContext method)
