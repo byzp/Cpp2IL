@@ -30,7 +30,8 @@ internal static class NativeStackValueArguments
             ? ResolveIndirectMethodInfoTargets(method, graph)
             : [];
         var calls = graph.Instructions
-            .Where(instruction => (instruction.IsCall && instruction.NativeArgumentRegisters == null)
+            .Where(instruction => (instruction.IsCall && (instruction.NativeArgumentRegisters == null
+                    || (instruction.Operands.Count > 0 && instruction.Operands[0] is Immediate imm && NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(method.AppContext, imm.UnsignedValue) != null)))
                 || (instruction.OpCode == OpCode.IndirectCall && indirectTargets.ContainsKey(instruction)))
             .Select(instruction => (Call: instruction, Target: instruction.OpCode == OpCode.IndirectCall
                 ? indirectTargets[instruction] : Target(instruction, method)))
@@ -77,9 +78,12 @@ internal static class NativeStackValueArguments
             for (var parameter = 0; parameter < target.Parameters.Count; parameter++)
             {
                 var logicalSlot = (target.IsStatic ? 0 : 1) + parameter;
+                var argStart = call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
                 var opIndex = isIndirect
                     ? (logicalSlot < 4 ? 2 + logicalSlot : 10 + (logicalSlot - 4))
-                    : first + parameter;
+                    : call.NativeArgumentRegisters != null
+                        ? (logicalSlot < 4 ? argStart + logicalSlot : argStart + call.NativeArgumentRegisters.Count + (logicalSlot - 4))
+                        : first + parameter;
                 if (opIndex >= call.Operands.Count) continue;
                 var type = target.Parameters[parameter].ParameterType;
                 if (!type.IsValueType || NativeScalarValueLayout.Width(type) != null) continue;
@@ -406,6 +410,7 @@ internal static class NativeStackValueArguments
     {
         MethodAnalysisContext target => target,
         Immediate address when method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var targets) && targets.Count == 1 => targets[0],
+        Immediate address when NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(method.AppContext, address.UnsignedValue) is { } clone => clone,
         _ => null,
     };
 

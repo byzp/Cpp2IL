@@ -761,6 +761,13 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Ldstr, messageLiteral.Value);
                     instructions.Add(CilOpCodes.Newobj, stringCtor.ToMethodDescriptor());
                 }
+                else if (instruction.Operands is [LocalVariable, MethodAnalysisContext { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters: [{ ParameterType.FullName: "System.String" }, { ParameterType.FullName: "System.String" }], DeclaringType: { } twoArgExceptionType } twoStringCtor, StringLiteral firstArgLiteral, StringLiteral secondArgLiteral]
+                    && IsExceptionType(twoArgExceptionType))
+                {
+                    instructions.Add(CilOpCodes.Ldstr, firstArgLiteral.Value);
+                    instructions.Add(CilOpCodes.Ldstr, secondArgLiteral.Value);
+                    instructions.Add(CilOpCodes.Newobj, twoStringCtor.ToMethodDescriptor());
+                }
                 else
                     throw new DecompilerException("Cannot recover exception construction without its exact constructor");
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);

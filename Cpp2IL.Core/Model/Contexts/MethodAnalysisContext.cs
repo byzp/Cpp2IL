@@ -463,6 +463,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         }
 
         KeyFunctionRecovery.Run(this);
+        // Slice 8/16-bit partial-write flag sequences before hierarchy/cast recovery
+        // so dead upper-bit dependencies don't pin Il2CppClass* loads or block CFG matching.
+        if (IntegerSliceRecovery.Run(this))
+        {
+            SsaSimplifier.Run(this);
+            DeadCodeEliminator.Run(this);
+        }
         var castRecovered = HierarchyIsInstRecovery.Run(this);
         castRecovered |= SealedIsInstRecovery.Run(this);
         castRecovered |= InlinedIsInstRecovery.Run(this);

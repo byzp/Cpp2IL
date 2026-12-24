@@ -106,9 +106,38 @@ internal static class NativeMethodInfoDispatchRecovery
             var count = target.Parameters.Count + (target.IsStatic ? 0 : 1);
             if (rebound.Operands.Count < 2 + count) continue;
             if (!target.IsStatic && !Compatible(rebound.Operands[2], target.DeclaringType)) continue;
-            if (target.Parameters.Where((parameter, index) =>
-                !Compatible(rebound.Operands[2 + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)
-                && !NativeSharedCallRecovery.ScalarIntegerInput(method, call, rebound.Operands[2 + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType)).Any()) continue;
+            var addressedToType = new List<(LocalVariable Local, TypeAnalysisContext ElementType, LocalVariable? ByRefAlias)>();
+            var paramsOk = true;
+            for (var pIdx = 0; pIdx < target.Parameters.Count; pIdx++)
+            {
+                var argOp = rebound.Operands[2 + (target.IsStatic ? 0 : 1) + pIdx];
+                var expectedType = target.Parameters[pIdx].ParameterType;
+                if (Compatible(argOp, expectedType)
+                    || NativeSharedCallRecovery.ScalarIntegerInput(method, call, argOp, expectedType))
+                    continue;
+                if (expectedType is ByRefTypeAnalysisContext expectedByRef
+                    && (!expectedByRef.ElementType.IsValueType || MetadataValueProof.IsClosedClassToken(expectedByRef.ElementType))
+                    && UnwrapAddressOf(argOp, call) is { } unwrapped)
+                {
+                    var (addressed, alias) = unwrapped;
+                    if (addressed.Type != null && SameType(addressed.Type, expectedByRef.ElementType))
+                    {
+                        if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                        continue;
+                    }
+                    if ((addressed.Type == null
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
+                        && OnlyZeroInitialized(addressed))
+                    {
+                        addressedToType.Add((addressed, expectedByRef.ElementType, alias));
+                        continue;
+                    }
+                }
+                paramsOk = false;
+                break;
+            }
+            if (!paramsOk) continue;
             var hidden = 2 + count;
             var supplied = hidden < rebound.Operands.Count ? rebound.Operands[hidden] : null;
             if (supplied == null || supplied is Immediate { Value: 0 })
@@ -121,6 +150,35 @@ internal static class NativeMethodInfoDispatchRecovery
             }
             else if (Origin(supplied, call, new HashSet<LocalVariable>()) is not { } suppliedInfo
                 || !ReferenceEquals(suppliedInfo.RepresentedMethod, target)) continue;
+            foreach (var (local, elementType, byRefAlias) in addressedToType)
+            {
+                var oldType = local.Type;
+                local.Type = elementType;
+                if (byRefAlias != null) byRefAlias.Type = new ByRefTypeAnalysisContext(elementType);
+                if (oldType != null && (ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt32Type)
+                    || ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt64Type)))
+                {
+                    var work = new Queue<LocalVariable>();
+                    var visitedCopies = new HashSet<LocalVariable> { local };
+                    work.Enqueue(local);
+                    while (work.Count > 0)
+                    {
+                        var cur = work.Dequeue();
+                        foreach (var ins in cfg.Instructions)
+                        {
+                            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] }
+                                && ReferenceEquals(src, cur)
+                                && ReferenceEquals(dst.Type, oldType)
+                                && !dst.IsThis && dst.ParameterIndex == null
+                                && visitedCopies.Add(dst))
+                            {
+                                dst.Type = elementType;
+                                work.Enqueue(dst);
+                            }
+                        }
+                    }
+                }
+            }
             rebound.SetOperand(0, target);
             if (isTail && target.IsVoid)
             {
@@ -154,6 +212,33 @@ internal static class NativeMethodInfoDispatchRecovery
         bool Dominates(Instruction producer, Instruction consumer) => homes[producer] == homes[consumer]
             ? homes[producer].Instructions.IndexOf(producer) < homes[consumer].Instructions.IndexOf(consumer)
             : dominators.Dominates(homes[producer], homes[consumer]);
+
+        (LocalVariable Target, LocalVariable? Alias)? UnwrapAddressOf(IOperand operand, Instruction consumer)
+        {
+            if (operand is AddressOf { Target: LocalVariable direct }) return (direct, null);
+            var alias = operand as LocalVariable;
+            var seen = new HashSet<LocalVariable>();
+            var current = operand;
+            while (current is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var def)
+                && def is { OpCode: OpCode.Move, Operands: [_, var src] }
+                && Dominates(def, consumer))
+            {
+                if (src is AddressOf { Target: LocalVariable target }) return (target, alias);
+                current = src;
+                consumer = def;
+            }
+            return null;
+        }
+
+        bool OnlyZeroInitialized(LocalVariable local)
+        {
+            foreach (var ins in cfg.Instructions)
+            {
+                if (!ReferenceEquals(ins.Destination, local)) continue;
+                if (ins is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) return false;
+            }
+            return true;
+        }
 
         RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer, HashSet<LocalVariable> active)
         {

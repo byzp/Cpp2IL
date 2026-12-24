@@ -76,7 +76,17 @@ internal static class X86ScalarFloatResults
                 || instruction.FlowControl == FlowControl.UnconditionalBranch && !addresses.ContainsKey(instruction.NearBranchTarget))
             {
                 if (instruction.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64))
+                {
+                    // On Win64, callee-saved XMM6..XMM15 are not ABI argument registers and are preserved across indirect calls.
+                    if (instruction.FlowControl == FlowControl.IndirectCall
+                        && context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                        && X86ScalarLaneShuffle.ToVolatileXmm(register) == Register.None)
+                    {
+                        pending.Enqueue((index + 1, register, width));
+                        continue;
+                    }
                     return false;
+                }
                 if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees))
                 {
                     var regName = X86Utils.GetRegisterName(register);

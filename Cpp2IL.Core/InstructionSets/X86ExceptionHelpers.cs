@@ -16,8 +16,8 @@ internal static class X86ExceptionHelpers
         ISet<ulong> InitializeObject, ISet<ulong> Raise,
         ISet<ulong>? FromNameMsg = null, ISet<ulong>? ArgumentNullFactory = null);
 
-    internal enum MessageFactoryKind { ExceptionMessage, ArgumentNullParamName }
-    internal sealed record MessageFactory(string FullTypeName, MessageFactoryKind Kind);
+    internal enum MessageFactoryKind { ExceptionMessage, ArgumentNullParamName, ArgumentParamAndMessage }
+    internal sealed record MessageFactory(string FullTypeName, MessageFactoryKind Kind, long ParamNameOffset = 0);
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, Functions> Cache = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<ulong, string?>> DefaultFactories = new();
@@ -96,9 +96,104 @@ internal static class X86ExceptionHelpers
                 && Direct(body[4], Mnemonic.Jmp) && functions.FromNameMsg.Contains(body[4].NearBranchTarget)
                 && ExceptionName(body[1], body[3], readString) is { } name)
                 return new MessageFactory(name, MessageFactoryKind.ExceptionMessage);
+            if (MatchArgumentParamAndMessageFactory(body, functions, readBody, readString) is { } argFactory)
+                return argFactory;
             return null;
         }
         return null;
+    }
+
+    private static MessageFactory? MatchArgumentParamAndMessageFactory(IReadOnlyList<Instruction>? body, Functions functions,
+        Func<ulong, IReadOnlyList<Instruction>?> readBody, Func<ulong, string?> readString)
+    {
+        // il2cpp::vm::Exception::GetArgumentException(const char* arg [rcx], const char* msg [rdx]):
+        //   mov [rsp+10h], rsi; push rdi; sub rsp, 20h;
+        //   mov rdi, rcx; lea r8, ["ArgumentException"]; mov rcx, [corlibSlot]; mov r9, rdx; lea rdx, ["System"];
+        //   call il2cpp_exception_from_name_msg; mov rsi, rax; test rdi, rdi; je epilogue
+        if (body == null || body.Count < 10 || body.Count > 16
+            || functions.CorlibSlot == 0 || functions.FromNameMsg is not { Count: > 0 })
+            return null;
+
+        var last = body[^1];
+        if (!Direct(last, Mnemonic.Je)) return null;
+        var testIns = body[^2];
+        if (testIns.Mnemonic != Mnemonic.Test || testIns.Op0Kind != OpKind.Register || testIns.Op1Kind != OpKind.Register
+            || testIns.Op0Register != testIns.Op1Register)
+            return null;
+        var paramReg = testIns.Op0Register;
+
+        var callIdx = -1;
+        for (var i = 0; i < body.Count - 2; i++)
+        {
+            if (Direct(body[i], Mnemonic.Call) && functions.FromNameMsg.Contains(body[i].NearBranchTarget))
+            {
+                if (callIdx >= 0) return null;
+                callIdx = i;
+            }
+        }
+        if (callIdx < 4 || callIdx + 1 >= body.Count - 2) return null;
+
+        var exReg = Register.None;
+        if (body[callIdx + 1].Mnemonic == Mnemonic.Mov && body[callIdx + 1].Op0Kind == OpKind.Register
+            && body[callIdx + 1].Op1Kind == OpKind.Register && body[callIdx + 1].Op1Register == Register.RAX)
+            exReg = body[callIdx + 1].Op0Register;
+        if (exReg == Register.None) return null;
+
+        var savedParam = false;
+        var passedMsg = false;
+        var loadedCorlib = false;
+        Instruction? r8Lea = null;
+        Instruction? rdxLea = null;
+        for (var i = 0; i < callIdx; i++)
+        {
+            var ins = body[i];
+            if (Move(ins, paramReg, Register.RCX)) savedParam = true;
+            else if (Move(ins, Register.R9, Register.RDX)) passedMsg = true;
+            else if (RipLoad(ins, Register.RCX) && ins.IPRelativeMemoryAddress == functions.CorlibSlot) loadedCorlib = true;
+            else if (RipLea(ins, Register.R8)) r8Lea = ins;
+            else if (RipLea(ins, Register.RDX)) rdxLea = ins;
+        }
+        if (!savedParam || !passedMsg || !loadedCorlib || r8Lea == null || rdxLea == null) return null;
+        if (ExceptionName(r8Lea.Value, rdxLea.Value, readString) != "System.ArgumentException") return null;
+
+        // Verify null-paramName epilogue returns exReg (which is already in rax right after call FromNameMsg).
+        var epilogue = readBody(last.NearBranchTarget);
+        if (epilogue == null || epilogue.Count is < 2 or > 8 || epilogue[^1].Code != Code.Retnq) return null;
+
+        // Verify non-null paramName path computes `&ex->m_paramName` via `lea fieldReg, [rax + disp]`,
+        // calls string constructor on `paramReg`, stores `[fieldReg] = rax`, and returns `exReg`.
+        var nonNull = readBody(last.NextIP);
+        if (nonNull == null || nonNull.Count < 5) return null;
+        long paramNameOffset = 0;
+        var fieldReg = Register.None;
+        foreach (var ins in nonNull)
+        {
+            if (ins.Code == Code.Lea_r64_m && ins.MemoryBase == Register.RAX && ins.MemoryIndex == Register.None
+                && ins.MemoryDisplacement64 is > 0 and <= 0x200)
+            {
+                paramNameOffset = (long)ins.MemoryDisplacement64;
+                fieldReg = ins.Op0Register;
+                break;
+            }
+        }
+        if (paramNameOffset == 0 || fieldReg == Register.None) return null;
+
+        // Walk past the short strlen loop to verify `mov rcx, paramReg; call strNewLen; ... mov [fieldReg], rax`.
+        var afterLoop = nonNull[^1].FlowControl == FlowControl.ConditionalBranch ? readBody(nonNull[^1].NextIP) : nonNull;
+        if (afterLoop == null || afterLoop.Count < 3) return null;
+        var passedParamToStr = false;
+        var calledStr = false;
+        var storedField = false;
+        foreach (var ins in afterLoop)
+        {
+            if (Move(ins, Register.RCX, paramReg)) passedParamToStr = true;
+            else if (passedParamToStr && Direct(ins, Mnemonic.Call)) calledStr = true;
+            else if (calledStr && ins.Code == Code.Mov_rm64_r64 && ins.Op0Kind == OpKind.Memory
+                && PlainMemory(ins, fieldReg, 0) && ins.Op1Register == Register.RAX)
+                storedField = true;
+        }
+        if (!storedField) return null;
+        return new MessageFactory("System.ArgumentException", MessageFactoryKind.ArgumentParamAndMessage, paramNameOffset);
     }
 
     internal static bool IsInvalidCastRaiser(ApplicationAnalysisContext app, ulong address) => Supported(app) && address != 0

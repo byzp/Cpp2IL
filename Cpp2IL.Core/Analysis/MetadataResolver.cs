@@ -341,46 +341,76 @@ public static class MetadataResolver
         var loadIdx = block.Instructions.IndexOf(loadIns);
         if (loadIdx < 0 || loadIdx >= storeIdx) return false;
 
-        // Require `vecReg` to be consumed ONLY by this store (or dead local stores / speculative unused
-        // call arguments on resolved calls whose signature does not take this operand).
+        // Require `vecReg` to be consumed ONLY by this store (or transitively dead local stores,
+        // Phi merges feeding only dead/clobbered speculative uses, and speculative unused call arguments).
         var cfg = method.ControlFlowGraph!;
         var deadUses = new List<Instruction>();
         var speculativeCallArgs = new List<(Instruction Call, int OpIdx)>();
-        foreach (var ins in cfg.Instructions)
+        var isWin64VolXmm = method.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+            && vecReg.Register.Name is "xmm0" or "xmm1" or "xmm2" or "xmm3" or "xmm4" or "xmm5";
+
+        var work = new Queue<LocalVariable>();
+        var visitedLocals = new HashSet<LocalVariable> { vecReg };
+        work.Enqueue(vecReg);
+        while (work.Count > 0)
         {
-            if (ReferenceEquals(ins, storeIns) || ReferenceEquals(ins, loadIns)) continue;
-            if (!DeadCodeEliminator.UsedLocals(ins).Contains(vecReg)) continue;
-            // Allow dead stack scratch writes like `movups [rsp+20h], xmm0` only if their destination is a dead local.
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable deadLocal, var uSrc] } && ReferenceEquals(uSrc, vecReg)
-                && !cfg.Instructions.Any(other => !ReferenceEquals(other, ins) && DeadCodeEliminator.UsedLocals(other).Contains(deadLocal)))
+            var cur = work.Dequeue();
+            var isRoot = ReferenceEquals(cur, vecReg);
+            foreach (var ins in cfg.Instructions)
             {
-                deadUses.Add(ins);
-                continue;
-            }
-            // Allow speculative Win64 XMM argument slots on a resolved Call whose signature does not take a float/vector at that index.
-            if (ins.IsCall && ins.Operands.Count > 0 && ins.Operands[0] is MethodAnalysisContext callee)
-            {
-                var argStart = ins.OpCode == OpCode.Call ? 2 : 1;
-                var expectedCount = (callee.IsStatic ? 0 : 1) + callee.Parameters.Count;
-                var allSpeculative = true;
-                var indices = new List<int>();
-                for (var opI = 0; opI < ins.Operands.Count; opI++)
+                if (ReferenceEquals(ins, storeIns) || ReferenceEquals(ins, loadIns)) continue;
+                if (!DeadCodeEliminator.UsedLocals(ins).Contains(cur)) continue;
+                // Dead Move `deadLocal = cur`: trace deadLocal transitively.
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable deadLocal, var uSrc] } && ReferenceEquals(uSrc, cur))
                 {
-                    if (!ReferenceEquals(ins.Operands[opI], vecReg))
-                    {
-                        if (KeyFunctionRecovery.ReadLocals(ins.Operands[opI]).Contains(vecReg)) { allSpeculative = false; break; }
-                        continue;
-                    }
-                    if (opI < argStart + expectedCount) { allSpeculative = false; break; }
-                    indices.Add(opI);
-                }
-                if (allSpeculative && indices.Count > 0)
-                {
-                    foreach (var idx in indices) speculativeCallArgs.Add((ins, idx));
+                    if (isRoot) deadUses.Add(ins);
+                    if (visitedLocals.Add(deadLocal)) work.Enqueue(deadLocal);
                     continue;
                 }
+                // SSA Phi merging `cur`: allowed if `phiDst` has ONLY dead/speculative clobbered uses;
+                // record direct `(ins, opIdx)` on root `vecReg` so we can substitute VectorZeroLiteral.
+                if (ins.OpCode == OpCode.Phi && ins.Destination is LocalVariable phiDst)
+                {
+                    if (isRoot)
+                    {
+                        for (var opI = 1; opI < ins.Operands.Count; opI++)
+                            if (ReferenceEquals(ins.Operands[opI], cur))
+                                speculativeCallArgs.Add((ins, opI));
+                    }
+                    if (visitedLocals.Add(phiDst)) work.Enqueue(phiDst);
+                    continue;
+                }
+                // Speculative extra Win64 XMM argument slots on a resolved Call beyond formal parameter count.
+                if (ins.IsCall && ins.Operands.Count > 0 && ins.Operands[0] is MethodAnalysisContext callee)
+                {
+                    var argStart = ins.OpCode == OpCode.Call ? 2 : 1;
+                    var expectedCount = (callee.IsStatic ? 0 : 1) + callee.Parameters.Count;
+                    var allSpeculative = true;
+                    var indices = new List<int>();
+                    for (var opI = 0; opI < ins.Operands.Count; opI++)
+                    {
+                        if (!ReferenceEquals(ins.Operands[opI], cur))
+                        {
+                            if (KeyFunctionRecovery.ReadLocals(ins.Operands[opI]).Contains(cur)) { allSpeculative = false; break; }
+                            continue;
+                        }
+                        if (opI < argStart + expectedCount) { allSpeculative = false; break; }
+                        indices.Add(opI);
+                    }
+                    if (allSpeculative && indices.Count > 0)
+                    {
+                        if (isRoot) foreach (var idx in indices) speculativeCallArgs.Add((ins, idx));
+                        continue;
+                    }
+                }
+                // Win64 volatile XMM register reaching an unresolved Call / IndirectCall after an intervening call (ABI-clobbered).
+                if (isWin64VolXmm && NativeReferenceValueCopies.IsSpeculativeClobberedCallUse(cfg, block, loadIns, ins, cur, out var clobIdxs, method.AppContext))
+                {
+                    if (isRoot) foreach (var idx in clobIdxs) speculativeCallArgs.Add((ins, idx));
+                    continue;
+                }
+                return false;
             }
-            return false;
         }
 
         for (var k = loadIdx + 1; k < storeIdx; k++)

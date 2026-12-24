@@ -141,6 +141,16 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
         }
     }
 
+    internal static Register NormalizeRegister(Register register)
+    {
+        var full = register.GetFullRegister();
+        if (full >= Register.ZMM0 && full <= Register.ZMM15)
+            return (Register)((int)Register.XMM0 + ((int)full - (int)Register.ZMM0));
+        return full;
+    }
+
+    private static bool IsXmm(Register register) => register >= Register.XMM0 && register <= Register.XMM15;
+
     // Recovered managed behavior uses its complete signature, including the
     // IL2CPP MethodInfo and structure-return slots. Unspecified extra native
     // registers are not additional managed arguments. Runtime APIs below have
@@ -148,7 +158,9 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     internal static bool SemanticCallDoesNotRead(ApplicationAnalysisContext app, ulong address, Register register)
     {
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet) return false;
-        if (register is Register.R8 or Register.R9)
+        register = NormalizeRegister(register);
+        var isXmm = IsXmm(register);
+        if (register is Register.R8 or Register.R9 || isXmm)
         {
             var keys = app.GetOrCreateKeyFunctionAddresses();
             if (X86ClassInitHelpers.IsClassInitializer(app, address) || address == keys.il2cpp_vm_object_is_inst
@@ -156,12 +168,13 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || address == keys.il2cpp_raise_exception || address == keys.il2cpp_vm_exception_raise
                 || address == keys.il2cpp_value_box || address == keys.il2cpp_vm_object_box
                 || address == keys.il2cpp_array_new_specific || address == keys.il2cpp_vm_array_new_specific
-                || address == keys.SzArrayNew) return true;
+                || address == keys.SzArrayNew
+                || address == keys.il2cpp_resolve_icall) return true;
             // A completely matched checked access has two input slots for a
             // load and three for a store. Its bounds exception and GC barrier
             // remain effects; extra registers are not managed array inputs.
             if (NativeArrayHelperRecovery.Find(app, address) is { } helper
-                && (register == Register.R9 || !helper.Store)) return true;
+                && (isXmm || register == Register.R9 || !helper.Store)) return true;
             // These complete proofs construct a fresh default exception from
             // fixed class data (or a proven private empty string). They retain
             // construction/raise effects and have no incoming managed inputs.
@@ -176,10 +189,11 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
                 || NativeOutlinedHelperRecovery.GetTailForwardingTarget(app, address) != null) return true;
         }
         if (NativeOutlinedHelperRecovery.IsOutlinedStaticGetter(app, address)
-            && register is Register.RCX or Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)
+            && (register is Register.RCX or Register.RDX or Register.R8 or Register.R9 || isXmm))
             return true;
         if (NativeOutlinedHelperRecovery.GetOutlinedInternalCallEx(app, address) is { } icallEx)
         {
+            if (register >= Register.XMM4 && register <= Register.XMM15) return true;
             var slot = register switch
             {
                 Register.RCX or Register.XMM0 => 0,
@@ -190,16 +204,16 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             };
             if (slot >= icallEx.ForwardedManagedSlots) return true;
         }
-        if (register is Register.RDX or Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
+        if ((register is Register.RDX or Register.R8 or Register.R9 || isXmm)
             && (X86ClassInitHelpers.IsMetadataInitializer(app, address)
                 || X86ClassInitHelpers.IsClassInitializer(app, address)
                 || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address)
                 || X86RuntimeMetadataProtocol.Get(app) is { } metaProto
                     && (address == metaProto.Initializer || metaProto.InlineThunk != 0 && address == metaProto.InlineThunk)))
             return true;
-        if (register is Register.R8 or Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
+        if ((register is Register.R8 or Register.R9 || isXmm)
             && X86ClassInitHelpers.IsMetadataInitializer2Arg(app, address)) return true;
-        if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) != null
+        if (register == Register.RDX && (X86ExceptionHelpers.GetMessageFactory(app, address) is { Kind: not X86ExceptionHelpers.MessageFactoryKind.ArgumentParamAndMessage }
             || X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, address))) return true;
         if (NativeOutlinedHelperRecovery.GetLtcgConstantMethodInfoClone(app, address) is { } ltcgClone
             && app.InstructionSet.CallingConventionResolver is Utils.X64CallingConventionResolver ltcgResolver)
@@ -210,7 +224,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             if (!ltcgArgs.Take(Math.Max(0, ltcgArgs.Length - 1)).Any(arg => arg is ISIL.Register r && r.Name == ltcgName))
                 return true;
         }
-        if (register is Register.R9 or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3
+        if ((register == Register.R9 || isXmm)
             && X86InterfaceInvoker.ForApplication(app)?.Describe(address) is { } ifaceInvoker)
         {
             // Interface invokers read only: rcx (slot, if dynamic), rdx (iface, if dynamic), r8 (receiver),
@@ -274,8 +288,8 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
 
     internal bool DoesNotRead(ulong address, Register register)
     {
-        if (register is not (Register.RCX or Register.RDX or Register.R8 or Register.R9
-            or Register.XMM0 or Register.XMM1 or Register.XMM2 or Register.XMM3)) return false;
+        register = NormalizeRegister(register);
+        if (register is not (Register.RCX or Register.RDX or Register.R8 or Register.R9) && !IsXmm(register)) return false;
         if (semanticCallDoesNotRead?.Invoke(address, register) == true) return true;
         lock (gate)
         {
@@ -300,7 +314,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     internal bool DoesNotReadBodyInput(ulong address, Register register, out bool overwritesAll)
     {
         overwritesAll = false;
-        register = register.GetFullRegister();
+        register = NormalizeRegister(register);
         if (register != Register.XMM0)
         {
             var ok = DoesNotRead(address, register);

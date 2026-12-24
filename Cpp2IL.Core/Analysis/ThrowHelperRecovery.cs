@@ -36,6 +36,45 @@ public static class ThrowHelperRecovery
             factory.FullTypeName[(separator + 1)..], factory.FullTypeName[..separator]);
         if (definition == null || method.AppContext.ResolveContextForType(definition) is not { } type) return false;
 
+        if (factory.Kind == X86ExceptionHelpers.MessageFactoryKind.ArgumentParamAndMessage)
+        {
+            if (call.Operands.Count <= first + 1
+                || call.NativeArgumentRegisters is { } regs && (regs.Count < 2 || regs[1] != "rdx"))
+                return false;
+            var hasParamField = type.Fields.Any(f => !f.IsStatic && f.Offset == factory.ParamNameOffset
+                && f.FieldType.FullName == "System.String" && f.Name is "m_paramName" or "_paramName");
+            if (!hasParamField) return false;
+            if (ResolveDominatingImmediate(method, call, call.Operands[first + 1]) is not { } msgVa) return false;
+            var msgText = msgVa == 0 ? null : ReadReadOnlyCStringAtVirtualAddress(method.AppContext, msgVa, MaxMessageStringLength);
+            if (msgVa != 0 && msgText == null) return false;
+            if (argVa == 0)
+            {
+                if (msgText == null || msgText.Length == 0)
+                {
+                    if (FindDefaultConstructor(type) is not { } defCtor) return false;
+                    RecoverDefaultConstruction(call, new DefaultConstruction(defCtor, false));
+                    return true;
+                }
+                if (FindStringConstructor(type, X86ExceptionHelpers.MessageFactoryKind.ExceptionMessage) is not { } oneArgCtor) return false;
+                var d1 = call.OpCode == OpCode.Call && call.Destination is LocalVariable r1 ? r1
+                    : new LocalVariable("exception", new Register(null, "exception_" + call.Index), oneArgCtor.DeclaringType);
+                d1.Type = oneArgCtor.DeclaringType;
+                call.OpCode = OpCode.NewException;
+                call.SetOperands(d1, oneArgCtor, new StringLiteral(msgText));
+                return true;
+            }
+            var paramText = ReadReadOnlyCStringAtVirtualAddress(method.AppContext, argVa, MaxMessageStringLength);
+            if (paramText == null) return false;
+            if (FindTwoStringConstructor(type) is not { } twoCtor) return false;
+            var d2 = call.OpCode == OpCode.Call && call.Destination is LocalVariable r2 ? r2
+                : new LocalVariable("exception", new Register(null, "exception_" + call.Index), twoCtor.DeclaringType);
+            d2.Type = twoCtor.DeclaringType;
+            call.OpCode = OpCode.NewException;
+            // Native GetArgumentException(rcx=paramName, rdx=message) -> CLR ArgumentException(string message, string paramName).
+            call.SetOperands(d2, twoCtor, new StringLiteral(msgText ?? ""), new StringLiteral(paramText));
+            return true;
+        }
+
         if (argVa == 0)
         {
             if (FindDefaultConstructor(type) is not { } defaultCtor) return false;
@@ -174,7 +213,8 @@ public static class ThrowHelperRecovery
             {
                 var validCtor = constructor.Name == ".ctor" && !constructor.IsStatic && constructor.IsVoid
                     && (definition.Operands.Count == 2 && constructor.Parameters.Count == 0
-                        || definition.Operands is [_, _, StringLiteral] && constructor.Parameters is [{ ParameterType.FullName: "System.String" }]);
+                        || definition.Operands is [_, _, StringLiteral] && constructor.Parameters is [{ ParameterType.FullName: "System.String" }]
+                        || definition.Operands is [_, _, StringLiteral, StringLiteral] && constructor.Parameters is [{ ParameterType.FullName: "System.String" }, { ParameterType.FullName: "System.String" }]);
                 if (!validCtor || !IsException(type) || !HasExclusiveExceptionUses(local, call, instructions, definitions)) return null;
                 return type;
             }
@@ -316,6 +356,19 @@ public static class ThrowHelperRecovery
                     ? constructor : null,
             _ => null,
         };
+    }
+
+    internal static MethodAnalysisContext? FindTwoStringConstructor(TypeAnalysisContext type)
+    {
+        var constructors = type.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic && m.IsVoid
+            && m.Parameters is [{ ParameterType.FullName: "System.String" }, { ParameterType.FullName: "System.String" }]).ToArray();
+        if (constructors is not [{ Visibility: MethodAttributes.Public } constructor] || !IsException(type)
+            || !HasNoInitializerObligation(type)) return null;
+        if (type.FullName != "System.ArgumentException") return null;
+        var p0 = constructor.Parameters[0].Name;
+        var p1 = constructor.Parameters[1].Name;
+        return (string.IsNullOrEmpty(p0) || p0 == "message") && (string.IsNullOrEmpty(p1) || p1 == "paramName")
+            ? constructor : null;
     }
 
     private static bool HasNoInitializerObligation(TypeAnalysisContext type)

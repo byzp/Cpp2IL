@@ -990,7 +990,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     // This will need to be rewritten if we ever stumble upon an unmanaged method that accepts more than 4 parameters.
                     // These can be converted to dedicated ISIL instructions for specific API functions at a later stage. (by a post-processing step)
 
-                    var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), new ISIL.Register(null, "rax") /* return value */);
+                    var knownRet = NativeOutlinedHelperRecovery.GetKnownReturnRegister(context.AppContext, target)
+                        ?? new ISIL.Register(null, "rax");
+                    var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), knownRet /* return value */);
                     CallingConventions.AddUnmanagedArguments(call, context.AppContext, target);
                 }
 

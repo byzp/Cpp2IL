@@ -275,7 +275,7 @@ internal static class NativeReferenceValueCopies
                                     // A Win64 volatile XMM register (xmm0..xmm5) cannot survive an intervening call;
                                     // any speculative argument slot on a later unresolved/indirect call after an intervening
                                     // call is ABI-clobbered dead noise, not a live observation of this struct copy.
-                                    if (isWin64VolatileXmm && IsSpeculativeClobberedCallUse(graph, block, read, other, vector, out var opIndices))
+                                    if (isWin64VolatileXmm && IsSpeculativeClobberedCallUse(graph, block, read, other, vector, out var opIndices, method.AppContext))
                                     {
                                         foreach (var idx in opIndices) clobberedSpeculativeUses.Add((other, idx));
                                         continue;
@@ -286,7 +286,7 @@ internal static class NativeReferenceValueCopies
                             }
                             if (!valid) break;
                             foreach (var (specCall, opIdx) in clobberedSpeculativeUses)
-                                specCall.SetOperand(opIdx, new VectorZeroLiteral());
+                                specCall.SetOperand(opIdx, DefaultClobberedArg(specCall, opIdx));
 
                             IOperand dstOp = targetField != null
                                 ? new FieldReference(targetField, addFieldOwner ?? destination, targetField.Offset)
@@ -409,15 +409,46 @@ internal static class NativeReferenceValueCopies
         return true;
     }
 
+    internal static IOperand DefaultClobberedArg(Instruction call, int opIdx)
+    {
+        if (call.IsCall && call.Operands.Count > 0 && call.Operands[0] is MethodAnalysisContext callee)
+        {
+            var argStart = (call.OpCode == OpCode.Call ? 2 : 1) + (callee.IsStatic ? 0 : 1);
+            var paramIdx = opIdx - argStart;
+            if (paramIdx >= 0 && paramIdx < callee.Parameters.Count)
+            {
+                var pType = callee.Parameters[paramIdx].ParameterType.FullName;
+                if (pType == "System.Single") return new FloatLiteral(0f);
+                if (pType == "System.Double") return new DoubleLiteral(0d);
+            }
+        }
+        return new VectorZeroLiteral();
+    }
+
     internal static bool IsSpeculativeClobberedCallUse(Graphs.ISILControlFlowGraph graph, Graphs.Block readBlock,
-        Instruction read, Instruction use, LocalVariable vector, out List<int> matchingOpIndices)
+        Instruction read, Instruction use, LocalVariable vector, out List<int> matchingOpIndices, ApplicationAnalysisContext? app = null)
     {
         matchingOpIndices = [];
-        // Only unresolved calls / indirect calls / key-function calls carry speculative XMM slots.
+        // Only unresolved calls / indirect calls / key-function calls — OR resolved COMDAT calls whose
+        // actual native body provably does not read this Win64 volatile XMM register.
         if (!use.IsCall && use.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
             return false;
-        if (use.IsCall && use.Operands.Count > 0 && use.Operands[0] is MethodAnalysisContext)
-            return false;
+        if (use.IsCall && use.Operands.Count > 0 && use.Operands[0] is MethodAnalysisContext resolvedCallee)
+        {
+            var xmmReg = vector.Register.Name switch
+            {
+                "xmm0" => Iced.Intel.Register.XMM0,
+                "xmm1" => Iced.Intel.Register.XMM1,
+                "xmm2" => Iced.Intel.Register.XMM2,
+                "xmm3" => Iced.Intel.Register.XMM3,
+                "xmm4" => Iced.Intel.Register.XMM4,
+                "xmm5" => Iced.Intel.Register.XMM5,
+                _ => Iced.Intel.Register.None,
+            };
+            if (app == null || resolvedCallee.UnderlyingPointer == 0 || xmmReg == Iced.Intel.Register.None
+                || InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(resolvedCallee.UnderlyingPointer, xmmReg) != true)
+                return false;
+        }
 
         var startArg = use.OpCode == OpCode.CallVoid ? 1 : 2;
         for (var i = 0; i < use.Operands.Count; i++)

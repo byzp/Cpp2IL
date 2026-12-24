@@ -38,6 +38,8 @@ internal static class NativeOutlinedHelperRecovery
         internal readonly ConcurrentDictionary<ulong, bool> VirtInvoker0 = new();
         internal readonly ConcurrentDictionary<ulong, MethodAnalysisContext?> MathHelper = new();
         internal readonly ConcurrentDictionary<ulong, ConcreteGenericMethodAnalysisContext?> LtcgClone = new();
+        internal readonly ConcurrentDictionary<(ulong, ulong), bool> ExactDuplicates = new();
+        internal readonly ConcurrentDictionary<ulong, ISIL.Register?> KnownReturnRegister = new();
     }
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, AppCache> Caches = new();
@@ -90,6 +92,12 @@ internal static class NativeOutlinedHelperRecovery
             if (TryRecoverDirectTarget(method, call, targetVa, convention, cache))
             {
                 changed = true;
+                continue;
+            }
+
+            if (TryRecoverExactLtcgDuplicate(method, call, targetVa, definitions, cache))
+            {
+                changed = true;
             }
         }
 
@@ -100,6 +108,37 @@ internal static class NativeOutlinedHelperRecovery
         }
 
         return changed;
+    }
+
+    internal static ISIL.Register? GetKnownReturnRegister(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet
+            || app.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention)
+            return null;
+        var cache = Caches.GetValue(app, _ => new AppCache());
+        return cache.KnownReturnRegister.GetOrAdd(address, va =>
+        {
+            if (cache.MathHelper.GetOrAdd(va, a => ProveUcrtPowf(app, a)) is { } math && !math.IsVoid)
+                return convention.ReturnRegister(math);
+            if (cache.StaticGetter.GetOrAdd(va, a => ProveOutlinedStaticGetter(app, a)) is { } sg)
+            {
+                var ft = sg.Field.FieldType.FullName;
+                if (ft is "System.Single" or "System.Double")
+                    return new ISIL.Register(null, "xmm0");
+                return null;
+            }
+            if (cache.OutlinedIcall.GetOrAdd(va, a => ProveOutlinedInternalCall(app, a)) is { } ic && !ic.IsVoid)
+                return convention.ReturnRegister(ic);
+            if (cache.OutlinedIcallEx.GetOrAdd(va, a => ProveOutlinedInternalCallEx(app, a)) is { } icEx && !icEx.IcallMethod.IsVoid)
+                return convention.ReturnRegister(icEx.IcallMethod);
+            if (cache.TailWrapper.GetOrAdd(va, a => ProveTailForwardingWrapper(app, a)) is { } tw && !tw.IsVoid)
+                return convention.ReturnRegister(tw);
+            if (cache.RgctxTailWrapper.GetOrAdd(va, a => ProveRgctxTailWrapper(app, a)) is { } rtw && !rtw.Target.IsVoid)
+                return convention.ReturnRegister(rtw.Target);
+            if (cache.LtcgClone.GetOrAdd(va, a => ProveLtcgConstantMethodInfoClone(app, a)) is { } ltcg && !ltcg.IsVoid)
+                return convention.ReturnRegister(ltcg);
+            return null;
+        });
     }
 
     internal static bool IsOutlinedStaticGetter(ApplicationAnalysisContext app, ulong address)
@@ -1191,7 +1230,7 @@ internal static class NativeOutlinedHelperRecovery
         if (app.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention) return null;
 
         // Step 1: Scan entry linear block (up to 24 insns) for `mov miReg, [slotVa]` resolving to a closed ConcreteGenericMethod.
-        var entry = DecodeLinear(app, cloneVa, 128);
+        var entry = DecodeEntryBlock(app, cloneVa, 24);
         if (entry == null || entry.Count < 4) return null;
 
         ulong slotVa = 0;
@@ -1370,6 +1409,168 @@ internal static class NativeOutlinedHelperRecovery
         }
         if (result.Instructions.Count >= maxInsns) return null;
         return result;
+    }
+
+    private static bool TryRecoverExactLtcgDuplicate(MethodAnalysisContext method, ISIL.Instruction call, ulong targetVa,
+        Dictionary<LocalVariable, ISIL.Instruction> definitions, AppCache cache)
+    {
+        if (method.AppContext.Binary is not PE { is32Bit: false } pe) return false;
+        var argStart = call.OpCode == OpCode.Call ? 2 : 1;
+        if (call.Operands.Count <= argStart) return false;
+
+        // Case 1: MethodInfo*-taking LTCG duplicate (caller passes a proven RuntimeMethodInfoAnalysisContext).
+        for (var i = argStart; i < call.Operands.Count; i++)
+        {
+            if (MetadataValueProof.Origin(call.Operands[i], definitions) is not RuntimeMethodInfoAnalysisContext mi)
+                continue;
+            ulong origVa = 0;
+            if (mi.RepresentedMethod is ConcreteGenericMethodAnalysisContext cgm && !cgm.IsPartialInstantiation && !cgm.IsAbstract)
+            {
+                var isValInst = !cgm.IsStatic && cgm.DeclaringType?.IsValueType == true;
+                var resolved = RuntimeGenericMethodResolution.Resolve(cgm.BaseMethodContext,
+                    cgm.TypeGenericParameters.ToArray(), cgm.MethodGenericParameters.ToArray(),
+                    allowValueTypeReceiver: isValInst);
+                origVa = resolved?.UnderlyingPointer ?? cgm.UnderlyingPointer;
+            }
+            else if (mi.RepresentedMethod.UnderlyingPointer != 0)
+            {
+                origVa = mi.RepresentedMethod.UnderlyingPointer;
+            }
+            if (origVa != 0 && origVa != targetVa && method.AppContext.MethodsByAddress.ContainsKey(origVa)
+                && cache.ExactDuplicates.GetOrAdd((targetVa, origVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2)))
+            {
+                call.SetOperand(0, new Immediate(unchecked((long)origVa)));
+                return true;
+            }
+        }
+
+        // Case 2: MethodInfo*-free LTCG duplicate on a known closed receiver type (e.g. RepeatedField<int>.get_Item).
+        IOperand? rcxOp = null;
+        if (call.NativeArgumentRegisters is { } nativeRegs)
+        {
+            var rcxIdx = nativeRegs.IndexOf("rcx");
+            if (rcxIdx >= 0 && argStart + rcxIdx < call.Operands.Count) rcxOp = call.Operands[argStart + rcxIdx];
+        }
+        else if (argStart < call.Operands.Count)
+        {
+            rcxOp = call.Operands[argStart];
+        }
+        if (rcxOp is LocalVariable { Type: { } recvType }
+            && recvType is not PointerTypeAnalysisContext and not ByRefTypeAnalysisContext
+            && MetadataValueProof.IsClosedClassToken(recvType))
+        {
+            var matchedVa = 0UL;
+            var checkedVas = new HashSet<ulong>();
+            var candidates = recvType is GenericInstanceTypeAnalysisContext git
+                ? (IEnumerable<MethodAnalysisContext>)git.GenericType.Methods
+                : recvType.Methods;
+            foreach (var m in candidates)
+            {
+                if (m.IsStatic) continue;
+                var candidateVa = m.UnderlyingPointer;
+                if (recvType is GenericInstanceTypeAnalysisContext git2)
+                {
+                    var concrete = RuntimeGenericMethodResolution.Resolve(m, git2.GenericArguments.ToArray(), [],
+                        allowValueTypeReceiver: git2.IsValueType);
+                    candidateVa = concrete?.UnderlyingPointer ?? 0;
+                }
+                if (candidateVa == 0 || candidateVa == targetVa || !checkedVas.Add(candidateVa)
+                    || !method.AppContext.MethodsByAddress.ContainsKey(candidateVa))
+                    continue;
+                if (cache.ExactDuplicates.GetOrAdd((targetVa, candidateVa), pair => AreExactCfgDuplicates(pe, pair.Item1, pair.Item2)))
+                {
+                    if (matchedVa != 0 && matchedVa != candidateVa) return false;
+                    matchedVa = candidateVa;
+                }
+            }
+            if (matchedVa != 0)
+            {
+                call.SetOperand(0, new Immediate(unchecked((long)matchedVa)));
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AreExactCfgDuplicates(PE pe, ulong vaA, ulong vaB)
+    {
+        var cfgA = DecodeBoundedFunction(pe, vaA, 256);
+        var cfgB = DecodeBoundedFunction(pe, vaB, 256);
+        if (cfgA == null || cfgB == null || cfgA.Instructions.Count == 0 || cfgA.Instructions.Count != cfgB.Instructions.Count)
+            return false;
+
+        var idxA = new Dictionary<ulong, int>(cfgA.Instructions.Count);
+        var idxB = new Dictionary<ulong, int>(cfgB.Instructions.Count);
+        for (var i = 0; i < cfgA.Instructions.Count; i++)
+        {
+            idxA[cfgA.Instructions[i].IP] = i;
+            idxB[cfgB.Instructions[i].IP] = i;
+        }
+
+        for (var i = 0; i < cfgA.Instructions.Count; i++)
+        {
+            var a = cfgA.Instructions[i];
+            var b = cfgB.Instructions[i];
+            if (a.Mnemonic != b.Mnemonic || a.OpCount != b.OpCount || a.FlowControl != b.FlowControl)
+                return false;
+            for (var op = 0; op < a.OpCount; op++)
+            {
+                var ka = a.GetOpKind(op);
+                var kb = b.GetOpKind(op);
+                if (ka != kb) return false;
+                switch (ka)
+                {
+                    case OpKind.Register:
+                        if (a.GetOpRegister(op) != b.GetOpRegister(op)) return false;
+                        break;
+                    case OpKind.Memory:
+                        if (a.IsIPRelativeMemoryOperand != b.IsIPRelativeMemoryOperand || a.MemorySize != b.MemorySize) return false;
+                        if (a.IsIPRelativeMemoryOperand)
+                        {
+                            if (a.IPRelativeMemoryAddress != b.IPRelativeMemoryAddress) return false;
+                        }
+                        else if (a.MemoryBase != b.MemoryBase || a.MemoryIndex != b.MemoryIndex
+                            || a.MemoryIndexScale != b.MemoryIndexScale || a.MemoryDisplacement64 != b.MemoryDisplacement64)
+                            return false;
+                        break;
+                    case OpKind.NearBranch16:
+                    case OpKind.NearBranch32:
+                    case OpKind.NearBranch64:
+                        var aIn = idxA.TryGetValue(a.NearBranchTarget, out var ta);
+                        var bIn = idxB.TryGetValue(b.NearBranchTarget, out var tb);
+                        if (aIn != bIn) return false;
+                        if (aIn ? ta != tb : a.NearBranchTarget != b.NearBranchTarget) return false;
+                        break;
+                    default:
+                        if (ka.IsImmediate() && a.GetImmediate(op) != b.GetImmediate(op)) return false;
+                        break;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static List<NativeIns>? DecodeEntryBlock(ApplicationAnalysisContext app, ulong address, int maxInsns)
+    {
+        if (address == 0 || !app.Binary.TryMapVirtualAddressToRaw(address, out var rawOffset)) return null;
+        var raw = app.Binary.GetRawBinaryContent();
+        if (rawOffset < 0 || rawOffset >= raw.Length) return null;
+        var len = Math.Min(maxInsns * 15, raw.Length - (int)rawOffset);
+        var bytes = raw.Slice((int)rawOffset, len).ToArray();
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        decoder.IP = address;
+        var list = new List<NativeIns>();
+        while (list.Count < maxInsns && decoder.IP < address + (ulong)len)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid)
+                return list.Count > 0 && decoder.IP >= address + (ulong)len ? list : null;
+            if (ins.Mnemonic == Mnemonic.Int3) break;
+            list.Add(ins);
+            if (ins.FlowControl != FlowControl.Next) break;
+        }
+        return list;
     }
 
     private static List<NativeIns>? DecodeLinear(ApplicationAnalysisContext app, ulong address, int maxBytes)
