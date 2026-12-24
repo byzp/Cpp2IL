@@ -37,6 +37,7 @@ internal static class X86JumpTableRecovery
             Instruction? foundImage = null;
             var extendedAfterGuard = false;
             var expectedCompareReg = load.MemoryIndex;
+            ulong? expectedStackDisp = null;
             for (var step = 0; step < 2 && cursor >= 0; step++)
             {
                 if (foundImage == null && Image(body[cursor], load.MemoryBase))
@@ -57,17 +58,67 @@ internal static class X86JumpTableRecovery
                     expectedCompareReg = body[cursor].Op1Register.GetFullRegister();
                     cursor--;
                 }
+                else if (!extendedAfterGuard && body[cursor].Mnemonic == Mnemonic.Movsxd
+                    && body[cursor].Op0Kind == OpKind.Register && body[cursor].Op0Register == load.MemoryIndex
+                    && body[cursor].Op1Kind == OpKind.Memory && body[cursor].MemoryBase == Register.RSP
+                    && body[cursor].MemoryIndex == Register.None && body[cursor].SegmentPrefix == Register.None
+                    && body[cursor].MemorySize.GetSize() == 4)
+                {
+                    extendedAfterGuard = true;
+                    expectedStackDisp = body[cursor].MemoryDisplacement64;
+                    cursor--;
+                }
                 else break;
             }
             var adjacentImage = foundImage != null;
             if (!adjacentImage && (!windows64HoistedImage || !Nonvolatile(load.MemoryBase))) continue;
             var branch = cursor;
             if (branch < 1 || body[branch].Mnemonic != Mnemonic.Ja || body[branch].Op0Kind != OpKind.NearBranch64) continue;
-            var compare = body[branch - 1];
-            if (compare.Mnemonic != Mnemonic.Cmp || compare.Op0Kind != OpKind.Register || compare.Op0Register.GetSize() != 4
-                || compare.Op0Register.GetFullRegister() != expectedCompareReg || !compare.Op1Kind.IsImmediate()
-                || compare.GetImmediate(1) >= int.MaxValue / 4 || !boundaries.Contains(body[branch].NearBranchTarget)) continue;
-            var guardStart = branch - 1;
+            int guardStart;
+            Instruction compare;
+            if (expectedStackDisp is { } stackDisp)
+            {
+                // Allow bounded flag-preserving, non-aliasing intervening moves between `cmp dword ptr [rsp+disp], imm` and `ja`.
+                var cmpIdx = -1;
+                var infoFactory = new InstructionInfoFactory();
+                for (var back = branch - 1; back >= 0 && branch - back <= 8; back--)
+                {
+                    var cand = body[back];
+                    if (cand.Mnemonic == Mnemonic.Cmp && cand.Op0Kind == OpKind.Memory
+                        && cand.MemoryBase == Register.RSP && cand.MemoryIndex == Register.None
+                        && cand.SegmentPrefix == Register.None && cand.MemorySize.GetSize() == 4
+                        && cand.MemoryDisplacement64 == stackDisp
+                        && cand.Op1Kind.IsImmediate() && cand.GetImmediate(1) < int.MaxValue / 4)
+                    {
+                        cmpIdx = back;
+                        break;
+                    }
+                    if (cand.FlowControl != FlowControl.Next || cand.HasLockPrefix || cand.RflagsModified != RflagsBits.None)
+                        break;
+                    if (Writes(cand, Register.RSP)) break;
+                    if (cand.Op0Kind == OpKind.Memory)
+                    {
+                        if (cand.MemoryBase != Register.RSP || cand.MemoryIndex != Register.None || cand.SegmentPrefix != Register.None)
+                            break;
+                        var wBytes = (ulong)Math.Max(1, cand.MemorySize.GetSize());
+                        if (cand.MemoryDisplacement64 < stackDisp + 4 && cand.MemoryDisplacement64 + wBytes > stackDisp)
+                            break;
+                    }
+                    if (infoFactory.GetInfo(cand).GetUsedRegisters().Any(u => u.Register.GetFullRegister() == Register.RSP && u.Access != OpAccess.Read))
+                        break;
+                }
+                if (cmpIdx < 0 || !boundaries.Contains(body[branch].NearBranchTarget)) continue;
+                compare = body[cmpIdx];
+                guardStart = cmpIdx;
+            }
+            else
+            {
+                compare = body[branch - 1];
+                if (compare.Mnemonic != Mnemonic.Cmp || compare.Op0Kind != OpKind.Register || compare.Op0Register.GetSize() != 4
+                    || compare.Op0Register.GetFullRegister() != expectedCompareReg || !compare.Op1Kind.IsImmediate()
+                    || compare.GetImmediate(1) >= int.MaxValue / 4 || !boundaries.Contains(body[branch].NearBranchTarget)) continue;
+                guardStart = branch - 1;
+            }
             var needsHoistedIndexProof = false;
             if (!extendedAfterGuard)
             {

@@ -2503,6 +2503,7 @@ public static class MetadataResolver
                 IsVirtualCall = true,
                 NativeArgumentRegisters = tailJump.NativeArgumentRegisters?.ToList(),
                 NativeStackArgumentOffsets = tailJump.NativeStackArgumentOffsets?.ToList(),
+                NativeStackArgumentWidths = tailJump.NativeStackArgumentWidths?.ToList(),
             };
             convention.RemapRawArguments(newCall, armMethod);
             if (armMethod.IsVoid)

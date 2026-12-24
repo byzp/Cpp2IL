@@ -207,7 +207,12 @@ internal static class NativeStackByRefLocals
                     if (region == null) continue;
                     if (addressed != null)
                     {
-                        instruction.SetOperand(index, new AddressOf(region.Storage));
+                        instruction.SetOperand(index, stack.Offset == region.Start
+                            ? new AddressOf(region.Storage)
+                            : new AddressOf(new MemoryOperand(region.Storage, addend: stack.Offset - region.Start)
+                            {
+                                WidthBits = stack.WidthBits,
+                            }));
                     }
                     else
                     {
@@ -803,7 +808,6 @@ internal static class NativeStackByRefLocals
                         {
                             if (pOff < region.Start || pOff >= region.End) continue;
                             touchingBlocks[region].Add(block);
-                            if (pOff != region.Start) { conflictBlocks[region].Add(block); continue; }
                             TypeAnalysisContext? expected = null;
                             if (!callee.IsStatic && opIdx == argStart)
                                 expected = callee.DeclaringType;
@@ -812,6 +816,14 @@ internal static class NativeStackByRefLocals
                                 var pIdx = opIdx - argStart - (callee.IsStatic ? 0 : 1);
                                 if (pIdx >= 0 && pIdx < callee.Parameters.Count)
                                     expected = callee.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext br ? br.ElementType : callee.Parameters[pIdx].ParameterType;
+                            }
+                            if (pOff != region.Start)
+                            {
+                                var rel = pOff - region.Start;
+                                var matchedField = expected != null ? FindExactFieldAtOffset(region.Type, rel) : null;
+                                if (matchedField == null || !NativeMethodInfoDispatchRecovery.SameType(matchedField.FieldType, expected!))
+                                    conflictBlocks[region].Add(block);
+                                continue;
                             }
                             if (expected == null || expected.FullName != region.Type.FullName)
                                 conflictBlocks[region].Add(block);
@@ -822,20 +834,25 @@ internal static class NativeStackByRefLocals
                 }
             }
 
-            foreach (var operand in instruction.Operands)
+            for (var opIdx = 0; opIdx < instruction.Operands.Count; opIdx++)
             {
+                var operand = instruction.Operands[opIdx];
                 var addressed = operand as AddressOf;
                 var slot = (addressed?.Target ?? operand) as StackOffset?;
                 if (slot is { } stack)
                 {
                     if (addressed != null)
                     {
+                        var insIdx = block.Instructions.IndexOf(instruction);
+                        var isCardTable = IsCardTableOnlyAddress(block, insIdx, instruction, opIdx);
                         foreach (var region in regions)
                         {
                             if (stack.Offset >= region.Start && stack.Offset < region.End)
                             {
                                 touchingBlocks[region].Add(block);
-                                if (stack.Offset > region.Start) conflictBlocks[region].Add(block);
+                                if (stack.Offset > region.Start && !isCardTable
+                                    && FindExactFieldAtOffset(region.Type, stack.Offset - region.Start) == null)
+                                    conflictBlocks[region].Add(block);
                             }
                         }
                         continue;
@@ -942,6 +959,36 @@ internal static class NativeStackByRefLocals
                     if (comp.Add(nb)) bfs.Enqueue(nb);
             }
             return comp;
+        }
+
+        static FieldAnalysisContext? FindExactFieldAtOffset(TypeAnalysisContext owner, long relOffset)
+        {
+            if (relOffset <= 0) return null;
+            if (owner is GenericInstanceTypeAnalysisContext git)
+                return MetadataValueProof.IsClosedClassToken(git) ? GenericInstanceFieldLayout.FindFieldAtOffset(git, relOffset) : null;
+            return owner.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && f.Offset == relOffset);
+        }
+
+        static bool IsCardTableOnlyAddress(Block blk, int insIdx, Instruction ins, int opIdx)
+        {
+            if (opIdx != 1 || insIdx < 0 || ins is not { OpCode: OpCode.Move, Operands: [Register addrReg, AddressOf { Target: StackOffset }] })
+                return false;
+            for (var k = insIdx + 1; k < blk.Instructions.Count; k++)
+            {
+                var next = blk.Instructions[k];
+                if (next.OpCode == OpCode.Nop) continue;
+                if (next is { OpCode: OpCode.IntegerExtract, Operands: [Register extDst, Register extSrc, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+                    && extSrc.Number == addrReg.Number)
+                {
+                    addrReg = extDst;
+                    continue;
+                }
+                if (next is { OpCode: OpCode.ShiftRightUnsigned, Operands: [Register, Register shrSrc, Immediate { Value: 12 }] }
+                    && shrSrc.Number == addrReg.Number)
+                    return true;
+                return false;
+            }
+            return false;
         }
     }
 }

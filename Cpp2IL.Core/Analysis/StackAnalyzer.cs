@@ -642,7 +642,7 @@ public class StackAnalyzer
                 Register? setupReg = setup switch
                 {
                     { OpCode: OpCode.Move, Operands: [Register { Name: "rbp" } rbpReg, AddressOf { Target: StackOffset }] } => rbpReg,
-                    { OpCode: OpCode.Move, Operands: [Register { Name: not "rsp" } fpReg, Register { Name: "rsp" }] } => fpReg,
+                    { OpCode: OpCode.Move, Operands: [Register { Name: "rax" } fpReg, Register { Name: "rsp" }] } => fpReg,
                     _ => null,
                 };
                 if (setupReg == null)

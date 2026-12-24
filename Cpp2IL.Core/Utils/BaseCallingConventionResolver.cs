@@ -72,9 +72,11 @@ public abstract class BaseCallingConventionResolver
         var argBase = ArgBase(call);
 
         var stack = call.NativeStackArgumentOffsets;
+        var widths = call.NativeStackArgumentWidths;
         if (stack != null && (!UsesShadowedArgumentSlots(app) || stack.Count == 0
             || stack.Any(offset => offset < 0x20 || offset % 8 != 0)
-            || !stack.SequenceEqual(stack.Distinct().OrderBy(offset => offset)))) return false;
+            || !stack.SequenceEqual(stack.Distinct().OrderBy(offset => offset))
+            || widths != null && widths.Count != stack.Count)) return false;
         if (call.Operands.Count != argBase + integerRegisters.Length + floatRegisters.Length + (stack?.Count ?? 0))
             return false;
 
@@ -119,8 +121,19 @@ public abstract class BaseCallingConventionResolver
     {
         if (!HasRawArgumentLayout(call, resolved.AppContext)) return false;
         var expected = caller != null ? ResolveForManagedInCaller(resolved, caller) : ResolveForManaged(resolved);
-        return expected.All(argument => argument is Register
-            || argument is StackOffset slot && call.NativeStackArgumentOffsets?.Contains(slot.Offset) == true);
+        var defaultBits = resolved.AppContext.Binary.PointerSizeBytes * 8;
+        var widths = call.NativeStackArgumentWidths;
+        foreach (var argument in expected)
+        {
+            if (argument is Register) continue;
+            if (argument is not StackOffset slot) return false;
+            var idx = call.NativeStackArgumentOffsets?.IndexOf(slot.Offset) ?? -1;
+            if (idx < 0) return false;
+            var capturedBits = widths != null && idx < widths.Count ? widths[idx] : defaultBits;
+            var requiredBits = slot.WidthBits > 0 ? slot.WidthBits : defaultBits;
+            if (capturedBits < requiredBits) return false;
+        }
+        return true;
     }
 
     public void RemapRawArguments(Instruction call, MethodAnalysisContext resolved)
@@ -189,6 +202,7 @@ public abstract class BaseCallingConventionResolver
         call.SetOperands(operands);
         call.NativeArgumentRegisters = null;
         call.NativeStackArgumentOffsets = null;
+        call.NativeStackArgumentWidths = null;
     }
 
     public void AddNativeReturnBuffer(Instruction call, MethodAnalysisContext target)

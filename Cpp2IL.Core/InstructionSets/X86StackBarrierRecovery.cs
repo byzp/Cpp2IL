@@ -138,6 +138,29 @@ internal static class X86StackBarrierRecovery
             || body[first].Op0Register != Register.RSP || !body[first].Op1Kind.IsImmediate()
             || body[first].GetImmediate(1) is 0 or > 4096) return false;
         size = (int)body[first].GetImmediate(1);
+        // Post-sub MSVC frame-pointer setup: `lea rbp, [rsp + K]` or `mov rbp, rsp` immediately after `sub rsp, size`.
+        var hasPostSubFp = false;
+        var fpOffset = 0;
+        if (first + 1 < body.Count && pushes.Contains(Register.RBP))
+        {
+            var fpIns = body[first + 1];
+            if (fpIns.Mnemonic == Mnemonic.Lea && fpIns.Op0Kind == OpKind.Register && fpIns.Op0Register == Register.RBP
+                && fpIns.Op1Kind == OpKind.Memory && fpIns.MemoryBase == Register.RSP
+                && fpIns.MemoryIndex == Register.None && fpIns.SegmentPrefix == Register.None
+                && fpIns.MemoryDisplacement64 <= (ulong)size)
+            {
+                hasPostSubFp = true;
+                fpOffset = (int)fpIns.MemoryDisplacement64;
+                first++;
+            }
+            else if (fpIns.Mnemonic == Mnemonic.Mov && fpIns.Op0Kind == OpKind.Register && fpIns.Op0Register == Register.RBP
+                && fpIns.Op1Kind == OpKind.Register && fpIns.Op1Register == Register.RSP)
+            {
+                hasPostSubFp = true;
+                fpOffset = 0;
+                first++;
+            }
+        }
         // Offsets are measured from the fixed, fully allocated frame. Prologue
         // shadow saves and epilogue reads use a different RSP value.
         var offset = size + pushes.Count * 8;
@@ -188,7 +211,7 @@ internal static class X86StackBarrierRecovery
             sawExit |= reachable[index] && nonReturningCalls?.Contains(index) == true;
         for (var index = first + 1; index < body.Count; index++)
         {
-            if (!reachable[index] || !Restore(body[index], size)) continue;
+            if (!reachable[index] || !Restore(body[index], size, hasPostSubFp, fpOffset)) continue;
             var next = index + 1;
             var aliasRestore = body[index].Mnemonic == Mnemonic.Lea && body[index].Op0Register == Register.R11;
             if (aliasRestore)
@@ -290,13 +313,18 @@ internal static class X86StackBarrierRecovery
             }
             // Taking a stack address does not change the zero OR's value or
             // invalidate its allocated word. The register checks below still
-            // reject writes to RSP outside the complete proven epilogues.
+            // reject writes to RSP (and to RBP when post-sub FP is active) outside proven epilogues.
             foreach (var register in factory.GetInfo(instruction).GetUsedRegisters())
+            {
+                if (hasPostSubFp && register.Register.GetFullRegister() == Register.RBP
+                    && register.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                    return false;
                 if (register.Register.GetFullRegister() == Register.RSP
                     && (register.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite
                         || instruction.MemoryBase != Register.RSP || instruction.MemoryIndex != Register.None
                         || Enumerable.Range(0, instruction.OpCount).Any(operand => instruction.GetOpKind(operand) == OpKind.Register
                             && instruction.GetOpRegister(operand).GetFullRegister() == Register.RSP))) return false;
+            }
         }
         return true;
 
@@ -340,13 +368,21 @@ internal static class X86StackBarrierRecovery
                 && register.GetFullRegister() is Register.RCX or Register.RDX or Register.R8 or Register.R9;
     }
 
-    private static bool Restore(Instruction instruction, int size) => instruction.Op0Kind == OpKind.Register
+    private static bool Restore(Instruction instruction, int size, bool hasPostSubFp = false, int fpOffset = 0) => instruction.Op0Kind == OpKind.Register
         && (instruction.Mnemonic == Mnemonic.Add && instruction.Op0Register == Register.RSP
             && instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == (ulong)size
             || instruction.Mnemonic == Mnemonic.Lea && instruction.Op0Register is Register.RSP or Register.R11
                 && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == Register.RSP
                 && instruction.MemoryIndex == Register.None && instruction.MemoryDisplacement64 == (ulong)size
-                && instruction.SegmentPrefix is not (Register.FS or Register.GS));
+                && instruction.SegmentPrefix is not (Register.FS or Register.GS)
+            || hasPostSubFp && instruction.Mnemonic == Mnemonic.Lea && instruction.Op0Register is Register.RSP or Register.R11
+                && instruction.Op1Kind == OpKind.Memory && instruction.MemoryBase == Register.RBP
+                && instruction.MemoryIndex == Register.None
+                && (long)fpOffset + unchecked((long)instruction.MemoryDisplacement64) == size
+                && instruction.SegmentPrefix is not (Register.FS or Register.GS)
+            || hasPostSubFp && fpOffset == size && instruction.Mnemonic == Mnemonic.Mov
+                && instruction.Op0Register is Register.RSP or Register.R11
+                && instruction.Op1Kind == OpKind.Register && instruction.Op1Register == Register.RBP);
 
     private static bool SavedLoad(Instruction instruction, int size, int pushCount)
     {

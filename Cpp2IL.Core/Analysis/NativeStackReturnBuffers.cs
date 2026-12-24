@@ -511,10 +511,13 @@ internal static class NativeStackReturnBuffers
         return -1;
     }
 
+    private const int StackAddressSlotKeyBias = 0x40000000;
+
     internal static int? Address(IOperand operand, Dictionary<int, int> state) => operand switch
     {
         AddressOf { Target: StackOffset stack } => stack.Offset,
         Register register when state.TryGetValue(register.Number, out var offset) => offset,
+        StackOffset { WidthBits: 64 } slot when state.TryGetValue(StackAddressSlotKeyBias + slot.Offset, out var slotOffset) => slotOffset,
         _ => null,
     };
 
@@ -573,6 +576,13 @@ internal static class NativeStackReturnBuffers
             {
                 state.Remove(destination.Number);
                 if (address is { } offset) state[destination.Number] = offset;
+            }
+            else if (instruction.Destination is StackOffset dstSlot)
+            {
+                var key = StackAddressSlotKeyBias + dstSlot.Offset;
+                state.Remove(key);
+                if (dstSlot.WidthBits == 64 && address is { } slotOff)
+                    state[key] = slotOff;
             }
             if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall)
             {

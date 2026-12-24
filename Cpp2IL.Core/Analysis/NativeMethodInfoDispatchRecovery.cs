@@ -121,7 +121,11 @@ internal static class NativeMethodInfoDispatchRecovery
                 probeOperands[1] = tailResult ?? (IOperand)new Immediate(0);
             }
             var rebound = new Instruction(call.Index, OpCode.Call, probeOperands)
-            { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(), NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList() };
+            {
+                NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(),
+                NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList(),
+                NativeStackArgumentWidths = call.NativeStackArgumentWidths?.ToList(),
+            };
             if (convention.HasRawArgumentLayout(rebound, method.AppContext))
             {
                 if (!convention.HasCompleteRawArgumentsInCaller(rebound, target, method)) continue;
@@ -251,6 +255,7 @@ internal static class NativeMethodInfoDispatchRecovery
             call.SetOperands(rebound.Operands.ToList());
             call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
             call.NativeStackArgumentOffsets = rebound.NativeStackArgumentOffsets;
+            call.NativeStackArgumentWidths = rebound.NativeStackArgumentWidths;
             if (target.IsVirtual && target.DeclaringType.IsSealed)
                 call.IsVirtualCall = true;
             if (returnsViaBuffer && rawBufferOp != null)

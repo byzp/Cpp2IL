@@ -40,6 +40,7 @@ public static class CallArgumentTrimmer
                 instruction.RemoveOperandAt(i);
             instruction.NativeArgumentRegisters = null;
             instruction.NativeStackArgumentOffsets = null;
+            instruction.NativeStackArgumentWidths = null;
         }
     }
 

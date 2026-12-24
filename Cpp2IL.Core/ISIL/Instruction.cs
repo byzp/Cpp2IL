@@ -44,6 +44,9 @@ public class Instruction : IOperand
     // Call-relative Windows x64 stack slots, appended after the raw register
     // operands. Only initialized, unescaped native slots may be captured.
     public List<int>? NativeStackArgumentOffsets;
+    // Proven bit-widths (8/16/32/64) matching NativeStackArgumentOffsets 1-to-1
+    // (null defaults to 64-bit per slot for backwards compatibility).
+    public List<int>? NativeStackArgumentWidths;
 
     // The last operand is the native hidden return address, after managed
     // arguments and MethodInfo. Keeping it in Operands lets SSA track its value.

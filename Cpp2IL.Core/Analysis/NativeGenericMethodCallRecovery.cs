@@ -94,7 +94,11 @@ internal static class NativeGenericMethodCallRecovery
                         ? instruction.Operands.ElementAtOrDefault(1) : instruction.Destination) is MemoryOperand storage
                     && Origin(storage.Base, instruction) is { } written && ReferenceEquals(written.RepresentedMethod, original))) continue;
                 var rebound = new Instruction(call.Index, call.OpCode, call.Operands.ToList())
-                { NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(), NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList() };
+                {
+                    NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(),
+                    NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList(),
+                    NativeStackArgumentWidths = call.NativeStackArgumentWidths?.ToList(),
+                };
                 if (convention.HasRawArgumentLayout(rebound, method.AppContext))
                 {
                     if (!convention.HasCompleteRawArguments(rebound, target)) continue;
@@ -190,6 +194,7 @@ internal static class NativeGenericMethodCallRecovery
                 call.SetOperands(rebound.Operands.ToList());
                 call.NativeArgumentRegisters = rebound.NativeArgumentRegisters;
                 call.NativeStackArgumentOffsets = rebound.NativeStackArgumentOffsets;
+                call.NativeStackArgumentWidths = rebound.NativeStackArgumentWidths;
                 changed = true;
                 break;
             }

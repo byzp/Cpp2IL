@@ -181,6 +181,7 @@ public static class DelegateInvokeRecovery
         {
             NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(),
             NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList(),
+            NativeStackArgumentWidths = call.NativeStackArgumentWidths?.ToList(),
         };
         if (!callingConventions.HasCompleteRawArguments(probe, invoke))
             return;

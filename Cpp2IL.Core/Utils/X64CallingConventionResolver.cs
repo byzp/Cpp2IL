@@ -207,6 +207,13 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                         var width = par == null || !par.ParameterType.IsValueType ? ptrSize * 8
                             : NativeScalarValueLayout.Width(par.ParameterType) is { } bytes
                                 ? bytes * 8 : NativeScalarValueLayout.AbiRegisterWidth(par.ParameterType);
+                        if (width == null && par != null && par.ParameterType.IsValueType)
+                        {
+                            // On Win64, 1/2/4/8-byte value types (e.g. CancellationToken, Nullable<int>) pass
+                            // by value in their stack slot, while >8B or non-power-of-two structs pass by 8B hidden pointer.
+                            var unboxed = TypeSizes.UnboxedSize(par.ParameterType, ptrSize);
+                            width = unboxed is 1 or 2 or 4 or 8 ? (int)unboxed * 8 : ptrSize * 8;
+                        }
                         if (width is { } bits)
                         {
                             stack.WidthBits = bits;

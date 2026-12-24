@@ -149,6 +149,30 @@ internal static class NativeStackValueArguments
                 }
                 var region = RegionAt(start, checked((int)size), type);
                 arguments[(call, opIndex)] = region;
+                // When a >8B value argument was passed via an outgoing Win64 stack slot (`mov [rsp+20h/28h], reg`),
+                // nop that dead outgoing slot store once the call operand itself is rewritten to `region.Storage`
+                // so the dead stack slot does not look like an escaped pointer to `region`.
+                if (call.Operands[opIndex] is StackOffset { WidthBits: 64 } outSlot)
+                {
+                    var callBlk = graph.FindBlockByInstruction(call);
+                    if (callBlk != null)
+                    {
+                        var ci = callBlk.Instructions.IndexOf(call);
+                        for (var k = ci - 1; k >= 0; k--)
+                        {
+                            var prev = callBlk.Instructions[k];
+                            if (prev.IsCall || prev.OpCode == OpCode.IndirectCall) break;
+                            if (prev is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 64 } ws, var wSrc] }
+                                && ws.Offset == outSlot.Offset
+                                && NativeStackReturnBuffers.Address(wSrc, states[prev]) == start)
+                            {
+                                prev.OpCode = OpCode.Nop;
+                                prev.SetOperands();
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         if (regions.Count == 0) return;

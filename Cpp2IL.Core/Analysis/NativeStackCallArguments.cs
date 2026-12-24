@@ -63,7 +63,8 @@ internal static class NativeStackCallArguments
             var candidateOffsets = CollectLocalWriteOffsets(call, atCall);
             if (candidateOffsets.Count == 0) continue;
 
-            var captured = new List<int>(); var values = new List<IOperand>();
+            var provenSlots = new List<(int Offset, StackOffset Slot)>();
+            var max64Offset = -1;
             foreach (var offset in candidateOffsets.OrderBy(o => o))
             {
                 var absolute = atCall + offset;
@@ -71,11 +72,24 @@ internal static class NativeStackCallArguments
                 if (Proven(call, absolute) is { } slot)
                 {
                     slot.Offset = (int)offset;
-                    captured.Add((int)offset); values.Add(slot);
+                    provenSlots.Add(((int)offset, slot));
+                    if (slot.WidthBits == 64 && (int)offset > max64Offset)
+                        max64Offset = (int)offset;
                 }
+            }
+            var captured = new List<int>(); var capturedWidths = new List<int>(); var values = new List<IOperand>();
+            foreach (var (off, slot) in provenSlots)
+            {
+                // Only capture narrow (8/16/32-bit) outgoing stack slots when a higher-offset 64-bit
+                // stack slot (e.g. trailing hidden MethodInfo*) is also proven at the same call site.
+                if (slot.WidthBits < 64 && off >= max64Offset) continue;
+                captured.Add(off);
+                capturedWidths.Add(slot.WidthBits);
+                values.Add(slot);
             }
             if (captured.Count == 0) continue;
             call.NativeStackArgumentOffsets = captured;
+            call.NativeStackArgumentWidths = capturedWidths;
             call.AddOperands(values);
         }
 
@@ -99,7 +113,7 @@ internal static class NativeStackCallArguments
                     if (addressedOffsets.Count > 0 && (ins.Destination is MemoryOperand
                         || ins.OpCode is OpCode.CompareExchange or OpCode.AtomicOr))
                     { hitBarrier = true; break; }
-                    if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 64 } ws, _] }
+                    if (ins is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 8 or 16 or 32 or 64 } ws, _] }
                         && stackStates.TryGetValue(ins, out var st))
                     {
                         var off = (long)ws.Offset + st - atCall;
@@ -141,9 +155,10 @@ internal static class NativeStackCallArguments
                     if (!stackStates.TryGetValue(instruction, out var state) || written.WidthBits <= 0) return null;
                     var start = (long)written.Offset + state;
                     if (start >= absolute + 8 || start + (written.WidthBits + 7) / 8 <= absolute) continue;
-                    if (instruction.OpCode != OpCode.Move || start != absolute || written.WidthBits != 64
+                    if (instruction.OpCode != OpCode.Move || start != absolute
+                        || written.WidthBits is not (8 or 16 or 32 or 64)
                         || written.SignExtend || written.ClearUpper32 || written.RequiredAlignment != 0) return null;
-                    if (result is { } existing && existing.IsFloatingPoint != written.IsFloatingPoint) return null;
+                    if (result is { } existing && (existing.IsFloatingPoint != written.IsFloatingPoint || existing.WidthBits != written.WidthBits)) return null;
                     result = written; found = true; break;
                 }
                 if (found) continue;
