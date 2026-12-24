@@ -160,11 +160,15 @@ public static class WriteBarrierRecovery
             if (stores.Any(store => store.Operands[0] is FieldReference written
                 && MetadataValueProof.SameValue(written.Local, field.Local, defs)
                 && ((SameField(written.Field, field.Field) && written.Offset == field.Offset)
-                    || (written.Field is NativeAggregateFieldAnalysisContext writtenAgg
-                        && writtenAgg.StorageField != null
-                        && field.Field is NativeScalarFieldAccessAnalysisContext scalarField
-                        && SameField(writtenAgg.StorageField, scalarField.Storage)
-                        && field.Offset >= written.Offset && field.Offset < written.Offset + 16))
+                    || (field.Field is NativeScalarFieldAccessAnalysisContext scalarField
+                        && (written.Field is NativeAggregateFieldAnalysisContext writtenAgg
+                            ? writtenAgg.StorageField != null
+                              && SameField(writtenAgg.StorageField, scalarField.Storage)
+                              && field.Offset >= written.Offset && field.Offset < written.Offset + 16
+                            : written.Field.FieldType.IsValueType
+                              && SameField(written.Field, scalarField.Storage)
+                              && field.Offset >= written.Offset
+                              && field.Offset < written.Offset + TypeSizes.UnboxedSize(written.Field.FieldType, written.Field.AppContext.Binary.PointerSizeBytes))))
                 && (homes[store].block == after.block
                     ? homes[store].index < after.index : dominators.Dominates(homes[store].block, after.block))))
                 // The original application write already established this exact

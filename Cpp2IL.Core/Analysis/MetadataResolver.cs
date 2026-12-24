@@ -949,14 +949,15 @@ public static class MetadataResolver
         return true;
     }
 
-    // When MSVC zeroes a scalar struct field plus adjacent trailing alignment padding in one
-    // wider constant-zero store (e.g. `mov qword ptr [valueTuple+8], 0` covering 4B `Item2` + 4B padding),
-    // narrow the zero store to the exact field so managed field resolution succeeds without fabricating a span.
+    // When MSVC writes a scalar struct field plus adjacent trailing alignment padding in one
+    // wider constant store (e.g. `mov qword ptr [valueTuple+8], 0` or `movsd [enum+20h], xmm0`
+    // covering 4B `_getEnumeratorRetType = 2` + 4B trailing padding), narrow the constant store
+    // to the exact field so managed field resolution succeeds without fabricating a span.
     private static bool TryNarrowConstantZeroOverTrailingPadding(Instruction instruction, LocalVariable storeBase,
         MemoryOperand storeMem, IOperand rawSource, Dictionary<LocalVariable, Instruction> definitions, MethodAnalysisContext method)
     {
         if (storeBase.Type == null || storeMem.WidthBits is not (16 or 32 or 64)) return false;
-        if (!TryResolveConstantBits(rawSource, storeMem.WidthBits, definitions, out var low, out var high) || low != 0 || high != 0)
+        if (!TryResolveConstantBits(rawSource, storeMem.WidthBits, definitions, out var low, out _))
             return false;
 
         var owner = storeBase.Type is ByRefTypeAnalysisContext br ? br.ElementType : storeBase.Type;
@@ -970,6 +971,10 @@ public static class MetadataResolver
         var end = start + widthBytes;
         var fieldRef = FindFieldReference(storeBase, start, allowInterior: false);
         if (fieldRef == null) return false;
+        if ((fieldRef.Field.Attributes & FieldAttributes.InitOnly) != 0 && (method.Name is not (".ctor" or ".cctor")
+            || method.DeclaringType == null
+            || !NativeMethodInfoDispatchRecovery.SameType(method.DeclaringType, fieldRef.Field.DeclaringType)))
+            return false;
         var fieldWidth = NativeScalarValueLayout.Width(fieldRef.Field.FieldType);
         if (fieldWidth is null || fieldWidth.Value >= widthBytes) return false;
 
@@ -1006,9 +1011,24 @@ public static class MetadataResolver
             }
         }
 
-        // All trailing bytes in [start + fieldWidth .. end) are pure unobserved padding: narrow the zero store!
+        // All trailing bytes in [start + fieldWidth .. end) are pure unobserved padding: narrow the constant store!
+        var bits = ExtractConstantBits(low, 0, 0, fieldWidth.Value);
+        IOperand narrowedValue;
+        if (fieldRef.Field.FieldType.FullName == "System.Boolean")
+        {
+            if (bits > 1) return false;
+            narrowedValue = new Immediate((long)bits);
+        }
+        else if (fieldRef.Field.FieldType.FullName == "System.Single")
+        {
+            narrowedValue = new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes(unchecked((int)(uint)bits)), 0));
+        }
+        else
+        {
+            narrowedValue = new Immediate(unchecked((long)bits));
+        }
         instruction.SetOperand(0, fieldRef);
-        instruction.SetOperand(1, new Immediate(0));
+        instruction.SetOperand(1, narrowedValue);
         return true;
     }
 
@@ -1419,6 +1439,12 @@ public static class MetadataResolver
             // as managed fields and marshaled field-by-field, NEVER via raw byte punning.
             if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(field.Field.FieldType, true, out var autoPlan)
                 && memory.WidthBits == autoPlan.SizeBytes * 8 && field.Offset == field.Field.Offset)
+                return field;
+            // Whole-value access to a padded SequentialLayout/ExplicitLayout scalar struct (e.g. Nullable<Enum>)
+            // preserves exact managed struct semantics via ldfld/stfld without observing padding bytes as integer bits.
+            if (field.Offset == field.Field.Offset
+                && NativeScalarValueLayout.MemoryWidth(field.Field.FieldType) == memory.WidthBits
+                && NativeScalarValueLayout.RegisterWidth(field.Field.FieldType) == null)
                 return field;
             // A small struct's native field access reads/writes its storage
             // bytes. Require the emitted sequential, reference-free layout;

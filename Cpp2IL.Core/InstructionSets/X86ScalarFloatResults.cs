@@ -122,7 +122,7 @@ internal static class X86ScalarFloatResults
                 }
                 if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees))
                 {
-                    var regName = X86Utils.GetRegisterName(register);
+                    var regName = XmmRegName(register);
                     foreach (var callee in callees)
                     {
                         var arguments = new X64CallingConventionResolver().ResolveForManaged(callee);

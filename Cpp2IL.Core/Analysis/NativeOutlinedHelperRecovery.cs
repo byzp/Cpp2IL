@@ -164,6 +164,20 @@ internal static class NativeOutlinedHelperRecovery
         return Caches.GetValue(app, _ => new AppCache()).StaticGetter.GetOrAdd(address, va => ProveOutlinedStaticGetter(app, va)) != null;
     }
 
+    internal static OutlinedRgctxTailWrapper? GetRgctxTailWrapper(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
+            return null;
+        return Caches.GetValue(app, _ => new AppCache()).RgctxTailWrapper.GetOrAdd(address, va => ProveRgctxTailWrapper(app, va));
+    }
+
+    internal static MethodAnalysisContext? GetMathHelper(ApplicationAnalysisContext app, ulong address)
+    {
+        if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
+            return null;
+        return Caches.GetValue(app, _ => new AppCache()).MathHelper.GetOrAdd(address, va => ProveMathHelper(app, va));
+    }
+
     internal static OutlinedIcallWrapper? GetOutlinedInternalCallEx(ApplicationAnalysisContext app, ulong address)
     {
         if (address == 0 || app.Binary is not PE { is32Bit: false } || app.InstructionSet is not X86InstructionSet)
@@ -894,7 +908,9 @@ internal static class NativeOutlinedHelperRecovery
         ProveUcrtPowf(app, address)
         ?? ProveUcrtCosf(app, address)
         ?? ProveUcrtExpf(app, address)
-        ?? ProveIl2CppRoundf(app, address);
+        ?? ProveIl2CppRoundf(app, address)
+        ?? ProveUcrtSqrtf(app, address)
+        ?? ProveSingleIsNaNHelper(app, address);
 
     private static MethodAnalysisContext? FindSingleMathMethod(ApplicationAnalysisContext app, string name, int paramCount)
     {
@@ -1005,9 +1021,11 @@ internal static class NativeOutlinedHelperRecovery
             if (ins.Mnemonic == Mnemonic.Cvtsd2ss && ins.Op0Register == NativeReg.XMM0) sawCvtD2S = true;
             if (ins.Mnemonic == Mnemonic.Add && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FFUL) sawExpBias = true;
             if (ins.Mnemonic == Mnemonic.Shl && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x34UL) sawExpShift = true;
-            if (ins.Mnemonic == Mnemonic.And && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FUL) sawMask63 = true;
+            if ((ins.Mnemonic == Mnemonic.And && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FUL)
+                || (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x3FUL))
+                sawMask63 = true;
 
-            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8
+            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() is 8 or 16
                 && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 8, out var raw) && raw.Length == 8)
             {
                 var bits = BitConverter.ToUInt64(raw, 0);
@@ -1023,6 +1041,74 @@ internal static class NativeOutlinedHelperRecovery
             return null;
 
         return FindSingleMathMethod(app, "Exp", 1);
+    }
+
+    // Recognizer C5: MSVC UCRT `sqrtf(float)` -> `UnityEngine.Mathf::Sqrt(float)` (or `System.MathF::Sqrt`).
+    private static MethodAnalysisContext? ProveUcrtSqrtf(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe) return null;
+        var cfg = DecodeBoundedFunction(pe, address, 64);
+        if (cfg == null || cfg.Instructions.Count < 10) return null;
+
+        var sawSqrtss = false;
+        var sawExpMask = false;
+        var sawMantMask = false;
+        var sawAbsMask = false;
+        var sawSqrtfName = false;
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ins.Mnemonic is Mnemonic.Sqrtss or Mnemonic.Vsqrtss) sawSqrtss = true;
+            if (ins.Op1Kind.IsImmediate())
+            {
+                var imm = ins.GetImmediate(1);
+                if (imm == 0x7F800000UL) sawExpMask = true;
+                else if (imm == 0x7FFFFFUL) sawMantMask = true;
+                else if (imm == 0x7FFFFFFFUL) sawAbsMask = true;
+            }
+            if (ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand
+                && ThrowHelperRecovery.ReadReadOnlyCStringAtVirtualAddress(app, ins.IPRelativeMemoryAddress, 32) == "sqrtf")
+                sawSqrtfName = true;
+        }
+        if (!sawSqrtss || !sawExpMask || !sawMantMask || !sawAbsMask || !sawSqrtfName)
+            return null;
+        return FindSingleMathMethod(app, "Sqrt", 1);
+    }
+
+    // Recognizer C6: Outlined `System.Single::IsNaN(float)` (`btr r, 31` / `and r, 0x7FFFFFFF`, `cmp r, 0x7F800000`, `seta al`, `ret`).
+    private static MethodAnalysisContext? ProveSingleIsNaNHelper(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe) return null;
+        var cfg = DecodeBoundedFunction(pe, address, 40);
+        if (cfg == null || cfg.Instructions.Count < 4) return null;
+
+        var sawSignClear = false;
+        var sawInfCmp = false;
+        var sawSetaAl = false;
+        var sawRet = false;
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ins.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch) return null;
+            if (ins.FlowControl == FlowControl.Call)
+            {
+                if (ins.Op0Kind != OpKind.NearBranch64) return null;
+                var callee = ins.NearBranchTarget;
+                if (!X86ClassInitHelpers.IsMetadataInitializer(app, callee) && !X86ClassInitHelpers.IsClassInitializer(app, callee))
+                    return null;
+            }
+            if ((ins.Mnemonic == Mnemonic.Btr && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 31)
+                || (ins.Mnemonic == Mnemonic.And && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x7FFFFFFFUL))
+                sawSignClear = true;
+            if (ins.Mnemonic == Mnemonic.Cmp && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 0x7F800000UL)
+                sawInfCmp = true;
+            if (ins.Mnemonic == Mnemonic.Seta && ins.Op0Kind == OpKind.Register && ins.Op0Register == NativeReg.AL)
+                sawSetaAl = true;
+            if (ins.Mnemonic == Mnemonic.Ret) sawRet = true;
+        }
+        if (!sawSignClear || !sawInfCmp || !sawSetaAl || !sawRet) return null;
+        return app.SystemTypes.SystemSingleType.Methods.FirstOrDefault(m =>
+            m.IsStatic && m.Name == "IsNaN" && m.Parameters.Count == 1
+            && m.Parameters[0].ParameterType.FullName == "System.Single"
+            && m.ReturnType.FullName == "System.Boolean");
     }
 
     // Recognizer C4: IL2CPP `il2cpp_codegen_roundf(float)` -> `UnityEngine.Mathf::Round(float)` (banker's rounding).
@@ -1164,15 +1250,16 @@ internal static class NativeOutlinedHelperRecovery
                 break;
             }
             if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == OpKind.Register && ins.Op1Kind == OpKind.Register
-                && ins.Op0Register.GetSize() == 8 && ins.Op1Register.GetSize() == 8)
+                && ins.Op0Register.GetSize() is 4 or 8 && ins.Op1Register.GetSize() == ins.Op0Register.GetSize())
             {
-                var srcSlot = ins.Op1Register switch
+                var srcSlot = ins.Op1Register.GetFullRegister() switch
                 {
                     NativeReg.RCX => 0, NativeReg.RDX => 1, NativeReg.R8 => 2, NativeReg.R9 => 3, _ => -1,
                 };
-                if (srcSlot >= 0 && ins.Op0Register is NativeReg.RBX or NativeReg.RBP or NativeReg.RSI or NativeReg.RDI
+                var dstFull = ins.Op0Register.GetFullRegister();
+                if (srcSlot >= 0 && dstFull is NativeReg.RBX or NativeReg.RBP or NativeReg.RSI or NativeReg.RDI
                     or NativeReg.R12 or NativeReg.R13 or NativeReg.R14 or NativeReg.R15)
-                    savedFromSlot[ins.Op0Register] = srcSlot;
+                    savedFromSlot[dstFull] = srcSlot;
             }
             else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Register == NativeReg.RAX && ins.IsIPRelativeMemoryOperand)
                 cacheAddr = ins.IPRelativeMemoryAddress;

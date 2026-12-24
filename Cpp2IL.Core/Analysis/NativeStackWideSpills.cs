@@ -26,18 +26,39 @@ internal static class NativeStackWideSpills
 
         var accesses = new List<Access>();
         var escapedOffsets = new List<int>();
-        foreach (var ins in graph.Instructions)
+        foreach (var blk in graph.Blocks)
         {
-            for (var i = 0; i < ins.Operands.Count; i++)
+            for (var ii = 0; ii < blk.Instructions.Count; ii++)
             {
-                var op = ins.Operands[i];
-                if (op is AddressOf { Target: StackOffset addrSlot })
-                    escapedOffsets.Add(addrSlot.Offset);
-                else if (op is StackOffset { Offset: < 0, WidthBits: > 0 } slot)
-                    accesses.Add(new Access(ins, i, slot));
+                var ins = blk.Instructions[ii];
+                for (var i = 0; i < ins.Operands.Count; i++)
+                {
+                    var op = ins.Operands[i];
+                    if (op is AddressOf { Target: StackOffset addrSlot })
+                    {
+                        if (!IsCardTableOnlyAddress(blk, ii, ins, i))
+                            escapedOffsets.Add(addrSlot.Offset);
+                    }
+                    else if (op is StackOffset { Offset: < 0, WidthBits: > 0 } slot)
+                    {
+                        accesses.Add(new Access(ins, i, slot));
+                    }
+                }
             }
         }
         if (accesses.Count < 2) return;
+
+        // Collect all registers that are ever defined before use (or anywhere in the method)
+        // so we can identify pure shrink-wrapped callee-saved register save/restore slots
+        // (e.g. `mov [rsp+0D0h], r14; movaps [rsp+0C0h], xmm6` ... `movaps xmm6, [rsp+0C0h]; mov r14, [rsp+0D0h]`)
+        // and never falsely merge unrelated callee-saved spill slots into a wide struct region.
+        var definedBeforeSave = new HashSet<int>();
+        var calleeSavedIntervals = new HashSet<int>();
+        var firstDefIndex = new Dictionary<int, (Graphs.Block Block, int Index)>();
+        foreach (var blk in graph.Blocks)
+            for (var ii = 0; ii < blk.Instructions.Count; ii++)
+                if (blk.Instructions[ii].Destination is Register d && !firstDefIndex.ContainsKey(d.Number))
+                    firstDefIndex[d.Number] = (blk, ii);
 
         // Also check for any register-aliased stack addresses overlapping a candidate region.
         var stackStates = NativeStackReturnBuffers.StackAddresses(graph, true);
@@ -78,6 +99,15 @@ internal static class NativeStackWideSpills
             foreach (var ins in blk.Instructions)
                 blockOfIns[ins] = blk;
 
+        // Mark intervals that are purely callee-saved register save/restore slots (all accesses share
+        // one (Offset, WidthBits) and every store/load targets the same Win64 callee-saved register
+        // that is live-in at the save point, never defined earlier in the same block).
+        for (var k = 0; k < intervals.Count; k++)
+        {
+            if (IsPureCalleeSavedSpillInterval(intervals[k].Group, blockOfIns))
+                calleeSavedIntervals.Add(k);
+        }
+
         for (var i = 0; i < intervals.Count;)
         {
             var start = intervals[i].Start;
@@ -85,16 +115,21 @@ internal static class NativeStackWideSpills
             var group = intervals[i].Group;
             var nextI = i + 1;
 
-            // Try extending across adjacent intervals to form a >16B contiguous struct spill (up to 256B).
+            // Try extending across adjacent intervals to form a >16B contiguous struct spill (up to 256B),
+            // never merging pure shrink-wrapped callee-saved register save/restore slots.
             var bestJ = i;
             var runEnd = end;
-            for (var j = i + 1; j < intervals.Count; j++)
+            if (!calleeSavedIntervals.Contains(i))
             {
-                if (intervals[j].Start != runEnd) break;
-                runEnd = intervals[j].End;
-                if (runEnd > 0 || runEnd - start > 256) break;
-                if (HasContiguousWideStoreCovering(graph, blockOfIns, intervals, i, j, start, runEnd))
-                    bestJ = j;
+                for (var j = i + 1; j < intervals.Count; j++)
+                {
+                    if (calleeSavedIntervals.Contains(j)) break;
+                    if (intervals[j].Start != runEnd) break;
+                    runEnd = intervals[j].End;
+                    if (runEnd > 0 || runEnd - start > 256) break;
+                    if (HasContiguousWideStoreCovering(graph, blockOfIns, intervals, i, j, start, runEnd))
+                        bestJ = j;
+                }
             }
             if (bestJ > i)
             {
@@ -137,7 +172,100 @@ internal static class NativeStackWideSpills
                     ClearUpper32 = slot.ClearUpper32,
                 });
             }
+            // Rewrite any card-table-only `AddressOf(StackOffset)` overlapping [start..end) to reference `storage`
+            // so WriteBarrierRecovery still sees the barrier cleanly on the bound storage local.
+            foreach (var blk in graph.Blocks)
+            {
+                for (var ii = 0; ii < blk.Instructions.Count; ii++)
+                {
+                    var ins = blk.Instructions[ii];
+                    if (ins is { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset ao }] }
+                        && ao.Offset >= start && ao.Offset < end
+                        && IsCardTableOnlyAddress(blk, ii, ins, 1))
+                    {
+                        ins.SetOperand(1, new AddressOf(new MemoryOperand(storage, addend: ao.Offset - start)
+                        {
+                            IsLocalStorage = false,
+                            WidthBits = ao.WidthBits,
+                        }));
+                    }
+                }
+            }
         }
+    }
+
+    private static readonly HashSet<string> Win64CalleeSavedRegs =
+    [
+        "rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15",
+        "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    ];
+
+    private static bool IsPureCalleeSavedSpillInterval(List<Access> group, Dictionary<Instruction, Graphs.Block> blockOfIns)
+    {
+        if (group.Count < 2) return false;
+        var firstOff = group[0].Slot.Offset;
+        var firstWidth = group[0].Slot.WidthBits;
+        if (firstWidth is not (64 or 128)) return false;
+
+        string? savedRegName = null;
+        var hasSave = false;
+        var hasRestore = false;
+        foreach (var a in group)
+        {
+            if (a.Slot.Offset != firstOff || a.Slot.WidthBits != firstWidth) return false;
+            if (a.Instruction.OpCode != OpCode.Move) return false;
+            if (a.OperandIndex == 0 && a.Instruction.Operands[1] is Register saveReg)
+            {
+                if (!Win64CalleeSavedRegs.Contains(saveReg.Name)) return false;
+                if (savedRegName != null && savedRegName != saveReg.Name) return false;
+                // Ensure `saveReg` is not defined earlier in the same block (live-in shrink-wrapped save).
+                if (blockOfIns.TryGetValue(a.Instruction, out var blk))
+                {
+                    var idx = blk.Instructions.IndexOf(a.Instruction);
+                    for (var k = idx - 1; k >= 0; k--)
+                    {
+                        if (blk.Instructions[k].Destination is Register d && d.Number == saveReg.Number)
+                            return false;
+                    }
+                }
+                savedRegName = saveReg.Name;
+                hasSave = true;
+            }
+            else if (a.OperandIndex == 1 && a.Instruction.Operands[0] is Register restoreReg)
+            {
+                if (!Win64CalleeSavedRegs.Contains(restoreReg.Name)) return false;
+                if (savedRegName != null && savedRegName != restoreReg.Name) return false;
+                savedRegName = restoreReg.Name;
+                hasRestore = true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        return hasSave && hasRestore && savedRegName != null;
+    }
+
+    private static bool IsCardTableOnlyAddress(Graphs.Block block, int insIdx, Instruction ins, int opIdx)
+    {
+        if (opIdx != 1 || ins is not { OpCode: OpCode.Move, Operands: [Register addrReg, AddressOf { Target: StackOffset }] })
+            return false;
+        for (var k = insIdx + 1; k < block.Instructions.Count; k++)
+        {
+            var next = block.Instructions[k];
+            if (next.OpCode == OpCode.Nop) continue;
+            if (next is { OpCode: OpCode.IntegerExtract, Operands: [Register extDst, Register extSrc, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+                && extSrc.Number == addrReg.Number)
+            {
+                addrReg = extDst;
+                continue;
+            }
+            if (next is { OpCode: OpCode.ShiftRightUnsigned, Operands: [Register, Register shrSrc, Immediate { Value: 12 }] }
+                && shrSrc.Number == addrReg.Number)
+                return true;
+            return false;
+        }
+        return false;
     }
 
     private static bool HasContiguousWideStoreCovering(

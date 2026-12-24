@@ -1461,6 +1461,37 @@ public static class IlGenerator
                 throw new DecompilerException("Cannot prove all copied native scalar value bytes");
             EmitPackAutoLayoutBits(instruction.Operands[1], autoStruct, autoPlan, autoPlan.SizeBytes, method, locals, writeLine);
         }
+        else if (offset % 8 == 0 && DestinationType(instruction.Operands[1]) is { IsValueType: true, IsEnumType: false } paddedStruct
+            && NativeScalarValueLayout.RegisterWidth(paddedStruct) == null
+            && NativeScalarValueLayout.TryProveDefinedRange(paddedStruct, offset / 8, width / 8, out _))
+        {
+            // Proven SequentialLayout/ExplicitLayout padded scalar struct (e.g. Nullable<Enum>):
+            // read ONLY the proven defined byte slice [offset/8 .. (offset+width)/8) via ldloca + ldind,
+            // never touching unobserved padding bytes or cross-assembly private fields.
+            var tmpLocal = new CilLocalVariable(paddedStruct.ToTypeSignature());
+            method.CilMethodBody!.LocalVariables.Add(tmpLocal);
+            LoadOperand(instruction.Operands[1], method, locals, writeLine, paddedStruct);
+            il.Add(CilOpCodes.Stloc, tmpLocal);
+            il.Add(CilOpCodes.Ldloca, tmpLocal);
+            if (offset != 0)
+            {
+                il.Add(CilOpCodes.Ldc_I4, offset / 8);
+                il.Add(CilOpCodes.Add);
+            }
+            il.Add((width, signed) switch
+            {
+                (8, false) => CilOpCodes.Ldind_U1,
+                (8, true) => CilOpCodes.Ldind_I1,
+                (16, false) => CilOpCodes.Ldind_U2,
+                (16, true) => CilOpCodes.Ldind_I2,
+                (32, false) => CilOpCodes.Ldind_U4,
+                (32, true) => CilOpCodes.Ldind_I4,
+                (64, _) => CilOpCodes.Ldind_I8,
+                _ => throw new DecompilerException("Invalid integer register extraction"),
+            });
+            il.Add(signed ? CilOpCodes.Conv_I8 : CilOpCodes.Conv_U8);
+            return;
+        }
         else if (!TryLoadScalarRegisterBits(instruction.Operands[1], width + offset, method, locals, writeLine))
         {
             if (!IsNativeIntegerValue(instruction.Operands[1]))
@@ -2212,6 +2243,17 @@ public static class IlGenerator
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
                 break;
             case LocalVariable local:
+                if (expectedType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true } byRefElem }
+                    && local is { ParameterIndex: not null, IsThis: false, Type: { } actualParamType }
+                    && byRefElem.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                    && NativeScalarValueLayout.Width(byRefElem) == null
+                    && NativeMethodInfoDispatchRecovery.SameType(actualParamType, byRefElem))
+                {
+                    // On Win64, >8B by-value struct parameters are passed by hidden pointer; when forwarded
+                    // directly to a callee taking `ref/in T` (e.g. Unity `*_Injected`), pass `ldarga`.
+                    LoadLocalAddress(local, method, locals);
+                    break;
+                }
                 if (local.Register.IsNativeValueStorage)
                 {
                     var nativeArgType = local.Type ?? throw new DecompilerException("Untyped native value argument storage");

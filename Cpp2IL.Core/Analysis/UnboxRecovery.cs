@@ -63,15 +63,14 @@ internal static class UnboxRecovery
                 continue;
 
             var valueType = pred.TargetType;
-            // Restrict to closed, non-Nullable scalar/small-struct value types (1/2/4/8B primitives, enums,
-            // and proved scalar/AutoLayout structs) where [obj+0x10] is a single exact-width load and
-            // `unbox.any V` matches IL2CPP's element_class check + NullReferenceException on null!
+            // Restrict to closed, non-Nullable value types where `unbox.any V` matches IL2CPP's
+            // element_class check + NullReferenceException on null.
             if (!IsSupportedScalarValueType(valueType)) continue;
             var expectedWidthBitsOpt = NativeScalarValueLayout.Width(valueType) is { } scalarB
                 ? scalarB * 8
                 : NativeScalarValueLayout.AbiRegisterWidth(valueType);
-            if (expectedWidthBitsOpt is not (8 or 16 or 32 or 64)) continue;
-            var expectedWidthBits = expectedWidthBitsOpt.Value;
+            var hasScalarFastPath = expectedWidthBitsOpt is 8 or 16 or 32 or 64;
+            var expectedWidthBits = hasScalarFastPath ? expectedWidthBitsOpt!.Value : 0;
 
             var obj = pred.Object;
             var target = JumpTarget(cfg, checkJump);
@@ -88,8 +87,8 @@ internal static class UnboxRecovery
 
             // Find the payload load `[obj + 0x10]` in `okBlock` first (direct fast path), OR across blocks
             // dominated by `okBlock` (when MSVC scheduled e.g. a field load + null-check guard between the
-            // element_class check and the payload load).
-            if (TryFindPayloadLoadInBlock(okBlock, obj, expectedWidthBits, definitions, out var payloadLoad, out var payloadAddrAdd))
+            // element_class check and the payload load), OR field-wise/multi-chunk loads for structs.
+            if (hasScalarFastPath && TryFindPayloadLoadInBlock(okBlock, obj, expectedWidthBits, definitions, out var payloadLoad, out var payloadAddrAdd))
             {
                 if (payloadLoad!.Destination is not LocalVariable unboxedDest) continue;
                 payloadLoad.OpCode = OpCode.UnboxAny;
@@ -102,65 +101,17 @@ internal static class UnboxRecovery
                     payloadAddrAdd.SetOperands();
                 }
             }
+            else if (hasScalarFastPath && TryRecoverDominatedScalarLoads(method, cfg, okBlock, checkJump, obj, valueType, expectedWidthBits, definitions))
+            {
+                // Handled by single-width dominated scalar path.
+            }
+            else if (TryRecoverStructFieldPayloadLoads(method, cfg, okBlock, checkJump, obj, valueType, definitions))
+            {
+                // Handled by multi-field/multi-chunk struct payload unbox path.
+            }
             else
             {
-                // Search blocks strictly dominated by `okBlock` for matching `[obj + 0x10]` payload loads,
-                // ensuring `obj` is never written through or escaped to a call before any such load.
-                var dominators = new DominatorInfo(cfg);
-                var dominatedLoads = new List<(Instruction Load, Instruction? AddrAdd)>();
-                var objMutatedOrEscaped = false;
-                foreach (var domBlock in cfg.Blocks)
-                {
-                    if (!dominators.Dominates(okBlock, domBlock)) continue;
-                    foreach (var ins in domBlock.Instructions)
-                    {
-                        if (TryMatchPayloadLoad(ins, obj, expectedWidthBits, definitions, out var addrAdd))
-                        {
-                            dominatedLoads.Add((ins, addrAdd));
-                            continue;
-                        }
-                        if (ins.Destination is MemoryOperand { Base: LocalVariable wb } && MetadataValueProof.SameValue(wb, obj, definitions))
-                        { objMutatedOrEscaped = true; break; }
-                        if (ins.IsCall && ins.Operands.Any(o => o is LocalVariable lv && MetadataValueProof.SameValue(lv, obj, definitions)))
-                        { objMutatedOrEscaped = true; break; }
-                    }
-                    if (objMutatedOrEscaped) break;
-                }
-                if (objMutatedOrEscaped || dominatedLoads.Count == 0) continue;
-
-                // Place `UnboxAny unboxedTmp, valueType, obj` at the start of `okBlock` (preserving exact
-                // exception ordering: InvalidCastException fires before any intervening null check!).
-                var unboxedTmp = new LocalVariable("unboxed_" + okBlock.ID,
-                    new Register(null, "UNBOX_TMP_" + okBlock.ID), valueType);
-                method.Locals.Add(unboxedTmp);
-                var insertPos = 0;
-                while (insertPos < okBlock.Instructions.Count && okBlock.Instructions[insertPos].OpCode == OpCode.Phi)
-                    insertPos++;
-                okBlock.Instructions.Insert(insertPos, new Instruction(checkJump.Index, OpCode.UnboxAny, unboxedTmp, valueType, obj));
-
-                foreach (var (domLoad, addrAdd) in dominatedLoads)
-                {
-                    if (domLoad.Destination is not LocalVariable loadDest) continue;
-                    if (domLoad.OpCode == OpCode.Move)
-                    {
-                        domLoad.SetOperand(1, unboxedTmp);
-                        if (loadDest.Type == null) loadDest.Type = valueType;
-                    }
-                    else if (domLoad.OpCode == OpCode.IntegerInsert)
-                    {
-                        domLoad.SetOperand(2, unboxedTmp);
-                    }
-                    else if (domLoad.OpCode == OpCode.IntegerExtract)
-                    {
-                        domLoad.SetOperand(1, unboxedTmp);
-                    }
-                    if (addrAdd != null && addrAdd.Destination is LocalVariable addrLocal
-                        && !cfg.Instructions.Any(i => !ReferenceEquals(i, addrAdd) && DeadCodeEliminator.UsedLocals(i).Contains(addrLocal)))
-                    {
-                        addrAdd.OpCode = OpCode.Nop;
-                        addrAdd.SetOperands();
-                    }
-                }
+                continue;
             }
 
             // 2. Replace `checkBlock`'s conditional jump to `throwBlock` with unconditional `Jump okBlock`.
@@ -198,6 +149,179 @@ internal static class UnboxRecovery
             return true;
         }
         return false;
+    }
+
+    private static bool TryRecoverDominatedScalarLoads(MethodAnalysisContext method, ISILControlFlowGraph cfg,
+        Block okBlock, Instruction checkJump, LocalVariable obj, TypeAnalysisContext valueType, int expectedWidthBits,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var dominators = new DominatorInfo(cfg);
+        var dominatedLoads = new List<(Instruction Load, Instruction? AddrAdd)>();
+        foreach (var domBlock in cfg.Blocks)
+        {
+            if (!dominators.Dominates(okBlock, domBlock)) continue;
+            foreach (var ins in domBlock.Instructions)
+            {
+                if (TryMatchPayloadLoad(ins, obj, expectedWidthBits, definitions, out var addrAdd))
+                {
+                    dominatedLoads.Add((ins, addrAdd));
+                    continue;
+                }
+                if (ins.Destination is MemoryOperand { Base: LocalVariable wb } && MetadataValueProof.SameValue(wb, obj, definitions))
+                    return false;
+                if (ins.IsCall && ins.Operands.Any(o => o is LocalVariable lv && MetadataValueProof.SameValue(lv, obj, definitions)))
+                    return false;
+            }
+        }
+        if (dominatedLoads.Count == 0) return false;
+
+        var unboxedTmp = new LocalVariable("unboxed_" + okBlock.ID,
+            new Register(null, "UNBOX_TMP_" + okBlock.ID), valueType);
+        method.Locals.Add(unboxedTmp);
+        var insertPos = 0;
+        while (insertPos < okBlock.Instructions.Count && okBlock.Instructions[insertPos].OpCode == OpCode.Phi)
+            insertPos++;
+        okBlock.Instructions.Insert(insertPos, new Instruction(checkJump.Index, OpCode.UnboxAny, unboxedTmp, valueType, obj));
+
+        foreach (var (domLoad, addrAdd) in dominatedLoads)
+        {
+            if (domLoad.Destination is not LocalVariable loadDest) continue;
+            if (domLoad.OpCode == OpCode.Move)
+            {
+                domLoad.SetOperand(1, unboxedTmp);
+                if (loadDest.Type == null) loadDest.Type = valueType;
+            }
+            else if (domLoad.OpCode == OpCode.IntegerInsert)
+            {
+                if (domLoad.Operands is [_, _, MemoryOperand { ClearUpper32: true }, Immediate { Value: 32 }, Immediate { Value: 0 }]
+                    || domLoad.Operands is [_, _, MemoryOperand { WidthBits: 32 }, Immediate { Value: 32 }, Immediate { Value: 0 }])
+                    domLoad.SetOperand(1, new Immediate(0));
+                domLoad.SetOperand(2, unboxedTmp);
+            }
+            else if (domLoad.OpCode == OpCode.IntegerExtract)
+            {
+                domLoad.SetOperand(1, unboxedTmp);
+            }
+            if (addrAdd != null && addrAdd.Destination is LocalVariable addrLocal
+                && !cfg.Instructions.Any(i => !ReferenceEquals(i, addrAdd) && DeadCodeEliminator.UsedLocals(i).Contains(addrLocal)))
+            {
+                addrAdd.OpCode = OpCode.Nop;
+                addrAdd.SetOperands();
+            }
+        }
+        return true;
+    }
+
+    // Recovers multi-field / multi-chunk struct unboxing (e.g. `Vector3` loaded as 8B `x__word64` + 4B `z`,
+    // or `ValueTuple<float, float>` loaded as 4B `Item1` + 4B `Item2`) by emitting `UnboxAny unboxedTmp, V, obj`
+    // and rewriting each `[obj + 0x10 + relOff]` load to read `unboxedTmp.<fieldOrSpan>`.
+    private static bool TryRecoverStructFieldPayloadLoads(MethodAnalysisContext method, ISILControlFlowGraph cfg,
+        Block okBlock, Instruction checkJump, LocalVariable obj, TypeAnalysisContext valueType,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        if (valueType.IsEnumType) return false;
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+        var unboxedSize = TypeSizes.UnboxedSize(valueType, ptrSize);
+        if (unboxedSize <= 0 || unboxedSize > 4096) return false;
+
+        var dominators = new DominatorInfo(cfg);
+        var matchedLoads = new List<(Instruction Load, int MemOpIdx, FieldAnalysisContext ResolvedField, long RelOffset, bool ZeroUpper32)>();
+
+        foreach (var domBlock in cfg.Blocks)
+        {
+            if (!dominators.Dominates(okBlock, domBlock)) continue;
+            foreach (var ins in domBlock.Instructions)
+            {
+                if (ins.Destination is MemoryOperand { Base: LocalVariable wb } && MetadataValueProof.SameValue(wb, obj, definitions))
+                    return false;
+                if (ins.IsCall && ins.Operands.Any(o => o is LocalVariable lv && MetadataValueProof.SameValue(lv, obj, definitions)))
+                    return false;
+
+                MemoryOperand? mem = null;
+                var memOpIdx = -1;
+                var zeroUpper32 = false;
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, IsLocalStorage: false } mMove] })
+                {
+                    mem = mMove;
+                    memOpIdx = 1;
+                }
+                else if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, IsLocalStorage: false } mIns, Immediate { Value: 32 }, Immediate { Value: 0 }] }
+                    && mIns.WidthBits == 32)
+                {
+                    mem = mIns;
+                    memOpIdx = 2;
+                    zeroUpper32 = true;
+                }
+                else if (ins is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable, Index: null, Scale: 0, IsLocalStorage: false } mExt, Immediate wExt, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] }
+                    && mExt.WidthBits == wExt.Value)
+                {
+                    mem = mExt;
+                    memOpIdx = 1;
+                }
+
+                if (mem is not { Base: LocalVariable memBase } m) continue;
+                if (!MetadataValueProof.SameValue(memBase, obj, definitions)) continue;
+                if (m.Addend < 0x10) continue;
+                var relOff = m.Addend - 0x10;
+                var widthBytes = m.WidthBits / 8;
+                if (widthBytes is not (1 or 2 or 4 or 8) || relOff < 0 || relOff + widthBytes > unboxedSize)
+                    return false;
+
+                var resolvedField = ResolveStructPayloadField(valueType, relOff, m, ptrSize);
+                if (resolvedField == null) return false;
+                matchedLoads.Add((ins, memOpIdx, resolvedField, relOff, zeroUpper32));
+            }
+        }
+        if (matchedLoads.Count == 0) return false;
+
+        var unboxedTmp = new LocalVariable("unboxed_" + okBlock.ID,
+            new Register(null, "UNBOX_TMP_" + okBlock.ID), valueType);
+        method.Locals.Add(unboxedTmp);
+        var insertPos = 0;
+        while (insertPos < okBlock.Instructions.Count && okBlock.Instructions[insertPos].OpCode == OpCode.Phi)
+            insertPos++;
+        okBlock.Instructions.Insert(insertPos, new Instruction(checkJump.Index, OpCode.UnboxAny, unboxedTmp, valueType, obj));
+
+        foreach (var (load, memOpIdx, resolvedField, relOff, zeroUpper32) in matchedLoads)
+        {
+            var fieldRef = new FieldReference(resolvedField, unboxedTmp, (int)relOff);
+            if (zeroUpper32)
+            {
+                // x86-64 `mov r32, [mem]` zero-extends bits 32..63; replace any dead previous register value
+                // (which may hold typeof(Il2CppClass<V>)) with 0 so dead metadata pointers vanish cleanly.
+                load.SetOperand(1, new Immediate(0));
+            }
+            load.SetOperand(memOpIdx, fieldRef);
+            if (load.OpCode == OpCode.Move && load.Destination is LocalVariable dst && dst.Type == null)
+                dst.Type = resolvedField.FieldType;
+        }
+        return true;
+    }
+
+    private static FieldAnalysisContext? ResolveStructPayloadField(TypeAnalysisContext valueType, long relOff, MemoryOperand mem, int ptrSize)
+    {
+        var widthBytes = mem.WidthBits / 8;
+        // 1. Exact instance field at relOff matching widthBytes (works for both ordinary and closed GenericInstance structs).
+        if (GenericInstanceFieldLayout.FindFieldAtOffset(valueType, relOff) is { } exactField)
+        {
+            var fWidth = NativeScalarValueLayout.Width(exactField.FieldType)
+                ?? (!exactField.FieldType.IsValueType ? (int?)ptrSize : null);
+            if (fWidth == widthBytes)
+                return exactField;
+            // 8-byte adjacent-dword span (e.g. Vector3.x + Vector3.y) on sequential/explicit layout structs.
+            if (widthBytes == 8 && fWidth == 4)
+            {
+                try
+                {
+                    return NativeFieldSpanAnalysisContext.Create(exactField, mem.IsFloatingPoint);
+                }
+                catch (DecompilerException)
+                {
+                    return null;
+                }
+            }
+        }
+        return null;
     }
 
     private static bool TryFindPayloadLoadInBlock(Block block, LocalVariable obj, int expectedWidthBits,
@@ -348,7 +472,7 @@ internal static class UnboxRecovery
                     return false;
                 if (!MetadataValueProof.SameValue(ins.Operands[firstArg], obj, definitions)) return false;
                 var resolvedArgType = MetadataValueProof.ExactType(ins.Operands[firstArg + 1], definitions);
-                if (resolvedArgType == null || !ReferenceEquals(resolvedArgType, targetType)) return false;
+                if (resolvedArgType == null || !NativeMethodInfoDispatchRecovery.SameType(resolvedArgType, targetType)) return false;
                 raiseCall = ins;
                 continue;
             }

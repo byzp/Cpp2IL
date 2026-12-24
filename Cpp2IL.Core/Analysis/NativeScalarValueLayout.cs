@@ -141,6 +141,25 @@ internal static class NativeScalarValueLayout
 
     internal static int RequireCopy(TypeAnalysisContext value, int copiedBytes) => RequireLayout(value, copiedBytes, false);
 
+    internal static bool TryProveDefinedRange(TypeAnalysisContext value, int startByte, int byteCount, out int totalSize)
+    {
+        totalSize = 0;
+        try
+        {
+            var layout = ProveLayout(value, new HashSet<string>(), 0);
+            if (layout.Size is not (1 or 2 or 4 or 8) || startByte < 0 || byteCount <= 0 || startByte + byteCount > layout.Size)
+                return false;
+            for (var b = startByte; b < startByte + byteCount; b++)
+                if (!layout.Bytes[b]) return false;
+            totalSize = layout.Size;
+            return true;
+        }
+        catch (DecompilerException)
+        {
+            return false;
+        }
+    }
+
     internal static void RequireAggregateLayout(TypeAnalysisContext value, bool emitted)
     {
         var layout = ProveLayout(value, new HashSet<string>(), 0, 16, emitted);

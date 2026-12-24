@@ -132,7 +132,7 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
         }
         if (size > 8)
             NativeStackValueArguments.RequireLayout(storage.FieldType, true);
-        else
+        else if (!NativeScalarValueLayout.TryProveDefinedRange(storage.FieldType, byteOffset, width, out _))
             NativeScalarValueLayout.RequireCopy(storage.FieldType, byteOffset + width);
         var defined = new bool[(int)size];
         Mark(storage.FieldType, 0);

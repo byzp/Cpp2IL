@@ -81,11 +81,28 @@ internal static class NativeStackValueArguments
             {
                 var logicalSlot = (target.IsStatic ? 0 : 1) + parameter;
                 var argStart = call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
-                var opIndex = isIndirect
-                    ? (logicalSlot < 4 ? 2 + logicalSlot : 10 + (logicalSlot - 4))
-                    : call.NativeArgumentRegisters != null
-                        ? (logicalSlot < 4 ? argStart + logicalSlot : argStart + call.NativeArgumentRegisters.Count + (logicalSlot - 4))
-                        : first + parameter;
+                int opIndex;
+                if (isIndirect)
+                {
+                    if (logicalSlot < 4)
+                        opIndex = 2 + logicalSlot;
+                    else
+                    {
+                        var stackSlotOff = 0x20 + (logicalSlot - 4) * 8;
+                        var stkIdx = call.NativeStackArgumentOffsets?.IndexOf(stackSlotOff) ?? -1;
+                        if (stkIdx < 0) continue;
+                        var regCount = call.NativeArgumentRegisters?.Count ?? 8;
+                        opIndex = 2 + regCount + stkIdx;
+                    }
+                }
+                else if (call.NativeArgumentRegisters != null)
+                {
+                    opIndex = logicalSlot < 4 ? argStart + logicalSlot : argStart + call.NativeArgumentRegisters.Count + (logicalSlot - 4);
+                }
+                else
+                {
+                    opIndex = first + parameter;
+                }
                 if (opIndex >= call.Operands.Count) continue;
                 var type = target.Parameters[parameter].ParameterType;
                 if (!type.IsValueType || NativeScalarValueLayout.Width(type) != null) continue;
@@ -498,10 +515,19 @@ internal static class NativeStackValueArguments
             var state = EntryState(block);
             foreach (var ins in block.Instructions)
             {
-                if (ins.OpCode == OpCode.IndirectCall && ins.Operands.Count >= 2 && ins.Operands[0] is Register fnReg
-                    && state.TryGetValue(fnReg.Number, out var val) && val is FuncPtr fp)
+                if (ins.OpCode == OpCode.IndirectCall && ins.Operands.Count >= 2)
                 {
-                    result[ins] = fp.Method;
+                    if (ins.Operands[0] is Register fnReg
+                        && state.TryGetValue(fnReg.Number, out var val) && val is FuncPtr fp)
+                    {
+                        result[ins] = fp.Method;
+                    }
+                    else if (ins.Operands[0] is MemoryOperand { Base: Register baseReg, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false, Addend: 0 or 8 }
+                        && state.TryGetValue(baseReg.Number, out var mVal) && mVal is MethodAnalysisContext mi
+                        && IsAllowedIndirectTarget(method, mi))
+                    {
+                        result[ins] = mi;
+                    }
                 }
                 Step(ins, state);
             }
@@ -510,7 +536,16 @@ internal static class NativeStackValueArguments
 
         Dictionary<int, object> EntryState(Graphs.Block b)
         {
-            if (b == graph.EntryBlock || b.Predecessors.Count == 0) return new Dictionary<int, object>();
+            if (b == graph.EntryBlock || b.Predecessors.Count == 0)
+            {
+                var seed = new Dictionary<int, object>();
+                if (b == graph.EntryBlock && method.AppContext.InstructionSet.CallingConventionResolver is { } conv
+                    && conv.ResolveForManagedAtEntry(method).LastOrDefault() is Register miReg)
+                {
+                    seed[miReg.Number] = method;
+                }
+                return seed;
+            }
             var first = outputs[b.Predecessors[0]];
             if (first.Count == 0) return new Dictionary<int, object>();
             var s = new Dictionary<int, object>(first);
@@ -522,6 +557,20 @@ internal static class NativeStackValueArguments
                         s.Remove(kv.Key);
             }
             return s;
+        }
+
+        static bool IsAllowedIndirectTarget(MethodAnalysisContext caller, MethodAnalysisContext mi)
+        {
+            if (mi.IsAbstract || mi is OpenGenericSharedMethodAnalysisContext)
+                return false;
+            if (mi is ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true } openCgm)
+            {
+                return caller is OpenGenericSharedMethodAnalysisContext
+                    && openCgm.DeclaringType != null
+                    && MetadataValueProof.IsValidClassTokenInMethod(openCgm.DeclaringType, caller)
+                    && openCgm.MethodGenericParameters.All(p => MetadataValueProof.IsValidClassTokenInMethod(p, caller));
+            }
+            return true;
         }
 
         void Step(ISIL.Instruction ins, Dictionary<int, object> state)
@@ -550,13 +599,15 @@ internal static class NativeStackValueArguments
                 {
                     if (baseVal is MethodAnalysisContext mi && mem.Addend is 0 or 8)
                     {
-                        if (!mi.IsAbstract && mi is not ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: true }
-                            && mi is not OpenGenericSharedMethodAnalysisContext)
+                        if (IsAllowedIndirectTarget(method, mi))
                             produced = new FuncPtr(mi);
                     }
                     else if (baseVal is MethodAnalysisContext mi2 && mem.Addend == klassOffset && mi2.DeclaringType != null)
                     {
-                        produced = mi2.DeclaringType;
+                        var dt = mi2.DeclaringType;
+                        produced = dt is not GenericInstanceTypeAnalysisContext && dt.GenericParameters.Count > 0
+                            ? dt.MakeGenericInstanceType(dt.GenericParameters)
+                            : dt;
                     }
                     else if (baseVal is TypeAnalysisContext ownerType && mem.Addend == rgctxOffset)
                     {

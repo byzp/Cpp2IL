@@ -136,7 +136,7 @@ internal static class NativeInternalCallRecovery
             return false;
 
         // 1. Verify slowBlock (+ optional split slowTestBlock): sets rcx = nameVa, calls InternalCalls_Resolve into rax, tests rax == 0 -> throwBlock / storeBlock.
-        if (!TryMatchSlowBlock(method, graph, keys, slowBlock, out var nameVa, out var resolvedMethod, out var storeBlock, out var throwBlock))
+        if (!TryMatchSlowBlock(method, graph, keys, slowBlock, out var nameVa, out var resolvedMethod, out var storeBlock, out var throwBlock, out var slowPtrReg))
             return false;
 
         // 2. Verify throwBlock: constructs MissingMethodException(nameVa) and raises it with no other side effects.
@@ -152,7 +152,7 @@ internal static class NativeInternalCallRecovery
         }
 
         // Verify storeBlock: stores rax to [cacheAddr], optionally copies rax -> ptrReg, jumps/falls through to callBlock.
-        if (!TryMatchStoreBlock(storeBlock, out var cacheAddr, out var storePtrReg, out var callBlock, allowSharedStore: true))
+        if (!TryMatchStoreBlock(storeBlock, out var cacheAddr, out var storePtrReg, out var callBlock, allowSharedStore: true, initialPtrReg: slowPtrReg))
             return false;
 
         // 4. Verify checkBlock: loads ptrReg = [cacheAddr] (in checkBlock or hoisted into a dominating block), tests ptrReg == 0 -> slowBlock / callBlock.
@@ -328,12 +328,14 @@ internal static class NativeInternalCallRecovery
         out ulong nameVa,
         out MethodAnalysisContext resolvedMethod,
         out Block storeBlock,
-        out Block throwBlock)
+        out Block throwBlock,
+        out Register? slowPtrReg)
     {
         nameVa = 0;
         resolvedMethod = null!;
         storeBlock = null!;
         throwBlock = null!;
+        slowPtrReg = null;
 
         var insns = slowBlock.Instructions;
         if (insns.Count == 0) return false;
@@ -395,11 +397,36 @@ internal static class NativeInternalCallRecovery
             return false;
         }
 
-        if (!TryMatchZeroBranch(graph, testBlock, new Register(null, "rax"), testMinIdx,
+        var raxReg = new Register(null, "rax");
+        Register? copiedPtrReg = null;
+        if (!TryMatchZeroBranch(graph, testBlock, raxReg, testMinIdx,
                 out throwBlock, out storeBlock, out var testStart))
-            return false;
+        {
+            // Also allow `mov ptrReg, rax; test ptrReg, ptrReg; je throwBlock`.
+            if (testMinIdx < testBlock.Instructions.Count
+                && testBlock.Instructions[testMinIdx] is { OpCode: OpCode.Move, Operands: [Register { Name: not "rsp" } earlyDst, Register { Name: "rax" }] }
+                && TryMatchZeroBranch(graph, testBlock, earlyDst, testMinIdx + 1, out throwBlock, out storeBlock, out testStart))
+            {
+                copiedPtrReg = earlyDst;
+            }
+            else
+            {
+                return false;
+            }
+        }
         for (var i = testMinIdx; i < testStart; i++)
-            if (testBlock.Instructions[i].OpCode != OpCode.Nop) return false;
+        {
+            var preIns = testBlock.Instructions[i];
+            if (preIns.OpCode == OpCode.Nop) continue;
+            if (preIns is { OpCode: OpCode.Move, Operands: [Register { Name: not "rsp" } earlyDst, Register { Name: "rax" }] }
+                && earlyDst.Name != "rax")
+            {
+                copiedPtrReg = earlyDst;
+                continue;
+            }
+            return false;
+        }
+        slowPtrReg = copiedPtrReg;
 
         // Read the read-only icall name C-string and resolve it to a unique InternalCall method.
         var name = ThrowHelperRecovery.ReadReadOnlyCStringAtVirtualAddress(method.AppContext, foundNameVa.Value, MaxIcallNameLength);
@@ -563,7 +590,7 @@ internal static class NativeInternalCallRecovery
             var chk = kv.Key;
             var (slw, lBlk, lIdx, tIdx) = kv.Value;
             if (slw.Predecessors.Count != 1 || slw.Predecessors[0] != chk) return false;
-            if (!TryMatchSlowBlock(method, graph, keys, slw, out var armNameVa, out var armMethod, out var armStore, out var armThrow))
+            if (!TryMatchSlowBlock(method, graph, keys, slw, out var armNameVa, out var armMethod, out var armStore, out var armThrow, out _))
                 return false;
             if (!ReferenceEquals(armMethod, resolvedMethod)) return false;
             if (!IsCanonicalMissingMethodThrowBlock(method, graph, keys, armThrow, armNameVa)) return false;
@@ -598,10 +625,11 @@ internal static class NativeInternalCallRecovery
         out long cacheAddr,
         out Register ptrReg,
         out Block callBlock,
-        bool allowSharedStore = false)
+        bool allowSharedStore = false,
+        Register? initialPtrReg = null)
     {
         cacheAddr = 0;
-        ptrReg = new Register(null, "rax");
+        ptrReg = initialPtrReg ?? new Register(null, "rax");
         callBlock = null!;
 
         if ((!allowSharedStore && storeBlock.Predecessors.Count != 1) || storeBlock.Predecessors.Count == 0 || storeBlock.Successors.Count != 1)

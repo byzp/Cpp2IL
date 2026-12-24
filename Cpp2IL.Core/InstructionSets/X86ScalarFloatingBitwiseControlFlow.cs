@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 using Iced.Intel;
 using LibCpp2IL.PE;
 
@@ -192,9 +193,19 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                     var xmm = X86ScalarLaneShuffle.ToVolatileXmm(alias);
                     if (xmm == Register.None) continue; // Callee-saved XMM6..XMM15 survive untouched
                     if (xmm is Register.XMM4 or Register.XMM5 || regInputs?.DoesNotRead(instruction.NearBranchTarget, xmm) == true)
+                    {
                         toRemove.Add(alias);
+                    }
+                    else if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)
+                        && callees.Count > 0 && AllCalleesExpectScalarWidth(callees, xmm, width))
+                    {
+                        // Callee consumes ONLY the low scalar lane of `xmm` (exact matching precision);
+                        // keep `alias` live across the call so post-call uses continue to be verified.
+                    }
                     else
+                    {
                         return false;
+                    }
                 }
                 foreach (var r in toRemove) aliases.Remove(r);
                 foreach (var successor in successors[index]) Push(successor, aliases);
@@ -248,6 +259,32 @@ internal static class X86ScalarFloatingBitwiseControlFlow
             }
             if (queued.Add(index)) queue.Enqueue(index);
         }
+    }
+
+    private static bool AllCalleesExpectScalarWidth(List<MethodAnalysisContext> callees, Register xmm, int width)
+    {
+        var regName = X86Utils.GetRegisterName(xmm);
+        var expectedTypeName = width == 32 ? "System.Single" : "System.Double";
+        var resolver = new X64CallingConventionResolver();
+        foreach (var callee in callees)
+        {
+            var args = resolver.ResolveForManaged(callee);
+            var start = callee.IsStatic ? 0 : 1;
+            var matched = false;
+            for (var p = 0; p < callee.Parameters.Count; p++)
+            {
+                var slot = start + p;
+                if (slot < args.Length && args[slot] is ISIL.Register r && r.Name == regName)
+                {
+                    if (callee.Parameters[p].ParameterType.FullName != expectedTypeName) return false;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched && args.Any(a => a is ISIL.Register r && r.Name == regName))
+                return false;
+        }
+        return true;
     }
 
     private static void Intersect(Dictionary<Register, int> state, Dictionary<Register, int> other)

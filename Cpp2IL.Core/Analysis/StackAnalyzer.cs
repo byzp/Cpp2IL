@@ -647,7 +647,7 @@ public class StackAnalyzer
                 };
                 if (setupReg == null)
                     continue;
-                if (!HasReachableRegisterRead(entryBlock, idx + 1, setupReg.Value.Number))
+                if (!HasReachableRegisterRead(entryBlock, idx + 1, setupReg.Value.Number, setupReg.Value.Name))
                 {
                     setup.OpCode = OpCode.Nop;
                     setup.SetOperands();
@@ -655,11 +655,11 @@ public class StackAnalyzer
             }
         }
 
-        static bool HasReachableRegisterRead(Block startBlock, int fromIdx, int regNum)
+        static bool HasReachableRegisterRead(Block startBlock, int fromIdx, int regNum, string regName)
         {
             for (var i = fromIdx; i < startBlock.Instructions.Count; i++)
             {
-                var status = CheckRegUsage(startBlock.Instructions[i], regNum);
+                var status = CheckRegUsage(startBlock.Instructions[i], regNum, regName);
                 if (status == 1) return true;
                 if (status == -1) return false;
             }
@@ -673,7 +673,7 @@ public class StackAnalyzer
                 var killed = false;
                 foreach (var ins in b.Instructions)
                 {
-                    var status = CheckRegUsage(ins, regNum);
+                    var status = CheckRegUsage(ins, regNum, regName);
                     if (status == 1) return true;
                     if (status == -1) { killed = true; break; }
                 }
@@ -682,11 +682,13 @@ public class StackAnalyzer
             }
             return false;
 
-            // 1 = reads reg (or unknown/NotImplemented), -1 = overwrites reg or returns, 0 = neither
-            static int CheckRegUsage(Instruction ins, int reg)
+            // 1 = reads reg (or unknown/NotImplemented mentioning reg), -1 = overwrites reg or returns, 0 = neither
+            static int CheckRegUsage(Instruction ins, int reg, string name)
             {
                 if (ins.OpCode == OpCode.Nop) return 0;
-                if (ins.OpCode is OpCode.Invalid or OpCode.NotImplemented) return 1;
+                if (ins.OpCode == OpCode.Invalid) return 1;
+                if (ins.OpCode == OpCode.NotImplemented)
+                    return NotImplementedMayReadRegister(ins, name) ? 1 : 0;
                 if (ins.OpCode == OpCode.Return) return -1;
                 for (var oi = 0; oi < ins.Operands.Count; oi++)
                 {
@@ -696,6 +698,40 @@ public class StackAnalyzer
                 }
                 if (ins.Destination is Register dst && dst.Number == reg) return -1;
                 return 0;
+            }
+
+            static bool NotImplementedMayReadRegister(Instruction ins, string name)
+            {
+                if (ins.Operands.Count == 0 || ins.Operands[0] is not StringLiteral { Value: { } text })
+                    return true;
+                string[] aliases = name switch
+                {
+                    "rbp" => ["rbp", "ebp", "bpl", "bp", "leave", "enter"],
+                    "rax" => ["rax", "eax", "ax", "al", "ah"],
+                    "rbx" => ["rbx", "ebx", "bx", "bl", "bh"],
+                    "rcx" => ["rcx", "ecx", "cx", "cl", "ch"],
+                    "rdx" => ["rdx", "edx", "dx", "dl", "dh"],
+                    "rsi" => ["rsi", "esi", "si", "sil"],
+                    "rdi" => ["rdi", "edi", "di", "dil"],
+                    "r8" or "r9" or "r10" or "r11" or "r12" or "r13" or "r14" or "r15" => [name],
+                    _ => [],
+                };
+                if (aliases.Length == 0) return true;
+                foreach (var alias in aliases)
+                {
+                    var pos = 0;
+                    while ((pos = text.IndexOf(alias, pos, System.StringComparison.OrdinalIgnoreCase)) >= 0)
+                    {
+                        var beforeOk = pos == 0 || !char.IsLetterOrDigit(text[pos - 1]);
+                        var afterIdx = pos + alias.Length;
+                        var afterOk = afterIdx >= text.Length || (!char.IsLetterOrDigit(text[afterIdx]) && !(name.Length >= 2 && name[0] == 'r' && char.IsDigit(name[1]) && text[afterIdx] is 'd' or 'w' or 'b'));
+                        if (name is "r8" or "r9" or "r10" or "r11" or "r12" or "r13" or "r14" or "r15")
+                            afterOk = afterIdx >= text.Length || !char.IsDigit(text[afterIdx]);
+                        if (beforeOk && afterOk) return true;
+                        pos++;
+                    }
+                }
+                return false;
             }
 
             static bool MentionsReg(IOperand op, int reg) => op switch

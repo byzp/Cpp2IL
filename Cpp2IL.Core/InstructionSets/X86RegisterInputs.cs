@@ -224,6 +224,33 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
             if (!ltcgArgs.Take(Math.Max(0, ltcgArgs.Length - 1)).Any(arg => arg is ISIL.Register r && r.Name == ltcgName))
                 return true;
         }
+        if (NativeOutlinedHelperRecovery.GetRgctxTailWrapper(app, address) is { } rtw
+            && app.InstructionSet.CallingConventionResolver is Utils.X64CallingConventionResolver rtwResolver)
+        {
+            var rtwName = register.ToString().ToLowerInvariant();
+            var rtwArgs = rtwResolver.ResolveForManaged(rtw.Target);
+            var managedCount = (rtw.Target.IsStatic ? 0 : 1) + rtw.Target.Parameters.Count;
+            if (!rtwArgs.Take(managedCount).Any(arg => arg is ISIL.Register r && r.Name == rtwName)
+                && !rtw.ArgMap.Values.Any(src => src.CallerRegName == rtwName))
+                return true;
+        }
+        if (NativeOutlinedHelperRecovery.GetExactLtcgClone(app, address) is { } exactClone
+            && app.InstructionSet.CallingConventionResolver is Utils.X64CallingConventionResolver exactResolver)
+        {
+            var exName = register.ToString().ToLowerInvariant();
+            var exArgs = exactResolver.ResolveForManaged(exactClone);
+            var managedCount = (exactClone.IsStatic ? 0 : 1) + exactClone.Parameters.Count;
+            if (!exArgs.Take(managedCount).Any(arg => arg is ISIL.Register r && r.Name == exName))
+                return true;
+        }
+        if (NativeOutlinedHelperRecovery.GetMathHelper(app, address) is { } mathHelper
+            && app.InstructionSet.CallingConventionResolver is Utils.X64CallingConventionResolver mathResolver)
+        {
+            var mName = register.ToString().ToLowerInvariant();
+            var mArgs = mathResolver.ResolveForManaged(mathHelper);
+            if (!mArgs.Take(mathHelper.Parameters.Count).Any(arg => arg is ISIL.Register r && r.Name == mName))
+                return true;
+        }
         if ((register == Register.R9 || isXmm)
             && X86InterfaceInvoker.ForApplication(app)?.Describe(address) is { } ifaceInvoker)
         {

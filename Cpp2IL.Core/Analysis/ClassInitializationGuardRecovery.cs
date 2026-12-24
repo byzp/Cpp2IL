@@ -230,6 +230,8 @@ internal static class ClassInitializationGuardRecovery
             var region = new HashSet<Block>();
             var cursor = init;
             Instruction? constructor = null;
+            var hoistedFlagInsns = new List<Instruction>();
+            var hoistedFlagFields = new Dictionary<LocalVariable, FieldAnalysisContext>();
             var valid = true;
             var tailReturn = false;
             if (init.Successors is [var initNext] && initNext == cfg.ExitBlock
@@ -237,29 +239,16 @@ internal static class ClassInitializationGuardRecovery
                 && init.Predecessors is [var initPred] && initPred == guard
                 && init.Instructions.Count >= 2 && init.Instructions[^1].OpCode == OpCode.Return
                 && merge.Instructions.Count >= 1 && merge.Instructions[^1].OpCode == OpCode.Return
-                && SameReturnValue(init.Instructions[^1], merge.Instructions[^1], definitions))
+                && TryMatchTailReturn(init, merge, predicate.Type, definitions, out var tailCtor))
             {
                 // Tail-return pattern:
                 //   guard: if (cctor_finished != 0) goto merge;
-                //   init:  RunClassConstructor(T); Return [val];
-                //   merge: Return [val];
+                //   init:  RunClassConstructor(T); [equivalent static field load(s)]; Return [val];
+                //   merge: [equivalent static field load(s)]; Return [val];
                 // Equivalent to unconditionally calling RunClassConstructor(T) and jumping to merge.
                 region.Add(init);
-                foreach (var instruction in init.Instructions.Take(init.Instructions.Count - 1))
-                {
-                    if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
-                        && ReferenceEquals(type, predicate.Type) && constructor == null) constructor = instruction;
-                    else if (instruction.OpCode is OpCode.Nop) { }
-                    else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] }) { valid = false; break; }
-                }
-                if (valid && constructor != null && merge.Instructions.Take(merge.Instructions.Count - 1).All(i => i.OpCode == OpCode.Nop))
-                    tailReturn = true;
-                else
-                {
-                    region.Clear();
-                    constructor = null;
-                    valid = true;
-                }
+                constructor = tailCtor;
+                tailReturn = true;
             }
             if (!tailReturn)
             {
@@ -270,17 +259,37 @@ internal static class ClassInitializationGuardRecovery
                     foreach (var instruction in cursor.Instructions)
                     {
                         if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
-                            && ReferenceEquals(type, predicate.Type) && constructor == null) constructor = instruction;
+                            && NativeMethodInfoDispatchRecovery.SameType(type, predicate.Type) && constructor == null)
+                        {
+                            constructor = instruction;
+                        }
                         else if (instruction.OpCode is OpCode.Nop or OpCode.Jump) { }
-                        else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] }) { valid = false; break; }
+                        else if (constructor != null && TryMatchFlagReload(instruction, hoistedFlagFields, out var reloadedDst, out var reloadedFlag))
+                        {
+                            hoistedFlagInsns.Add(instruction);
+                            hoistedFlagFields[reloadedDst] = reloadedFlag;
+                        }
+                        else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
+                        {
+                            valid = false;
+                            break;
+                        }
                     }
                     if (!valid) break;
                     cursor = cursor.Successors[0];
                 }
             }
-            if (!valid || constructor == null || !KeepsValues(cfg, guard, merge, region, definitions)) continue;
+            var flagPhiRewrites = new List<(Instruction Phi, int BypassOpIdx, IOperand HoistedLocal)>();
+            if (!valid || constructor == null || !KeepsValues(cfg, guard, merge, region, definitions, hoistedFlagFields, flagPhiRewrites)) continue;
             cfg.FindBlockByInstruction(constructor)!.Instructions.Remove(constructor);
             guard.Instructions.Insert(guard.Instructions.Count - 1, constructor);
+            foreach (var hIns in hoistedFlagInsns)
+            {
+                cfg.FindBlockByInstruction(hIns)!.Instructions.Remove(hIns);
+                guard.Instructions.Insert(guard.Instructions.Count - 1, hIns);
+            }
+            foreach (var (phi, bypassOpIdx, hoistedLocal) in flagPhiRewrites)
+                phi.SetOperand(bypassOpIdx, hoistedLocal);
             MetadataInitGuardRemover.Excise(cfg, guard, init, merge, region);
             flagReads.UnionWith(predicate.Reads);
             initializedTypes.Add(predicate.Type);
@@ -291,7 +300,8 @@ internal static class ClassInitializationGuardRecovery
         var used = new HashSet<LocalVariable>(cfg.Instructions.SelectMany(DeadCodeEliminator.UsedLocals));
         foreach (var instruction in cfg.Instructions)
             if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, WidthBits: 32, IsFloatingPoint: false } memory] }
-                && memory.Addend == completedOffset && MetadataValueProof.ExactType(owner, definitions) is { } type && initializedTypes.Contains(type))
+                && memory.Addend == completedOffset && MetadataValueProof.ExactType(owner, definitions) is { } type
+                && initializedTypes.Any(t => NativeMethodInfoDispatchRecovery.SameType(t, type)))
                 flagReads.Add(instruction);
         foreach (var read in flagReads)
             if (read.Destination is LocalVariable destination && !used.Contains(destination))
@@ -313,7 +323,7 @@ internal static class ClassInitializationGuardRecovery
                 {
                     if (Predicate(incoming, atBlock, new HashSet<LocalVariable>(seen)) is not { } part) return null;
                     if (combined == null) combined = part;
-                    else if (!ReferenceEquals(combined.Value.Type, part.Type) || combined.Value.IsZero != part.IsZero || combined.Value.Boolean != part.Boolean)
+                    else if (!NativeMethodInfoDispatchRecovery.SameType(combined.Value.Type, part.Type) || combined.Value.IsZero != part.IsZero || combined.Value.Boolean != part.Boolean)
                         return null;
                     else combined.Value.Reads.UnionWith(part.Reads);
                 }
@@ -362,20 +372,186 @@ internal static class ClassInitializationGuardRecovery
         }
     }
 
+    private static bool TryMatchTailReturn(Block init, Block merge, TypeAnalysisContext expectedType,
+        Dictionary<LocalVariable, Instruction> definitions, out Instruction? constructor)
+    {
+        constructor = null;
+        var initAfterCtor = new List<Instruction>();
+        foreach (var instruction in init.Instructions.Take(init.Instructions.Count - 1))
+        {
+            if (instruction.OpCode == OpCode.Nop) continue;
+            if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
+                && NativeMethodInfoDispatchRecovery.SameType(type, expectedType) && constructor == null)
+            {
+                constructor = instruction;
+                continue;
+            }
+            if (constructor == null)
+            {
+                if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
+                    return false;
+                continue;
+            }
+            initAfterCtor.Add(instruction);
+        }
+        if (constructor == null) return false;
+
+        var mergeBeforeRet = merge.Instructions.Take(merge.Instructions.Count - 1).Where(i => i.OpCode != OpCode.Nop).ToList();
+
+        // Fast path: merge has no body instructions and returns same value directly.
+        if (mergeBeforeRet.Count == 0
+            && initAfterCtor.All(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
+            && SameReturnValue(init.Instructions[^1], merge.Instructions[^1], definitions))
+            return true;
+
+        // Generalized lockstep tail comparison under alpha-renaming: both `init` (after RunClassConstructor)
+        // and `merge` execute identical static field reads / pure moves / slices and return the same value.
+        var initBody = initAfterCtor.Where(i => !IsPureLocalCopy(i)).ToList();
+        var mergeBody = mergeBeforeRet.Where(i => !IsPureLocalCopy(i)).ToList();
+        if (initBody.Count != mergeBody.Count) return false;
+
+        var localMap = new Dictionary<LocalVariable, LocalVariable>();
+        for (var i = 0; i < initBody.Count; i++)
+        {
+            var a = initBody[i];
+            var b = mergeBody[i];
+            if (a.OpCode != b.OpCode || a.Operands.Count != b.Operands.Count) return false;
+            if (a is { OpCode: OpCode.Move, Operands: [LocalVariable dstA, FieldReference fA] }
+                && b is { OpCode: OpCode.Move, Operands: [LocalVariable dstB, FieldReference fB] }
+                && fA.Field.IsStatic && fB.Field.IsStatic
+                && ReferenceEquals(fA.Field, fB.Field) && fA.Offset == fB.Offset)
+            {
+                localMap[dstA] = dstB;
+                continue;
+            }
+            if (a is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable dstEA, var srcEA, Immediate wA, Immediate oA, Immediate sA] }
+                && b is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable dstEB, var srcEB, Immediate wB, Immediate oB, Immediate sB] }
+                && wA.Value == wB.Value && oA.Value == oB.Value && sA.Value == sB.Value
+                && EquivalentUnderMap(srcEA, srcEB, localMap, definitions))
+            {
+                localMap[dstEA] = dstEB;
+                continue;
+            }
+            if (a is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable dstIA, var prevA, var insA, Immediate iwA, Immediate ioA] }
+                && b is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable dstIB, var prevB, var insB, Immediate iwB, Immediate ioB] }
+                && iwA.Value == iwB.Value && ioA.Value == ioB.Value
+                && EquivalentUnderMap(insA, insB, localMap, definitions)
+                && (iwA.Value is 32 or 64 && ioA.Value == 0 || EquivalentUnderMap(prevA, prevB, localMap, definitions)))
+            {
+                localMap[dstIA] = dstIB;
+                continue;
+            }
+            return false;
+        }
+
+        var retA = init.Instructions[^1];
+        var retB = merge.Instructions[^1];
+        if (retA.Operands.Count != retB.Operands.Count) return false;
+        return retA.Operands.Count == 0
+            || (retA.Operands.Count == 1 && EquivalentUnderMap(retA.Operands[0], retB.Operands[0], localMap, definitions));
+
+        static bool IsPureLocalCopy(Instruction ins) =>
+            ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] };
+
+        static bool EquivalentUnderMap(IOperand opA, IOperand opB, Dictionary<LocalVariable, LocalVariable> map, Dictionary<LocalVariable, Instruction> defs)
+        {
+            var oa = MetadataValueProof.Origin(opA, defs);
+            var ob = MetadataValueProof.Origin(opB, defs);
+            if (oa is LocalVariable la && map.TryGetValue(la, out var mapped) && ReferenceEquals(mapped, ob))
+                return true;
+            return MetadataValueProof.SameValue(oa, ob, defs);
+        }
+    }
+
+    private static bool TryMatchFlagReload(Instruction instruction, Dictionary<LocalVariable, FieldAnalysisContext> hoistedFlags,
+        out LocalVariable dest, out FieldAnalysisContext flagField)
+    {
+        dest = null!;
+        flagField = null!;
+        if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable d, FieldReference { Field: { IsStatic: true } f }] }
+            && f.DeclaringType.DeclaringAssembly.Name == MetadataInitializationFlagRecovery.AssemblyName)
+        {
+            dest = d;
+            flagField = f;
+            return true;
+        }
+        if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable d2, LocalVariable src] }
+            && hoistedFlags.TryGetValue(src, out var f2))
+        {
+            dest = d2;
+            flagField = f2;
+            return true;
+        }
+        if (instruction is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable d3, LocalVariable src3, Immediate { Value: 8 or 32 or 64 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+            && hoistedFlags.TryGetValue(src3, out var f3))
+        {
+            dest = d3;
+            flagField = f3;
+            return true;
+        }
+        if (instruction is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable d4, _, LocalVariable src4, Immediate { Value: 8 or 32 or 64 }, Immediate { Value: 0 }] }
+            && hoistedFlags.TryGetValue(src4, out var f4))
+        {
+            dest = d4;
+            flagField = f4;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TracesOnlyToFlagOrOne(IOperand operand, FieldAnalysisContext expectedFlag,
+        Dictionary<LocalVariable, Instruction> definitions, HashSet<LocalVariable> visited)
+    {
+        if (operand is Immediate { Value: 1 }) return true;
+        if (operand is FieldReference { Field: { IsStatic: true } fr } && ReferenceEquals(fr, expectedFlag)) return true;
+        if (operand is not LocalVariable local) return false;
+        if (!visited.Add(local)) return true;
+        if (!definitions.TryGetValue(local, out var def)) return false;
+        return def switch
+        {
+            { OpCode: OpCode.Move, Operands: [_, var src] } => TracesOnlyToFlagOrOne(src, expectedFlag, definitions, visited),
+            { OpCode: OpCode.IntegerExtract, Operands: [_, var src, Immediate { Value: 8 or 32 or 64 }, Immediate { Value: 0 }, Immediate { Value: 0 }] }
+                => TracesOnlyToFlagOrOne(src, expectedFlag, definitions, visited),
+            { OpCode: OpCode.IntegerInsert, Operands: [_, _, var src, Immediate { Value: 8 or 32 or 64 }, Immediate { Value: 0 }] }
+                => TracesOnlyToFlagOrOne(src, expectedFlag, definitions, visited),
+            { OpCode: OpCode.Phi, Operands.Count: > 1 }
+                => def.Operands.Skip(1).All(inc => TracesOnlyToFlagOrOne(inc, expectedFlag, definitions, new HashSet<LocalVariable>(visited))),
+            _ => false,
+        };
+    }
+
     private static bool SameReturnValue(Instruction left, Instruction right, Dictionary<LocalVariable, Instruction> definitions) =>
         left.Operands.Count == right.Operands.Count
         && (left.Operands.Count == 0
             || left.Operands.Count == 1 && MetadataValueProof.SameValue(left.Operands[0], right.Operands[0], definitions));
 
-    private static bool KeepsValues(ISILControlFlowGraph cfg, Block guard, Block merge, HashSet<Block> region, Dictionary<LocalVariable, Instruction> definitions)
+    private static bool KeepsValues(ISILControlFlowGraph cfg, Block guard, Block merge, HashSet<Block> region,
+        Dictionary<LocalVariable, Instruction> definitions,
+        Dictionary<LocalVariable, FieldAnalysisContext> hoistedFlagFields,
+        List<(Instruction Phi, int BypassOpIdx, IOperand HoistedLocal)> flagPhiRewrites)
     {
         var bypass = merge.Predecessors.IndexOf(guard);
         if (bypass < 0) return false;
         foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi))
+        {
             for (var index = 0; index < merge.Predecessors.Count; index++)
-                if (region.Contains(merge.Predecessors[index]) && (phi.Operands.Count <= index + 1 || phi.Operands.Count <= bypass + 1
-                    || !MetadataValueProof.SameValue(phi.Operands[index + 1], phi.Operands[bypass + 1], definitions))) return false;
+            {
+                if (!region.Contains(merge.Predecessors[index])) continue;
+                if (phi.Operands.Count <= index + 1 || phi.Operands.Count <= bypass + 1) return false;
+                var initOp = phi.Operands[index + 1];
+                var bypassOp = phi.Operands[bypass + 1];
+                if (MetadataValueProof.SameValue(initOp, bypassOp, definitions)) continue;
+                if (initOp is LocalVariable initLoc && hoistedFlagFields.TryGetValue(initLoc, out var flagField)
+                    && TracesOnlyToFlagOrOne(bypassOp, flagField, definitions, new HashSet<LocalVariable>()))
+                {
+                    flagPhiRewrites.Add((phi, bypass + 1, initLoc));
+                    continue;
+                }
+                return false;
+            }
+        }
         var outputs = new HashSet<LocalVariable>(region.SelectMany(b => b.Instructions).Select(i => i.Destination).OfType<LocalVariable>());
+        foreach (var hoisted in hoistedFlagFields.Keys) outputs.Remove(hoisted);
         return cfg.Blocks.Where(b => !region.Contains(b)).SelectMany(b => b.Instructions)
             .Where(i => !(i.OpCode == OpCode.Phi && merge.Instructions.Contains(i)))
             .All(i => !DeadCodeEliminator.UsedLocals(i).Any(outputs.Contains));

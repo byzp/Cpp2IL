@@ -59,7 +59,7 @@ internal static class MetadataValueProof
             if (value is TypeAnalysisContext type
                 && (ownerMethod != null ? IsValidClassTokenInMethod(type, ownerMethod) : IsClosedClassToken(type)))
             {
-                if (result != null && !ReferenceEquals(result, type)) return null;
+                if (result != null && !NativeMethodInfoDispatchRecovery.SameType(result, type)) return null;
                 result = type;
             }
             else if (value is LocalVariable local)
@@ -109,6 +109,7 @@ internal static class MetadataValueProof
     {
         left = Origin(left, definitions); right = Origin(right, definitions);
         return ReferenceEquals(left, right) || left is Immediate a && right is Immediate b && a.Value == b.Value
-            || ExactType(left, definitions) is { } type && ReferenceEquals(type, ExactType(right, definitions));
+            || ExactType(left, definitions) is { } type && ExactType(right, definitions) is { } otherType
+                && NativeMethodInfoDispatchRecovery.SameType(type, otherType);
     }
 }

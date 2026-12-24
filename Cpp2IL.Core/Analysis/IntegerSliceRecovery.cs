@@ -229,6 +229,16 @@ public static class IntegerSliceRecovery
                     bitOffset += extractedOffset.Value;
                     continue;
                 }
+                if (definition is { OpCode: OpCode.ShiftRightUnsigned,
+                    Operands: [_, var shifted, Immediate shiftAmt] }
+                    && shiftAmt.Value is 8 or 16 or 24 or 32 or 40 or 48 or 56
+                    && bitOffset + width + shiftAmt.Value <= 64
+                    && shifted is LocalVariable or Immediate)
+                {
+                    source = shifted;
+                    bitOffset += shiftAmt.Value;
+                    continue;
+                }
                 if (method != null && definition is { OpCode: OpCode.Phi } phi
                     && blocks.TryGetValue(phi, out var merge) && merge.Predecessors.Count > 0
                     && phi.Operands.Count == merge.Predecessors.Count + 1

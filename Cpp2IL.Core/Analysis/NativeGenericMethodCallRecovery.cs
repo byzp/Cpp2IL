@@ -237,7 +237,7 @@ internal static class NativeGenericMethodCallRecovery
                 foreach (var ins in cfg.Instructions)
                 {
                     if (!ReferenceEquals(ins.Destination, local)) continue;
-                    if (ins is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }) return false;
+                    if (ins is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 } or VectorZeroLiteral] }) return false;
                 }
                 return true;
             }

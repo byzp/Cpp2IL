@@ -129,7 +129,7 @@ internal static class NativeStackByRefLocals
             }
 
             var paramStart = argStart + (target.IsStatic ? 0 : 1);
-            var maxParamCount = isRawGeneric ? System.Math.Min(target.Parameters.Count, 3 - (target.IsStatic ? 0 : 1)) : target.Parameters.Count;
+            var maxParamCount = isRawGeneric ? System.Math.Min(target.Parameters.Count, 4 - (target.IsStatic ? 0 : 1)) : target.Parameters.Count;
             for (var p = 0; p < maxParamCount && paramStart + p < call.Operands.Count; p++)
             {
                 if (target.Parameters[p].ParameterType is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } elemType })
@@ -452,9 +452,14 @@ internal static class NativeStackByRefLocals
             if (curBlock.Predecessors.Count == 0 || !visited.Add(curBlock)) return false;
             try
             {
-                // Verify every incoming predecessor proves the remaining unzeroed byte sub-ranges as zero.
+                // Verify every non-back-edge incoming predecessor proves the remaining unzeroed byte sub-ranges as zero.
+                // Skip active-stack back-edges (e.g. Boehm write-barrier `lock cmpxchg; jne self` spin-loops that do not
+                // write the slice), requiring at least one non-cyclic predecessor so unreachable self-loops never pass.
+                var checkedNonCyclic = false;
                 foreach (var pred in curBlock.Predecessors)
                 {
+                    if (visited.Contains(pred)) continue;
+                    checkedNonCyclic = true;
                     if (pred.Instructions.Count == 0 && pred.Predecessors.Count == 0) return false;
                     // Check remaining contiguous unzeroed spans.
                     var spanStart = -1;
@@ -470,7 +475,7 @@ internal static class NativeStackByRefLocals
                         }
                     }
                 }
-                return true;
+                return checkedNonCyclic;
             }
             finally { visited.Remove(curBlock); }
         }
