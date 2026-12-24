@@ -32,6 +32,8 @@ public static class SsaSimplifier
                     // Addressable storage deliberately stays mutable instead
                     // of receiving SSA versions. Calls can write through it.
                     && !dest.Register.IsStorage
+                    && dest.Name != "returnBuffer"
+                    && dest.Register.Version != -1
                     && !addressed.Contains(dest)
                     && !parameterLocals.Contains(dest)
                     && IsForwardable(instruction.Operands[1], addressed))
@@ -91,6 +93,8 @@ public static class SsaSimplifier
             switch (instruction.Operands[i])
             {
                 case LocalVariable local when !ReferenceEquals(local, destination) && resolved.TryGetValue(local, out var value):
+                    if (value is StringLiteral && instruction.OpCode is OpCode.Add or OpCode.Subtract)
+                        break;
                     instruction.SetOperand(i, value);
                     break;
 

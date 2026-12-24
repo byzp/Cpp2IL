@@ -153,9 +153,13 @@ internal static class NativeStackValueArguments
                         throw new DecompilerException("Cannot prove native value copy stack alignment");
                     if (slot.WidthBits == 128 && !NativeReferenceValueCopies.ContainsReferences(region.Type))
                     {
-                        if (index != 0 || instruction.OpCode != OpCode.Move)
+                        if (index == 0 && instruction.OpCode == OpCode.Move)
+                            RequireCompleteVectorSource(method, instruction);
+                        else if (index == 1 && instruction.OpCode == OpCode.Move && instruction.Destination is Register
+                            && slot.Offset == region.Start && region.Size == 16)
+                        { /* Whole-region 16B load; NativeReturnBufferInitialization.Verify below proves all 16 bytes initialized */ }
+                        else
                             throw new DecompilerException("Cannot prove a native vector read from value argument storage");
-                        RequireCompleteVectorSource(method, instruction);
                     }
                     instruction.SetOperand(index, new MemoryOperand(region.Storage, addend: slot.Offset - region.Start)
                         { IsLocalStorage = true, WidthBits = slot.WidthBits, IsFloatingPoint = slot.IsFloatingPoint,

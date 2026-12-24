@@ -477,10 +477,21 @@ internal static class NativeReturnBufferInitialization
                     if (oi == 1 && aliases.Contains(op) && ins.Operands[0] is not LocalVariable)
                         return null;
                 }
-                continue;
             }
-            if (ins.Operands.Any(op => aliases.Contains(op) || op is AddressOf { Target: var t } && aliases.Contains(t)))
+            else if (ins.Operands.Any(op => aliases.Contains(op) || op is AddressOf { Target: var t } && aliases.Contains(t)))
                 return null;
+
+            // An untracked foreign memory access or ByRef/Pointer field access can alias the caller's return buffer.
+            foreach (var op in ins.Operands)
+            {
+                if (op is MemoryOperand { Base: not null } foreignMem && !aliases.Contains(foreignMem.Base)
+                    && !IsPrivateScalarStorage(foreignMem))
+                    return null;
+                if (op is FieldReference foreignField && !aliases.Contains(foreignField.Local)
+                    && !foreignField.Field.IsStatic
+                    && foreignField.Local.Type is null or ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                    return null;
+            }
         }
 
         var fullSet = new HashSet<int>(Enumerable.Range(0, size));

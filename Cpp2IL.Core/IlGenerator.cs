@@ -3131,7 +3131,20 @@ public static class IlGenerator
         {
             if (memory.Base is not LocalVariable { Type: { } localType } local
                 || NativeLocalStorageSize(local) <= 0
-                || memory.Index != null || memory.Scale != 0 || memory.WidthBits is not (8 or 16 or 32 or 64))
+                || memory.Index != null || memory.Scale != 0)
+                throw new DecompilerException("Cannot prove native scalar local storage");
+            if (memory.WidthBits == 128 && memory.Addend == 0
+                && local.Register.IsNativeValueStorage && NativeLocalStorageSize(local) == 16)
+            {
+                if (localType is GenericInstanceTypeAnalysisContext
+                    || NativeStackValueArguments.HasNestedAutoOrGenericLayout(localType)
+                    || NativeReferenceValueCopies.ContainsReferences(localType))
+                    NativeAggregateFieldAnalysisContext.CreateWholeValue(localType).RequireManagedLayout();
+                else
+                    NativeAggregateFieldAnalysisContext.Create(localType).RequireManagedLayout();
+                return localType;
+            }
+            if (memory.WidthBits is not (8 or 16 or 32 or 64))
                 throw new DecompilerException("Cannot prove native scalar local storage");
             if (memory.Addend < 0 || memory.Addend + memory.WidthBits / 8 > NativeLocalStorageSize(local))
                 throw new DecompilerException("Native scalar local access exceeds its byte storage");

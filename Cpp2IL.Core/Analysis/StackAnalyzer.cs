@@ -431,6 +431,76 @@ public class StackAnalyzer
             }
         }
 
+        // Remove dead prologue frame-pointer setup instructions (`lea rbp, [rsp-disp]` -> `Move rbp, &stack[...]`)
+        // whose `rbp` value has zero remaining reachable reads after all frame-relative accesses were rewritten,
+        // preventing mid-frame bias offsets from triggering false escape checks inside struct value-argument regions.
+        foreach (var entryBlock in entrySuccessors)
+        {
+            for (var idx = 0; idx < entryBlock.Instructions.Count; idx++)
+            {
+                var setup = entryBlock.Instructions[idx];
+                if (setup is not { OpCode: OpCode.Move, Operands: [Register { Name: "rbp" } rbpReg, AddressOf { Target: StackOffset }] })
+                    continue;
+                if (!HasReachableRegisterRead(entryBlock, idx + 1, rbpReg.Number))
+                {
+                    setup.OpCode = OpCode.Nop;
+                    setup.SetOperands();
+                }
+            }
+        }
+
+        static bool HasReachableRegisterRead(Block startBlock, int fromIdx, int regNum)
+        {
+            for (var i = fromIdx; i < startBlock.Instructions.Count; i++)
+            {
+                var status = CheckRegUsage(startBlock.Instructions[i], regNum);
+                if (status == 1) return true;
+                if (status == -1) return false;
+            }
+            var seen = new HashSet<Block>();
+            var stack = new Stack<Block>();
+            foreach (var s in startBlock.Successors) stack.Push(s);
+            while (stack.Count > 0)
+            {
+                var b = stack.Pop();
+                if (!seen.Add(b)) continue;
+                var killed = false;
+                foreach (var ins in b.Instructions)
+                {
+                    var status = CheckRegUsage(ins, regNum);
+                    if (status == 1) return true;
+                    if (status == -1) { killed = true; break; }
+                }
+                if (!killed)
+                    foreach (var s in b.Successors) stack.Push(s);
+            }
+            return false;
+
+            // 1 = reads reg (or unknown/NotImplemented), -1 = overwrites reg or returns, 0 = neither
+            static int CheckRegUsage(Instruction ins, int reg)
+            {
+                if (ins.OpCode == OpCode.Nop) return 0;
+                if (ins.OpCode is OpCode.Invalid or OpCode.NotImplemented) return 1;
+                if (ins.OpCode == OpCode.Return) return -1;
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    var op = ins.Operands[oi];
+                    if (oi == 0 && ReferenceEquals(op, ins.Destination)) continue;
+                    if (MentionsReg(op, reg)) return 1;
+                }
+                if (ins.Destination is Register dst && dst.Number == reg) return -1;
+                return 0;
+            }
+
+            static bool MentionsReg(IOperand op, int reg) => op switch
+            {
+                Register r => r.Number == reg,
+                AddressOf a => MentionsReg(a.Target, reg),
+                MemoryOperand m => (m.Base != null && MentionsReg(m.Base, reg)) || (m.Index != null && MentionsReg(m.Index, reg)),
+                _ => false,
+            };
+        }
+
         static Dictionary<string, int> ComputeBlockEntryState(ISILControlFlowGraph g, Block blk, Dictionary<Block, Dictionary<string, int>> outs)
         {
             if (blk == g.EntryBlock || blk.Predecessors.Count == 0)

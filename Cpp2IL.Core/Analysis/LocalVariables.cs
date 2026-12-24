@@ -595,6 +595,7 @@ public static class LocalVariables
             {
                 FloatLiteral => method.AppContext.SystemTypes.SystemSingleType,
                 DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
+                StringLiteral => method.AppContext.SystemTypes.SystemStringType,
                 _ => destination.Type,
             };
         }
@@ -801,9 +802,14 @@ public static class LocalVariables
 
         if (destination is LocalVariable localStorageLoad
             && source is MemoryOperand { IsLocalStorage: true, Base: LocalVariable storage } scalarMemory)
+        {
+            if (scalarMemory.WidthBits == 128 && scalarMemory.Addend == 0
+                && storage.Register.IsNativeValueStorage && storage.Type != null)
+                return SetTypeIfUnknown(localStorageLoad, storage.Type);
             return SetTypeIfUnknown(localStorageLoad, scalarMemory.IsFloatingPoint
                 ? scalarMemory.WidthBits == 32 ? storage.Type!.AppContext.SystemTypes.SystemSingleType : storage.Type!.AppContext.SystemTypes.SystemDoubleType
                 : storage.Type!.AppContext.SystemTypes.SystemInt64Type);
+        }
 
         // Move local, local: copy a known type in whichever direction is missing it (refining forward).
         // Never backward-propagate a concrete destination type onto a shared constant-zero register

@@ -153,8 +153,23 @@ internal static class X86PackedSinglePairsControlFlow
                 }
                 if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
                 {
-                    if (!isWin64 || aliases.Any(IsWin64VolatileXmm)) return false;
-                    // Win64 callees neither read nor clobber callee-saved xmm6..xmm15.
+                    if (!isWin64) return false;
+                    if (aliases.Any(IsWin64VolatileXmm))
+                    {
+                        if (instruction.FlowControl != FlowControl.Call
+                            || instruction.Op0Kind is not (OpKind.NearBranch32 or OpKind.NearBranch64)
+                            || !context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callTargets)
+                            || callTargets.Count != 1)
+                            return false;
+                        // Check whether the unique managed callee actually takes any volatile XMM register in `aliases`.
+                        var calleeParams = context.AppContext.InstructionSet.GetParameterOperandsFromMethod(callTargets[0]);
+                        foreach (var operand in calleeParams)
+                            if (operand is ISIL.Register register && aliases.Any(alias => IsWin64VolatileXmm(alias)
+                                && X86Utils.GetRegisterName((Register)((int)Register.XMM0 + (int)alias.GetFullRegister() - (int)Register.ZMM0)) == register.Name))
+                                return false;
+                        aliases.RemoveWhere(IsWin64VolatileXmm);
+                    }
+                    // Win64 callees preserve callee-saved xmm6..xmm15 and clobber unread volatile xmm0..xmm5.
                     foreach (var successor in successors[index]) Push(successor, aliases);
                     continue;
                 }

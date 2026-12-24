@@ -290,11 +290,9 @@ internal static class NativeReferenceValueCopies
 
                             IOperand dstOp = targetField != null
                                 ? new FieldReference(targetField, addFieldOwner ?? destination, targetField.Offset)
-                                : isReturnBufferAlias
-                                    ? resolvedDest
-                                    : destination.Type is ByRefTypeAnalysisContext
-                                        ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
-                                        : destination;
+                                : isReturnBufferAlias || destination.Type is ByRefTypeAnalysisContext
+                                    ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
+                                    : destination;
 
                             if (nonZeroFieldStores.Count > 0)
                             {

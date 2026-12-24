@@ -203,7 +203,18 @@ internal static class X86ReturnBufferEntryOverwrite
                 continue;
             }
 
-            if (instruction.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch
+            if (instruction.FlowControl == FlowControl.IndirectCall)
+            {
+                if ((aliases & ArgRegMask) != 0) return false;
+                if (instruction.Op0Kind == OpKind.Register
+                    && (aliases & RegBit(instruction.Op0Register.GetFullRegister())) != 0)
+                    return false;
+                aliases = (ushort)(aliases & NonVolatileMask);
+                pending.Push((instruction.NextIP, aliases, writtenLow, CloneHigh(writtenHigh)));
+                continue;
+            }
+
+            if (instruction.FlowControl is FlowControl.IndirectBranch
                 or FlowControl.Return or FlowControl.Interrupt or FlowControl.Exception)
                 return false;
 

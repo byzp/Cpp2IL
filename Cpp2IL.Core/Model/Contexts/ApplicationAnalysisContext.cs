@@ -231,10 +231,28 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
             if (target == 0 || MethodsByAddress.ContainsKey(target))
                 continue;
 
+            // System.Threading.Monitor::Enter(object) tail-jumps to il2cpp::vm::Monitor::TryEnter(object, int32)
+            // after synthesizing `edx = -1` (INFINITE) and discarding its bool return value. Map the runtime
+            // target to the exact 2-arg bool-returning Monitor::TryEnter(object, int32) instead of void Monitor::Enter(object).
+            var registeredMethod = method;
+            if (method.DeclaringType?.FullName == "System.Threading.Monitor" && method.Name == "Enter"
+                && method.Parameters.Count == 1 && method.IsVoid)
+            {
+                var tryEnter = method.DeclaringType.Methods.FirstOrDefault(m =>
+                    m.IsStatic && m.Name == "TryEnter" && m.Parameters.Count == 2
+                    && m.Parameters[0].ParameterType.FullName == "System.Object"
+                    && m.Parameters[1].ParameterType.FullName == "System.Int32"
+                    && m.ReturnType.FullName == "System.Boolean");
+                if (tryEnter == null)
+                    continue;
+                registeredMethod = tryEnter;
+            }
+
             if (!byTarget.TryGetValue(target, out var methods))
                 byTarget[target] = methods = [];
 
-            methods.Add(method);
+            if (!methods.Contains(registeredMethod))
+                methods.Add(registeredMethod);
         }
 
         foreach (var (target, methods) in byTarget)
