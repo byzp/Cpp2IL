@@ -81,7 +81,26 @@ internal static class NativeScalarStackStorage
                 && !boxes.Values.Any(slot => slot.Offset >= start && (long)slot.Offset + slot.WidthBits / 8 <= end)) continue;
             if (group.Any(access => access.WidthBits is not (8 or 16 or 32 or 64)))
             {
-                method.AddWarning("Overlapping native stack storage has an unrecovered non-scalar access");
+                // Skip warning if no byte in [start .. end) is ever READ anywhere in the CFG (pure dead stores).
+                var anyRead = false;
+                foreach (var ins in graph.Instructions)
+                {
+                    for (var oi = 0; oi < ins.Operands.Count; oi++)
+                    {
+                        if (oi == 0 && ins.OpCode == OpCode.Move) continue;
+                        var op = ins.Operands[oi];
+                        if (op is StackOffset so)
+                        {
+                            var w = System.Math.Max(1, so.WidthBits / 8);
+                            if (so.Offset < end && (long)so.Offset + w > start) { anyRead = true; break; }
+                        }
+                        else if (op is AddressOf { Target: StackOffset ao } && ao.Offset < end && (long)ao.Offset + 1 > start)
+                        { anyRead = true; break; }
+                    }
+                    if (anyRead) break;
+                }
+                if (anyRead)
+                    method.AddWarning("Overlapping native stack storage has an unrecovered non-scalar access");
                 continue;
             }
             if (end - start is <= 0 or > 4096) throw new DecompilerException("Cannot bound overlapping native scalar stack storage");

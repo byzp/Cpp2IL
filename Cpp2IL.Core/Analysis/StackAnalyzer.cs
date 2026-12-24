@@ -50,6 +50,11 @@ public class StackAnalyzer
             if (analyzer._instructionState.TryGetValue(template, out var state))
                 analyzer._instructionState[added] = state;
         });
+        NativePInvokeRecovery.Run(method, (added, template) =>
+        {
+            if (analyzer._instructionState.TryGetValue(template, out var state))
+                analyzer._instructionState[added] = state;
+        });
         NativeStackCallArguments.Capture(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         analyzer.CorrectOffsets(graph);
         NativeFakeBoxRecovery.Bind(method);

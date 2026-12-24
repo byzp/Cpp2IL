@@ -335,6 +335,10 @@ internal static class NativeReturnBufferInitialization
         IEnumerable<Instruction> instructions;
         if (method.ControlFlowGraph is { } graph)
         {
+            // When the method's CFG has branches/calls (e.g. post-Analyze managed CFG in HasCompleteValueOutput),
+            // run a forward must-write / may-read dataflow over the CFG instead of failing on any branch!
+            if (allowEntryOverwrite && TrySummarizeManagedCfg(graph, buffer, size) is { } cfgSummary)
+                return cfgSummary;
             var linear = new List<Instruction>(); var visited = new HashSet<Block>(); var block = graph.EntryBlock;
             while (block != graph.ExitBlock)
             {
@@ -419,6 +423,150 @@ internal static class NativeReturnBufferInitialization
             }
         }
         var summary = new Summary(required, written); method.PutExtraData(Key, summary); return summary;
+    }
+
+    // Forward must-write / may-read dataflow over a recovered CFG for `returnBuffer`:
+    // proves complete initialization across branches, loops, throws, and managed calls that do not touch `returnBuffer`.
+    private static Summary? TrySummarizeManagedCfg(ISILControlFlowGraph graph, Register buffer, int size)
+    {
+        var aliases = new HashSet<IOperand> { buffer };
+        foreach (var op in graph.Instructions.SelectMany(i => i.Operands).OfType<LocalVariable>())
+            if (op.Name == "returnBuffer" || (op.Register.Number == buffer.Number && op.Register.Version == -1))
+                aliases.Add(op);
+
+        var grew = true;
+        while (grew)
+        {
+            grew = false;
+            foreach (var ins in graph.Instructions)
+            {
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && aliases.Contains(src))
+                    grew |= aliases.Add(dst);
+                else if (ins is { OpCode: OpCode.Phi, Operands: [LocalVariable pDst, ..] }
+                    && ins.Operands.Count > 1 && ins.Operands.Skip(1).All(aliases.Contains))
+                    grew |= aliases.Add(pDst);
+            }
+        }
+
+        // Verify `returnBuffer` never escapes via calls, indirect stores, or AddressOf,
+        // and no unproven/integer-division instruction can fault or misbehave before completion.
+        foreach (var ins in graph.Instructions)
+        {
+            if (ins.OpCode is OpCode.NotImplemented or OpCode.Invalid or OpCode.IndirectCall or OpCode.IndirectJump)
+                return null;
+            if (ins.OpCode == OpCode.Divide && !IsFloatingDivision(ins))
+                return null;
+            if (ins.OpCode is OpCode.Nop or OpCode.Return or OpCode.Jump or OpCode.ConditionalJump or OpCode.Phi)
+                continue;
+            if (ins.IsCall)
+            {
+                if (ins.Operands.Skip(ins.OpCode == OpCode.Call ? 2 : 1).Any(op =>
+                    aliases.Contains(op) || op is AddressOf { Target: var t } && aliases.Contains(t)))
+                    return null;
+                continue;
+            }
+            if (ins.OpCode == OpCode.Move)
+            {
+                for (var oi = 0; oi < ins.Operands.Count; oi++)
+                {
+                    var op = ins.Operands[oi];
+                    if (op is AddressOf { Target: var t } && (aliases.Contains(t)
+                        || t is FieldReference fr && aliases.Contains(fr.Local)
+                        || t is MemoryOperand mo && mo.Base != null && aliases.Contains(mo.Base)))
+                        return null;
+                    if (oi == 1 && aliases.Contains(op) && ins.Operands[0] is not LocalVariable)
+                        return null;
+                }
+                continue;
+            }
+            if (ins.Operands.Any(op => aliases.Contains(op) || op is AddressOf { Target: var t } && aliases.Contains(t)))
+                return null;
+        }
+
+        var fullSet = new HashSet<int>(Enumerable.Range(0, size));
+        var outWritten = new Dictionary<Block, HashSet<int>> { [graph.EntryBlock] = [] };
+        var outRequired = new Dictionary<Block, HashSet<int>> { [graph.EntryBlock] = [] };
+        var queue = new Queue<Block>();
+        var queued = new HashSet<Block>();
+        foreach (var s in graph.EntryBlock.Successors) if (queued.Add(s)) queue.Enqueue(s);
+        var visits = 0;
+        var sawReturn = false;
+
+        while (queue.Count > 0)
+        {
+            if (++visits > 50000) return null;
+            var block = queue.Dequeue(); queued.Remove(block);
+            if (block == graph.ExitBlock) continue;
+
+            HashSet<int>? written = null;
+            var required = new HashSet<int>();
+            foreach (var p in block.Predecessors)
+            {
+                if (!outWritten.TryGetValue(p, out var pw)) continue;
+                if (written == null) written = new HashSet<int>(pw);
+                else written.IntersectWith(pw);
+                required.UnionWith(outRequired[p]);
+            }
+            if (written == null) continue;
+
+            foreach (var ins in block.Instructions)
+            {
+                if (ins.OpCode == OpCode.Return) { sawReturn = true; continue; }
+                if (ins.OpCode != OpCode.Move || ins.Operands.Count != 2) continue;
+
+                if (ins.Operands[1] is FieldReference rf && aliases.Contains(rf.Local))
+                {
+                    var sz = FieldSize(rf);
+                    if (sz <= 0 || rf.Offset < 0 || rf.Offset + sz > size) return null;
+                    for (var b = rf.Offset; b < rf.Offset + sz; b++) if (!written.Contains(b)) required.Add(b);
+                }
+                else if (ins.Operands[1] is MemoryOperand { Base: { } rBase, Index: null, Scale: 0 } rm && aliases.Contains(rBase))
+                {
+                    var w = rm.WidthBits == 0 ? size : rm.WidthBits / 8;
+                    var off = checked((int)rm.Addend);
+                    if (w <= 0 || off < 0 || off + w > size) return null;
+                    for (var b = off; b < off + w; b++) if (!written.Contains(b)) required.Add(b);
+                }
+
+                if (ins.Operands[0] is LocalVariable dstL && dstL.Name == "returnBuffer" && !aliases.Contains(ins.Operands[1]))
+                {
+                    written.UnionWith(fullSet);
+                }
+                else if (ins.Operands[0] is FieldReference wf && aliases.Contains(wf.Local))
+                {
+                    var sz = FieldSize(wf);
+                    if (sz <= 0 || wf.Offset < 0 || wf.Offset + sz > size) return null;
+                    for (var b = wf.Offset; b < wf.Offset + sz; b++) written.Add(b);
+                }
+                else if (ins.Operands[0] is MemoryOperand { Base: { } wBase, Index: null, Scale: 0 } wm && aliases.Contains(wBase))
+                {
+                    var w = wm.WidthBits == 0 ? size : wm.WidthBits / 8;
+                    var off = checked((int)wm.Addend);
+                    if (w <= 0 || off < 0 || off + w > size) return null;
+                    for (var b = off; b < off + w; b++) written.Add(b);
+                }
+            }
+
+            if (!outWritten.TryGetValue(block, out var prevW) || !prevW.SetEquals(written) || !outRequired[block].SetEquals(required))
+            {
+                outWritten[block] = written;
+                outRequired[block] = required;
+                foreach (var s in block.Successors) if (queued.Add(s)) queue.Enqueue(s);
+            }
+        }
+
+        if (!sawReturn) return null;
+        HashSet<int>? finalWritten = null;
+        var finalRequired = new HashSet<int>();
+        foreach (var block in graph.Blocks)
+        {
+            if (block.Instructions.Count == 0 || block.Instructions[^1].OpCode != OpCode.Return) continue;
+            if (!outWritten.TryGetValue(block, out var bw)) return null;
+            if (finalWritten == null) finalWritten = new HashSet<int>(bw);
+            else finalWritten.IntersectWith(bw);
+            finalRequired.UnionWith(outRequired[block]);
+        }
+        return finalWritten == null ? null : new Summary(finalRequired, finalWritten);
     }
 
     private static bool IsFloatingDivision(Instruction instruction) => instruction is

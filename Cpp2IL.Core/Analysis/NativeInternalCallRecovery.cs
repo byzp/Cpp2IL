@@ -626,7 +626,7 @@ internal static class NativeInternalCallRecovery
         return foundStore;
     }
 
-    private static bool TryMatchCheckBlock(
+    internal static bool TryMatchCheckBlock(
         ISILControlFlowGraph graph,
         Block checkBlock,
         Block slowBlock,
@@ -840,7 +840,7 @@ internal static class NativeInternalCallRecovery
         return true;
     }
 
-    private static bool TryFindIndirectDispatch(
+    internal static bool TryFindIndirectDispatch(
         Block callBlock,
         Register ptrReg,
         out int callIdx,
@@ -886,7 +886,7 @@ internal static class NativeInternalCallRecovery
         return false;
     }
 
-    private static bool IsRegisterDeadAfterCall(Block callBlock, int callIdx, Register ptrReg, Register? retReg)
+    internal static bool IsRegisterDeadAfterCall(Block callBlock, int callIdx, Register ptrReg, Register? retReg)
     {
         // If the call returns into ptrReg (e.g., rax = call rax), ptrReg is immediately overwritten.
         if (retReg is { } retRegVal && retRegVal.Number == ptrReg.Number)

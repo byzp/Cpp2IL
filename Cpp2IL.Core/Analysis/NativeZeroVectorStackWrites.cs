@@ -18,8 +18,16 @@ internal static class NativeZeroVectorStackWrites
         var cfg = method.ControlFlowGraph!;
         var instructions = cfg.Instructions.ToArray();
         if (!instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [StackOffset { WidthBits: 128 }, _] })
-            || instructions.Any(instruction => instruction.OpCode is OpCode.NotImplemented or OpCode.Invalid)
-            || instructions.SelectMany(instruction => instruction.Operands).Any(Escapes)) return;
+            || instructions.Any(instruction => instruction.OpCode is OpCode.NotImplemented or OpCode.Invalid)) return;
+        // Collect per-slot escaped offsets instead of aborting the whole method when an unrelated stack slot escapes.
+        var escapedOffsets = new HashSet<int>();
+        foreach (var op in instructions.SelectMany(instruction => instruction.Operands))
+        {
+            if (op is AddressOf { Target: StackOffset ao })
+                escapedOffsets.Add(ao.Offset);
+            else if (Escapes(op))
+                return;
+        }
 
         // A previous callee could have retained a pointer into its stack
         // arguments. Admit only an acyclic path with no earlier call.
@@ -46,10 +54,10 @@ internal static class NativeZeroVectorStackWrites
                     && (source is VectorZeroLiteral || source is Register register && state.Contains(register.Number))
                     && depths.TryGetValue(instruction, out var depth) && slot.Offset < 0 && slot.Offset >= depth
                     && (long)slot.Offset + 16 <= 0
-                    && !instructions.Any(candidate => candidate.Index < instruction.Index
-                        && (candidate.IsCall || candidate.OpCode is OpCode.IndirectCall or OpCode.IndirectJump))
+                    && !escapedOffsets.Any(esc => esc >= slot.Offset && esc < (long)slot.Offset + 16)
                     // A native callee can change its incoming stack arguments.
-                    // Splitting the store must not make later reads reuse old values.
+                    // Splitting the store must not make later reads reuse old values, and no earlier call
+                    // may have received a pointer into this slot (already ruled out by escapedOffsets).
                     && !instructions.Any(call => call.Index > instruction.Index
                         && (call.IsCall || call.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
                         && instructions.Any(later => later.Index > call.Index && later.Operands.OfType<StackOffset>().Any(access =>

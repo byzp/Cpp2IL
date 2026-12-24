@@ -20,7 +20,7 @@ public static class WriteBarrierRecovery
 
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, BarrierInfo> BarrierCache = new();
 
-    private record Candidate(Block Guard, Block Entry, Block Merge, HashSet<Block> Region);
+    private record Candidate(Block Guard, Block Entry, Block Merge, HashSet<Block> Region, HashSet<Block> Bridges);
 
     public static void Run(MethodAnalysisContext method)
     {
@@ -105,10 +105,13 @@ public static class WriteBarrierRecovery
             {
                 var candidate = candidates[i];
 
-                var valid = !union.Contains(candidate.Merge) && candidate.Region.All(block =>
-                    block.Predecessors.All(predecessor => guards.Contains(predecessor) || union.Contains(predecessor))
-                    && block.Successors.All(successor => union.Contains(successor) || merges.Contains(successor)
-                        || (successor == cfg.ExitBlock && EndsInReturn(block))));
+                var valid = !union.Contains(candidate.Merge)
+                    && candidate.Bridges.All(b => !union.Contains(b))
+                    && candidate.Region.All(block =>
+                        block.Predecessors.All(predecessor => guards.Contains(predecessor) || union.Contains(predecessor))
+                        && block.Successors.All(successor => union.Contains(successor) || merges.Contains(successor)
+                            || candidate.Bridges.Contains(successor)
+                            || (successor == cfg.ExitBlock && EndsInReturn(block))));
 
                 // Native bookkeeping values must not become application results when its
                 // region is removed. Other barrier guards and dead arithmetic may use them.
@@ -170,24 +173,24 @@ public static class WriteBarrierRecovery
     {
         var union = new HashSet<Block>(candidates.SelectMany(c => c.Region));
 
-        // 1. Repair each merge's phis
-        foreach (var merge in candidates.Select(c => c.Merge).Distinct())
+        // 1. Repair each merge's and shared bridge's phis
+        foreach (var target in candidates.Select(c => c.Merge).Concat(candidates.SelectMany(c => c.Bridges)).Distinct())
         {
-            for (var i = merge.Predecessors.Count - 1; i >= 0; i--)
+            for (var i = target.Predecessors.Count - 1; i >= 0; i--)
             {
-                if (!union.Contains(merge.Predecessors[i]))
+                if (!union.Contains(target.Predecessors[i]))
                     continue;
 
-                foreach (var phi in merge.Instructions)
+                foreach (var phi in target.Instructions)
                     if (phi.OpCode == OpCode.Phi && 1 + i < phi.Operands.Count)
                         phi.RemoveOperandAt(1 + i);
 
-                merge.Predecessors.RemoveAt(i);
+                target.Predecessors.RemoveAt(i);
             }
         }
 
         // 2. Fold each guard so it goes straight to its merge.
-        foreach (var (guard, entry, merge, _) in candidates)
+        foreach (var (guard, entry, merge, _, _) in candidates)
         {
             guard.Successors.Remove(entry);
             entry.Predecessors.Remove(guard);
@@ -349,6 +352,7 @@ public static class WriteBarrierRecovery
             return null;
 
         var region = new HashSet<Block>();
+        var bridges = new HashSet<Block>();
         var sawReturnTail = false;
         var sawBitmapStore = false;
         var sawPageShift = false;
@@ -369,6 +373,17 @@ public static class WriteBarrierRecovery
 
             if (block == cfg.EntryBlock || block == cfg.ExitBlock || block == guard)
                 return null;
+
+            // Detect shared pure-forwarding bridge block (e.g. `mov rax, [rsp+50h]` reloading a register
+            // clobbered by cmpxchg, also entered by an outside block, whose sole successor is `merge`).
+            if (block != barrierEntry && block.Successors.Count == 1 && block.Successors[0] == merge
+                && block.Predecessors.Any(p => p != guard && !region.Contains(p))
+                && IsPureForwardingBridge(block))
+            {
+                bridges.Add(block);
+                reconverges = true;
+                continue;
+            }
 
             if (!region.Add(block))
                 continue;
@@ -396,8 +411,12 @@ public static class WriteBarrierRecovery
         if ((!reconverges && !sawReturnTail) || !sawBitmapStore || !sawPageShift)
             return null;
 
-        return new Candidate(guard, barrierEntry, merge, region);
+        return new Candidate(guard, barrierEntry, merge, region, bridges);
     }
+
+    private static bool IsPureForwardingBridge(Block block) => block.Instructions.All(ins =>
+        ins.OpCode is OpCode.Nop or OpCode.Jump or OpCode.Phi
+        || ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or FloatLiteral or DoubleLiteral or StringLiteral] });
 
     private static bool EndsInReturn(Block block) 
         => block.Instructions.Count > 0 && block.Instructions[^1].OpCode == OpCode.Return;
@@ -760,12 +779,43 @@ public static class WriteBarrierRecovery
         {
             if (phi.OpCode != OpCode.Phi || phi.Destination is not LocalVariable result || !live.Contains(result)) continue;
             if (guardEdge < 0 || 1 + guardEdge >= phi.Operands.Count) return true;
+            var guardVal = phi.Operands[1 + guardEdge];
             for (var edge = 0; edge < merge.Predecessors.Count; edge++)
-                if (candidate.Region.Contains(merge.Predecessors[edge])
-                    && (1 + edge >= phi.Operands.Count || !EquivalentOperands(phi.Operands[1 + edge], phi.Operands[1 + guardEdge], merge, candidate.Guard, definitions)))
-                    return true;
+            {
+                var pred = merge.Predecessors[edge];
+                if (candidate.Region.Contains(pred))
+                {
+                    if (1 + edge >= phi.Operands.Count || !EquivalentOperands(phi.Operands[1 + edge], guardVal, merge, candidate.Guard, definitions))
+                        return true;
+                }
+                else if (candidate.Bridges.Contains(pred))
+                {
+                    if (1 + edge >= phi.Operands.Count) return true;
+                    // Evaluate mergePhi[bridge] backward along every `region -> bridge` incoming edge.
+                    var bridgeVal = phi.Operands[1 + edge];
+                    for (var bEdge = 0; bEdge < pred.Predecessors.Count; bEdge++)
+                    {
+                        if (!candidate.Region.Contains(pred.Predecessors[bEdge])) continue;
+                        var resolved = EvalThroughBridge(bridgeVal, pred, bEdge, definitions);
+                        if (!EquivalentOperands(resolved, guardVal, merge, candidate.Guard, definitions))
+                            return true;
+                    }
+                }
+            }
         }
         return false;
+
+        static IOperand EvalThroughBridge(IOperand op, Block bridge, int predEdgeIdx, Dictionary<LocalVariable, ISIL.Instruction> defs)
+        {
+            var seen = new HashSet<LocalVariable>();
+            while (op is LocalVariable l && seen.Add(l) && defs.TryGetValue(l, out var def) && bridge.Instructions.Contains(def))
+            {
+                if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) { op = src; continue; }
+                if (def.OpCode == OpCode.Phi && 1 + predEdgeIdx < def.Operands.Count) { op = def.Operands[1 + predEdgeIdx]; continue; }
+                break;
+            }
+            return op;
+        }
     }
 
     private static HashSet<LocalVariable> FindEscapingValues(ISILControlFlowGraph cfg, HashSet<Block> union, HashSet<Block> guards,
