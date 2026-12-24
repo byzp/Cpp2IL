@@ -48,7 +48,10 @@ public static class GenericInstanceFieldLayout
             if (!CollectFields(baseType, start, end, pointerSize, ref offset, visited, result))
                 return false;
             if (offset % pointerSize != 0)
-                return false;
+            {
+                if (baseType.IsValueType) return false;
+                offset = (offset + pointerSize - 1) & ~(pointerSize - 1);
+            }
         }
 
         foreach (var declaredField in definition.Fields)
@@ -121,7 +124,10 @@ public static class GenericInstanceFieldLayout
                 return inherited;
 
             if (offset % pointerSize != 0)
-                return null; // avoid guessing base tail padding
+            {
+                if (baseType.IsValueType) return null; // avoid guessing value-type base tail padding
+                offset = (offset + pointerSize - 1) & ~(pointerSize - 1);
+            }
         }
 
         foreach (var declaredField in definition.Fields)

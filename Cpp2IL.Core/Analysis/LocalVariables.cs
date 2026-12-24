@@ -842,13 +842,25 @@ public static class LocalVariables
             return SetProducerType(derefDest, referent, singleDefLocals);
 
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
-        if (destination is LocalVariable { Type: null } klassDest
+        // Refine single-def `Il2CppClass<Base>` strictly downward to `Il2CppClass<Derived>` after CastClassRecovery.
+        if (destination is LocalVariable klassDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: { } baseType } }
             && baseType is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
                 or RuntimeFieldInfoAnalysisContext or ByRefTypeAnalysisContext or PointerTypeAnalysisContext
                 or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext)
             && !baseType.IsValueType)
-            return SetTypeIfUnknown(klassDest, new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly));
+        {
+            if (klassDest.Type == null)
+                return SetTypeIfUnknown(klassDest, new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly));
+            if (klassDest.Type is RuntimeClassTypeAnalysisContext { RepresentedType: { } existingRep }
+                && !klassDest.IsThis && klassDest.ParameterIndex == null && singleDefLocals.Contains(klassDest)
+                && !NativeMethodInfoDispatchRecovery.SameType(baseType, existingRep)
+                && IsStrictManagedSubtype(baseType, existingRep))
+            {
+                klassDest.Type = new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly);
+                return true;
+            }
+        }
 
         return false;
     }

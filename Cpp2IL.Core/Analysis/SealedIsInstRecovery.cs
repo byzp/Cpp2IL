@@ -240,7 +240,7 @@ internal static class SealedIsInstRecovery
             var obj = pred.Object;
             var sealedType = pred.TargetType;
             if (!IsManagedReference(obj.Type) || !IsSealedReferenceClass(sealedType)) continue;
-            if (!IsPureCheckBlock(check, obj, bits, definitions)) continue;
+            if (!IsCheckTailPure(check, obj, bits, definitions)) continue;
             if (!CastClassRecovery.IsDominatedByNonNullCheck(cfg, definitions, obj, check)) continue;
 
             var checkTarget = JumpTarget(cfg, checkJump);
@@ -396,6 +396,44 @@ internal static class SealedIsInstRecovery
             if (HeaderOwner(b, bits, definitions) is { } bo && MetadataValueProof.ExactType(a, definitions) is { } at) return (bo, at, isEq);
         }
         return null;
+    }
+
+    // Because TryRecoverDominatedOne keeps `check` intact (only replacing its trailing ConditionalJump
+    // with `IsInst + Jump`), unrelated preceding statements (e.g. a field store before a second delegate
+    // cast) remain in place safely; we only require no side-effecting instruction between the header read
+    // `[obj+0]` / `GetType(obj)` and the trailing ConditionalJump.
+    private static bool IsCheckTailPure(Block check, LocalVariable obj, int bits, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var startIdx = 0;
+        for (var i = check.Instructions.Count - 1; i >= 0; i--)
+        {
+            var ins = check.Instructions[i];
+            if ((ins is { OpCode: OpCode.GetType, Operands: [LocalVariable, LocalVariable recv] }
+                    && MetadataValueProof.SameValue(recv, obj, definitions))
+                || (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable baseLocal, Index: null, Scale: 0, Addend: 0,
+                        IsFloatingPoint: false, SignExtend: false, IsLocalStorage: false } mem] }
+                    && mem.WidthBits == bits && (bits == 32 || !mem.ClearUpper32)
+                    && MetadataValueProof.SameValue(baseLocal, obj, definitions)))
+            {
+                startIdx = i;
+                break;
+            }
+        }
+        for (var i = startIdx; i < check.Instructions.Count; i++)
+        {
+            var ins = check.Instructions[i];
+            if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
+                or OpCode.IntegerCompareFlag) continue;
+            if (ins is { OpCode: OpCode.GetType, Operands: [LocalVariable, LocalVariable recv] }
+                && MetadataValueProof.SameValue(recv, obj, definitions)) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable baseLocal, Index: null, Scale: 0, Addend: 0,
+                    IsFloatingPoint: false, SignExtend: false, IsLocalStorage: false } mem] }
+                && mem.WidthBits == bits && (bits == 32 || !mem.ClearUpper32)
+                && MetadataValueProof.SameValue(baseLocal, obj, definitions)) continue;
+            return false;
+        }
+        return true;
     }
 
     private static LocalVariable? HeaderOwner(IOperand operand, int bits, Dictionary<LocalVariable, Instruction> definitions)

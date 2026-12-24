@@ -47,9 +47,15 @@ internal static class StructArrayFieldRecovery
             for (var i = 0; i < block.Instructions.Count; i++)
             {
                 var ins = block.Instructions[i];
-                if (ins.OpCode != OpCode.Move || ins.Operands.Count != 2) continue;
+                int[] opIndices;
+                if (ins.OpCode == OpCode.Move && ins.Operands.Count == 2)
+                    opIndices = [0, 1];
+                else if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, MemoryOperand, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
+                    opIndices = [2];
+                else
+                    continue;
 
-                for (var opIdx = 0; opIdx < 2; opIdx++)
+                foreach (var opIdx in opIndices)
                 {
                     if (ins.Operands[opIdx] is not MemoryOperand { IsLocalStorage: false, WidthBits: > 0 } mem)
                         continue;
@@ -124,15 +130,25 @@ internal static class StructArrayFieldRecovery
 
     private static FieldAnalysisContext? FindExactStructField(TypeAnalysisContext structType, long fieldOffset, int widthBytes, bool isFloating, int ptrSize)
     {
-        if (structType is GenericInstanceTypeAnalysisContext or ReferencedTypeAnalysisContext || structType.GenericParameters.Count != 0)
-            return null;
+        FieldAnalysisContext? field;
+        if (structType is GenericInstanceTypeAnalysisContext git)
+        {
+            if (!MetadataValueProof.IsClosedClassToken(git)) return null;
+            field = GenericInstanceFieldLayout.FindFieldAtOffset(git, fieldOffset);
+            if (field == null) return null;
+        }
+        else
+        {
+            if (structType is ReferencedTypeAnalysisContext || structType.GenericParameters.Count != 0)
+                return null;
 
-        var candidates = structType.Fields.Where(f => !f.IsStatic
-            && (f.Attributes & FieldAttributes.Literal) == 0
-            && f.Offset == fieldOffset).ToArray();
-        if (candidates.Length != 1) return null;
+            var candidates = structType.Fields.Where(f => !f.IsStatic
+                && (f.Attributes & FieldAttributes.Literal) == 0
+                && f.Offset == fieldOffset).ToArray();
+            if (candidates.Length != 1) return null;
+            field = candidates[0];
+        }
 
-        var field = candidates[0];
         var ft = field.FieldType;
         if (!ft.IsValueType && ft is not PointerTypeAnalysisContext)
             return widthBytes == ptrSize && !isFloating ? field : null;
@@ -177,6 +193,18 @@ internal static class StructArrayFieldRecovery
             }
             case OpCode.Subtract when def.Operands is [_, var a, Immediate imm]:
             {
+                // Recognize `movsxd` 32->64 sign-extension idiom:
+                //   t1 = And(x, 0xFFFFFFFF)
+                //   t2 = Xor(t1, 0x80000000)
+                //   out = Subtract(t2, 0x80000000)
+                // Treating it as identity on `x` avoids corrupting affine Offset by -0x80000000.
+                if (imm.Value == 0x80000000L && a is LocalVariable xorLocal
+                    && definitions.TryGetValue(xorLocal, out var xorDef)
+                    && xorDef is { OpCode: OpCode.Xor, Operands: [_, var andOp, Immediate { Value: 0x80000000L }] }
+                    && andOp is LocalVariable andLocal
+                    && definitions.TryGetValue(andLocal, out var andDef)
+                    && andDef is { OpCode: OpCode.And, Operands: [_, var rawIdx, Immediate { Value: 0xFFFFFFFFL }] })
+                    return EvalOperand(rawIdx, definitions, depth + 1);
                 var la = EvalOperand(a, definitions, depth + 1);
                 if (la == null) return new Affine(local, 1, 0);
                 return new Affine(la.Value.Var, la.Value.Scale, checked(la.Value.Offset - imm.Value));

@@ -39,8 +39,11 @@ internal static class NativeGenericMethodCallRecovery
                 .Select(info => info.RepresentedMethod).OfType<ConcreteGenericMethodAnalysisContext>().Distinct().ToArray();
             foreach (var original in origins)
             {
-                if (original.IsPartialInstantiation || original.IsAbstract || original.IsVirtual && !original.IsFinal
+                if (original.IsPartialInstantiation || original.IsAbstract
                     || original.DeclaringType == null || !MetadataValueProof.IsClosedClassToken(original.DeclaringType)) continue;
+                var isBaseVirtualCall = original.IsVirtual && !original.IsFinal;
+                if (isBaseVirtualCall && (method.IsStatic || method.DeclaringType == null
+                    || !DerivesFrom(method.DeclaringType, original.DeclaringType))) continue;
                 var isValueTypeInstance = !original.IsStatic && original.DeclaringType.IsValueType;
                 var target = RuntimeGenericMethodResolution.Resolve(original.BaseMethodContext,
                     original.TypeGenericParameters.ToArray(), original.MethodGenericParameters.ToArray(),
@@ -92,6 +95,8 @@ internal static class NativeGenericMethodCallRecovery
                         continue;
                     addressedToType.Add((recvLocal, target.DeclaringType!, recvAlias));
                 }
+                if (isBaseVirtualCall && MetadataValueProof.Origin(rebound.Operands[firstArg], definitions) is not LocalVariable { IsThis: true })
+                    continue;
                 if (target.Parameters.Where((parameter, index) => !Compatible(
                     rebound.Operands[firstArg + (target.IsStatic ? 0 : 1) + index], parameter.ParameterType, addressedToType)).Any()) continue;
                 foreach (var (local, elementType, byRefAlias) in addressedToType)
@@ -178,5 +183,14 @@ internal static class NativeGenericMethodCallRecovery
             { value = source; consumer = definition; }
             return value as RuntimeMethodInfoAnalysisContext;
         }
+    }
+
+    private static bool DerivesFrom(TypeAnalysisContext derived, TypeAnalysisContext ancestor)
+    {
+        var seen = new HashSet<TypeAnalysisContext>();
+        for (var cur = derived.BaseType; cur != null && seen.Add(cur); cur = cur.BaseType)
+            if (NativeMethodInfoDispatchRecovery.SameType(cur, ancestor))
+                return true;
+        return false;
     }
 }

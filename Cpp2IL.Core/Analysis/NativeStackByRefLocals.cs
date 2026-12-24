@@ -542,7 +542,7 @@ internal static class NativeStackByRefLocals
     private static Dictionary<Instruction, Dictionary<int, ConcreteGenericMethodAnalysisContext>> MethodInfoStates(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
-        var outputs = cfg.Blocks.ToDictionary(b => b, _ => new Dictionary<int, ConcreteGenericMethodAnalysisContext>());
+        var outputs = cfg.Blocks.ToDictionary(b => b, _ => new Dictionary<int, object>());
         var queue = new Queue<Block>(cfg.Blocks);
         var queued = new HashSet<Block>(cfg.Blocks);
         var visits = 0;
@@ -553,7 +553,7 @@ internal static class NativeStackByRefLocals
             var state = EntryState(cfg, block, outputs);
             foreach (var ins in block.Instructions)
                 Step(method, ins, state);
-            if (state.Count == outputs[block].Count && state.All(p => outputs[block].TryGetValue(p.Key, out var v) && ReferenceEquals(v, p.Value)))
+            if (state.Count == outputs[block].Count && state.All(p => outputs[block].TryGetValue(p.Key, out var v) && SameStateVal(v, p.Value)))
                 continue;
             outputs[block] = state;
             foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
@@ -565,33 +565,41 @@ internal static class NativeStackByRefLocals
             foreach (var ins in block.Instructions)
             {
                 if (ins.IsCall)
-                    states[ins] = new Dictionary<int, ConcreteGenericMethodAnalysisContext>(state);
+                {
+                    var callMethods = new Dictionary<int, ConcreteGenericMethodAnalysisContext>();
+                    foreach (var kv in state)
+                        if (kv.Value is ConcreteGenericMethodAnalysisContext cgm) callMethods[kv.Key] = cgm;
+                    states[ins] = callMethods;
+                }
                 Step(method, ins, state);
             }
         }
         return states;
 
-        static Dictionary<int, ConcreteGenericMethodAnalysisContext> EntryState(ISILControlFlowGraph g, Block b,
-            Dictionary<Block, Dictionary<int, ConcreteGenericMethodAnalysisContext>> outs)
+        static bool SameStateVal(object a, object b) => ReferenceEquals(a, b)
+            || a is MethodRgctxBox ma && b is MethodRgctxBox mb && ReferenceEquals(ma.Owner, mb.Owner);
+
+        static Dictionary<int, object> EntryState(ISILControlFlowGraph g, Block b,
+            Dictionary<Block, Dictionary<int, object>> outs)
         {
             if (b == g.EntryBlock || b.Predecessors.Count == 0)
-                return new Dictionary<int, ConcreteGenericMethodAnalysisContext>();
+                return new Dictionary<int, object>();
             var first = outs[b.Predecessors[0]];
-            if (first.Count == 0) return new Dictionary<int, ConcreteGenericMethodAnalysisContext>();
-            var s = new Dictionary<int, ConcreteGenericMethodAnalysisContext>(first);
+            if (first.Count == 0) return new Dictionary<int, object>();
+            var s = new Dictionary<int, object>(first);
             for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
             {
                 var po = outs[b.Predecessors[p]];
                 foreach (var pair in s.ToArray())
-                    if (!po.TryGetValue(pair.Key, out var val) || !ReferenceEquals(val, pair.Value))
+                    if (!po.TryGetValue(pair.Key, out var val) || !SameStateVal(val, pair.Value))
                         s.Remove(pair.Key);
             }
             return s;
         }
 
-        static void Step(MethodAnalysisContext m, Instruction ins, Dictionary<int, ConcreteGenericMethodAnalysisContext> state)
+        static void Step(MethodAnalysisContext m, Instruction ins, Dictionary<int, object> state)
         {
-            ConcreteGenericMethodAnalysisContext? resolved = null;
+            object? resolved = null;
             if (ins is { OpCode: OpCode.Move, Operands: [Register, var src] })
             {
                 if (src is Register srcReg && state.TryGetValue(srcReg.Number, out var copied))
@@ -601,6 +609,20 @@ internal static class NativeStackByRefLocals
                     var usage = m.AppContext.LibCpp2IlContext.GetMethodGlobalByAddress(unchecked((ulong)mem.Addend));
                     if (usage is { IsValid: true } && m.AppContext.ResolveContextForMethod(usage) is ConcreteGenericMethodAnalysisContext cgm)
                         resolved = cgm;
+                }
+                else if (src is MemoryOperand { Base: Register baseReg, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } regMem
+                    && state.TryGetValue(baseReg.Number, out var baseVal))
+                {
+                    var ptrSize = m.AppContext.Binary.PointerSizeBytes;
+                    var methodRgctxOffset = ptrSize == 8 ? 0x38L : 0x1CL;
+                    if (baseVal is ConcreteGenericMethodAnalysisContext ownerMethod && regMem.Addend == methodRgctxOffset)
+                        resolved = new MethodRgctxBox(ownerMethod);
+                    else if (baseVal is MethodRgctxBox rgctxBox && regMem.Addend >= 0 && regMem.Addend % ptrSize == 0)
+                    {
+                        var slot = (int)(regMem.Addend / ptrSize);
+                        if (RgctxResolver.ResolveMethodEntry(rgctxBox.Owner, slot) is RuntimeMethodInfoAnalysisContext { RepresentedMethod: ConcreteGenericMethodAnalysisContext entryMethod })
+                            resolved = entryMethod;
+                    }
                 }
             }
             if (ins.Destination is Register dst)
@@ -612,6 +634,11 @@ internal static class NativeStackByRefLocals
                 foreach (var name in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
                     state.Remove(new Register(null, name).Number);
         }
+    }
+
+    private sealed class MethodRgctxBox(ConcreteGenericMethodAnalysisContext owner)
+    {
+        internal readonly ConcreteGenericMethodAnalysisContext Owner = owner;
     }
 
     private static List<Region> FilterValidRegions(

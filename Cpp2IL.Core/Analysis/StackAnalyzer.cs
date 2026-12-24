@@ -90,23 +90,34 @@ public class StackAnalyzer
                 var end = (long)start + widthBytes;
                 if (start >= 0 || end > 0) continue;
 
-                // Collect >=2 non-overlapping scalar writes covering [start .. end) before loadIdx in the same call-free segment.
+                // Collect non-overlapping scalar writes covering [start .. end) before loadIdx in the same call-free segment.
+                // Also support a base 128-bit zero store covering remaining/padding bytes alongside >=1 scalar write
+                // (e.g. inlined `Nullable<TimeSpan>(value)`: `movups [rsp+20h], zero128; mov [rsp+28h], rbx; mov byte [rsp+20h], 1`).
                 var covered = new bool[widthBytes];
                 var writes = new List<(int Idx, Instruction Ins, int RelOff, int WidthBits, bool IsFp, IOperand Value)>();
+                Instruction? baseZero128 = null;
                 for (var k = loadIdx - 1; k >= 0; k--)
                 {
                     var prev = insns[k];
                     if (prev.IsCall || prev.OpCode is OpCode.IndirectCall or OpCode.Jump or OpCode.ConditionalJump or OpCode.Return)
                         break;
                     if (prev is { OpCode: OpCode.Move, Operands: [StackOffset ws, var wval] }
-                        && ws.Offset >= start && ws.Offset < end && ws.WidthBits is 8 or 16 or 32 or 64)
+                        && ws.Offset >= start && ws.Offset < end)
                     {
+                        if (ws.Offset == start && ws.WidthBits == packSlot.WidthBits && widthBytes == 16
+                            && (wval is VectorZeroLiteral || IsZeroVectorRegInBlock(insns, k, wval)))
+                        {
+                            baseZero128 = prev;
+                            for (var b = 0; b < widthBytes; b++) covered[b] = true;
+                            break;
+                        }
+                        if (ws.WidthBits is not (8 or 16 or 32 or 64)) break;
                         var rel = ws.Offset - start;
                         var wb = ws.WidthBits / 8;
                         if (rel + wb > widthBytes) break;
                         var alreadyCovered = false;
                         for (var b = rel; b < rel + wb; b++) if (covered[b]) { alreadyCovered = true; break; }
-                        if (alreadyCovered) continue; // older overwritten write; keep walking only if needed — bail safely
+                        if (alreadyCovered) continue;
                         for (var b = rel; b < rel + wb; b++) covered[b] = true;
                         writes.Add((k, prev, rel, ws.WidthBits, ws.IsFloatingPoint, wval));
                         if (covered.All(x => x)) break;
@@ -116,11 +127,12 @@ public class StackAnalyzer
                         break;
                     }
                 }
-                if (writes.Count < 2 || !covered.All(x => x)) continue;
+                if ((baseZero128 == null ? writes.Count < 2 : writes.Count < 1) || !covered.All(x => x)) continue;
 
-                // Find the unique consuming non-stack store `Move [dstBase + dstOff](W*8), vecReg` after loadIdx.
+                // Find the unique consuming store `Move [dstBase + dstOff](W*8), vecReg` OR `Move stack[dstOff](W*8), vecReg` after loadIdx.
                 var storeIdx = -1;
                 MemoryOperand dstMem = default;
+                StackOffset? dstStackSlot = null;
                 var consumerOk = false;
                 for (var j = loadIdx + 1; j < insns.Count; j++)
                 {
@@ -134,6 +146,13 @@ public class StackAnalyzer
                         {
                             storeIdx = j;
                             dstMem = dm;
+                            continue;
+                        }
+                        if (baseZero128 == null && cur is { OpCode: OpCode.Move, Operands: [StackOffset ds, Register sr2] }
+                            && sr2.Number == vecReg.Number && ds.WidthBits == packSlot.WidthBits && ds.Offset != start)
+                        {
+                            storeIdx = j;
+                            dstStackSlot = ds;
                             continue;
                         }
                         if (cur.Operands.Any(o => o is Register r && r.Number == vecReg.Number))
@@ -177,21 +196,26 @@ public class StackAnalyzer
                 // and no instruction after loadIdx reads [start..end) before a full overwrite.
                 if (!StackWindowDeadAfter(block, loadIdx + 1, start, end)) continue;
 
-                // Rewrite: snapshot each scalar write at its original point, nop the wide load,
-                // and unpack the wide destination store into exact constituent scalar stores!
+                // Rewrite: snapshot each scalar write at its original point, nop the wide load (and baseZero128),
+                // and unpack the wide destination store into optional 128-bit zero-init + exact constituent scalar stores!
                 writes.Sort((a, b) => a.RelOff.CompareTo(b.RelOff));
                 var storeIns = insns[storeIdx];
-                var unpacked = new List<Instruction>(writes.Count);
+                var unpacked = new List<Instruction>(writes.Count + (baseZero128 != null ? 1 : 0));
+                if (baseZero128 != null)
+                {
+                    baseZero128.OpCode = OpCode.Nop;
+                    baseZero128.SetOperands();
+                    var zeroDst = new MemoryOperand(dstMem.Base, addend: dstMem.Addend) { WidthBits = 128 };
+                    unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, zeroDst, new VectorZeroLiteral()));
+                }
                 foreach (var w in writes)
                 {
                     var snap = new Register(null, "packed_snap_" + (++snapCounter));
                     w.Ins.SetOperand(0, snap);
-                    var subMem = new MemoryOperand(dstMem.Base, addend: dstMem.Addend + w.RelOff)
-                    {
-                        WidthBits = w.WidthBits,
-                        IsFloatingPoint = w.IsFp,
-                    };
-                    unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, subMem, snap));
+                    IOperand subDst = dstStackSlot is { } ds
+                        ? new StackOffset(ds.Offset + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp }
+                        : new MemoryOperand(dstMem.Base, addend: dstMem.Addend + w.RelOff) { WidthBits = w.WidthBits, IsFloatingPoint = w.IsFp };
+                    unpacked.Add(new Instruction(storeIns.Index, OpCode.Move, subDst, snap));
                 }
                 insns[loadIdx].OpCode = OpCode.Nop;
                 insns[loadIdx].SetOperands();
@@ -200,6 +224,19 @@ public class StackAnalyzer
                 insns.InsertRange(storeIdx + 1, unpacked);
                 loadIdx = storeIdx + unpacked.Count;
             }
+        }
+
+        static bool IsZeroVectorRegInBlock(List<Instruction> insns, int beforeIdx, IOperand op)
+        {
+            if (op is not Register reg) return false;
+            for (var k = beforeIdx - 1; k >= 0; k--)
+            {
+                var p = insns[k];
+                if (p.IsCall || p.OpCode is OpCode.IndirectCall) return false;
+                if (p.Destination is Register dr && dr.Number == reg.Number)
+                    return p is { OpCode: OpCode.Move, Operands: [_, VectorZeroLiteral] };
+            }
+            return false;
         }
 
         static bool RegisterDeadAfterBlock(Block startBlock, int regNum, bool isVolatileXmm)

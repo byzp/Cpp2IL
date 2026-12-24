@@ -105,7 +105,7 @@ public static class RgctxResolver
         _ => method.GenericParameters.Count > 0 || method.DeclaringType?.GenericParameters.Count > 0,
     };
 
-    private static TypeAnalysisContext? ResolveMethodEntry(MethodAnalysisContext owner, int index)
+    internal static TypeAnalysisContext? ResolveMethodEntry(MethodAnalysisContext owner, int index)
     {
         // an uninflated definition is shared generic code, so its own parameters stand in for the arguments
         if (owner is not ConcreteGenericMethodAnalysisContext concrete)

@@ -78,10 +78,11 @@ internal static class X86JumpTableRecovery
                 {
                     guardStart = definition;
                 }
-                else if (windows64HoistedImage && Nonvolatile(load.MemoryIndex))
+                else if (windows64HoistedImage)
                 {
-                    // MSVC frequently hoists `movsxd rdi, edx` / `movsxd rsi, r8d` into the prologue
-                    // before metadata-init or hotfix calls; verify 32-bit normalization via CFG dataflow below.
+                    // MSVC frequently hoists `movsxd rdi, edx` / `movsxd rsi, r8d` / `movsxd rdx, ecx`
+                    // into the prologue; verify 32-bit normalization via CFG dataflow below (which kills
+                    // volatile registers across any intervening Call/IndirectCall).
                     needsHoistedIndexProof = true;
                 }
                 else
@@ -193,7 +194,7 @@ internal static class X86JumpTableRecovery
         if (body.Select((instruction, index) => (instruction, index)).Any(pair => pair.instruction.FlowControl == FlowControl.IndirectBranch
             && !jumps.ContainsKey(pair.index))) return false;
         var register = body[dispatch.Lookup].MemoryIndex;
-        if (!Nonvolatile(register)) return false;
+        var isNonvolatile = Nonvolatile(register);
         var pending = new Stack<(int Index, bool Normalized)>(); pending.Push((0, false));
         var seen = new HashSet<(int, bool)>(); var info = new InstructionInfoFactory(); var reached = false;
         while (pending.Count != 0)
@@ -204,8 +205,11 @@ internal static class X86JumpTableRecovery
             var instruction = body[index]; if (instruction.IsInvalid) return false;
             if (index == dispatch.GuardStart) { if (!normalized) return false; reached = true; }
             if (Normalizes32Wide(instruction, register)) normalized = true;
-            else if (instruction.FlowControl is not (FlowControl.Call or FlowControl.IndirectCall)
-                && info.GetInfo(instruction).GetUsedRegisters().Any(used => used.Register.GetFullRegister() == register
+            else if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                if (!isNonvolatile) normalized = false;
+            }
+            else if (info.GetInfo(instruction).GetUsedRegisters().Any(used => used.Register.GetFullRegister() == register
                     && used.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite))
                 normalized = false;
             // Windows x64 callees preserve nonvolatile registers.
