@@ -509,6 +509,16 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             if (!lateResolved) break;
             LocalVariables.ResolveTypesAndFields(this);
             SsaSimplifier.Run(this);
+            var lateCastRecovered = HierarchyIsInstRecovery.Run(this);
+            lateCastRecovered |= SealedIsInstRecovery.Run(this);
+            lateCastRecovered |= InlinedIsInstRecovery.Run(this);
+            lateCastRecovered |= CastClassRecovery.Run(this);
+            lateCastRecovered |= UnboxRecovery.Run(this);
+            if (lateCastRecovered)
+            {
+                LocalVariables.ResolveTypesAndFields(this);
+                SsaSimplifier.Run(this);
+            }
             DelegateInvokeRecovery.Run(this);
             NativeInterfaceCallRecovery.Run(this);
             WriteBarrierRecovery.Run(this);

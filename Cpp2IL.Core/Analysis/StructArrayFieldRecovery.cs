@@ -81,6 +81,9 @@ internal static class StructArrayFieldRecovery
                     i++;
 
                     ins.SetOperand(opIdx, new FieldReference(field, elemRef, (int)fieldOffset));
+                    if (opIdx == 1 && ins.OpCode == OpCode.Move && ins.Operands[0] is LocalVariable loadDst
+                        && (loadDst.Type == null || NativeMethodInfoDispatchRecovery.SameType(loadDst.Type, elemType)))
+                        loadDst.Type = field.FieldType;
                     changed = true;
                 }
             }

@@ -210,7 +210,7 @@ internal static class X86LocalFloat4Pack
                 {
                     var snap = new ISIL.Register(null, "TEMP_FLOAT4_MEM_" + ++snapCount);
                     memLaneSnaps[lane] = snap;
-                    var disp = checked((long)first.MemoryDisplacement64 + lane);
+                    var disp = unchecked((long)first.MemoryDisplacement64 + lane);
                     startRows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move, snap, MakeFloat32Mem(first.MemoryBase, disp)));
                 }
             }
@@ -261,7 +261,7 @@ internal static class X86LocalFloat4Pack
                         LaneKind.Mem32 => memLaneSnaps[lane.LaneOffset],
                         _ => lane.SnapReg!,
                     };
-                    var dstMem = MakeFloat32Mem(stIns.MemoryBase, checked((long)stIns.MemoryDisplacement64 + li * 4));
+                    var dstMem = MakeFloat32Mem(stIns.MemoryBase, unchecked((long)stIns.MemoryDisplacement64 + li * 4));
                     stRows.Add(new ISIL.Instruction(-1, ISIL.OpCode.Move, dstMem, laneVal));
                 }
                 result[stIdx] = stRows;

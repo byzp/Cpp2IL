@@ -136,6 +136,25 @@ internal static class X86ScalarFloatResults
                 if (dstReg == register)
                     continue; // full 128-bit overwrite of `register`
             }
+            // Track packed single<->double register conversions (`cvtps2pd`/`cvtpd2ps`) when every
+            // reachable consumer of the converted destination only observes its scalar lane 0.
+            if (instruction.Mnemonic is Mnemonic.Cvtps2pd or Mnemonic.Vcvtps2pd or Mnemonic.Cvtpd2ps or Mnemonic.Vcvtpd2ps
+                && instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register
+                && instruction.Op0Register.GetSize() == 16 && instruction.Op1Register.GetSize() == 16)
+            {
+                var dstReg = instruction.Op0Register.GetFullRegister();
+                var srcReg = instruction.Op1Register.GetFullRegister();
+                var toDouble = instruction.Mnemonic is Mnemonic.Cvtps2pd or Mnemonic.Vcvtps2pd;
+                if (srcReg == register)
+                {
+                    if (width != (toDouble ? 32 : 64)) return false;
+                    pending.Enqueue((index + 1, dstReg, toDouble ? 64 : 32));
+                    if (dstReg != register) pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
+                if (dstReg == register)
+                    continue; // full 128-bit overwrite of `register`
+            }
             var used = info.GetInfo(instruction).GetUsedRegisters().Where(used => used.Register.GetFullRegister() == register).ToArray();
             var reads = used.Any(used => used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite);
             // Proven local 4-float pack starting with a lane-0-only scalar capture: only lane 0 is observed

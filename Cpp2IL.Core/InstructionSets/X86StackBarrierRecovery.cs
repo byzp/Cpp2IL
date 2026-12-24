@@ -18,7 +18,7 @@ internal static class X86StackBarrierRecovery
     {
         var result = new HashSet<int>();
         if (!body.Any(instruction => IsFence(instruction) || IsRegisterOr(instruction)) || !FrameWithControlFlow(body, nonReturningCalls, switchTargets,
-            out var size, out _, out var reachable)) return result;
+            out var size, out _, out var reachable, windowsAbi, allowIndirectAliasTail: flagInputs != null)) return result;
         var byAddress = body.Select((instruction, index) => (instruction.IP, index)).ToDictionary(x => x.IP, x => x.index);
         var zeros = body.Any(IsRegisterOr)
             ? X86ZeroRegisters.Find(body, reachable, nonReturningCalls, switchTargets, windowsAbi) : null;
@@ -54,7 +54,8 @@ internal static class X86StackBarrierRecovery
         => FrameWithControlFlow(body, null, null, out size, out stackOffsets, out _);
 
     private static bool FrameWithControlFlow(IReadOnlyList<Instruction> body, ISet<int>? nonReturningCalls,
-        IReadOnlyDictionary<int, ulong[]>? switchTargets, out int size, out int[] stackOffsets, out bool[] reachable)
+        IReadOnlyDictionary<int, ulong[]>? switchTargets, out int size, out int[] stackOffsets, out bool[] reachable,
+        bool windowsAbi = true, bool allowIndirectAliasTail = false)
     {
         size = 0;
         stackOffsets = new int[body.Count];
@@ -217,9 +218,17 @@ internal static class X86StackBarrierRecovery
             while (next < body.Count && body[next].Mnemonic == Mnemonic.Nop)
                 stackOffsets[next++] = offset;
             if (next == body.Count || !FrameExit(body[next])) return false;
-            // Returning cannot publish R11. A tail callee could still consume
-            // the scratch stack address, so that case needs its own proof.
-            if (aliasRestore && body[next].Mnemonic != Mnemonic.Ret) return false;
+            // Returning cannot publish R11. On Win64, R11 is strictly volatile scratch (never a parameter),
+            // so a tail-call jump that does not read R11 as its target cannot observe R11 either; replacing
+            // `lock or [rsp], 0` with MemoryBarrier does not modify R11 or any stack bytes.
+            if (aliasRestore && body[next].Mnemonic != Mnemonic.Ret)
+            {
+                if (!windowsAbi) return false;
+                var isDirectTail = body[next].Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64;
+                var isSafeIndirectTail = allowIndirectAliasTail
+                    && body[next].Op0Kind == OpKind.Register && body[next].Op0Register.GetFullRegister() != Register.R11;
+                if (!isDirectTail && !isSafeIndirectTail) return false;
+            }
             stackOffsets[next] = offset;
             for (var part = index; part <= next; part++) epilogues[part] = true;
             epilogueStarts[index] = true;

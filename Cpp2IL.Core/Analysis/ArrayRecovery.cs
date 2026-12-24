@@ -89,8 +89,17 @@ public static class ArrayRecovery
     private static void RecoverAllocation(Instruction instruction, int pointerSize)
     {
         // Call "SzArrayNew", result, typeof(T[]), length, ...
-        if (!instruction.IsCall || instruction.Operands is not [StringLiteral { Value: var name }, LocalVariable result, SzArrayTypeAnalysisContext type, { } length, ..]
+        if (!instruction.IsCall || instruction.Operands is not [StringLiteral { Value: var name }, LocalVariable result, var typeOperand, { } length, ..]
             || !ArrayNewFunctions.Contains(name))
+            return;
+
+        var type = typeOperand switch
+        {
+            SzArrayTypeAnalysisContext sz => sz,
+            RuntimeClassTypeAnalysisContext { RepresentedType: SzArrayTypeAnalysisContext sz } => sz,
+            _ => null,
+        };
+        if (type == null)
             return;
 
         instruction.OpCode = OpCode.NewArr;

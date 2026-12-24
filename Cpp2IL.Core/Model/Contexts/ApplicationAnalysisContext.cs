@@ -244,7 +244,17 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
                     && m.Parameters[1].ParameterType.FullName == "System.Int32"
                     && m.ReturnType.FullName == "System.Boolean");
                 if (tryEnter == null)
-                    continue;
+                {
+                    tryEnter = new InjectedMethodAnalysisContext(
+                        method.DeclaringType,
+                        "TryEnter",
+                        SystemTypes.SystemBooleanType,
+                        MethodAttributes.Public | MethodAttributes.Static,
+                        [SystemTypes.SystemObjectType, SystemTypes.SystemInt32Type],
+                        ["obj", "millisecondsTimeout"],
+                        defaultImplAttributes: MethodImplAttributes.InternalCall);
+                    method.DeclaringType.Methods.Add(tryEnter);
+                }
                 registeredMethod = tryEnter;
             }
 

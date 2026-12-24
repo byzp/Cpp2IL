@@ -68,10 +68,12 @@ internal static class NativeStackWideSpills
             }
 
             if (end - start != 16 || end > 0) continue;
-            // Require at least one non-zero-literal 128-bit register Move at `start` (storing/loading a 16B struct value)
-            // AND at least one narrower scalar access strictly inside.
+            // Require at least one non-zero-init 128-bit register Move at `start` (storing/loading a 16B struct value)
+            // AND at least one narrower scalar access strictly inside. Exclude `movdqu [slot], zeroReg` zero-init
+            // stores so scalar stack slots zeroed by `xorps` are not hijacked into untyped wide spills.
             var hasWide128 = group.Any(a => a.Slot.Offset == start && a.Slot.WidthBits == 128
-                && a.Instruction is { OpCode: OpCode.Move, Operands: [StackOffset, Register] or [Register, StackOffset] });
+                && a.Instruction is { OpCode: OpCode.Move, Operands: [StackOffset, Register] or [Register, StackOffset] }
+                && !(a.OperandIndex == 0 && a.Instruction.Operands[1] is Register zeroCand && IsZeroVectorReg(graph, a.Instruction, zeroCand)));
             var hasNarrow = group.Any(a => a.Slot.WidthBits is 8 or 16 or 32 or 64);
             if (!hasWide128 || !hasNarrow) continue;
             if (group.Any(a => a.Slot.WidthBits is not (8 or 16 or 32 or 64 or 128))) continue;
@@ -97,5 +99,20 @@ internal static class NativeStackWideSpills
                 });
             }
         }
+    }
+
+    private static bool IsZeroVectorReg(Graphs.ISILControlFlowGraph graph, Instruction storeIns, Register reg)
+    {
+        var blk = graph.FindBlockByInstruction(storeIns);
+        if (blk == null) return false;
+        var idx = blk.Instructions.IndexOf(storeIns);
+        for (var k = idx - 1; k >= 0; k--)
+        {
+            var prev = blk.Instructions[k];
+            if (prev.IsCall || prev.OpCode == OpCode.IndirectCall) return false;
+            if (prev.Destination is Register dr && dr.Number == reg.Number)
+                return prev is { OpCode: OpCode.Move, Operands: [_, VectorZeroLiteral] };
+        }
+        return false;
     }
 }

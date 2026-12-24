@@ -334,6 +334,28 @@ internal static class NativeMethodInfoDispatchRecovery
 
     private static bool ImplementsInterface(TypeAnalysisContext type, TypeAnalysisContext expected)
     {
+        // CLR runtime-synthesized SZ-array generic interfaces: T[] implements IEnumerable<T>,
+        // ICollection<T>, IList<T>, IReadOnlyCollection<T>, IReadOnlyList<T> (covariant for reference T).
+        if (type is SzArrayTypeAnalysisContext szArr
+            && expected is GenericInstanceTypeAnalysisContext { GenericArguments.Count: 1 } expectedGit
+            && expectedGit.GenericType.FullName is "System.Collections.Generic.IEnumerable`1"
+                or "System.Collections.Generic.ICollection`1"
+                or "System.Collections.Generic.IList`1"
+                or "System.Collections.Generic.IReadOnlyCollection`1"
+                or "System.Collections.Generic.IReadOnlyList`1")
+        {
+            var expectedElem = expectedGit.GenericArguments[0];
+            if (SameType(szArr.ElementType, expectedElem)) return true;
+            if (!szArr.ElementType.IsValueType && !expectedElem.IsValueType
+                && expectedGit.GenericType.FullName is "System.Collections.Generic.IEnumerable`1"
+                    or "System.Collections.Generic.IReadOnlyCollection`1"
+                    or "System.Collections.Generic.IReadOnlyList`1")
+            {
+                if (ReferenceEquals(expectedElem, expectedElem.AppContext.SystemTypes.SystemObjectType)) return true;
+                for (var cur = szArr.ElementType; cur != null; cur = cur.BaseType)
+                    if (SameType(cur, expectedElem) || ImplementsInterface(cur, expectedElem)) return true;
+            }
+        }
         if (type.InterfaceContexts.Count == 0) return false;
         var visited = new HashSet<TypeAnalysisContext>();
         var pending = new Stack<TypeAnalysisContext>();

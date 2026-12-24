@@ -230,9 +230,14 @@ public static class MetadataResolver
                     changed = true;
                     continue;
                 }
-                if (instruction.OpCode == OpCode.Move && instruction.Operands is [MemoryOperand { Base: LocalVariable spanLocal, Index: null, Scale: 0, IsLocalStorage: true } spanMem, _]
-                    && spanLocal.Register.IsNativeValueStorage
-                    && spanLocal.Type?.FullName == "System.ReadOnlySpan`1<System.Char>"
+                if (instruction.OpCode == OpCode.Move
+                    && ((instruction.Operands is [MemoryOperand { Base: LocalVariable spanLocal, Index: null, Scale: 0, IsLocalStorage: true }, _]
+                            && spanLocal.Register.IsNativeValueStorage
+                            && spanLocal.Type?.FullName == "System.ReadOnlySpan`1<System.Char>")
+                        || (instruction.Operands is [FieldReference { Local: { } spanFieldLocal }, _]
+                            && spanFieldLocal.Register.IsNativeValueStorage
+                            && spanFieldLocal.Type?.FullName == "System.ReadOnlySpan`1<System.Char>"
+                            && (spanLocal = spanFieldLocal) != null))
                     && TryRecoverInlinedStringAsSpan(block, instIdx, spanLocal, definitions, method))
                 {
                     changed = true;
@@ -647,22 +652,22 @@ public static class MetadataResolver
         {
             var ins = block.Instructions[i];
             if (ins.IsCall || !ins.IsFallThrough || ins.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier) break;
-            if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable b, Index: null, Scale: 0 } m, var src] }
-                && ReferenceEquals(b, spanLocal))
+            if (ins is { OpCode: OpCode.Move, Operands: [var dstOp, var src] }
+                && TryGetSpanStoreSlot(dstOp, spanLocal, out var slotAddend, out var slotWidth))
             {
-                if (m.Addend == 0 && m.WidthBits == 64 && ptrStore == null
+                if (slotAddend == 0 && slotWidth == 64 && ptrStore == null
                     && TryMatchStringFirstCharAddress(src, definitions, out var s1))
                 {
                     ptrStore = ins;
                     strFromPtr = s1;
                 }
-                else if (m.Addend == 8 && m.WidthBits == 32 && lenStore == null
+                else if (slotAddend == 8 && slotWidth == 32 && lenStore == null
                     && TryMatchStringLength(src, definitions, out var s2))
                 {
                     lenStore = ins;
                     strFromLen = s2;
                 }
-                else if (m.Addend == 12 && m.WidthBits == 32
+                else if (slotAddend == 12 && slotWidth == 32
                     && TryResolveConstantBits(src, 32, definitions, out var padLo, out _) && padLo == 0)
                 {
                     continue;
@@ -690,11 +695,41 @@ public static class MetadataResolver
 
         ptrStore.OpCode = OpCode.Nop;
         ptrStore.SetOperands();
-        lenStore.OpCode = OpCode.Call;
-        lenStore.SetOperands(asSpan, spanLocal, strFromPtr);
+        if (method.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(asSpan) == true)
+        {
+            lenStore.OpCode = OpCode.CallVoid;
+            lenStore.SetOperands(asSpan, strFromPtr, new AddressOf(spanLocal));
+            lenStore.HasNativeReturnBuffer = true;
+        }
+        else
+        {
+            lenStore.OpCode = OpCode.Call;
+            lenStore.SetOperands(asSpan, spanLocal, strFromPtr);
+            lenStore.HasNativeReturnBuffer = false;
+        }
         lenStore.NativeArgumentRegisters = null;
         lenStore.NativeStackArgumentOffsets = null;
         return true;
+
+        static bool TryGetSpanStoreSlot(IOperand dstOp, LocalVariable spanLocal, out long addend, out int widthBits)
+        {
+            addend = 0;
+            widthBits = 0;
+            if (dstOp is MemoryOperand { IsLocalStorage: true, Base: LocalVariable b, Index: null, Scale: 0 } m
+                && ReferenceEquals(b, spanLocal))
+            {
+                addend = m.Addend;
+                widthBits = m.WidthBits;
+                return true;
+            }
+            if (dstOp is FieldReference { Local: { } fb } fRef && ReferenceEquals(fb, spanLocal))
+            {
+                addend = fRef.Offset;
+                widthBits = fRef.Offset == 0 ? 64 : fRef.Offset == 8 ? 32 : 0;
+                return widthBits != 0;
+            }
+            return false;
+        }
 
         static bool TryMatchStringFirstCharAddress(IOperand op, Dictionary<LocalVariable, Instruction> defs, out LocalVariable strLocal)
         {
@@ -729,6 +764,12 @@ public static class MetadataResolver
             if (cur is FieldReference { Local: { } owner, Field: { Name: "_stringLength" or "m_stringLength", DeclaringType.FullName: "System.String" } })
             {
                 strLocal = owner;
+                return true;
+            }
+            if (cur is MemoryOperand { Base: LocalVariable memOwner, Index: null, Scale: 0, WidthBits: 32 } mem
+                && FindFieldReference(memOwner, mem.Addend, allowInterior: false) is { Field: { Name: "_stringLength" or "m_stringLength", DeclaringType.FullName: "System.String" } })
+            {
+                strLocal = memOwner;
                 return true;
             }
             return false;

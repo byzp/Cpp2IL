@@ -95,7 +95,8 @@ public static class NativeArrayHelperRecovery
         if (instruction.Operands.Count < first + (helper.Store ? 3 : 2)
             || instruction.Operands[first] is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array
             || !CompatibleElement(arrayType.ElementType, helper)
-            || !Is32BitIndex(method, instruction, instruction.Operands[first + 1]))
+            || (!Is32BitIndex(method, instruction, instruction.Operands[first + 1])
+                && !IsPointerDifferenceIndex(method, instruction, instruction.Operands[first + 1])))
             return false;
 
         var index = instruction.Operands[first + 1];
@@ -195,6 +196,137 @@ public static class NativeArrayHelperRecovery
                 or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" }) return true;
         }
         return false;
+    }
+
+    // Recognizes C#/C++ pointer-difference array indices `(ptrA - ptrB) / sizeof(T)` where both
+    // pointers have identical PointerTypeAnalysisContext(T) and division uses exact signed Divide
+    // or MSVC's magic signed-division MultiplyHighSigned idiom (e.g. / 12 via 0x2AAAAAAAAAAAAAAB,
+    // shift 1, sign-bit add). Under pointer-difference semantics both pointers address the same
+    // allocation (< 2^31 elements), so 32-bit unsigned native bounds check and CIL stelem/ldelem
+    // with `(nint)idx` agree identically.
+    private static bool IsPointerDifferenceIndex(MethodAnalysisContext method, Instruction call, IOperand index)
+    {
+        if (index is not LocalVariable idxLocal) return false;
+        var graph = method.ControlFlowGraph!;
+        var definitions = graph.Instructions.Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!).Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single());
+        var callBlock = graph.FindBlockByInstruction(call);
+        if (callBlock == null) return false;
+        var dominators = new Cpp2IL.Core.Graphs.DominatorInfo(graph);
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
+
+        bool Dominates(Instruction def, Instruction use)
+        {
+            var db = graph.FindBlockByInstruction(def);
+            var ub = graph.FindBlockByInstruction(use);
+            return db != null && ub != null && dominators.Dominates(db, ub)
+                && (db != ub || db.Instructions.IndexOf(def) < db.Instructions.IndexOf(use));
+        }
+
+        LocalVariable? PeelCopy(IOperand op, ref Instruction curUse)
+        {
+            var seen = new System.Collections.Generic.HashSet<LocalVariable>();
+            while (op is LocalVariable lv && seen.Add(lv) && definitions.TryGetValue(lv, out var def) && Dominates(def, curUse))
+            {
+                if (def is { OpCode: OpCode.Move, Operands: [_, LocalVariable src] })
+                { op = src; curUse = def; continue; }
+                if (def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, LocalVariable src2, Immediate { Value: 64 }, Immediate { Value: 0 }] })
+                { op = src2; curUse = def; continue; }
+                if (def is { OpCode: OpCode.IntegerExtract, Operands: [_, LocalVariable src3, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+                { op = src3; curUse = def; continue; }
+                return lv;
+            }
+            return op as LocalVariable;
+        }
+
+        var use = call;
+        var root = PeelCopy(idxLocal, ref use);
+        if (root == null || !definitions.TryGetValue(root, out var rootDef) || !Dominates(rootDef, use))
+            return false;
+
+        if (rootDef is { OpCode: OpCode.Divide, Operands: [_, var divLhs, Immediate { Value: > 0 } divRhs] })
+            return IsMatchingPointerSubtract(divLhs, rootDef, divRhs.Value);
+
+        if (rootDef is { OpCode: OpCode.Add, Operands: [_, var addA, var addB] })
+        {
+            if (TryMatchMagicDiv(addA, addB, rootDef, out var diffOp, out var diffUse, out var magic, out var shift)
+                || TryMatchMagicDiv(addB, addA, rootDef, out diffOp, out diffUse, out magic, out shift))
+            {
+                return IsMatchingPointerSubtractMagic(diffOp, diffUse, magic, shift);
+            }
+        }
+
+        return false;
+
+        bool TryMatchMagicDiv(IOperand mainSide, IOperand signSide, Instruction addIns,
+            out IOperand diffOp, out Instruction diffUse, out long magic, out int shift)
+        {
+            diffOp = null!; diffUse = null!; magic = 0; shift = 0;
+            var uSign = addIns;
+            var signLv = PeelCopy(signSide, ref uSign);
+            if (signLv == null || !definitions.TryGetValue(signLv, out var signDef) || !Dominates(signDef, uSign)
+                || signDef is not { OpCode: OpCode.ShiftRightUnsigned, Operands: [_, var signSrc, Immediate { Value: 63 }] })
+                return false;
+
+            var uMain = addIns;
+            var mainLv = PeelCopy(mainSide, ref uMain);
+            if (mainLv == null || !definitions.TryGetValue(mainLv, out var mainDef) || !Dominates(mainDef, uMain))
+                return false;
+
+            Instruction mulDef;
+            if (mainDef is { OpCode: OpCode.ShiftRight, Operands: [_, var shSrc, Immediate { Value: >= 0 and <= 31 } shImm] })
+            {
+                shift = (int)shImm.Value;
+                var uSh = mainDef;
+                var mulLv = PeelCopy(shSrc, ref uSh);
+                if (mulLv == null || !definitions.TryGetValue(mulLv, out mulDef!) || !Dominates(mulDef, uSh))
+                    return false;
+            }
+            else
+            {
+                shift = 0;
+                mulDef = mainDef;
+            }
+
+            if (mulDef is not { OpCode: OpCode.MultiplyHighSigned, Operands: [_, var mA, var mB, Immediate { Value: 64 }] })
+                return false;
+            if (mA is Immediate ma) { magic = ma.Value; diffOp = mB; diffUse = mulDef; }
+            else if (mB is Immediate mb) { magic = mb.Value; diffOp = mA; diffUse = mulDef; }
+            else return false;
+
+            var uSignSrc = signDef;
+            var signSrcLv = PeelCopy(signSrc, ref uSignSrc);
+            if (signSrcLv == null || (!ReferenceEquals(signSrcLv, mainLv) && !ReferenceEquals(signSrcLv, mulDef.Destination)))
+                return false;
+
+            return magic > 0;
+        }
+
+        bool IsMatchingPointerSubtract(IOperand op, Instruction opUse, long elemBytes)
+        {
+            var u = opUse;
+            var lv = PeelCopy(op, ref u);
+            if (lv == null || !definitions.TryGetValue(lv, out var subDef) || !Dominates(subDef, u)) return false;
+            if (subDef is not { OpCode: OpCode.Subtract, Operands: [_, LocalVariable { Type: PointerTypeAnalysisContext pa }, LocalVariable { Type: PointerTypeAnalysisContext pb }] })
+                return false;
+            return NativeMethodInfoDispatchRecovery.SameType(pa.ElementType, pb.ElementType)
+                && Utils.TypeSizes.UnboxedSize(pa.ElementType, ptrSize) == elemBytes;
+        }
+
+        bool IsMatchingPointerSubtractMagic(IOperand op, Instruction opUse, long magic, int shift)
+        {
+            var u = opUse;
+            var lv = PeelCopy(op, ref u);
+            if (lv == null || !definitions.TryGetValue(lv, out var subDef) || !Dominates(subDef, u)) return false;
+            if (subDef is not { OpCode: OpCode.Subtract, Operands: [_, LocalVariable { Type: PointerTypeAnalysisContext pa }, LocalVariable { Type: PointerTypeAnalysisContext pb }] })
+                return false;
+            if (!NativeMethodInfoDispatchRecovery.SameType(pa.ElementType, pb.ElementType)) return false;
+            var elemBytes = Utils.TypeSizes.UnboxedSize(pa.ElementType, ptrSize);
+            if (elemBytes <= 1) return false;
+            var expected = ((System.Numerics.BigInteger.One << (64 + shift)) + elemBytes - 1) / elemBytes;
+            return expected == new System.Numerics.BigInteger(unchecked((ulong)magic));
+        }
     }
 
     private static bool IsSealedReferenceElement(TypeAnalysisContext element) =>

@@ -266,7 +266,8 @@ internal static class RuntimeMetadataInitializationRecovery
                 && keyName is "il2cpp_object_new" or "il2cpp_vm_object_new" or "il2cpp_codegen_object_new"
                     or "il2cpp_runtime_class_init_actual" or "il2cpp_runtime_class_init_export"
                     or "il2cpp_vm_object_is_inst" or "il2cpp_value_box" or "il2cpp_vm_object_box"
-                    or "il2cpp_array_new_specific" or "il2cpp_codegen_array_new")
+                    or "il2cpp_array_new_specific" or "il2cpp_vm_array_new_specific"
+                    or "il2cpp_codegen_array_new" or "SzArrayNew")
                 return true;
             return false;
         }

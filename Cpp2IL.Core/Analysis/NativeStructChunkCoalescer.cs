@@ -534,7 +534,7 @@ internal static class NativeStructChunkCoalescer
 
                 var seenChunks = new bool[chunks.Count];
                 var groupStores = new List<Instruction>();
-                var lastStorePos = pos;
+                var midAddrLocals = new HashSet<LocalVariable>();
 
                 for (var k = pos; k < body.Count; k++)
                 {
@@ -548,12 +548,21 @@ internal static class NativeStructChunkCoalescer
                         if (seenChunks[curInfo.ChunkIdx]) return false;
                         seenChunks[curInfo.ChunkIdx] = true;
                         groupStores.Add(curIns);
-                        lastStorePos = k;
                         if (seenChunks.All(x => x)) break;
                     }
                     else if (!loadInsSet.Contains(curIns) && !wrapperSet.Contains(curIns))
                     {
                         if (curIns.IsCall || !curIns.IsFallThrough || curIns.OpCode is OpCode.IndirectCall or OpCode.MemoryBarrier)
+                            return false;
+                        // Allow `Move addr, &firstInfo.DestLocal` (e.g. `lea rcx, [rbp-50h]` scheduled mid-copy
+                        // before `call get_collider`), as long as `addr` is not observed before the cluster finishes!
+                        if (curIns is { OpCode: OpCode.Move, Operands: [LocalVariable addrLocal, AddressOf { Target: LocalVariable addrTarget }] }
+                            && ReferenceEquals(addrTarget, firstInfo.DestLocal))
+                        {
+                            midAddrLocals.Add(addrLocal);
+                            continue;
+                        }
+                        if (midAddrLocals.Count > 0 && DeadCodeEliminator.UsedLocals(curIns).Any(midAddrLocals.Contains))
                             return false;
                         // Destination must not be read or overwritten mid-store-cluster.
                         if (DeadCodeEliminator.UsedLocals(curIns).Contains(firstInfo.DestLocal)

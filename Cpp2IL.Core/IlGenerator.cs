@@ -426,6 +426,8 @@ public static class IlGenerator
                 {
                     LoadLocal(target.Array, method, locals);
                     LoadOperand(target.Index, method, locals, writeLine);
+                    if (DestinationType(target.Index)?.FullName is "System.Int64" or "System.UInt64")
+                        instructions.Add(CilOpCodes.Conv_I);
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, stored);
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
                     break;
@@ -2260,6 +2262,8 @@ public static class IlGenerator
             case ArrayAccess arrayAccess:
                 LoadLocal(arrayAccess.Array, method, locals);
                 LoadOperand(arrayAccess.Index, method, locals, writeLine);
+                if (DestinationType(arrayAccess.Index)?.FullName is "System.Int64" or "System.UInt64")
+                    instructions.Add(CilOpCodes.Conv_I);
                 instructions.Add(CilOpCodes.Ldelem,
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;

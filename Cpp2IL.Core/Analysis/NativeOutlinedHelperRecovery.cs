@@ -1077,8 +1077,11 @@ internal static class NativeOutlinedHelperRecovery
         var body = DecodeLinear(app, address, 192);
         if (body == null || body.Count < 10 || body.Count > 48) return null;
         var last = body[^1];
-        if (last.Mnemonic != Mnemonic.Jmp || last.Op0Kind != OpKind.Register) return null;
-        var jmpReg = last.Op0Register.GetFullRegister();
+        if (last.Mnemonic != Mnemonic.Jmp) return null;
+        var jmpIsMem = last.Op0Kind == OpKind.Memory && last.MemoryIndex == NativeReg.None
+            && last.MemorySize.GetSize() == 8 && last.MemoryDisplacement64 is 0 or 8;
+        if (last.Op0Kind != OpKind.Register && !jmpIsMem) return null;
+        var jmpReg = jmpIsMem ? last.MemoryBase.GetFullRegister() : last.Op0Register.GetFullRegister();
 
         // Symbolically simulate register values across the linear stub (skipping verified metadata/cctor guards).
         var regVal = new Dictionary<NativeReg, object>
@@ -1177,7 +1180,17 @@ internal static class NativeOutlinedHelperRecovery
             else return null;
         }
 
-        if (!regVal.TryGetValue(jmpReg, out var fnObj) || fnObj is not TargetFuncPtr fp) return null;
+        TargetFuncPtr? fp = null;
+        if (jmpIsMem)
+        {
+            if (regVal.TryGetValue(jmpReg, out var miTargetObj) && miTargetObj is MethodAnalysisContext directMi)
+                fp = new TargetFuncPtr(directMi, unchecked((long)last.MemoryDisplacement64));
+        }
+        else if (regVal.TryGetValue(jmpReg, out var fnObj) && fnObj is TargetFuncPtr directFp)
+        {
+            fp = directFp;
+        }
+        if (fp == null) return null;
         var target = fp.Method;
         if (target.UnderlyingPointer == 0 || target.IsAbstract || target.DeclaringType == null
             || target.GenericParameters.Count != 0 || !MetadataValueProof.IsClosedClassToken(target.DeclaringType)

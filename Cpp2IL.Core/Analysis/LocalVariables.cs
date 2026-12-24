@@ -864,7 +864,9 @@ public static class LocalVariables
             if (elemType != null
                 && !(elementAccess.WidthBits > 0 && elemType.IsValueType && !elemType.IsEnumType
                     && NativeScalarValueLayout.Width(elemType) == null
-                    && TypeSizes.UnboxedSize(elemType, pointerSize) is var elemBytes && elemBytes > elementAccess.WidthBits / 8))
+                    && TypeSizes.UnboxedSize(elemType, pointerSize) is var elemBytes
+                    && (elemBytes > elementAccess.WidthBits / 8
+                        || (elemBytes == elementAccess.WidthBits / 8 && NativeReferenceValueCopies.ContainsReferences(elemType)))))
                 return SetProducerType(elementDest, elemType, singleDefLocals);
         }
 
