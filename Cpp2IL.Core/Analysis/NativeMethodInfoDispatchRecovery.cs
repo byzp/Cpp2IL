@@ -164,10 +164,14 @@ internal static class NativeMethodInfoDispatchRecovery
                             if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
                             continue;
                         }
-                        if ((addressed.Type == null
+                        if (!addressed.IsThis && addressed.ParameterIndex == null
+                            && OnlyZeroInitialized(addressed)
+                            && (addressed.Type == null
                                 || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
-                                || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
-                            && OnlyZeroInitialized(addressed))
+                                || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type)
+                                || (!expectedByRef.ElementType.IsValueType && !addressed.Type.IsValueType
+                                    && IsReferenceAssignableTo(expectedByRef.ElementType, addressed.Type)
+                                    && IsSoleAddressOfConsumer(cfg, addressed, call, alias))))
                         {
                             addressedToType.Add((addressed, expectedByRef.ElementType, alias));
                             continue;
@@ -200,8 +204,10 @@ internal static class NativeMethodInfoDispatchRecovery
                 var oldType = local.Type;
                 local.Type = elementType;
                 if (byRefAlias != null) byRefAlias.Type = new ByRefTypeAnalysisContext(elementType);
-                if (oldType != null && (ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt32Type)
-                    || ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt64Type)))
+                var shouldPropagate = oldType != null && (ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt32Type)
+                    || ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt64Type)
+                    || (!elementType.IsValueType && !oldType.IsValueType && IsReferenceAssignableTo(elementType, oldType)));
+                if (shouldPropagate)
                 {
                     var work = new Queue<LocalVariable>();
                     var visitedCopies = new HashSet<LocalVariable> { local };
@@ -215,6 +221,7 @@ internal static class NativeMethodInfoDispatchRecovery
                                 && ReferenceEquals(src, cur)
                                 && ReferenceEquals(dst.Type, oldType)
                                 && !dst.IsThis && dst.ParameterIndex == null
+                                && !IsAddressTaken(cfg, dst)
                                 && visitedCopies.Add(dst))
                             {
                                 dst.Type = elementType;
@@ -456,6 +463,56 @@ internal static class NativeMethodInfoDispatchRecovery
             }
             finally { active.Remove(local); }
         }
+    }
+
+    internal static bool IsReferenceAssignableTo(TypeAnalysisContext derived, TypeAnalysisContext supertype)
+    {
+        if (derived.IsValueType || supertype.IsValueType) return false;
+        if (derived is RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+            || supertype is RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext
+            or StaticFieldStorageTypeAnalysisContext or PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+            return false;
+        if (SameType(derived, supertype)) return true;
+        if (ReferenceEquals(supertype, supertype.AppContext.SystemTypes.SystemObjectType)) return true;
+        for (var current = derived; current != null; current = current.BaseType)
+            if (SameType(current, supertype) || ImplementsInterface(current, supertype)) return true;
+        return false;
+    }
+
+    internal static bool IsAddressTaken(ISILControlFlowGraph cfg, LocalVariable local)
+    {
+        foreach (var ins in cfg.Instructions)
+            foreach (var op in ins.Operands)
+                if (op is AddressOf { Target: LocalVariable t } && ReferenceEquals(t, local))
+                    return true;
+        return false;
+    }
+
+    internal static bool IsSoleAddressOfConsumer(ISILControlFlowGraph cfg, LocalVariable target, Instruction call, LocalVariable? alias)
+    {
+        foreach (var ins in cfg.Instructions)
+        {
+            if (ReferenceEquals(ins, call)) continue;
+            if (alias != null && ReferenceEquals(ins.Destination, alias)
+                && ins is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable at }] }
+                && ReferenceEquals(at, target))
+            {
+                // Ensure `alias` is not used outside `call`.
+                foreach (var other in cfg.Instructions)
+                {
+                    if (ReferenceEquals(other, call) || ReferenceEquals(other, ins)) continue;
+                    foreach (var op in other.Operands)
+                        if (ReferenceEquals(op, alias) || (op is MemoryOperand m && (ReferenceEquals(m.Base, alias) || ReferenceEquals(m.Index, alias))))
+                            return false;
+                }
+                continue;
+            }
+            foreach (var op in ins.Operands)
+                if (op is AddressOf { Target: LocalVariable t } && ReferenceEquals(t, target))
+                    return false;
+        }
+        return true;
     }
 
     private static NativeRegister? Native(string name) => name switch

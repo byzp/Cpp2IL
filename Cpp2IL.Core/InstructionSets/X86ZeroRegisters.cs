@@ -76,7 +76,8 @@ internal static class X86ZeroRegisters
         }
 
         // Edge-aware zero refinement: on the ZF=1 edge of `test r64, r64; je/jne` or `cmp r64, 0; je/jne`,
-        // all 64 bits of `r64` are proven zero (used by MSVC for `lock or [rsp], esi/ebx` after null checks).
+        // all 64 bits of `r64` (and any 64-bit register proven bit-for-bit equal to it via straight-line `mov r64, r64`)
+        // are proven zero (used by MSVC for `lock or [rsp], esi/ebx` after null checks).
         int EdgeEstablishedZero(int prev, int next)
         {
             if (prev <= 0 || predecessors[prev].Count != 1 || predecessors[prev][0] != prev - 1) return 0;
@@ -89,15 +90,94 @@ internal static class X86ZeroRegisters
             var isZeroEdge = (branch.Mnemonic == Mnemonic.Je && isTaken) || (branch.Mnemonic == Mnemonic.Jne && isFallthrough);
             if (!isZeroEdge) return 0;
 
-            var cmp = body[prev - 1];
-            if (cmp.Mnemonic == Mnemonic.Test && cmp.Op0Kind == OpKind.Register && cmp.Op1Kind == OpKind.Register
-                && cmp.Op0Register == cmp.Op1Register && cmp.Op0Register.GetSize() == 8)
-                return Bit(cmp.Op0Register);
-            if (cmp.Mnemonic == Mnemonic.Cmp && cmp.Op0Kind == OpKind.Register && cmp.Op0Register.GetSize() == 8
-                && (cmp.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64 or OpKind.Immediate64 && cmp.GetImmediate(1) == 0
-                    || cmp.Op1Kind == OpKind.Register && cmp.Op1Register.GetSize() == 8 && Contains(inputs[prev - 1], cmp.Op1Register)))
-                return Bit(cmp.Op0Register);
-            return 0;
+            // Walk backward across straight-line flag-preserving instructions to find the `test`/`cmp` setting ZF.
+            var cmpIdx = -1;
+            var testedReg = Register.None;
+            for (var k = prev - 1; k >= 0 && prev - k <= 8; k--)
+            {
+                var cand = body[k];
+                if (cand.Mnemonic == Mnemonic.Test && cand.Op0Kind == OpKind.Register && cand.Op1Kind == OpKind.Register
+                    && cand.Op0Register == cand.Op1Register && cand.Op0Register.GetSize() == 8)
+                {
+                    cmpIdx = k;
+                    testedReg = cand.Op0Register;
+                    break;
+                }
+                if (cand.Mnemonic == Mnemonic.Cmp && cand.Op0Kind == OpKind.Register && cand.Op0Register.GetSize() == 8
+                    && (cand.Op1Kind is OpKind.Immediate8to64 or OpKind.Immediate32to64 or OpKind.Immediate64 && cand.GetImmediate(1) == 0
+                        || cand.Op1Kind == OpKind.Register && cand.Op1Register.GetSize() == 8 && Contains(inputs[k], cand.Op1Register)))
+                {
+                    cmpIdx = k;
+                    testedReg = cand.Op0Register;
+                    break;
+                }
+                if (cand.FlowControl != FlowControl.Next || cand.RflagsModified != RflagsBits.None)
+                    return 0;
+                if (k == 0 || predecessors[k].Count != 1 || predecessors[k][0] != k - 1)
+                    return 0;
+            }
+            if (cmpIdx < 0 || testedReg == Register.None) return 0;
+
+            var testedBit = Bit(testedReg);
+            if (testedBit == 0) return 0;
+            var eq = testedBit;
+            var writtenAfterCmp = 0;
+
+            // Forward across (cmpIdx, prev): track `mov dst64, src64` aliases and kills after the test.
+            for (var k = cmpIdx + 1; k < prev; k++)
+            {
+                var mid = body[k];
+                if (mid.Mnemonic == Mnemonic.Mov && mid.Op0Kind == OpKind.Register && mid.Op1Kind == OpKind.Register
+                    && mid.Op0Register.GetSize() == 8 && mid.Op1Register.GetSize() == 8)
+                {
+                    var dstBit = Bit(mid.Op0Register);
+                    var srcBit = Bit(mid.Op1Register);
+                    if (dstBit == testedBit) return 0;
+                    writtenAfterCmp |= dstBit;
+                    if ((eq & srcBit) != 0) eq |= dstBit;
+                    else eq &= ~dstBit;
+                    continue;
+                }
+                foreach (var used in factory.GetInfo(mid).GetUsedRegisters())
+                {
+                    if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                    {
+                        var bit = Bit(used.Register);
+                        if (bit == testedBit) return 0;
+                        writtenAfterCmp |= bit;
+                        eq &= ~bit;
+                    }
+                }
+            }
+
+            // Backward from cmpIdx - 1 across straight-line instructions to capture 64-bit copy aliases
+            // established immediately before the `test`/`cmp` (e.g. `mov rbx, rax; test rax, rax; jne ...`).
+            var killed = writtenAfterCmp;
+            for (var k = cmpIdx - 1; k >= 0 && cmpIdx - k <= 8; k--)
+            {
+                if (predecessors[k + 1].Count != 1 || predecessors[k + 1][0] != k) break;
+                var cur = body[k];
+                if (cur.FlowControl != FlowControl.Next) break;
+                if (cur.Mnemonic == Mnemonic.Mov && cur.Op0Kind == OpKind.Register && cur.Op1Kind == OpKind.Register
+                    && cur.Op0Register.GetSize() == 8 && cur.Op1Register.GetSize() == 8)
+                {
+                    var dstBit = Bit(cur.Op0Register);
+                    var srcBit = Bit(cur.Op1Register);
+                    if (dstBit != 0 && srcBit != 0 && (killed & dstBit) == 0 && (killed & srcBit) == 0)
+                    {
+                        if ((eq & srcBit) != 0) eq |= dstBit;
+                        else if ((eq & dstBit) != 0) eq |= srcBit;
+                    }
+                    killed |= dstBit;
+                    continue;
+                }
+                foreach (var used in factory.GetInfo(cur).GetUsedRegisters())
+                {
+                    if (used.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)
+                        killed |= Bit(used.Register);
+                }
+            }
+            return eq;
         }
     }
 

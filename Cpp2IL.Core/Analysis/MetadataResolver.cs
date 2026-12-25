@@ -2495,22 +2495,39 @@ public static class MetadataResolver
 
         var loads = new Dictionary<LocalVariable, MemoryOperand>();
         var copies = new Dictionary<LocalVariable, LocalVariable>();
+        var addOffsets = new Dictionary<LocalVariable, (LocalVariable Base, long Offset)>();
+        var phis = new Dictionary<LocalVariable, Instruction>();
         var lookupReads = new Dictionary<LocalVariable, List<(Instruction Instruction, MemoryOperand Load)>>();
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
             if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable source] })
                 copies[copy] = source;
+            else if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable addDst, LocalVariable addSrc, Immediate addImm] })
+                addOffsets[addDst] = (addSrc, addImm.Value);
+            else if (instruction is { OpCode: OpCode.Add, Operands: [LocalVariable addDst2, Immediate addImm2, LocalVariable addSrc2] })
+                addOffsets[addDst2] = (addSrc2, addImm2.Value);
+            else if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable phiDst, ..] })
+                phis[phiDst] = instruction;
             if (instruction.OpCode == OpCode.Move
                 && instruction.Operands[0] is LocalVariable destination
                 && instruction.Operands[1] is MemoryOperand { Index: null, Scale: 0 } load)
             {
                 loads[destination] = load;
-                if (load.Base is LocalVariable baseLocal)
-                {
-                    if (!lookupReads.TryGetValue(baseLocal, out var entries))
-                        lookupReads[baseLocal] = entries = [];
-                    entries.Add((instruction, load));
-                }
+            }
+        }
+        foreach (var instruction in method.ControlFlowGraph.Instructions)
+        {
+            if (instruction.OpCode == OpCode.Move
+                && instruction.Operands[0] is LocalVariable
+                && instruction.Operands[1] is MemoryOperand { Index: null, Scale: 0 } load
+                && NormalizeSlotLoad(load) is var (normBase, normAddend))
+            {
+                var normalized = ReferenceEquals(normBase, load.Base) && normAddend == load.Addend
+                    ? load
+                    : load with { Base = normBase, Addend = normAddend };
+                if (!lookupReads.TryGetValue(normBase, out var entries))
+                    lookupReads[normBase] = entries = [];
+                entries.Add((instruction, normalized));
             }
         }
 
@@ -2521,13 +2538,18 @@ public static class MetadataResolver
                 continue;
             var tail = instruction.OpCode == OpCode.IndirectJump;
 
-            if (SlotLoad(instruction.Operands[0]) is not { } target
-                || target.Base is not LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } } klassLocal)
+            if (SlotLoad(instruction.Operands[0]) is not { } rawTarget
+                || NormalizeSlotLoad(rawTarget) is not var (klassLocal, targetAddend)
+                || klassLocal is not { Type: RuntimeClassTypeAnalysisContext { RepresentedType: { } receiverType } })
                 continue;
+
+            var target = ReferenceEquals(klassLocal, rawTarget.Base) && targetAddend == rawTarget.Addend
+                ? rawTarget
+                : rawTarget with { Base = klassLocal, Addend = targetAddend };
 
             // A table for a constant class, or a table read from a different
             // object, is not virtual dispatch on this receiver.
-            if (SlotLoad(CopyOrigin(klassLocal)) is not { Addend: 0, Index: null, Scale: 0, Base: LocalVariable originalReceiver })
+            if (ResolveKlassReceiver(klassLocal, new HashSet<LocalVariable>()) is not { } originalReceiver)
                 continue;
 
             var offset = target.Addend - vtableOffset;
@@ -2599,8 +2621,9 @@ public static class MetadataResolver
             for (var i = 1; i < instruction.Operands.Count && assembly != null; i++)
             {
                 if (SlotLoad(instruction.Operands[i]) is { } methodInfoLoad
-                    && ReferenceEquals(methodInfoLoad.Base, klassLocal)
-                    && methodInfoLoad.Addend == target.Addend + pointerSize)
+                    && NormalizeSlotLoad(methodInfoLoad) is var (miBase, miAddend)
+                    && ReferenceEquals(miBase, klassLocal)
+                    && miAddend == target.Addend + pointerSize)
                     instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
             }
 
@@ -2627,6 +2650,54 @@ public static class MetadataResolver
             LocalVariable local when loads.TryGetValue(local, out var load) => load,
             _ => null
         };
+
+        (LocalVariable Base, long EffectiveAddend)? NormalizeSlotLoad(MemoryOperand mem)
+        {
+            if (mem.Index != null || mem.Scale != 0 || mem.Base is not LocalVariable cur)
+                return null;
+            var total = mem.Addend;
+            var visited = new HashSet<LocalVariable>();
+            while (visited.Add(cur))
+            {
+                if (copies.TryGetValue(cur, out var src))
+                {
+                    cur = src;
+                    continue;
+                }
+                if (addOffsets.TryGetValue(cur, out var add))
+                {
+                    try { total = checked(total + add.Offset); }
+                    catch (System.OverflowException) { return null; }
+                    cur = add.Base;
+                    continue;
+                }
+                break;
+            }
+            return (cur, total);
+        }
+
+        LocalVariable? ResolveKlassReceiver(LocalVariable klassLocal, HashSet<LocalVariable> visited)
+        {
+            var origin = CopyOrigin(klassLocal);
+            if (!visited.Add(origin)) return null;
+            if (SlotLoad(origin) is { Addend: 0, Index: null, Scale: 0, Base: LocalVariable directReceiver })
+                return CopyOrigin(directReceiver);
+            if (phis.TryGetValue(origin, out var phi) && phi.Operands.Count > 1)
+            {
+                LocalVariable? unified = null;
+                foreach (var incoming in phi.Operands.Skip(1))
+                {
+                    if (incoming is not LocalVariable incLocal) return null;
+                    if (ReferenceEquals(CopyOrigin(incLocal), origin)) continue;
+                    var armReceiver = ResolveKlassReceiver(incLocal, new HashSet<LocalVariable>(visited));
+                    if (armReceiver == null) return null;
+                    if (unified == null) unified = armReceiver;
+                    else if (!ReferenceEquals(unified, armReceiver)) return null;
+                }
+                return unified;
+            }
+            return null;
+        }
 
         LocalVariable CopyOrigin(LocalVariable local)
         {

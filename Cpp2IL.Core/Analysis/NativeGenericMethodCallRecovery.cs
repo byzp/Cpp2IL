@@ -165,9 +165,11 @@ internal static class NativeGenericMethodCallRecovery
                     var oldType = local.Type;
                     local.Type = elementType;
                     if (byRefAlias != null) byRefAlias.Type = new ByRefTypeAnalysisContext(elementType);
-                    // Clear stale Int32/Int64 placeholder copies so downstream LocalVariables propagates `elementType`.
-                    if (oldType != null && (ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt32Type)
-                        || ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt64Type)))
+                    // Clear stale Int32/Int64 placeholder or reference supertype copies so downstream LocalVariables propagates `elementType`.
+                    var shouldPropagate = oldType != null && (ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt32Type)
+                        || ReferenceEquals(oldType, method.AppContext.SystemTypes.SystemInt64Type)
+                        || (!elementType.IsValueType && !oldType.IsValueType && NativeMethodInfoDispatchRecovery.IsReferenceAssignableTo(elementType, oldType)));
+                    if (shouldPropagate)
                     {
                         var work = new Queue<LocalVariable>();
                         var visitedCopies = new HashSet<LocalVariable> { local };
@@ -181,6 +183,7 @@ internal static class NativeGenericMethodCallRecovery
                                     && ReferenceEquals(src, cur)
                                     && ReferenceEquals(dst.Type, oldType)
                                     && !dst.IsThis && dst.ParameterIndex == null
+                                    && !NativeMethodInfoDispatchRecovery.IsAddressTaken(cfg, dst)
                                     && visitedCopies.Add(dst))
                                 {
                                     dst.Type = elementType;
@@ -218,10 +221,14 @@ internal static class NativeGenericMethodCallRecovery
                         if (alias != null) addressedToType.Add((addressed, expectedByRef.ElementType, alias));
                         return true;
                     }
-                    if ((addressed.Type == null
+                    if (!addressed.IsThis && addressed.ParameterIndex == null
+                        && OnlyZeroInitialized(addressed)
+                        && (addressed.Type == null
                             || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt64Type)
-                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type))
-                        && OnlyZeroInitialized(addressed))
+                            || ReferenceEquals(addressed.Type, method.AppContext.SystemTypes.SystemInt32Type)
+                            || (!addressed.Type.IsValueType
+                                && NativeMethodInfoDispatchRecovery.IsReferenceAssignableTo(expectedByRef.ElementType, addressed.Type)
+                                && NativeMethodInfoDispatchRecovery.IsSoleAddressOfConsumer(cfg, addressed, call, alias))))
                     {
                         addressedToType.Add((addressed, expectedByRef.ElementType, alias));
                         return true;

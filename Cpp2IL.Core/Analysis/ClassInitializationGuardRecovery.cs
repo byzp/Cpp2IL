@@ -212,95 +212,170 @@ internal static class ClassInitializationGuardRecovery
         if (method.RawBytes.Length != 0 && X86Utils.Iterate(method).Any(i => i.Mnemonic != Native.Mnemonic.Lea
             && i.SegmentPrefix is Native.Register.FS or Native.Register.GS)) return;
         var cfg = method.ControlFlowGraph!;
-        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
-        var dominators = new DominatorInfo(cfg);
         var changed = false;
         var flagReads = new HashSet<Instruction>();
         var initializedTypes = new HashSet<TypeAnalysisContext>();
-        foreach (var guard in cfg.Blocks.ToList())
+        var definitions = MetadataValueProof.Definitions(cfg.Instructions);
+        var dominators = new DominatorInfo(cfg);
+        var roundChanged = true;
+        for (var round = 0; round < 16 && roundChanged; round++)
         {
-            if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump
-                || Predicate(jump.Operands[1], guard, new HashSet<LocalVariable>()) is not { } predicate) continue;
-            var target = jump.Operands[0] switch { Block block => block, Instruction instruction => cfg.FindBlockByInstruction(instruction), _ => null };
-            if (target == null || !guard.Successors.Contains(target)) continue;
-            var other = guard.Successors.Single(s => s != target);
-            var init = predicate.IsZero ? target : other;
-            var merge = predicate.IsZero ? other : target;
-            if (merge == cfg.ExitBlock || merge == cfg.EntryBlock) continue;
-            var region = new HashSet<Block>();
-            var cursor = init;
-            Instruction? constructor = null;
-            var hoistedFlagInsns = new List<Instruction>();
-            var hoistedFlagFields = new Dictionary<LocalVariable, FieldAnalysisContext>();
-            var valid = true;
-            var tailReturn = false;
-            if (init.Successors is [var initNext] && initNext == cfg.ExitBlock
-                && merge.Successors is [var mergeNext] && mergeNext == cfg.ExitBlock
-                && init.Predecessors is [var initPred] && initPred == guard
-                && init.Instructions.Count >= 2 && init.Instructions[^1].OpCode == OpCode.Return
-                && merge.Instructions.Count >= 1 && merge.Instructions[^1].OpCode == OpCode.Return
-                && TryMatchTailReturn(init, merge, predicate.Type, definitions, out var tailCtor))
+            roundChanged = false;
+            if (round > 0)
             {
-                // Tail-return pattern:
-                //   guard: if (cctor_finished != 0) goto merge;
-                //   init:  RunClassConstructor(T); [equivalent static field load(s)]; Return [val];
-                //   merge: [equivalent static field load(s)]; Return [val];
-                // Equivalent to unconditionally calling RunClassConstructor(T) and jumping to merge.
-                region.Add(init);
-                constructor = tailCtor;
-                tailReturn = true;
+                definitions = MetadataValueProof.Definitions(cfg.Instructions);
+                dominators = new DominatorInfo(cfg);
             }
-            if (!tailReturn)
+            foreach (var guard in cfg.Blocks.ToList())
             {
-                while (cursor != merge)
+                if (!cfg.Blocks.Contains(guard)) continue;
+                if (guard.Successors.Count != 2 || guard.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump
+                    || Predicate(jump.Operands[1], guard, new HashSet<LocalVariable>()) is not { } predicate) continue;
+                var target = jump.Operands[0] switch { Block block => block, Instruction instruction => cfg.FindBlockByInstruction(instruction), _ => null };
+                if (target == null || !guard.Successors.Contains(target)) continue;
+                var other = guard.Successors.Single(s => s != target);
+                var init = predicate.IsZero ? target : other;
+                var merge = predicate.IsZero ? other : target;
+                if (merge == cfg.ExitBlock || merge == cfg.EntryBlock) continue;
+
+                // Post-SSA critical-edge split on the bypass arm: a single-entry, single-exit block
+                // containing only Nop/Jump and pure Phi-deconstruction Moves.
+                Block? bypassSplit = null;
+                var bypassMoves = new List<(LocalVariable Dst, IOperand Src, Instruction Ins)>();
+                if (merge.Predecessors.Count == 1 && merge.Predecessors[0] == guard
+                    && merge.Successors.Count == 1
+                    && merge.Successors[0] != guard && merge.Successors[0] != cfg.ExitBlock && merge.Successors[0] != cfg.EntryBlock
+                    && TryParseBypassSplit(merge, bypassMoves))
                 {
-                    if (cursor == guard || cursor == cfg.ExitBlock || cursor.Successors.Count != 1 || !region.Add(cursor)
-                        || cursor.Predecessors.Any(p => p != guard && !region.Contains(p))) { valid = false; break; }
-                    foreach (var instruction in cursor.Instructions)
+                    bypassSplit = merge;
+                    merge = bypassSplit.Successors[0];
+                }
+
+                var region = new HashSet<Block>();
+                var cursor = init;
+                Instruction? constructor = null;
+                var hoistedFlagInsns = new List<Instruction>();
+                var hoistedFlagFields = new Dictionary<LocalVariable, FieldAnalysisContext>();
+                var valid = true;
+                var tailReturn = false;
+                if (bypassSplit == null
+                    && init.Successors is [var initNext] && initNext == cfg.ExitBlock
+                    && merge.Successors is [var mergeNext] && mergeNext == cfg.ExitBlock
+                    && init.Predecessors is [var initPred] && initPred == guard
+                    && init.Instructions.Count >= 2 && init.Instructions[^1].OpCode == OpCode.Return
+                    && merge.Instructions.Count >= 1 && merge.Instructions[^1].OpCode == OpCode.Return
+                    && TryMatchTailReturn(init, merge, predicate.Type, definitions, out var tailCtor))
+                {
+                    // Tail-return pattern:
+                    //   guard: if (cctor_finished != 0) goto merge;
+                    //   init:  RunClassConstructor(T); [equivalent static field load(s)]; Return [val];
+                    //   merge: [equivalent static field load(s)]; Return [val];
+                    // Equivalent to unconditionally calling RunClassConstructor(T) and jumping to merge.
+                    region.Add(init);
+                    constructor = tailCtor;
+                    tailReturn = true;
+                }
+                if (!tailReturn)
+                {
+                    while (cursor != merge)
                     {
-                        if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
-                            && NativeMethodInfoDispatchRecovery.SameType(type, predicate.Type) && constructor == null)
+                        if (cursor == guard || cursor == bypassSplit || cursor == cfg.ExitBlock || cursor.Successors.Count != 1 || !region.Add(cursor)
+                            || cursor.Predecessors.Any(p => p != guard && !region.Contains(p))) { valid = false; break; }
+                        foreach (var instruction in cursor.Instructions)
                         {
-                            constructor = instruction;
+                            if (instruction is { OpCode: OpCode.RunClassConstructor, Operands: [TypeAnalysisContext type] }
+                                && NativeMethodInfoDispatchRecovery.SameType(type, predicate.Type) && constructor == null)
+                            {
+                                constructor = instruction;
+                            }
+                            else if (instruction.OpCode is OpCode.Nop or OpCode.Jump) { }
+                            else if (constructor != null && TryMatchFlagReload(instruction, hoistedFlagFields, out var reloadedDst, out var reloadedFlag))
+                            {
+                                hoistedFlagInsns.Add(instruction);
+                                hoistedFlagFields[reloadedDst] = reloadedFlag;
+                            }
+                            else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
+                            {
+                                valid = false;
+                                break;
+                            }
                         }
-                        else if (instruction.OpCode is OpCode.Nop or OpCode.Jump) { }
-                        else if (constructor != null && TryMatchFlagReload(instruction, hoistedFlagFields, out var reloadedDst, out var reloadedFlag))
+                        if (!valid) break;
+                        cursor = cursor.Successors[0];
+                    }
+                }
+
+                // If the bypass arm had a post-SSA split block with Phi-deconstruction Moves, verify that
+                // every written local receives an identical value at the end of `region` so hoisting one copy
+                // into `guard` after `RunClassConstructor` preserves exact semantics.
+                var sharedBypassLocals = new HashSet<LocalVariable>();
+                if (valid && constructor != null && bypassMoves.Count > 0)
+                {
+                    var initLastMoves = new Dictionary<LocalVariable, IOperand>();
+                    foreach (var rb in region)
+                    {
+                        foreach (var ins in rb.Instructions)
                         {
-                            hoistedFlagInsns.Add(instruction);
-                            hoistedFlagFields[reloadedDst] = reloadedFlag;
+                            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] })
+                                initLastMoves[dst] = src;
+                            else if (ins.Destination is LocalVariable otherDst)
+                                initLastMoves.Remove(otherDst);
                         }
-                        else if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext] })
+                    }
+                    foreach (var (dst, bypassSrc, _) in bypassMoves)
+                    {
+                        if (!initLastMoves.TryGetValue(dst, out var initSrc) || !SameBypassValue(initSrc, bypassSrc))
                         {
                             valid = false;
                             break;
                         }
+                        sharedBypassLocals.Add(dst);
                     }
-                    if (!valid) break;
-                    cursor = cursor.Successors[0];
                 }
+
+                var bypassPred = bypassSplit ?? guard;
+                var flagPhiRewrites = new List<(Instruction Phi, int BypassOpIdx, IOperand HoistedLocal)>();
+                if (!valid || constructor == null || !KeepsValues(cfg, bypassPred, merge, region, definitions, hoistedFlagFields, sharedBypassLocals, flagPhiRewrites)) continue;
+                cfg.FindBlockByInstruction(constructor)!.Instructions.Remove(constructor);
+                guard.Instructions.Insert(guard.Instructions.Count - 1, constructor);
+                foreach (var hIns in hoistedFlagInsns)
+                {
+                    cfg.FindBlockByInstruction(hIns)!.Instructions.Remove(hIns);
+                    guard.Instructions.Insert(guard.Instructions.Count - 1, hIns);
+                }
+                foreach (var (_, _, bIns) in bypassMoves)
+                {
+                    bypassSplit!.Instructions.Remove(bIns);
+                    guard.Instructions.Insert(guard.Instructions.Count - 1, bIns);
+                }
+                foreach (var (phi, bypassOpIdx, hoistedLocal) in flagPhiRewrites)
+                    phi.SetOperand(bypassOpIdx, hoistedLocal);
+                if (bypassSplit != null)
+                {
+                    var sIdx = guard.Successors.IndexOf(bypassSplit);
+                    if (sIdx >= 0) guard.Successors[sIdx] = merge;
+                    else if (!guard.Successors.Contains(merge)) guard.Successors.Add(merge);
+                    var pIdx = merge.Predecessors.IndexOf(bypassSplit);
+                    if (pIdx >= 0) merge.Predecessors[pIdx] = guard;
+                    else if (!merge.Predecessors.Contains(guard)) merge.Predecessors.Add(guard);
+                    bypassSplit.Predecessors.Clear();
+                    bypassSplit.Successors.Clear();
+                    cfg.Blocks.Remove(bypassSplit);
+                }
+                MetadataInitGuardRemover.Excise(cfg, guard, init, merge, region);
+                flagReads.UnionWith(predicate.Reads);
+                initializedTypes.Add(predicate.Type);
+                changed = true;
+                roundChanged = true;
             }
-            var flagPhiRewrites = new List<(Instruction Phi, int BypassOpIdx, IOperand HoistedLocal)>();
-            if (!valid || constructor == null || !KeepsValues(cfg, guard, merge, region, definitions, hoistedFlagFields, flagPhiRewrites)) continue;
-            cfg.FindBlockByInstruction(constructor)!.Instructions.Remove(constructor);
-            guard.Instructions.Insert(guard.Instructions.Count - 1, constructor);
-            foreach (var hIns in hoistedFlagInsns)
-            {
-                cfg.FindBlockByInstruction(hIns)!.Instructions.Remove(hIns);
-                guard.Instructions.Insert(guard.Instructions.Count - 1, hIns);
-            }
-            foreach (var (phi, bypassOpIdx, hoistedLocal) in flagPhiRewrites)
-                phi.SetOperand(bypassOpIdx, hoistedLocal);
-            MetadataInitGuardRemover.Excise(cfg, guard, init, merge, region);
-            flagReads.UnionWith(predicate.Reads);
-            initializedTypes.Add(predicate.Type);
-            changed = true;
         }
         if (!changed) return;
         DeadCodeEliminator.Run(method);
+        definitions = MetadataValueProof.Definitions(cfg.Instructions);
         var used = new HashSet<LocalVariable>(cfg.Instructions.SelectMany(DeadCodeEliminator.UsedLocals));
         foreach (var instruction in cfg.Instructions)
             if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, WidthBits: 32, IsFloatingPoint: false } memory] }
-                && memory.Addend == completedOffset && MetadataValueProof.ExactType(owner, definitions) is { } type
+                && memory.Addend == completedOffset && ExactTypePostSsa(owner) is { } type
                 && initializedTypes.Any(t => NativeMethodInfoDispatchRecovery.SameType(t, type)))
                 flagReads.Add(instruction);
         foreach (var read in flagReads)
@@ -308,6 +383,61 @@ internal static class ClassInitializationGuardRecovery
             { read.OpCode = OpCode.Nop; read.SetOperands(); }
         DeadCodeEliminator.Run(method);
         method.DominatorInfo = new DominatorInfo(cfg);
+
+        bool TryParseBypassSplit(Block split, List<(LocalVariable Dst, IOperand Src, Instruction Ins)> moves)
+        {
+            var written = new HashSet<LocalVariable>();
+            foreach (var ins in split.Instructions)
+            {
+                if (ins.OpCode is OpCode.Nop or OpCode.Jump) continue;
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, LocalVariable or Immediate or TypeAnalysisContext] }
+                    && written.Add(dst)
+                    && !(ins.Operands[1] is LocalVariable srcLoc && written.Contains(srcLoc)))
+                {
+                    moves.Add((dst, ins.Operands[1], ins));
+                    continue;
+                }
+                moves.Clear();
+                return false;
+            }
+            return true;
+        }
+
+        bool SameBypassValue(IOperand left, IOperand right)
+        {
+            if (MetadataValueProof.SameValue(left, right, definitions)) return true;
+            if (left is TypeAnalysisContext lt && right is TypeAnalysisContext rt
+                && NativeMethodInfoDispatchRecovery.SameType(lt, rt))
+                return true;
+            var leftType = left is TypeAnalysisContext lt2 ? lt2 : left is LocalVariable ll ? ExactTypePostSsa(ll) : null;
+            var rightType = right is TypeAnalysisContext rt2 ? rt2 : right is LocalVariable rl ? ExactTypePostSsa(rl) : null;
+            return leftType != null && rightType != null && NativeMethodInfoDispatchRecovery.SameType(leftType, rightType);
+        }
+
+        TypeAnalysisContext? ExactTypePostSsa(LocalVariable owner)
+        {
+            if (MetadataValueProof.ExactType(owner, definitions) is { } direct)
+                return direct;
+            TypeAnalysisContext? unified = null;
+            var sawDef = false;
+            foreach (var ins in cfg.Instructions)
+            {
+                if (!ReferenceEquals(ins.Destination, owner)) continue;
+                sawDef = true;
+                if (ins is not { OpCode: OpCode.Move, Operands: [_, var src] })
+                    return null;
+                TypeAnalysisContext? defType = src switch
+                {
+                    TypeAnalysisContext t => t,
+                    LocalVariable srcLocal => MetadataValueProof.ExactType(srcLocal, definitions),
+                    _ => null,
+                };
+                if (defType == null) return null;
+                if (unified == null) unified = defType;
+                else if (!NativeMethodInfoDispatchRecovery.SameType(unified, defType)) return null;
+            }
+            return sawDef ? unified : null;
+        }
 
         (TypeAnalysisContext Type, bool IsZero, bool Boolean, HashSet<Instruction> Reads)? Predicate(IOperand operand, Block atBlock, HashSet<LocalVariable> seen)
         {
@@ -364,7 +494,7 @@ internal static class ClassInitializationGuardRecovery
             while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
                 && definition is { OpCode: OpCode.Move, Operands: [_, var source] }) { reads.Add(definition); operand = source; }
             if (operand is not MemoryOperand { Base: LocalVariable owner, Index: null, Scale: 0, WidthBits: 32, IsFloatingPoint: false } memory
-                || memory.Addend != completedOffset || MetadataValueProof.ExactType(owner, definitions) is not { } type) return null;
+                || memory.Addend != completedOffset || ExactTypePostSsa(owner) is not { } type) return null;
             // Only the actual status load is removable; its address/type copies
             // are left to normal dataflow cleanup and may have other users.
             reads.RemoveWhere(i => i.Operands[1] is not MemoryOperand);
@@ -525,12 +655,13 @@ internal static class ClassInitializationGuardRecovery
         && (left.Operands.Count == 0
             || left.Operands.Count == 1 && MetadataValueProof.SameValue(left.Operands[0], right.Operands[0], definitions));
 
-    private static bool KeepsValues(ISILControlFlowGraph cfg, Block guard, Block merge, HashSet<Block> region,
+    private static bool KeepsValues(ISILControlFlowGraph cfg, Block bypassPred, Block merge, HashSet<Block> region,
         Dictionary<LocalVariable, Instruction> definitions,
         Dictionary<LocalVariable, FieldAnalysisContext> hoistedFlagFields,
+        HashSet<LocalVariable> sharedBypassLocals,
         List<(Instruction Phi, int BypassOpIdx, IOperand HoistedLocal)> flagPhiRewrites)
     {
-        var bypass = merge.Predecessors.IndexOf(guard);
+        var bypass = merge.Predecessors.IndexOf(bypassPred);
         if (bypass < 0) return false;
         foreach (var phi in merge.Instructions.Where(i => i.OpCode == OpCode.Phi))
         {
@@ -552,6 +683,7 @@ internal static class ClassInitializationGuardRecovery
         }
         var outputs = new HashSet<LocalVariable>(region.SelectMany(b => b.Instructions).Select(i => i.Destination).OfType<LocalVariable>());
         foreach (var hoisted in hoistedFlagFields.Keys) outputs.Remove(hoisted);
+        foreach (var shared in sharedBypassLocals) outputs.Remove(shared);
         return cfg.Blocks.Where(b => !region.Contains(b)).SelectMany(b => b.Instructions)
             .Where(i => !(i.OpCode == OpCode.Phi && merge.Instructions.Contains(i)))
             .All(i => !DeadCodeEliminator.UsedLocals(i).Any(outputs.Contains));

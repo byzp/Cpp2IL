@@ -700,7 +700,7 @@ internal static class NativeStructChunkCoalescer
             if (srcType.IsValueType && !srcType.IsEnumType && NativeScalarValueLayout.Width(srcType) == null)
             {
                 var sz = TypeSizes.UnboxedSize(srcType, ptrSize);
-                if (sz is > 8 and <= 4096 && mem.Addend >= 0 && mem.Addend < sz && NativeReferenceValueCopies.IsSafeSource(graph, value))
+                if (sz is > 8 and <= 4096 && mem.Addend >= 0 && mem.Addend < sz && NativeReferenceValueCopies.IsSafeSource(graph, value, srcType.AppContext))
                 {
                     owner.Type ??= rawSrcType;
                     key = new SourceKey(SourceKind.DirectLocal, owner, null, null, null);
@@ -715,7 +715,7 @@ internal static class NativeStructChunkCoalescer
                 && srcType is not PointerTypeAnalysisContext)
             {
                 var srcField = NativeReferenceValueCopies.FindContainingStructField(srcType, mem.Addend, ptrSize);
-                if (srcField != null && (!srcType.IsValueType || NativeReferenceValueCopies.IsSafeSource(graph, value)))
+                if (srcField != null && (!srcType.IsValueType || NativeReferenceValueCopies.IsSafeSource(graph, value, srcType.AppContext)))
                 {
                     owner.Type ??= rawSrcType;
                     key = new SourceKey(SourceKind.StructField, owner, null, null, srcField);

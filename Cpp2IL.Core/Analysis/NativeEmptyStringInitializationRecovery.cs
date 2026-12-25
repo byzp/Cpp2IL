@@ -170,6 +170,8 @@ internal static class NativeEmptyStringInitializationRecovery
                 state.IntersectWith(flagProvenSlots);
             if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is MemoryOperand memory)
             {
+                if (memory.IsLocalStorage && memory.Base is LocalVariable && memory.Index == null && memory.Scale == 0)
+                    return;
                 if (memory.Base != null || memory.Index != null || memory.WidthBits <= 0) state.Clear();
                 else state.RemoveWhere(address => unchecked((ulong)memory.Addend) >= address
                     ? unchecked((ulong)memory.Addend) - address < 8

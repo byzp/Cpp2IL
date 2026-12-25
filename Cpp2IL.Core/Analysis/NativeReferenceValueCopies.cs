@@ -619,6 +619,17 @@ internal static class NativeReferenceValueCopies
         return true;
     }
 
+    private static ulong ResolveNativeCallVa(ApplicationAnalysisContext app, IOperand target) => target switch
+    {
+        Immediate { UnsignedValue: var va } => va,
+        StringLiteral { Value: var name } => app.GetOrCreateKeyFunctionAddresses().Pairs.FirstOrDefault(p => p.Key == name).Value,
+        _ => 0ul,
+    };
+
+    private static bool IsVolatileXmmClobberingOp(Instruction ins) =>
+        ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.Box or OpCode.Newobj or OpCode.NewArr
+            or OpCode.RunClassConstructor or OpCode.GetType or OpCode.NewException;
+
     private static bool CalleeDoesNotReadAnyRegArg(ApplicationAnalysisContext app, Instruction call, int opIdx)
     {
         if (!call.IsCall || call.Operands.Count == 0 || call.NativeArgumentRegisters is not { } nativeRegs)
@@ -644,7 +655,8 @@ internal static class NativeReferenceValueCopies
             _ => Iced.Intel.Register.None,
         };
         if (nativeReg == Iced.Intel.Register.None) return false;
-        if (call.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+        var targetVa = ResolveNativeCallVa(app, call.Operands[0]);
+        if (targetVa != 0)
             return InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, nativeReg) == true
                 || InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, nativeReg);
         if (call.Operands[0] is MethodAnalysisContext resolvedCallee)
@@ -695,7 +707,8 @@ internal static class NativeReferenceValueCopies
             _ => Iced.Intel.Register.None,
         };
         if (xmmReg == Iced.Intel.Register.None) return false;
-        if (call.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+        var targetVa = ResolveNativeCallVa(app, call.Operands[0]);
+        if (targetVa != 0)
             return InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, xmmReg) == true
                 || InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, xmmReg);
         if (call.Operands[0] is MethodAnalysisContext resolvedCallee)
@@ -850,7 +863,8 @@ internal static class NativeReferenceValueCopies
                     _ => Iced.Intel.Register.None,
                 };
                 if (xmmReg == Iced.Intel.Register.None) { allUnusedAtCallee = false; break; }
-                if (use.IsCall && use.Operands[0] is Immediate { UnsignedValue: var targetVa } && targetVa != 0)
+                var targetVa = use.IsCall ? ResolveNativeCallVa(app, use.Operands[0]) : 0ul;
+                if (targetVa != 0)
                 {
                     if (InstructionSets.X86RegisterInputs.ForApplication(app)?.DoesNotRead(targetVa, xmmReg) != true
                         && !InstructionSets.X86RegisterInputs.SemanticCallDoesNotRead(app, targetVa, xmmReg))
@@ -894,7 +908,7 @@ internal static class NativeReferenceValueCopies
         }
 
         // Verify that EVERY path from `read` to `use` passes through at least one intervening call
-        // (which clobbers Win64 volatile xmm0..xmm5).
+        // (or native-call-lowered runtime helper op such as Box/Newobj) which clobbers Win64 volatile xmm0..xmm5.
         var readIdx = readBlock.Instructions.IndexOf(read);
         var useBlock = graph.FindBlockByInstruction(use);
         if (readIdx < 0 || useBlock == null) return false;
@@ -904,8 +918,7 @@ internal static class NativeReferenceValueCopies
         {
             for (var k = readIdx + 1; k < useIdx; k++)
             {
-                var ins = readBlock.Instructions[k];
-                if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return true;
+                if (IsVolatileXmmClobberingOp(readBlock.Instructions[k])) return true;
             }
             return false;
         }
@@ -913,8 +926,7 @@ internal static class NativeReferenceValueCopies
         // Check if there is any call-free path from (readBlock, readIdx+1) to (useBlock, useIdx).
         for (var k = readIdx + 1; k < readBlock.Instructions.Count; k++)
         {
-            var ins = readBlock.Instructions[k];
-            if (ins.IsCall || ins.OpCode is OpCode.IndirectCall) return true; // all paths exiting readBlock hit a call!
+            if (IsVolatileXmmClobberingOp(readBlock.Instructions[k])) return true; // all paths exiting readBlock hit a call!
         }
 
         var visited = new HashSet<Graphs.Block> { readBlock };
@@ -928,14 +940,14 @@ internal static class NativeReferenceValueCopies
                 var hitCallBeforeUse = false;
                 for (var k = 0; k < useIdx; k++)
                 {
-                    if (cur.Instructions[k].IsCall || cur.Instructions[k].OpCode is OpCode.IndirectCall)
+                    if (IsVolatileXmmClobberingOp(cur.Instructions[k]))
                     { hitCallBeforeUse = true; break; }
                 }
                 if (!hitCallBeforeUse) return false; // found a call-free path!
                 continue;
             }
             if (!visited.Add(cur)) continue;
-            var hasCall = cur.Instructions.Any(i => i.IsCall || i.OpCode is OpCode.IndirectCall);
+            var hasCall = cur.Instructions.Any(IsVolatileXmmClobberingOp);
             if (hasCall) continue;
             foreach (var succ in cur.Successors) stack.Push(succ);
         }
