@@ -161,23 +161,13 @@ public static class LocalVariables
     public static void RemoveUnused(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
-        cfg.BuildUseDefLists();
-
         var usedLocals = new HashSet<LocalVariable>();
 
         foreach (var block in cfg.Blocks)
         {
-            foreach (var usedVar in block.Use.OfType<LocalVariable>())
-                usedLocals.Add(usedVar);
-
-            foreach (var definedVar in block.Def.OfType<LocalVariable>())
-                usedLocals.Add(definedVar);
-
-            // Field, array and memory operands still read their owners. Keep
-            // those locals before native entry-point parameter remapping;
-            // adding them back during IL generation is already too late.
-            foreach (var instruction in block.Instructions)
-                usedLocals.UnionWith(DeadCodeEliminator.UsedLocals(instruction));
+            var instructions = block.Instructions;
+            for (var i = 0; i < instructions.Count; i++)
+                instructions[i].ForEachAllLocal(usedLocals, static (local, set) => set.Add(local));
         }
 
         method.Locals.RemoveAll(x => !usedLocals.Contains(x));
@@ -633,10 +623,11 @@ public static class LocalVariables
 
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
     {
-        var staticFieldsOffset = method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64;
+        var staticFieldsOffset = Il2CppRuntimeOffsets.ClassStaticFields(method.AppContext);
         var changed = false;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        foreach (var instruction in block.Instructions)
         {
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count < 2)
                 continue;
@@ -762,7 +753,7 @@ public static class LocalVariables
                 case OpCode.Divide or OpCode.Modulo:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
                     break;
-                case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
+                case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
                     if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
                         && instruction.Destination is LocalVariable { Type: null } boolean
@@ -1041,7 +1032,9 @@ public static class LocalVariables
         // (e.g. `xor r12d, r12d` zeroing multiple unrelated out locals of different enum/reference types).
         if (destination is LocalVariable destLocal && source is LocalVariable sourceLocal)
             return SetProducerType(destLocal, sourceLocal.Type, singleDefLocals)
-                || (!zeroConstants.Contains(sourceLocal) && SetTypeIfUnknown(sourceLocal, destLocal.Type));
+                || (!zeroConstants.Contains(sourceLocal)
+                    && destLocal.Type != null && destLocal.Type is not ByRefTypeAnalysisContext
+                    && SetTypeIfUnknown(sourceLocal, destLocal.Type));
 
         // Move local, field: a field load types its result with the field's type. This is the edge
         // that lets the loaded value go on to be the base of a further field access.
@@ -1124,6 +1117,49 @@ public static class LocalVariables
     // A phi joins distinct incoming values. Its result is not evidence of the
     // type of an unknown incoming value: physical registers can be reused for
     // unrelated types on different paths.
+    private static bool AllPhiInputsSameType(Instruction phi, TypeAnalysisContext expected)
+    {
+        for (var i = 1; i < phi.Operands.Count; i++)
+        {
+            var op = phi.Operands[i];
+            if (ReferenceEquals(op, phi.Operands[0])) continue;
+            var t = op switch
+            {
+                LocalVariable { Type: { } lvType } => lvType,
+                TypeAnalysisContext tac => tac,
+                _ => null,
+            };
+            if (t == null || !SameRuntimeOrManagedType(t, expected))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool SameRuntimeOrManagedType(TypeAnalysisContext a, TypeAnalysisContext b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        return (a, b) switch
+        {
+            (RuntimeClassTypeAnalysisContext ca, RuntimeClassTypeAnalysisContext cb) => NativeMethodInfoDispatchRecovery.SameType(ca.RepresentedType, cb.RepresentedType),
+            (StaticFieldStorageTypeAnalysisContext sa, StaticFieldStorageTypeAnalysisContext sb) => NativeMethodInfoDispatchRecovery.SameType(sa.OwnerType, sb.OwnerType),
+            (RgctxTableTypeAnalysisContext ra, RgctxTableTypeAnalysisContext rb) => NativeMethodInfoDispatchRecovery.SameType(ra.OwnerType, rb.OwnerType),
+            (MethodRgctxTableTypeAnalysisContext ma, MethodRgctxTableTypeAnalysisContext mb) => NativeMethodInfoDispatchRecovery.SameMethod(ma.OwnerMethod, mb.OwnerMethod),
+            (RuntimeMethodInfoAnalysisContext mia, RuntimeMethodInfoAnalysisContext mib) => NativeMethodInfoDispatchRecovery.SameMethod(mia.RepresentedMethod, mib.RepresentedMethod),
+            (RuntimeFieldInfoAnalysisContext fa, RuntimeFieldInfoAnalysisContext fb) => ReferenceEquals(fa.RepresentedField, fb.RepresentedField),
+            (RuntimeTypeMetadataAnalysisContext ta, RuntimeTypeMetadataAnalysisContext tb) => NativeMethodInfoDispatchRecovery.SameType(ta.RepresentedType, tb.RepresentedType),
+            (ByRefTypeAnalysisContext ba, ByRefTypeAnalysisContext bb) => NativeMethodInfoDispatchRecovery.SameType(ba.ElementType, bb.ElementType),
+            _ => NativeMethodInfoDispatchRecovery.SameType(a, b),
+        };
+    }
+
+    private static bool IsSyntheticHandleOrByRef(TypeAnalysisContext type) =>
+        type is RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
+            or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+            or RuntimeTypeMetadataAnalysisContext or ByRefTypeAnalysisContext;
+
+    // A phi merges values from different incoming paths, so we only propagate forward
+    // (never backward onto untyped inputs).
     private static bool PropagatePhi(Instruction phi, HashSet<LocalVariable> singleDefLocals, HashSet<LocalVariable> zeroConstants)
     {
         if (phi.Operands[0] is not LocalVariable destination)
@@ -1139,12 +1175,27 @@ public static class LocalVariables
             TypeAnalysisContext? firstType = null;
             TypeAnalysisContext? lcaRef = null;
             var allRefsOrZero = true;
+            var hasSynthetic = false;
+            var allTyped = true;
             for (var i = 1; i < phi.Operands.Count; i++)
             {
                 var op = phi.Operands[i];
-                if (op is Immediate { Value: 0 }) continue;
-                if (op is not LocalVariable { Type: { } inputType } lv) continue;
-                if (zeroConstants.Contains(lv)) continue;
+                if (ReferenceEquals(op, destination) || op is Immediate { Value: 0 }) continue;
+                var inputType = op switch
+                {
+                    LocalVariable lv when zeroConstants.Contains(lv) => null,
+                    LocalVariable lv => lv.Type,
+                    TypeAnalysisContext tac => tac,
+                    _ => null,
+                };
+                if (inputType == null)
+                {
+                    if (op is not LocalVariable zlv || !zeroConstants.Contains(zlv))
+                        allTyped = false;
+                    continue;
+                }
+                if (inputType is ByRefTypeAnalysisContext)
+                    hasSynthetic = true;
                 firstType ??= inputType;
                 if (IsSpecificManagedReferenceType(inputType))
                 {
@@ -1156,7 +1207,7 @@ public static class LocalVariables
                 }
             }
             var chosen = allRefsOrZero && lcaRef != null ? lcaRef : firstType;
-            if (chosen != null)
+            if (chosen != null && (!hasSynthetic || (allTyped && AllPhiInputsSameType(phi, chosen))))
                 changed = SetTypeIfUnknown(destination, chosen);
         }
         else if (!destination.IsThis && destination.ParameterIndex == null

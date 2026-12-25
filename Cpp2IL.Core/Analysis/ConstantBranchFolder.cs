@@ -6,19 +6,25 @@ using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
-// Points branches whose condition folded to a constant at the block they actually reach.
 public static class ConstantBranchFolder
 {
     public static void Run(MethodAnalysisContext method)
     {
-        var graph = method.ControlFlowGraph!;
+        if (Run(method.ControlFlowGraph!))
+            method.DominatorInfo = new DominatorInfo(method.ControlFlowGraph!);
+    }
+
+    public static bool Run(ISILControlFlowGraph graph)
+    {
         // Phi inputs are indexed by the predecessor list. Do not edit a graph
         // whose alignment is already unknown (normal late recovery has no phis).
         if (graph.Blocks.Any(block => block.Instructions.Any(instruction => instruction.OpCode == OpCode.Phi
-                && instruction.Operands.Count != block.Predecessors.Count + 1))) return;
+                && instruction.Operands.Count != block.Predecessors.Count + 1)))
+            return false;
+
         var changed = false;
 
-        foreach (var block in graph.Blocks)
+        foreach (var block in graph.Blocks.ToList())
         {
             if (block.Instructions.Count == 0)
                 continue;
@@ -47,10 +53,13 @@ public static class ConstantBranchFolder
             block.CalculateBlockType();
             changed = true;
         }
-        if (!changed) return;
+
+        if (!changed)
+            return false;
 
         var reachable = new HashSet<Block>();
-        var pending = new Stack<Block>(); pending.Push(graph.EntryBlock);
+        var pending = new Stack<Block>();
+        pending.Push(graph.EntryBlock);
         while (pending.Count != 0)
         {
             var block = pending.Pop();
@@ -62,7 +71,7 @@ public static class ConstantBranchFolder
         foreach (var block in graph.Blocks.Where(block => block != graph.EntryBlock && block != graph.ExitBlock && !reachable.Contains(block)).ToArray())
             foreach (var successor in block.Successors.ToArray()) Detach(block, successor);
         graph.RemoveUnreachableBlocks();
-        method.DominatorInfo = new DominatorInfo(graph);
+        return true;
     }
 
     private static void Detach(Block predecessor, Block successor)

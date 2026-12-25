@@ -13,7 +13,7 @@ public static class InjectedCheckRemover
 
     public static void Run(ISILControlFlowGraph cfg)
     {
-        var defOf = BuildDefMap(cfg);
+        var defOf = AnalysisHelpers.BuildDefMap(cfg);
         var removedAny = false;
 
         foreach (var block in cfg.Blocks)
@@ -26,37 +26,49 @@ public static class InjectedCheckRemover
             if (terminator.OpCode != OpCode.ConditionalJump)
                 continue;
 
-            if (terminator.Operands[0] is not Block target || GetInjectedThrowType(target) is not { } thrownType)
+            if (terminator.Operands[0] is not Block taken || terminator.Operands[1] is not LocalVariable condition
+                || !defOf.TryGetValue(condition, out var definition))
                 continue;
 
-            if (terminator.Operands[1] is not LocalVariable condition
-                || !defOf.TryGetValue(condition, out var definition)
-                || !IsInjectedCheck(definition, thrownType)
-                || !HasImmediateEquivalentAccess(block, target, definition, thrownType))
-                continue;
+            var fallthrough = block.Successors.FirstOrDefault(s => s != taken);
 
-            terminator.OpCode = OpCode.Nop;
-            terminator.SetOperands();
-
-            block.Successors.Remove(target);
-            target.Predecessors.Remove(block);
-            block.CalculateBlockType();
-            removedAny = true;
+            if (GetInjectedThrowType(taken) is { } takenThrow
+                && IsInjectedCheck(definition, takenThrow, inverted: false)
+                && HasImmediateEquivalentAccess(block, taken, definition, takenThrow))
+            {
+                terminator.OpCode = OpCode.Nop;
+                terminator.SetOperands();
+                cfg.RemoveEdge(block, taken);
+                block.CalculateBlockType();
+                removedAny = true;
+            }
+            else if (fallthrough != null && GetInjectedThrowType(fallthrough) is { } fallthroughThrow
+                     && IsInjectedCheck(definition, fallthroughThrow, inverted: true)
+                     && HasImmediateEquivalentAccess(block, fallthrough, definition, fallthroughThrow))
+            {
+                terminator.OpCode = OpCode.Jump;
+                terminator.SetOperands(taken);
+                cfg.RemoveEdge(block, fallthrough);
+                block.CalculateBlockType();
+                removedAny = true;
+            }
         }
 
         if (!removedAny)
             return;
 
-        // delete any throw blocks
         cfg.RemoveUnreachableBlocks();
         DeadCodeEliminator.Run(cfg);
     }
 
-    private static bool IsInjectedCheck(Instruction definition, string thrownType) =>
+    private static bool IsInjectedCheck(Instruction definition, string thrownType, bool inverted) =>
         thrownType switch
         {
-            "System.NullReferenceException" => definition is { OpCode: OpCode.CheckEqual } && definition.Operands[2] is Immediate { Value: 0 },
-            "System.IndexOutOfRangeException" => definition.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual,
+            "System.NullReferenceException" =>
+                definition.OpCode == (inverted ? OpCode.CheckNotEqual : OpCode.CheckEqual)
+                && (definition.Operands[1] is Immediate { Value: 0 } || definition.Operands[2] is Immediate { Value: 0 }),
+            "System.IndexOutOfRangeException" =>
+                definition.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual,
             _ => false
         };
 
@@ -71,7 +83,8 @@ public static class InjectedCheckRemover
         if (next is not { OpCode: OpCode.Move, Operands: [var destination, var source] })
             return false;
 
-        if (exception == "System.NullReferenceException" && comparison.Operands[1] is LocalVariable receiver)
+        if (exception == "System.NullReferenceException"
+            && (comparison.Operands[1] as LocalVariable ?? comparison.Operands[2] as LocalVariable) is { } receiver)
         {
             if (source is FieldReference { Field.IsStatic: false } field && ReferenceEquals(field.Local, receiver)
                 || source is ArrayLength length && ReferenceEquals(length.Array, receiver)
@@ -115,16 +128,5 @@ public static class InjectedCheckRemover
         }
 
         return thrown;
-    }
-
-    private static Dictionary<LocalVariable, Instruction> BuildDefMap(ISILControlFlowGraph cfg)
-    {
-        var defs = new Dictionary<LocalVariable, Instruction>();
-
-        foreach (var instruction in cfg.Instructions)
-            if (instruction.Destination is LocalVariable local)
-                defs[local] = instruction;
-
-        return defs;
     }
 }

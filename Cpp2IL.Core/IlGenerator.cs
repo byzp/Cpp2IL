@@ -83,42 +83,20 @@ public static class IlGenerator
 
         definition.CilMethodBody = body;
 
-        // Make sure context.Locals actually has all locals (idk why it doesn't sometimes)
-        foreach (var operand in context.ControlFlowGraph.Instructions.SelectMany(i => i.Operands))
+        // Make sure context.Locals actually has all locals
+        var existingLocals = new HashSet<LocalVariable>(context.Locals);
+        var addLocalState = (existingLocals, context.Locals);
+        foreach (var block in context.ControlFlowGraph.Blocks)
         {
-            LocalVariable? local = null;
-
-            if (operand is FieldReference field)
-                local = field.Local;
-            if (operand is AddressOf { Target: FieldReference addressedField })
-                local = addressedField.Local;
-
-            if (operand is LocalVariable local2)
-                local = local2;
-
-            if (operand is MemoryOperand memory && memory.Base is LocalVariable local3)
-                local = local3;
-            if (operand is AddressOf { Target: MemoryOperand { Base: LocalVariable storage } })
-                local = storage;
-
-            var elementOperand = operand is AddressOf { Target: ArrayAccess elementAddress } ? elementAddress : operand;
-
-            if (elementOperand is ArrayAccess arrayAccess)
+            var blockInstructions = block.Instructions;
+            for (var i = 0; i < blockInstructions.Count; i++)
             {
-                local = arrayAccess.Array;
-
-                if (arrayAccess.Index is LocalVariable index && !context.Locals.Contains(index))
-                    context.Locals.Add(index);
+                blockInstructions[i].ForEachAllLocal(addLocalState, static (local, s) =>
+                {
+                    if (s.existingLocals.Add(local))
+                        s.Locals.Add(local);
+                });
             }
-
-            if (operand is ArrayLength arrayLength)
-                local = arrayLength.Array;
-
-            if (operand is AddressOf { Target: LocalVariable addressed })
-                local = addressed;
-
-            if (local != null && !context.Locals.Contains(local))
-                context.Locals.Add(local);
         }
 
         // Map ISIL locals to IL
@@ -177,7 +155,8 @@ public static class IlGenerator
             if (lastInstruction.OpCode == OpCode.ConditionalJump)
             {
                 var trueTarget = TryResolveJumpTargetBlock(lastInstruction, context.ControlFlowGraph);
-                var falseSuccessor = block.Successors.FirstOrDefault(s => s != trueTarget && s != context.ControlFlowGraph.ExitBlock);
+                var falseSuccessor = block.Successors.FirstOrDefault(s => s != trueTarget && s != context.ControlFlowGraph.ExitBlock)
+                    ?? (trueTarget != null && trueTarget != context.ControlFlowGraph.ExitBlock && block.Successors.Contains(trueTarget) ? trueTarget : null);
                 if (falseSuccessor == null) continue;
                 var bridge = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
                 definition.CilMethodBody!.Instructions.Add(bridge);
@@ -502,6 +481,16 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Conv_I);
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, stored);
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
+
+                if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefTarget })
+                {
+                    LoadLocal(byRefTarget, method, locals);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, referent);
+                    instructions.Add(referent.IsValueType
+                        ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())
+                        : new CilInstruction(CilOpCodes.Stind_Ref));
                     break;
                 }
 
@@ -1189,6 +1178,7 @@ public static class IlGenerator
                 break;
 
             case OpCode.Not:
+            case OpCode.BitwiseNot:
             case OpCode.Negate:
                 if (IsNativeScalarAggregate(instruction.Operands[1]))
                     LoadScalarStackBits(instruction.Operands[1], 8, method, locals, writeLine);
@@ -1196,13 +1186,13 @@ public static class IlGenerator
 
                 if (instruction.OpCode == OpCode.Negate)
                     instructions.Add(CilOpCodes.Neg);
-                else if (IsBoolean(instruction.Operands[1], context) || IsBoolean(instruction.Operands[0], context))
+                else if (instruction.OpCode == OpCode.BitwiseNot)
+                    instructions.Add(CilOpCodes.Not);
+                else
                 {
                     instructions.Add(CilOpCodes.Ldc_I4_0);
                     instructions.Add(CilOpCodes.Ceq);
                 }
-                else
-                    instructions.Add(CilOpCodes.Not);
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
@@ -3506,7 +3496,16 @@ public static class IlGenerator
         switch (operand)
         {
             case LocalVariable local:
-                instructions.Add(CilOpCodes.Stloc, locals[local]);
+                if (local.ParameterIndex is { } storeIndex)
+                {
+                    instructions.Add(CilOpCodes.Starg, method.Parameters.GetBySignatureIndex(storeIndex + method.Parameters.MethodSignatureIndexBase));
+                    break;
+                }
+                var storeParam = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+                if (storeParam != null)
+                    instructions.Add(CilOpCodes.Starg, storeParam);
+                else
+                    instructions.Add(CilOpCodes.Stloc, locals[local]);
                 break;
 
             case FieldReference field:

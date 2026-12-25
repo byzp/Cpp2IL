@@ -269,7 +269,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
 
             LinuxNormalRegister nreg = 0;
             LinuxFloatingRegister freg = 0;
-            var stack = 0;
+            var stack = ptrSize;
 
             void AddParameter(ParameterAnalysisContext? par)
             {

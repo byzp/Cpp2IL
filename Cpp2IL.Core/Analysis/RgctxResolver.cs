@@ -15,18 +15,27 @@ public static class RgctxResolver
 {
     public static bool Run(MethodAnalysisContext method)
     {
-        var is32Bit = method.AppContext.Binary.is32Bit;
-        var klassOffset = is32Bit ? 0x10 : 0x20;
-        var rgctxOffset = is32Bit ? 0x60 : 0xC0;
-        var methodRgctxOffset = is32Bit ? 0x1C : 0x38; // MethodInfo::rgctx_data
-        var pointerSize = is32Bit ? 4 : 8;
+        var changed = false;
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+            changed |= Run(method, block.Instructions);
+        return changed;
+    }
+
+    internal static bool Run(MethodAnalysisContext method, List<Instruction> instructions)
+    {
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var klassOffset = Il2CppRuntimeOffsets.MethodInfoKlass(method.AppContext);
+        var rgctxOffset = Il2CppRuntimeOffsets.ClassRgctx(method.AppContext);
+        var methodRgctxOffset = Il2CppRuntimeOffsets.MethodInfoRgctx(method.AppContext);
 
         var changed = false;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        for (var i = 0; i < instructions.Count; i++)
         {
+            var instruction = instructions[i];
+
             // Outlined RGCTX table-index helper (e.g. `movsxd rax, edx; mov rax, [rcx+rax*8]; ret`).
-            if (!is32Bit && instruction.OpCode == OpCode.Call && instruction.Operands.Count >= 4
+            if (pointerSize == 8 && instruction.OpCode == OpCode.Call && instruction.Operands.Count >= 4
                 && instruction.Operands[0] is Immediate { UnsignedValue: var helperVa } && helperVa != 0
                 && instruction.Operands[1] is LocalVariable callDest
                 && instruction.Operands[3] is Immediate { Value: >= 0 and <= 4096 } slotImm
@@ -54,7 +63,6 @@ public static class RgctxResolver
                     continue;
                 }
             }
-
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count < 2)
                 continue;
 

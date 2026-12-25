@@ -56,10 +56,7 @@ public static class WriteBarrierRecovery
     {
         var flagAddress = barrier.FlagAddress;
 
-        var definitions = new Dictionary<LocalVariable, ISIL.Instruction>();
-        foreach (var instruction in cfg.Instructions)
-            if (instruction.Destination is LocalVariable defined)
-                definitions[defined] = instruction;
+        var definitions = AnalysisHelpers.BuildDefMap(cfg);
 
         var storedAddresses = ProvenStoredFieldAddresses(cfg);
         if (storedAddresses.Count != 0)
@@ -248,17 +245,7 @@ public static class WriteBarrierRecovery
         }
 
         // 3. Delete the regions.
-        foreach (var block in union)
-        {
-            foreach (var successor in block.Successors)
-                successor.Predecessors.Remove(block);
-            foreach (var predecessor in block.Predecessors)
-                predecessor.Successors.Remove(block);
-
-            block.Successors.Clear();
-            block.Predecessors.Clear();
-            cfg.Blocks.Remove(block);
-        }
+        AnalysisHelpers.DetachAndRemoveBlocks(cfg, union);
     }
 
     internal static BarrierInfo GetBarrierInfo(ApplicationAnalysisContext appContext) =>
@@ -663,12 +650,13 @@ public static class WriteBarrierRecovery
             case OpCode.Phi:
             case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
             case OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
-            case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate:
+            case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate:
             case >= OpCode.CheckEqual and <= OpCode.FloatCompareFlag:
                 return instruction.Operands is [LocalVariable, ..];
-        }
 
-        return false;
+            default:
+                return false;
+        }
     }
 
     private static IOperand ChaseValue(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions)

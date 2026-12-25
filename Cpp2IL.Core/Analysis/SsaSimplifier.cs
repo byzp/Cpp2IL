@@ -5,9 +5,6 @@ using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
-/// <summary>
-/// Copy and constant propagation, performed while the graph is still in SSA form.
-/// </summary>
 public static class SsaSimplifier
 {
     public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!, method.ParameterLocals);
@@ -66,12 +63,10 @@ public static class SsaSimplifier
         if (forwarded.Count == 0)
             return;
 
-        // Collapse copy chains (t1 := a; t2 := t1; ...) so each local maps straight to its final value.
         var resolved = new Dictionary<LocalVariable, IOperand>();
         foreach (var dest in forwarded.Keys)
             resolved[dest] = Resolve(dest, forwarded);
 
-        // One global substitution of every use.
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
                 ReplaceUses(instruction, resolved);
@@ -129,79 +124,69 @@ public static class SsaSimplifier
 
     private static void ReplaceUses(Instruction instruction, Dictionary<LocalVariable, IOperand> resolved)
     {
-        // The single definition position (a Move/Call destination local) must not be rewritten - only
-        // reads are forwarded. In SSA the local being eliminated never appears as a use of itself, so
-        // skipping just its own definition operand is sufficient.
-        var destination = instruction.Destination;
+        var destIndex = instruction.Destination is LocalVariable ? instruction.DestinationOperandIndex : -1;
 
         for (var i = 0; i < instruction.Operands.Count; i++)
         {
+            if (i == destIndex)
+                continue;
+
             switch (instruction.Operands[i])
             {
-                case LocalVariable local when !ReferenceEquals(local, destination) && resolved.TryGetValue(local, out var value):
+                case LocalVariable local when resolved.TryGetValue(local, out var value):
                     if (value is StringLiteral && instruction.OpCode is OpCode.Add or OpCode.Subtract)
                         break;
                     instruction.SetOperand(i, value);
                     break;
 
-                // A memory base/index must stay an address-holding local, so only a local replacement
-                // is substituted there; a constant is left in place (which keeps the source Move alive).
                 case MemoryOperand memory:
                     if (memory.Base is LocalVariable baseLocal && resolved.TryGetValue(baseLocal, out var baseValue) && baseValue is LocalVariable baseReplacement)
                         memory.Base = baseReplacement;
                     if (memory.Index is LocalVariable indexLocal && resolved.TryGetValue(indexLocal, out var indexValue) && indexValue is LocalVariable indexReplacement)
                         memory.Index = indexReplacement;
-                    instruction.SetOperand(i, memory); // MemoryOperand is a struct, write the copy back
+                    instruction.SetOperand(i, memory);
                     break;
 
-                // Same as a memory base: the object a field is read from must stay a local.
                 case FieldReference { Local: { } fieldLocal } field when resolved.TryGetValue(fieldLocal, out var fieldValue) && fieldValue is LocalVariable fieldReplacement:
                     field.Local = fieldReplacement;
                     break;
+
                 case AddressOf { Target: FieldReference { Local: { } fieldOwner } addressedField }
                     when resolved.TryGetValue(fieldOwner, out var fieldValue2) && fieldValue2 is LocalVariable fieldReplacement2:
                     addressedField.Local = fieldReplacement2;
+                    break;
+
+                case ArrayAccess array:
+                    if (resolved.TryGetValue(array.Array, out var arrVal) && arrVal is LocalVariable arrRepl)
+                        array.Array = arrRepl;
+                    if (array.Index is LocalVariable idxLocal && resolved.TryGetValue(idxLocal, out var idxVal))
+                        array.Index = idxVal;
+                    break;
+
+                case ArrayLength length when resolved.TryGetValue(length.Array, out var lenVal) && lenVal is LocalVariable lenRepl:
+                    length.Array = lenRepl;
+                    break;
+
+                case AddressOf { Target: ArrayAccess addressedArray }:
+                    if (resolved.TryGetValue(addressedArray.Array, out var aArrVal) && aArrVal is LocalVariable aArrRepl)
+                        addressedArray.Array = aArrRepl;
+                    if (addressedArray.Index is LocalVariable aIdxLocal && resolved.TryGetValue(aIdxLocal, out var aIdxVal))
+                        addressedArray.Index = aIdxVal;
                     break;
             }
         }
     }
 
-    // Every local read by some instruction. The single write position (a plain local destination) is
-    // excluded; memory and field operands always contribute their address/object locals as reads.
     private static HashSet<LocalVariable> CollectReadLocals(ISILControlFlowGraph cfg)
     {
         var reads = new HashSet<LocalVariable>();
 
         foreach (var block in cfg.Blocks)
-            foreach (var instruction in block.Instructions)
-            {
-                var destination = instruction.Destination;
-
-                foreach (var operand in instruction.Operands)
-                {
-                    switch (operand)
-                    {
-                        case LocalVariable local when !ReferenceEquals(local, destination):
-                            reads.Add(local);
-                            break;
-                        case MemoryOperand memory:
-                            if (memory.Base is LocalVariable baseLocal)
-                                reads.Add(baseLocal);
-                            if (memory.Index is LocalVariable indexLocal)
-                                reads.Add(indexLocal);
-                            break;
-                        case FieldReference field when field.Local is { } fieldLocal:
-                            reads.Add(fieldLocal);
-                            break;
-                        case AddressOf { Target: LocalVariable addressedLocal }:
-                            reads.Add(addressedLocal);
-                            break;
-                        case AddressOf { Target: FieldReference addressedField }:
-                            reads.Add(addressedField.Local);
-                            break;
-                    }
-                }
-            }
+        {
+            var instructions = block.Instructions;
+            for (var i = 0; i < instructions.Count; i++)
+                instructions[i].ForEachReadLocal(reads, static (local, set) => set.Add(local));
+        }
 
         return reads;
     }
@@ -217,7 +202,7 @@ public static class SsaSimplifier
         return addressed;
     }
 
-    // Pure values that are safe to duplicate across uses: other locals (copies) and constants. Memory
+    // Values that can be substituted at every use. Memory loads (including static field accesses)
     // and field loads are excluded so a load is never re-executed; they are handled post-SSA instead.
     private static bool IsForwardable(IOperand value, HashSet<LocalVariable> addressed) =>
         value switch

@@ -855,7 +855,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     Add(instruction.IP, ISIL.OpCode.ShiftRight, temp, dest, bit);
                     Add(instruction.IP, ISIL.OpCode.And, new ISIL.Register(null, "CF"), temp, Imm(1));
                     Add(instruction.IP, ISIL.OpCode.ShiftLeft, temp, Imm(1), bit);
-                    Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // temp = ~(1 << bit)
+                    Add(instruction.IP, ISIL.OpCode.BitwiseNot, temp, temp); // temp = ~(1 << bit)
                     Add(instruction.IP, ISIL.OpCode.And, dest, dest, temp);
                     break;
                 }
@@ -1605,7 +1605,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             // precedes its partial write, including an AH-family byte slice.
             Add(instruction.IP, ISIL.OpCode.Move, input, destination);
             Add(instruction.IP, ISIL.OpCode.IntegerExtract, old, input, Imm(width), Imm(offset), Imm(0));
-            Add(instruction.IP, negate ? ISIL.OpCode.Negate : ISIL.OpCode.Not, result, old);
+            Add(instruction.IP, negate ? ISIL.OpCode.Negate : ISIL.OpCode.BitwiseNot, result, old);
             if (instruction.Op0Kind == OpKind.Register)
                 Add(instruction.IP, ISIL.OpCode.IntegerInsert, destination, input, result, Imm(width), Imm(offset));
             else

@@ -77,18 +77,17 @@ public class Instruction : IOperand
 
     public bool IsAssignment => Destination != null;
 
-    public OperandList Sources => new(_sources.Value);
-    private Lazy<List<IOperand>> _sources;
+    public OperandList Sources => new(_sources ??= GetSources());
+    private List<IOperand>? _sources;
 
-    public OperandList SourcesAndConstants => new(_sourcesAndConstants.Value);
-    private Lazy<List<IOperand>> _sourcesAndConstants;
+    public OperandList SourcesAndConstants => new(_sourcesAndConstants ??= GetSources(false));
+    private List<IOperand>? _sourcesAndConstants;
 
     public Instruction(int index, OpCode opcode, params List<IOperand> operands)
     {
         Index = index;
         OpCode = opcode;
         _operands = operands;
-        ResetSources();
     }
 
     [MemberNotNull(nameof(_operands))]
@@ -115,6 +114,34 @@ public class Instruction : IOperand
         _operands.RemoveAt(index);
         ResetSources();
     }
+
+    public int DestinationOperandIndex =>
+        OpCode switch
+        {
+            OpCode.Move or OpCode.UnknownValue or OpCode.Phi
+                or OpCode.IntegerInsert or OpCode.IntegerExtract
+                or OpCode.FloatToInteger or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.FloatArithmetic
+                or OpCode.FloatSqrt or OpCode.Int32ToFloatSingle or OpCode.PackFloat32Pair or OpCode.FloatExtract
+                or OpCode.VectorCompose or OpCode.FloatBitwise
+                or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.MultiplyLow
+                or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
+                or OpCode.Divide or OpCode.DivideWideUnsigned or OpCode.DivideWideSigned or OpCode.Modulo
+                or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                or OpCode.And or OpCode.Or or OpCode.Xor
+                or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
+                or OpCode.CheckEqual or OpCode.CheckGreater or OpCode.CheckLess
+                or OpCode.CheckNotEqual or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual
+                or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag or OpCode.FloatCompareFlag
+                or OpCode.Newobj or OpCode.NewException or OpCode.NewArr or OpCode.Box
+                or OpCode.GetType or OpCode.IsInst or OpCode.CastClass or OpCode.UnboxAny
+                or OpCode.GetElementType or OpCode.DynamicIsInst or OpCode.CompareExchange or OpCode.AtomicOr
+                when _operands.Count > 0 && !IsConstantValue(_operands[0]) => 0,
+
+            OpCode.Call or OpCode.IndirectCall
+                when _operands.Count >= 2 && !IsConstantValue(_operands[1]) => 1,
+
+            _ => -1
+        };
 
     public IOperand? Destination
     {
@@ -158,6 +185,7 @@ public class Instruction : IOperand
             case OpCode.Or:
             case OpCode.Xor:
             case OpCode.Not:
+            case OpCode.BitwiseNot:
             case OpCode.Negate:
             case OpCode.CheckEqual:
             case OpCode.CheckGreater:
@@ -200,16 +228,10 @@ public class Instruction : IOperand
         }
     }
 
-    [MemberNotNull(nameof(_sources), nameof(_sourcesAndConstants))]
     private void ResetSources()
     {
-        if (_sources is { IsValueCreated: false } && _sourcesAndConstants is { IsValueCreated: false })
-        {
-            return;
-        }
-
-        _sources = new Lazy<List<IOperand>>(() => GetSources());
-        _sourcesAndConstants = new Lazy<List<IOperand>>(() => GetSources(false));
+        _sources = null;
+        _sourcesAndConstants = null;
     }
 
     private List<IOperand> GetSources(bool constantsOnly = true)
@@ -219,10 +241,11 @@ public class Instruction : IOperand
             OpCode.IntegerInsert when _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] => [_operands[2]],
             OpCode.Move or OpCode.FloatToInteger or OpCode.IntegerToFloat or OpCode.FloatConvert or OpCode.FloatSqrt or OpCode.Int32ToFloatSingle or OpCode.IntegerExtract or OpCode.ConditionalJump
                 or OpCode.FloatExtract
-                or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
+                or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
                 or OpCode.Newobj or OpCode.GetType or OpCode.GetElementType
                 => [_operands[1]],
 
+            OpCode.ShiftStack when _operands.Count > 0 => [_operands[0]],
             OpCode.NewException => _operands.Skip(1).ToList(),
 
             OpCode.Box or OpCode.IsInst or OpCode.CastClass or OpCode.UnboxAny => [_operands[2]],
@@ -300,6 +323,115 @@ public class Instruction : IOperand
             Block block => $"@b{block.ID}",
             _ => operand.ToString()!
         };
+    }
+
+    public void ForEachReadLocal<TState>(TState state, Action<LocalVariable, TState> action, bool includeStaticFieldLocals = true)
+    {
+        var destIndex = Destination is LocalVariable ? DestinationOperandIndex : -1;
+        var count = _operands.Count;
+
+        for (var i = 0; i < count; i++)
+        {
+            if (i == destIndex)
+                continue;
+            if (i == 1 && OpCode == OpCode.IntegerInsert && _operands is [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }])
+                continue;
+
+            ForEachOperandLocal(_operands[i], state, action, includeStaticFieldLocals);
+        }
+    }
+
+    public void ForEachAllLocal<TState>(TState state, Action<LocalVariable, TState> action, bool includeStaticFieldLocals = true)
+    {
+        var count = _operands.Count;
+        for (var i = 0; i < count; i++)
+            ForEachOperandLocal(_operands[i], state, action, includeStaticFieldLocals);
+    }
+
+    public static void ForEachOperandLocal<TState>(IOperand operand, TState state, Action<LocalVariable, TState> action, bool includeStaticFieldLocals = true)
+    {
+        switch (operand)
+        {
+            case LocalVariable local:
+                action(local, state);
+                break;
+            case MemoryOperand memory:
+                if (memory.Base is LocalVariable baseLocal)
+                    action(baseLocal, state);
+                if (memory.Index is LocalVariable indexLocal)
+                    action(indexLocal, state);
+                break;
+            case FieldReference field when includeStaticFieldLocals || !field.Field.IsStatic:
+                if (field.Local != null)
+                    action(field.Local, state);
+                break;
+            case ArrayAccess access:
+                action(access.Array, state);
+                if (access.Index is LocalVariable arrayIndexLocal)
+                    action(arrayIndexLocal, state);
+                break;
+            case ArrayLength length:
+                action(length.Array, state);
+                break;
+            case AddressOf { Target: { } target }:
+                ForEachOperandLocal(target, state, action, includeStaticFieldLocals);
+                break;
+        }
+    }
+
+    public IEnumerable<LocalVariable> EnumerateReadLocals(bool includeStaticFieldLocals = true)
+    {
+        var destIndex = Destination is LocalVariable ? DestinationOperandIndex : -1;
+
+        for (var i = 0; i < _operands.Count; i++)
+        {
+            if (i == destIndex)
+                continue;
+
+            foreach (var local in EnumerateOperandLocals(_operands[i], includeStaticFieldLocals))
+                yield return local;
+        }
+    }
+
+    public IEnumerable<LocalVariable> EnumerateAllLocals(bool includeStaticFieldLocals = true)
+    {
+        foreach (var operand in _operands)
+        {
+            foreach (var local in EnumerateOperandLocals(operand, includeStaticFieldLocals))
+                yield return local;
+        }
+    }
+
+    public static IEnumerable<LocalVariable> EnumerateOperandLocals(IOperand operand, bool includeStaticFieldLocals = true)
+    {
+        switch (operand)
+        {
+            case LocalVariable local:
+                yield return local;
+                break;
+            case MemoryOperand memory:
+                if (memory.Base is LocalVariable baseLocal)
+                    yield return baseLocal;
+                if (memory.Index is LocalVariable indexLocal)
+                    yield return indexLocal;
+                break;
+            case FieldReference field when includeStaticFieldLocals || !field.Field.IsStatic:
+                if (field.Local != null)
+                    yield return field.Local;
+                break;
+            case ArrayAccess access:
+                yield return access.Array;
+                if (access.Index is LocalVariable arrayIndexLocal)
+                    yield return arrayIndexLocal;
+                break;
+            case ArrayLength length:
+                yield return length.Array;
+                break;
+            case AddressOf { Target: { } target }:
+                foreach (var nested in EnumerateOperandLocals(target, includeStaticFieldLocals))
+                    yield return nested;
+                break;
+        }
     }
 
     public static bool IsConstantValue(IOperand operand) =>

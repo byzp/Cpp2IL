@@ -17,7 +17,8 @@ public static class CallArgumentTrimmer
 
     internal static void Run(MethodAnalysisContext method, X86RegisterInputs? nativeInputs)
     {
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        foreach (var instruction in block.Instructions)
         {
             if (!instruction.IsCall) continue;
             if (instruction.Operands[0] is not MethodAnalysisContext called)

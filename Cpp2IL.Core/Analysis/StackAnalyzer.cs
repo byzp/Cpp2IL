@@ -45,27 +45,33 @@ public class StackAnalyzer
         }
 
         analyzer.ResolveFrameAliases(graph);
-        NativeInternalCallRecovery.Run(method, (added, template) =>
+        if (method.AppContext != null)
         {
-            if (analyzer._instructionState.TryGetValue(template, out var state))
-                analyzer._instructionState[added] = state;
-        });
-        NativePInvokeRecovery.Run(method, (added, template) =>
-        {
-            if (analyzer._instructionState.TryGetValue(template, out var state))
-                analyzer._instructionState[added] = state;
-        });
-        NativeStackCallArguments.Capture(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+            NativeInternalCallRecovery.Run(method, (added, template) =>
+            {
+                if (analyzer._instructionState.TryGetValue(template, out var state))
+                    analyzer._instructionState[added] = state;
+            });
+            NativePInvokeRecovery.Run(method, (added, template) =>
+            {
+                if (analyzer._instructionState.TryGetValue(template, out var state))
+                    analyzer._instructionState[added] = state;
+            });
+            NativeStackCallArguments.Capture(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+        }
         analyzer.CorrectOffsets(graph);
-        NativeFakeBoxRecovery.Bind(method);
-        NativeZeroVectorStackWrites.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
-        NativeSmallReferenceStackValues.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
-        NativeStackValueArguments.Bind(method);
-        NativeStackReturnBuffers.Bind(method);
-        NativeStackByRefLocals.Bind(method);
-        ForwardPrivatePackedStackCopies(method);
-        NativeStackWideSpills.Bind(method);
-        NativeScalarStackStorage.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+        if (method.AppContext != null)
+        {
+            NativeFakeBoxRecovery.Bind(method);
+            NativeZeroVectorStackWrites.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+            NativeSmallReferenceStackValues.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+            NativeStackValueArguments.Bind(method);
+            NativeStackReturnBuffers.Bind(method);
+            NativeStackByRefLocals.Bind(method);
+            ForwardPrivatePackedStackCopies(method);
+            NativeStackWideSpills.Bind(method);
+            NativeScalarStackStorage.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+        }
         ReplaceStackWithRegisters(method);
 
         graph.RemoveNops();
@@ -802,6 +808,34 @@ public class StackAnalyzer
         }
     }
 
+    private static bool TryGetFrameSetup(Instruction instruction, int currentStackSize, out string aliasName, out int frameOffset)
+    {
+        aliasName = "";
+        frameOffset = 0;
+
+        switch (instruction)
+        {
+            case { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" or "esp" or "SP" }] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize;
+                return true;
+            case { OpCode: OpCode.Move, Operands: [Register { Name: "rbp" or "ebp" or "X29" or "FP" } destination, AddressOf { Target: StackOffset slot }] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize + slot.Offset;
+                return true;
+            case { OpCode: OpCode.Add, Operands: [Register { Name: "rbp" or "ebp" or "X29" or "FP" } destination, Register { Name: "rsp" or "esp" or "SP" }, Immediate delta] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize + (int)delta.Value;
+                return true;
+            case { OpCode: OpCode.Subtract, Operands: [Register { Name: "rbp" or "ebp" or "X29" or "FP" } destination, Register { Name: "rsp" or "esp" or "SP" }, Immediate delta] }:
+                aliasName = destination.Name;
+                frameOffset = currentStackSize - (int)delta.Value;
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private void CorrectOffsets(ISILControlFlowGraph graph)
     {
         foreach (var block in graph.Blocks)
@@ -845,21 +879,19 @@ public class StackAnalyzer
         }
     }
 
-    // Traverse the graph and calculate the stack state for each block and instruction
-    private void TraverseGraph(Block initialBlock, int initialVisitedBlockCount = 0)
+    private void TraverseGraph(Block initialBlock)
     {
-        var blockLevelState = new Stack<(Block, int)>();
-        blockLevelState.Push((initialBlock, initialVisitedBlockCount));
+        var worklist = new Stack<Block>();
+        worklist.Push(initialBlock);
+        var totalVisits = 0;
 
-        while (blockLevelState.Count > 0)
+        while (worklist.Count > 0)
         {
-            var (block, visitedBlockCount) = blockLevelState.Pop();
+            var block = worklist.Pop();
 
-            // Copy current state
             var incomingState = _inComingState[block];
             var currentState = incomingState.Copy();
 
-            // Process instructions
             foreach (var instruction in block.Instructions)
             {
                 _instructionState[instruction] = currentState;
@@ -872,40 +904,33 @@ public class StackAnalyzer
                 }
                 else if (block.Instructions[^1] == instruction && block.BlockType == BlockType.TailCall)
                 {
-                    // Tail calls clear stack
                     currentState = currentState.Copy();
                     currentState.Size = 0;
                 }
             }
 
-            // Tail calls clear stack
             if (block.BlockType == BlockType.TailCall)
                 currentState.Size = 0;
 
             _outGoingState[block] = currentState;
 
-            visitedBlockCount++;
+            if (MaxBlockVisitCount != -1 && ++totalVisits > MaxBlockVisitCount)
+                throw new DecompilerException($"Stack state not settling! ({totalVisits} blocks already visited)");
 
-            if (MaxBlockVisitCount != -1 && visitedBlockCount > MaxBlockVisitCount)
-                throw new DecompilerException($"Stack state not settling! ({visitedBlockCount} blocks already visited)");
-
-            // Visit successors
             foreach (var successor in block.Successors)
             {
-                // Already visited
                 if (_inComingState.TryGetValue(successor, out var existingState))
                 {
                     if (existingState.Size != currentState.Size)
                     {
                         _inComingState[successor] = currentState.Copy();
-                        blockLevelState.Push((successor, visitedBlockCount + 1));
+                        worklist.Push(successor);
                     }
                 }
                 else
                 {
-                    // Set incoming delta and add to queue
                     _inComingState[successor] = currentState.Copy();
-                    blockLevelState.Push((successor, visitedBlockCount + 1));
+                    worklist.Push(successor);
                 }
             }
         }
@@ -929,10 +954,10 @@ public class StackAnalyzer
                     new Instruction(instruction.Index, OpCode.IntegerInsert, destination, destination, destination,
                         new Immediate(32), new Immediate(0)));
         }
-        var instructions = method.ControlFlowGraph!.Instructions;
 
         // Replace stack offset operands
-        foreach (var instruction in instructions)
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        foreach (var instruction in block.Instructions)
         {
             for (var i = 0; i < instruction.Operands.Count; i++)
             {

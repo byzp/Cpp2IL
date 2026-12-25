@@ -12,17 +12,28 @@ public static class DelegateInvokeRecovery
     public static void Run(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
-        var instructions = cfg.Blocks.SelectMany(block => block.Instructions).ToList();
-        var definitions = instructions.Where(i => i.Destination is LocalVariable)
-            .GroupBy(i => (LocalVariable)i.Destination!)
-            .Where(g => g.Count() == 1)
-            .ToDictionary(g => g.Key, g => g.Single());
-
-        // Il2CppObject is two pointers (klass, monitor), then method_ptr, then invoke_impl.
-        var ptrSize = method.AppContext.Binary.is32Bit ? 4 : 8;
-        var invokeImplOffset = ptrSize * 3;
+        var invokeImplOffset = (int)Il2CppRuntimeOffsets.DelegateInvokeImpl(method.AppContext);
+        var ptrSize = method.AppContext.Binary.PointerSizeBytes;
         var mTargetOffset = ptrSize * 4;
         var methodCodeOffset = ptrSize * 8;
+
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var multiDef = new HashSet<LocalVariable>();
+        foreach (var b in cfg.Blocks)
+        foreach (var ins in b.Instructions)
+        {
+            if (ins.Destination is not LocalVariable d) continue;
+            if (multiDef.Contains(d)) continue;
+            if (definitions.ContainsKey(d))
+            {
+                definitions.Remove(d);
+                multiDef.Add(d);
+            }
+            else
+            {
+                definitions[d] = ins;
+            }
+        }
 
         foreach (var block in cfg.Blocks)
         {
@@ -33,7 +44,7 @@ public static class DelegateInvokeRecovery
                     continue;
 
                 if (GetInvokeImplOwner(instruction, definitions, invokeImplOffset) is not { } delegateLocal
-                    || delegateLocal.Type is not { IsDelegate: true } delegateType)
+                    || delegateLocal.Type is not { } delegateType || !IsDelegateType(delegateType))
                     continue;
 
                 var invoke = ResolveInvokeMethod(delegateType);
@@ -48,6 +59,9 @@ public static class DelegateInvokeRecovery
         }
     }
 
+    private static bool IsDelegateType(TypeAnalysisContext type) =>
+        type is GenericInstanceTypeAnalysisContext genericInstance ? genericInstance.GenericType.IsDelegate : type.IsDelegate;
+
     private static MethodAnalysisContext? ResolveInvokeMethod(TypeAnalysisContext delegateType)
     {
         if (delegateType is GenericInstanceTypeAnalysisContext genericInstance)
@@ -55,20 +69,24 @@ public static class DelegateInvokeRecovery
             var baseInvoke = genericInstance.GenericType.Methods.FirstOrDefault(m => m.Name == "Invoke");
             return baseInvoke == null ? null : new ConcreteGenericMethodAnalysisContext(baseInvoke, genericInstance.GenericArguments, []);
         }
+
         return delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke");
     }
 
     // The address being called, whether it is a raw MemoryOperand or already resolved to FieldReference(invoke_impl),
-    // either folded into call.Operands[0] or moved into a single-def LocalVariable.
+    // either folded into call.Operands[0] or moved into a single-def LocalVariable chain.
     private static LocalVariable? GetInvokeImplOwner(Instruction call, Dictionary<LocalVariable, Instruction> definitions, int invokeImplOffset)
     {
         if (call.Operands.Count == 0)
             return null;
 
         var target = call.Operands[0];
-        if (target is LocalVariable local && definitions.TryGetValue(local, out var def)
+        var visited = new HashSet<LocalVariable>();
+        while (target is LocalVariable local && visited.Add(local) && definitions.TryGetValue(local, out var def)
             && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+        {
             target = src;
+        }
 
         if (target is MemoryOperand { Base: LocalVariable memOwner, Index: null, Scale: 0 } mem && mem.Addend == invokeImplOffset)
             return memOwner;

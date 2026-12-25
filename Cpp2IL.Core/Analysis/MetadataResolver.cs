@@ -2489,7 +2489,7 @@ public static class MetadataResolver
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-        var vtableOffset = pointerSize == 8 ? VTableOffset64 : VTableOffset32;
+        var vtableOffset = Il2CppRuntimeOffsets.ClassVTable(method.AppContext);
         var invokeDataSize = 2L * pointerSize;
         var changed = false;
 
@@ -2863,7 +2863,7 @@ public static class MetadataResolver
         }
 
         // an abstract method has no implementation, try to resolve it
-        for (var declarer = type; declarer != null; declarer = declarer.BaseType)
+        for (var declarer = type; declarer != null; declarer = BaseTypeOf(declarer))
         {
             var declDef = declarer is GenericInstanceTypeAnalysisContext g ? g.GenericType : declarer;
             if (declDef.Methods.FirstOrDefault(m => m.Definition?.slot == slot) is { } declaration)
@@ -2876,6 +2876,11 @@ public static class MetadataResolver
 
         return null;
     }
+
+    private static TypeAnalysisContext? BaseTypeOf(TypeAnalysisContext type) =>
+        type is GenericInstanceTypeAnalysisContext generic
+            ? generic.BaseType ?? generic.GenericType.BaseType
+            : type.BaseType;
 
     private static MethodAnalysisContext BaseMethodOf(MethodAnalysisContext method) =>
         method is ConcreteGenericMethodAnalysisContext { BaseMethodContext: { } baseMethod } ? baseMethod : method;

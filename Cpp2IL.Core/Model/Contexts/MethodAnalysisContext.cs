@@ -387,7 +387,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ParameterOperands = AppContext.InstructionSet.GetParameterOperandsFromMethod(this);
 
         if (ConvertedIsil.Count == 0)
-            return; //Nothing to do, empty function
+            return;
 
         ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
 
@@ -399,39 +399,26 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // Indirect jumps/calls should probably be resolved here before stack analysis
 
         StackAnalyzer.Analyze(this);
-
-        // Dominator info must be computed after stack analysis, which removes unreachable/empty
-        // blocks and would otherwise leave the dominator tree out of sync with the graph SSA sees.
         DominatorInfo = new DominatorInfo(ControlFlowGraph);
 
-        // Create locals
         SsaForm.Build(this);
         LocalVariables.CreateAll(this);
         NativeReferenceValueCopies.Run(this);
         IntegerSliceRecovery.Run(ControlFlowGraph);
 
-        // Fold the explicit per-comparison flag arithmetic back into single relational comparisons,
-        // then eliminate the now-dead flag computations. Both run in SSA form, where each
-        // flag/temporary has a single, version-stable definition.
         FlagConditionRecovery.Run(this);
         DeadCodeEliminator.Run(this);
 
-        // Resolve call targets, strings and getters, then run the combined type-propagation and
-        // field-resolution fixpoint - all while still in SSA form, so every local is
-        // single-assignment and a type, once known, is stable for that value.
         MetadataResolver.ResolveAll(this);
         CallResultRecovery.Run(this);
         IntegerCallArgumentRecovery.Run(this);
 
-        // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this);
         DeadCodeEliminator.Run(this);
 
         // Delete proven inlined GC write barriers, preserving application values.
         WriteBarrierRecovery.Run(this);
-
         InjectedCheckRemover.Run(this);
-
         InterfaceDispatchRecovery.Run(this);
 
         LocalVariables.ResolveTypesAndFields(this);
@@ -439,20 +426,16 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         StaticStorageReadRecovery.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
 
-        // Needs type resolved for delegate locals
         DelegateInvokeRecovery.Run(this);
         BooleanFlagSimplifier.Run(this);
         DeadCodeEliminator.Run(this);
         NativeReferenceValueCopies.Run(this);
 
-        // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
-        // make joins explicit, so forwarding a value is an unconditional global substitution.
         SsaSimplifier.Run(this);
         if (MetadataResolver.ResolveFieldOffsets(this))
             LocalVariables.ResolveTypesAndFields(this);
 
-        // Folding a constant exposes more to propagate
-        for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
+        for (var i = 0; i < 8 && (ConstantFolder.Run(this) | ConstantBranchFolder.Run(ControlFlowGraph!)); i++)
             SsaSimplifier.Run(this);
 
         if (RuntimeMetadataInitializationRecovery.Run(this, latePass: false))
@@ -560,27 +543,13 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         DeadCodeEliminator.Run(this);
         SsaForm.Remove(this);
 
-        // Phi removal leaves a copy per merged version, most of which can share one local
         CopyCoalescer.Run(this);
-
-        // Now out of SSA: clean up the per-edge copies that phi removal introduced (a local can have
-        // several definitions merging at a join here, so this pass propagates conservatively), then
-        // drop dead locals.
         Simplifier.Simplify(this);
-
-        // Fix float literals
         FloatLiteralRecovery.Run(this);
-
-        // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this);
-
         LocalVariables.TypeAddressedLocals(this);
-
         ConstantBranchFolder.Run(this);
-
-        // Near-last, as it depends on the final block layout
         EqualityBranchInverter.Run(this);
-
         // Types and dead native return slots are now known. Preserve the exact
         // exception constructor of proven null-check wrappers before trimming.
         NativeNullCheckRecovery.Run(this);
@@ -605,6 +574,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         if (RuntimeMetadataInitializationRecovery.Run(this, latePass: true))
             DeadCodeEliminator.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
+        DeadCodeEliminator.RunPostSsa(this);
 
         LocalVariables.RemoveUnused(this);
     }

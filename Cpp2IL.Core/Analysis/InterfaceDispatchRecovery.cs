@@ -14,9 +14,9 @@ public static class InterfaceDispatchRecovery
 {
     public static bool Run(MethodAnalysisContext method)
     {
-        // offsets below are the 64-bit Il2CppClass layout
-        if (method.AppContext.Binary.PointerSizeBytes != 8)
-            return false;
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var vtableOffset = Il2CppRuntimeOffsets.ClassVTable(method.AppContext);
+        var invokeDataShift = pointerSize == 8 ? 4 : 3;
 
         var cfg = method.ControlFlowGraph!;
 
@@ -42,10 +42,10 @@ public static class InterfaceDispatchRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(method, instruction, definitions, homeBlock, vtableOffset, invokeDataShift) is not { } match)
                     continue;
 
-                RewriteDispatch(method, instruction, block, match, definitions);
+                RewriteDispatch(method, instruction, block, match, definitions, pointerSize);
                 TryExciseLookup(cfg, match, definitions, homeBlock);
                 changed = true;
             }
@@ -56,9 +56,6 @@ public static class InterfaceDispatchRecovery
         return changed;
     }
 
-    private const long VTableOffset = 0x138;
-    private const int InvokeDataShift = 4; // sizeof(VirtualInvokeData) == 16
-
     private record struct Match(
         MethodAnalysisContext Resolved,
         Instruction InvokeDataPhi,
@@ -66,7 +63,7 @@ public static class InterfaceDispatchRecovery
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, long vtableOffset, int invokeDataShift)
     {
         // the call target loads VirtualInvokeData::methodPtr, separately or folded in
         var targetLoad = dispatch.Operands[0] switch
@@ -118,8 +115,8 @@ public static class InterfaceDispatchRecovery
 
         var slot = (int)slotImm.Value;
 
-        // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (in either association)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } klassLocal)
+        // fast path computes klass + vtableOffset + ((entryOffset + slot) << invokeDataShift) (in either association)
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot, vtableOffset, invokeDataShift) is not { } klassLocal)
             return null;
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -131,7 +128,7 @@ public static class InterfaceDispatchRecovery
         return new Match(resolved, phi, merge, slowCall, klassLocal);
     }
 
-    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
+    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset, int invokeDataShift)
     {
         if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable addLeft, LocalVariable addRight] })
             return null;
@@ -139,27 +136,27 @@ public static class InterfaceDispatchRecovery
         LocalVariable? klassCandidate = null;
         LocalVariable? shiftedCandidate = null;
 
-        // Form 1: klass + (shifted + 0x138)
+        // Form 1: klass + (shifted + vtableOffset)
         if (IsKlassLoad(definitions, addLeft)
-            && ChaseCopies(definitions, addRight) is { OpCode: OpCode.Add, Operands: [_, LocalVariable sh1, Immediate { Value: VTableOffset }] })
+            && ChaseCopies(definitions, addRight) is { OpCode: OpCode.Add, Operands: [_, LocalVariable sh1, Immediate add1] } && add1.Value == vtableOffset)
         {
             klassCandidate = addLeft;
             shiftedCandidate = sh1;
         }
         else if (IsKlassLoad(definitions, addRight)
-            && ChaseCopies(definitions, addLeft) is { OpCode: OpCode.Add, Operands: [_, LocalVariable sh2, Immediate { Value: VTableOffset }] })
+            && ChaseCopies(definitions, addLeft) is { OpCode: OpCode.Add, Operands: [_, LocalVariable sh2, Immediate add2] } && add2.Value == vtableOffset)
         {
             klassCandidate = addRight;
             shiftedCandidate = sh2;
         }
-        // Form 2: (klass + 0x138) + shifted  (e.g. `lea rdx, [r10+138h]; add rdx, rcx`)
-        else if (ChaseCopies(definitions, addLeft) is { OpCode: OpCode.Add, Operands: [_, LocalVariable k1, Immediate { Value: VTableOffset }] }
+        // Form 2: (klass + vtableOffset) + shifted  (e.g. `lea rdx, [r10+138h]; add rdx, rcx`)
+        else if (ChaseCopies(definitions, addLeft) is { OpCode: OpCode.Add, Operands: [_, LocalVariable k1, Immediate add3] } && add3.Value == vtableOffset
             && IsKlassLoad(definitions, k1))
         {
             klassCandidate = k1;
             shiftedCandidate = addRight;
         }
-        else if (ChaseCopies(definitions, addRight) is { OpCode: OpCode.Add, Operands: [_, LocalVariable k2, Immediate { Value: VTableOffset }] }
+        else if (ChaseCopies(definitions, addRight) is { OpCode: OpCode.Add, Operands: [_, LocalVariable k2, Immediate add4] } && add4.Value == vtableOffset
             && IsKlassLoad(definitions, k2))
         {
             klassCandidate = k2;
@@ -169,7 +166,7 @@ public static class InterfaceDispatchRecovery
         if (klassCandidate == null || shiftedCandidate == null)
             return null;
 
-        if (ChaseIntegerValue(definitions, shiftedCandidate) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: InvokeDataShift }] })
+        if (ChaseIntegerValue(definitions, shiftedCandidate) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate shift] } || shift.Value != invokeDataShift)
             return null;
 
         var entryOffset = ChaseIntegerValue(definitions, index);
@@ -265,26 +262,30 @@ public static class InterfaceDispatchRecovery
         return declaringInterface.Methods.FirstOrDefault(m => m.Definition?.slot == slot);
     }
 
-    private static void RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
+    private static void RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions, int pointerSize)
     {
         var resolved = match.Resolved;
         var callingConventions = resolved.AppContext.InstructionSet.CallingConventionResolver;
         var isTailCall = dispatch.OpCode == OpCode.IndirectJump;
 
-        // an IndirectJump's return register operand is a stale use rather than a return slot, so rebuild from scratch
         if (isTailCall)
         {
             var operands = new List<IOperand> { resolved };
 
             if (!resolved.IsVoid)
-                operands.Add(new LocalVariable("interfaceTailCallResult", callingConventions?.ReturnRegister(resolved) ?? new Register(null, "rax")));
+            {
+                var tailResult = new LocalVariable("interfaceTailCallResult", callingConventions?.ReturnRegister(resolved) ?? new Register(null, "rax"));
+                method.Locals.Add(tailResult);
+                operands.Add(tailResult);
+            }
 
-            operands.AddRange(dispatch.Operands.Skip(2));
+            if (dispatch.Operands.Count > 2)
+                operands.AddRange(dispatch.Operands.Skip(2));
             dispatch.SetOperands(operands);
         }
         else
         {
-            if (resolved.IsVoid)
+            if (resolved.IsVoid && dispatch.Operands.Count > 1)
                 dispatch.RemoveOperandAt(1);
 
             dispatch.SetOperand(0, resolved);
@@ -305,7 +306,7 @@ public static class InterfaceDispatchRecovery
                 || !ReferenceEquals(Definition(definitions, loadBase), match.InvokeDataPhi))
                 continue;
 
-            if (load.Addend == 8 && assembly != null)
+            if (load.Addend == pointerSize && assembly != null)
                 dispatch.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
             else if (load.Addend == 0)
                 dispatch.SetOperand(i, new Immediate(0));
@@ -350,12 +351,11 @@ public static class InterfaceDispatchRecovery
         }
 
         foreach (var successor in head.Successors)
-            successor.Predecessors.Remove(head);
+            ISILControlFlowGraph.DetachPredecessor(successor, head);
         head.Successors.Clear();
         head.Successors.Add(merge);
 
-        var terminator = head.Instructions[^1];
-        if (terminator.OpCode is OpCode.Jump or OpCode.ConditionalJump)
+        if (head.Instructions.Count > 0 && head.Instructions[^1] is { OpCode: OpCode.Jump or OpCode.ConditionalJump } terminator)
         {
             terminator.OpCode = OpCode.Jump;
             terminator.SetOperands(merge);
@@ -388,20 +388,12 @@ public static class InterfaceDispatchRecovery
 
         head.CalculateBlockType();
 
-        merge.Predecessors.RemoveAll(region.Contains);
-        merge.Predecessors.Add(head);
+        foreach (var regionPred in merge.Predecessors.Where(region.Contains).ToList())
+            ISILControlFlowGraph.DetachPredecessor(merge, regionPred);
+        if (!merge.Predecessors.Contains(head))
+            merge.Predecessors.Add(head);
 
-        foreach (var block in region)
-        {
-            foreach (var successor in block.Successors)
-                successor.Predecessors.Remove(block);
-            foreach (var predecessor in block.Predecessors)
-                predecessor.Successors.Remove(block);
-
-            block.Successors.Clear();
-            block.Predecessors.Clear();
-            cfg.Blocks.Remove(block);
-        }
+        AnalysisHelpers.DetachAndRemoveBlocks(cfg, region);
     }
 
     // The region has to be closed, so nothing else may enter or leave it
@@ -458,7 +450,7 @@ public static class InterfaceDispatchRecovery
                     OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump or OpCode.Phi => true,
                     OpCode.Move or OpCode.IntegerInsert or OpCode.IntegerExtract or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.And or OpCode.Or or OpCode.Xor
-                        or OpCode.Not or OpCode.Negate
+                        or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
                         or (>= OpCode.CheckEqual and <= OpCode.FloatCompareFlag)
                         => instruction.Destination is LocalVariable,
                     _ => false,
