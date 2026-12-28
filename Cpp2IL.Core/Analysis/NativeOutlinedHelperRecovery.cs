@@ -390,16 +390,6 @@ internal static class NativeOutlinedHelperRecovery
     //   ret
     private static bool ProveOutlinedListGetItem(ApplicationAnalysisContext app, ulong address)
     {
-        if (app.AssembliesByName.TryGetValue("mscorlib", out var mscorlib)
-            && mscorlib.GetTypeByFullName("System.Collections.Generic.List`1") is { } listType)
-        {
-            var itemsField = GenericInstanceFieldLayout.FindFieldAtOffset(listType, 0x10);
-            var sizeField = GenericInstanceFieldLayout.FindFieldAtOffset(listType, 0x18);
-            if (itemsField?.Name != "_items" || sizeField?.Name != "_size")
-                return false;
-        }
-        else return false;
-
         var body = DecodeLinear(app, address, 64);
         if (body == null || body.Count < 12) return false;
         if (body[0].Mnemonic != Mnemonic.Sub || body[0].Op0Register != NativeReg.RSP || !body[0].Op1Kind.IsImmediate())
@@ -440,6 +430,17 @@ internal static class NativeOutlinedHelperRecovery
             || body[10].GetImmediate(1) != frame)
             return false;
         if (body[11].Mnemonic != Mnemonic.Ret) return false;
+
+        // Only inspect the managed layout after the native body matches. Most
+        // candidate addresses are unrelated helpers, including binaries whose
+        // metadata does not describe a List<T> implementation.
+        if (!app.AssembliesByName.TryGetValue("mscorlib", out var mscorlib)
+            || mscorlib.GetTypeByFullName("System.Collections.Generic.List`1") is not { } listType)
+            return false;
+        var itemsField = GenericInstanceFieldLayout.FindFieldAtOffset(listType, 0x10);
+        var sizeField = GenericInstanceFieldLayout.FindFieldAtOffset(listType, 0x18);
+        if (itemsField?.Name != "_items" || sizeField?.Name != "_size")
+            return false;
 
         // Verify throw paths: oob calls ThrowArgumentOutOfRange_IndexException, nre throws NRE, ioore throws IOORE.
         var oobBody = DecodeLinear(app, oobVa, 16);
