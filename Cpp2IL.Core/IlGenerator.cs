@@ -38,6 +38,8 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        if (NativeStringDataRecovery.TryFill(context, definition)) return;
+        NativeStringDataRecovery.Run(context);
         if (NativePropertyFieldReads.TryFill(context, definition))
         {
             GenerationDiagnostics.Remove(definition);

@@ -38,6 +38,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         IlGenerator.InjectHelpersType(context);
         MetadataInitializationFlagRecovery.Prepare(context);
         NativeEmptyStringGetterRecovery.Prepare(context);
+        NativeStringDataRecovery.Prepare(context);
 
         var assemblies = base.PrepareAssemblies(context);
         NativeReturnBufferMethods.Prepare(context, method => !ShouldSkip(method));
@@ -112,7 +113,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             Interlocked.Increment(ref TotalMethodCount);
 
-            if (NativeEmptyStringGetterRecovery.TryFill(methodContext, methodDefinition)
+            if (NativeStringDataRecovery.TryFill(methodContext, methodDefinition)
+                || NativeEmptyStringGetterRecovery.TryFill(methodContext, methodDefinition)
                 || NativeEmptyStringInitializationRecovery.TryFill(methodContext, methodDefinition))
             {
                 methodContext.PutExtraData("IlRecoveryStatus", "Recovered");
