@@ -9,6 +9,7 @@ using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL.BinaryStructures;
 using Cpp2IL.Core.Utils;
+using Cpp2IL.Core.Utils.AsmResolver;
 using LibCpp2IL;
 
 namespace Cpp2IL.Core.Analysis;
@@ -410,6 +411,13 @@ public static class MetadataResolver
                     {
                         var storage = addressedField.Field is NativeScalarFieldAccessAnalysisContext access ? access.Storage : addressedField.Field;
                         var offset = checked((int)(addressedField.Offset + memory.Addend));
+                        if (memory.Addend < 0 && offset == 0 && addressedField.Offset == storage.Offset
+                            && TryResolveScalarHeader(addressedField.Local, memory) is { } header)
+                        {
+                            instruction.SetOperand(i, ResolveFieldAccess(header, memory, i == 0 && instruction.OpCode == OpCode.Move));
+                            changed = true;
+                            continue;
+                        }
                         if (offset != storage.Offset && NativeScalarValueLayout.Width(storage.FieldType) != null)
                             throw new DecompilerException("Cannot recover an interior native address as a complete scalar field");
                         instruction.SetOperand(i, ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
@@ -430,6 +438,26 @@ public static class MetadataResolver
         }
 
         return changed;
+    }
+
+    // A negative displacement from an exact field address can reach the
+    // owner's declared scalar header. Resolve that storage through the same
+    // byref owner, without extending the addressed field's byte range.
+    private static FieldReference? TryResolveScalarHeader(LocalVariable local, MemoryOperand memory)
+    {
+        if (memory.WidthBits is not (8 or 16 or 32 or 64) || memory.RequiredAlignment != 0
+            || local.Type is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true } owner }
+            || (owner.Attributes & System.Reflection.TypeAttributes.LayoutMask) != System.Reflection.TypeAttributes.SequentialLayout
+            || owner.BaseType?.FullName != "System.ValueType" || NativeReferenceValueCopies.ContainsReferences(owner)
+            || owner.Fields.FirstOrDefault(field => !field.IsStatic && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0) is not
+                { Offset: 0 } header || NativeScalarValueLayout.Width(header.FieldType) is not { } width || memory.WidthBits / 8 > width
+            || owner.GetExtraData<AsmResolver.DotNet.TypeDefinition>("AsmResolverType") is not
+                { IsSequentialLayout: true } managed || managed.BaseType?.FullName != "System.ValueType"
+            || header.GetExtraData<AsmResolver.DotNet.FieldDefinition>("AsmResolverField") is not { } emitted
+            || emitted.DeclaringType != managed || managed.Fields.FirstOrDefault(field => !field.IsStatic) != emitted
+            || emitted.Signature?.FieldType.FullName != header.FieldType.ToTypeSignature().FullName)
+            return null;
+        return new FieldReference(header, local, 0);
     }
 
     private static bool ShouldDeferWideStructChunk(LocalVariable local, MemoryOperand memory, FieldReference resolved,

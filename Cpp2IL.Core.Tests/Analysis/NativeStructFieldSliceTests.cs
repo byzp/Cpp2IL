@@ -250,10 +250,69 @@ public class NativeStructFieldSliceTests
         finally { vector.Fields.Clear(); vector.Fields.AddRange(originalFields); vector.Definition.Bitfield = bitfield; }
     }
 
-    private (AssemblyDefinition Assembly, MethodAnalysisContext Context) Compile(byte[] bytes, bool arithmetic, string? invalid = null, int floatingWidth = 0)
+    [Test]
+    public void AnExactFieldAddressCanReachItsOwnersPrecedingScalarHeader()
+    {
+        RequireNative();
+        var plane = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Plane")!;
+        var fields = plane.Fields.ToArray(); var buffer = fields.Single(field => !field.IsStatic && field.FieldType == vector);
+        var header = fields.Single(field => !field.IsStatic && field.FieldType.FullName == "System.Single");
+        var oldBufferOffset = buffer.OverrideOffset; var oldHeaderOffset = header.OverrideOffset;
+        try
+        {
+            plane.Fields.Clear(); plane.Fields.Add(header); plane.Fields.Add(buffer); header.Offset = 0; buffer.Offset = 4;
+            var bytes = Hex("488d41048950fc8b40fcc3"); var fixture = Compile(bytes, false, receiver: plane);
+            using var cpu = new X86PointerMemoryTests.NativeProgram(bytes); var native = Marshal.GetDelegateForFunctionPointer<Access>(cpu.Address);
+            foreach (var image in Images(fixture.Assembly))
+            {
+                var loaded = R.Assembly.Load(image); var target = loaded.GetType("Tests.Calls")!.GetMethod("Run")!;
+                var bridge = new DynamicMethod("Header", typeof(long), [typeof(IntPtr), typeof(long)], typeof(NativeStructFieldSliceTests).Module, true);
+                var il = bridge.GetILGenerator(); il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Conv_U); il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Call, target); il.Emit(OpCodes.Ret);
+                var recovered = (Access)bridge.CreateDelegate(typeof(Access));
+                foreach (var bits in new long[] { 0, 1, -1, int.MinValue, uint.MaxValue, 0x7fc12345, 0x7f812345, long.MinValue, long.MaxValue })
+                {
+                    var original = Marshal.AllocHGlobal(32); var output = Marshal.AllocHGlobal(32);
+                    try
+                    {
+                        var before = Enumerable.Range(0, 32).Select(n => (byte)(n * 37 + 11)).ToArray();
+                        Marshal.Copy(before, 0, original, before.Length); Marshal.Copy(before, 0, output, before.Length);
+                        Assert.That(recovered(output, bits), Is.EqualTo(native(original, bits)));
+                        var expected = new byte[32]; var observed = new byte[32];
+                        Marshal.Copy(original, expected, 0, 32); Marshal.Copy(output, observed, 0, 32);
+                        Assert.That(observed, Is.EqualTo(expected));
+                    }
+                    finally { Marshal.FreeHGlobal(original); Marshal.FreeHGlobal(output); }
+                }
+            }
+        }
+        finally { plane.Fields.Clear(); plane.Fields.AddRange(fields); buffer.OverrideOffset = oldBufferOffset; header.OverrideOffset = oldHeaderOffset; }
+    }
+
+    [TestCase("before-owner")]
+    [TestCase("wide")]
+    [TestCase("header-offset")]
+    [TestCase("header-type")]
+    public void AFieldDisplacementCannotInventScalarHeaderStorage(string shape)
+    {
+        var plane = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Plane")!;
+        var fields = plane.Fields.ToArray(); var buffer = fields.Single(field => !field.IsStatic && field.FieldType == vector);
+        var header = fields.Single(field => !field.IsStatic && field.FieldType.FullName == "System.Single");
+        var oldBufferOffset = buffer.OverrideOffset; var oldHeaderOffset = header.OverrideOffset;
+        try
+        {
+            plane.Fields.Clear(); plane.Fields.Add(header); plane.Fields.Add(buffer); header.Offset = shape == "header-offset" ? 1 : 0; buffer.Offset = 4;
+            var bytes = Hex("488d4104" + (shape == "wide" ? "488b40fc" : shape == "before-owner" ? "8b40f8" : "8b40fc") + "c3");
+            Assert.That(() => Compile(bytes, false, shape, receiver: plane), Throws.TypeOf<DecompilerException>());
+        }
+        finally { plane.Fields.Clear(); plane.Fields.AddRange(fields); buffer.OverrideOffset = oldBufferOffset; header.OverrideOffset = oldHeaderOffset; }
+    }
+
+    private (AssemblyDefinition Assembly, MethodAnalysisContext Context) Compile(byte[] bytes, bool arithmetic, string? invalid = null, int floatingWidth = 0, TypeAnalysisContext? receiver = null)
     {
         var assembly = new AssemblyDefinition("StructSlices" + Guid.NewGuid().ToString("N"), new Version(1,0,0,0)); var module = new ModuleDefinition("StructSlices.dll", new AssemblyReference("mscorlib", new Version(4,0,0,0))); assembly.Modules.Add(module);
-        var child = Model(vector, "Vector", module); var parent = Model(bounds, "Bounds", module);
+        receiver ??= bounds;
+        var child = Model(vector, "Vector", module); var parent = Model(receiver, "Bounds", module);
+        if (invalid == "header-type") parent.Fields[0].Signature!.FieldType = module.CorLibTypeFactory.Int32;
         if (invalid == "layout") child.Attributes &= ~A.TypeAttributes.LayoutMask;
         if (invalid == "size") child.ClassLayout = new ClassLayout(0, 16);
         if (invalid is "sized-prefix" or "default-size") child.ClassLayout = new ClassLayout(0, 12);
@@ -264,7 +323,7 @@ public class NativeStructFieldSliceTests
         var resultType = arithmetic ? app.SystemTypes.SystemVoidType : floatingWidth == 32 ? app.SystemTypes.SystemSingleType
             : floatingWidth == 64 ? app.SystemTypes.SystemDoubleType : app.SystemTypes.SystemInt64Type;
         var inputType = arithmetic ? app.SystemTypes.SystemInt32Type : app.SystemTypes.SystemInt64Type;
-        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", resultType, R.MethodAttributes.Public | R.MethodAttributes.Static, [new ByRefTypeAnalysisContext(bounds), inputType]);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", resultType, R.MethodAttributes.Public | R.MethodAttributes.Static, [new ByRefTypeAnalysisContext(receiver), inputType]);
         var decoder = N.Decoder.Create(64,new N.ByteArrayCodeReader(bytes)); var native = new List<N.Instruction>(); while (decoder.IP < (ulong)bytes.Length) native.Add(decoder.Decode());
         context.RawBytes = new BinarySlice(bytes); context.ControlFlowGraph = new ISILControlFlowGraph(new X86InstructionSet().ConvertMethodInstructions(context, native)); context.ParameterOperands = [new Register(null,"rcx"),new Register(null,"rdx")];
         StackAnalyzer.Analyze(context); context.ControlFlowGraph.RemoveUnreachableBlocks(); context.DominatorInfo = new DominatorInfo(context.ControlFlowGraph); SsaForm.Build(context); LocalVariables.CreateAll(context); IntegerSliceRecovery.Run(context);
