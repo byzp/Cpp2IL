@@ -484,9 +484,22 @@ public static class IlGenerator
                     break;
                 }
 
-                if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefTarget })
+                if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefTarget } byRefMemory)
                 {
                     LoadLocal(byRefTarget, method, locals);
+                    // A native integer store to float storage copies its bits;
+                    // converting the integer numerically changes the value.
+                    if (!byRefMemory.IsFloatingPoint && IsNativeIntegerValue(instruction.Operands[1])
+                        && byRefMemory.WidthBits > 0 && referent.FullName is "System.Single" or "System.Double")
+                    {
+                        if (byRefMemory.WidthBits is not (8 or 16 or 32 or 64)
+                            || byRefMemory.WidthBits > (referent.FullName == "System.Single" ? 32 : 64))
+                            throw new DecompilerException("Native integer store exceeds floating reference storage");
+                        LoadIntegerBits(instruction.Operands[1], method, locals, writeLine);
+                        instructions.Add(byRefMemory.WidthBits == 64 ? CilOpCodes.Conv_U8 : CilOpCodes.Conv_U4);
+                        instructions.Add(byRefMemory.WidthBits switch { 8 => CilOpCodes.Stind_I1, 16 => CilOpCodes.Stind_I2, 32 => CilOpCodes.Stind_I4, _ => CilOpCodes.Stind_I8 });
+                        break;
+                    }
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, referent);
                     instructions.Add(referent.IsValueType
                         ? new CilInstruction(CilOpCodes.Stobj, referent.ToTypeSignature().ToTypeDefOrRef())

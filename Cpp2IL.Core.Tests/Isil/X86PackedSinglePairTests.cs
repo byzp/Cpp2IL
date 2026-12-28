@@ -28,6 +28,46 @@ public class X86PackedSinglePairTests
         new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
     }
 
+    [TestCase(8, false)] [TestCase(16, false)] [TestCase(32, false)]
+    [TestCase(8, true)] [TestCase(16, true)] [TestCase(32, true)] [TestCase(64, true)]
+    public void IntegerStoresToFloatingReferencesPreserveBitsAndAdjacentStorage(int width, bool wide)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires Linux x64 native execution.");
+        var scalar = wide ? app.SystemTypes.SystemDoubleType : app.SystemTypes.SystemSingleType;
+        var bytes = Convert.FromHexString(width switch { 8 => "8811c3", 16 => "668911c3", 32 => "8911c3", _ => "488911c3" });
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
+            MethodAttributes.Public | MethodAttributes.Static, [new ByRefTypeAnalysisContext(scalar), app.SystemTypes.SystemInt64Type]);
+        Lift(context, bytes);
+        var methods = NativeArrayHelperTests.Compile(context, allowUnsafe: true);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(bytes);
+        var native = Marshal.GetDelegateForFunctionPointer<StoreBits>(cpu.Address);
+        var storage = Marshal.AllocHGlobal(16);
+        try
+        {
+            foreach (var bits in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue, 0x7ff8123456789abcL, 0x1234567887654321L })
+            {
+                for (var offset = 0; offset < 16; offset++) Marshal.WriteByte(storage, offset, 0xa5);
+                native(storage, bits);
+                var expected = wide ? unchecked((ulong)Marshal.ReadInt64(storage)) : unchecked((uint)Marshal.ReadInt32(storage));
+                foreach (var method in methods)
+                {
+                    object[] arguments = [wide ? BitConverter.Int64BitsToDouble(unchecked((long)0xa5a5a5a5a5a5a5a5UL))
+                        : (object)BitConverter.Int32BitsToSingle(unchecked((int)0xa5a5a5a5)), bits];
+                    method.Invoke(null, arguments);
+                    var actual = wide ? unchecked((ulong)BitConverter.DoubleToInt64Bits((double)arguments[0]))
+                        : unchecked((uint)BitConverter.SingleToInt32Bits((float)arguments[0]));
+                    Assert.That(actual, Is.EqualTo(expected));
+                }
+                for (var offset = width / 8; offset < 16; offset++) Assert.That(Marshal.ReadByte(storage, offset), Is.EqualTo(0xa5));
+            }
+        }
+        finally { Marshal.FreeHGlobal(storage); }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void StoreBits(IntPtr storage, long bits);
+
     [TestCase(false, false)]
     [TestCase(true, false)]
     [TestCase(false, true)]
