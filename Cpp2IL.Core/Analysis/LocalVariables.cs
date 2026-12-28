@@ -695,81 +695,130 @@ public static class LocalVariables
         return zeros;
     }
 
-    // A single propagation sweep over every move and phi. Returns whether it filled in any type.
+    // Reach a type fixpoint along local dependencies before rerunning the more
+    // expensive metadata passes. Backward copy chains otherwise need one full
+    // method scan per link, even though only a few instructions change.
     private static bool PropagateTypesOnce(MethodAnalysisContext method, HashSet<LocalVariable> singleDefLocals)
     {
-        var changed = false;
         var zeroConstants = FindZeroConstantLocals(method.ControlFlowGraph!);
-
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        var instructions = method.ControlFlowGraph!.Instructions;
+        var locals = new LocalVariable[instructions.Count][];
+        var dependents = new Dictionary<LocalVariable, List<int>>();
+        var knownTypes = new Dictionary<LocalVariable, TypeAnalysisContext?>();
+        var queued = new bool[instructions.Count];
+        var work = new Queue<int>();
+        for (var index = 0; index < instructions.Count; index++)
         {
-            switch (instruction.OpCode)
+            var referenced = new List<LocalVariable>();
+            instructions[index].ForEachAllLocal(referenced, static (local, list) =>
             {
-                case OpCode.VectorCompose:
-                    if (instruction.Operands is [LocalVariable vector, LocalVariable { Type: { } layout }, _, _, _, _])
-                        // The complete native register has the layout of its
-                        // capture. A scalar call formal only consumes low bits
-                        // and must not replace the register's physical type.
-                        changed |= SetExactReturnType(vector, layout);
-                    break;
-                case OpCode.Box:
-                    if (instruction.Operands is [LocalVariable boxedDest, ..])
-                        changed |= SetTypeIfUnknown(boxedDest, method.AppContext.SystemTypes.SystemObjectType);
-                    break;
-                case OpCode.IntegerInsert:
-                    // A partial-width write (e.g. `mov eax, 0; seto al`) preserves upper integer bits of its
-                    // previous value; if the previous value is defined by a full-width immediate/zero write
-                    // and left untyped, type it as Int64 without ever typing uninitialized registers.
-                    if (instruction.Operands is [_, LocalVariable { Type: null } prevInt, _, Immediate { Value: < 32 }, _]
-                        && singleDefLocals.Contains(prevInt)
-                        && method.ControlFlowGraph!.Instructions.Any(def => ReferenceEquals(def.Destination, prevInt)
-                            && (def is { OpCode: OpCode.Move, Operands: [_, Immediate] }
-                                || def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })))
-                        changed |= SetTypeIfUnknown(prevInt, method.AppContext.SystemTypes.SystemInt64Type);
-                    break;
-                case OpCode.Move:
-                    changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals, zeroConstants);
-                    break;
-                case OpCode.Phi:
-                    changed |= PropagatePhi(instruction, singleDefLocals, zeroConstants);
-                    break;
-                case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
-                    changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
-                    break;
-                case OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
-                    or OpCode.DivideWideUnsigned or OpCode.DivideWideSigned:
-                    if (instruction.Destination is LocalVariable { Type: null } high)
-                    {
-                        high.Type = method.AppContext.SystemTypes.SystemInt64Type;
-                        changed = true;
-                    }
-                    if (instruction.OpCode is OpCode.DivideWideUnsigned or OpCode.DivideWideSigned)
-                        foreach (var operand in instruction.Operands.Skip(1).Take(3).OfType<LocalVariable>().Where(local => local.Type == null))
-                        {
-                            operand.Type = method.AppContext.SystemTypes.SystemInt64Type;
-                            changed = true;
-                        }
-                    break;
-                case OpCode.Divide or OpCode.Modulo:
-                    changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
-                    break;
-                case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
-                    or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
-                    if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
-                        && instruction.Destination is LocalVariable { Type: null } boolean
-                        && instruction.Operands.Skip(1).All(o => o is LocalVariable { Type.FullName: "System.Boolean" }))
-                    {
-                        boolean.Type = method.AppContext.SystemTypes.SystemBooleanType;
-                        changed = true;
-                    }
-                    changed |= PropagateIntegerResult(instruction, method);
-                    break;
+                if (!list.Contains(local)) list.Add(local);
+            });
+            locals[index] = referenced.ToArray();
+            foreach (var local in referenced)
+            {
+                if (!dependents.TryGetValue(local, out var uses)) dependents[local] = uses = [];
+                uses.Add(index);
+                knownTypes[local] = local.Type;
             }
+            work.Enqueue(index);
+            queued[index] = true;
+        }
+
+        var changed = false;
+        var visits = 0L;
+        while (work.Count > 0)
+        {
+            if (MaxTypePropagationLoopCount != -1 && ++visits > (long)instructions.Count * MaxTypePropagationLoopCount)
+                throw new DecompilerException($"Type propagation not settling! (exceeded {MaxTypePropagationLoopCount} visits per instruction)");
+            var index = work.Dequeue();
+            queued[index] = false;
+            if (!PropagateInstructionTypes(instructions[index], method, singleDefLocals, zeroConstants)) continue;
+            changed = true;
+            foreach (var local in locals[index])
+            {
+                if (ReferenceEquals(knownTypes[local], local.Type)) continue;
+                knownTypes[local] = local.Type;
+                foreach (var dependent in dependents[local])
+                {
+                    if (queued[dependent]) continue;
+                    work.Enqueue(dependent);
+                    queued[dependent] = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static bool PropagateInstructionTypes(Instruction instruction, MethodAnalysisContext method,
+        HashSet<LocalVariable> singleDefLocals, HashSet<LocalVariable> zeroConstants)
+    {
+        var changed = false;
+        switch (instruction.OpCode)
+        {
+            case OpCode.VectorCompose:
+                if (instruction.Operands is [LocalVariable vector, LocalVariable { Type: { } layout }, _, _, _, _])
+                    // The complete native register has the layout of its
+                    // capture. A scalar call formal only consumes low bits
+                    // and must not replace the register's physical type.
+                    changed |= SetExactReturnType(vector, layout);
+                break;
+            case OpCode.Box:
+                if (instruction.Operands is [LocalVariable boxedDest, ..])
+                    changed |= SetTypeIfUnknown(boxedDest, method.AppContext.SystemTypes.SystemObjectType);
+                break;
+            case OpCode.IntegerInsert:
+                // A partial-width write (e.g. `mov eax, 0; seto al`) preserves upper integer bits of its
+                // previous value; if the previous value is defined by a full-width immediate/zero write
+                // and left untyped, type it as Int64 without ever typing uninitialized registers.
+                if (instruction.Operands is [_, LocalVariable { Type: null } prevInt, _, Immediate { Value: < 32 }, _]
+                    && singleDefLocals.Contains(prevInt)
+                    && method.ControlFlowGraph!.Instructions.Any(def => ReferenceEquals(def.Destination, prevInt)
+                        && (def is { OpCode: OpCode.Move, Operands: [_, Immediate] }
+                            || def is { OpCode: OpCode.IntegerInsert, Operands: [_, _, Immediate, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })))
+                    changed |= SetTypeIfUnknown(prevInt, method.AppContext.SystemTypes.SystemInt64Type);
+                break;
+            case OpCode.Move:
+                changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes, singleDefLocals, zeroConstants);
+                break;
+            case OpCode.Phi:
+                changed |= PropagatePhi(instruction, singleDefLocals, zeroConstants);
+                break;
+            case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
+                changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
+                break;
+            case OpCode.MultiplyLow or OpCode.MultiplyHighSigned or OpCode.MultiplyHighUnsigned
+                or OpCode.DivideWideUnsigned or OpCode.DivideWideSigned:
+                if (instruction.Destination is LocalVariable { Type: null } high)
+                {
+                    high.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                    changed = true;
+                }
+                if (instruction.OpCode is OpCode.DivideWideUnsigned or OpCode.DivideWideSigned)
+                    foreach (var operand in instruction.Operands.Skip(1).Take(3).OfType<LocalVariable>().Where(local => local.Type == null))
+                    {
+                        operand.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                        changed = true;
+                    }
+                break;
+            case OpCode.Divide or OpCode.Modulo:
+                changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
+                break;
+            case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
+                or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
+                if (instruction.OpCode is OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
+                    && instruction.Destination is LocalVariable { Type: null } boolean
+                    && instruction.Operands.Skip(1).All(o => o is LocalVariable { Type.FullName: "System.Boolean" }))
+                {
+                    boolean.Type = method.AppContext.SystemTypes.SystemBooleanType;
+                    changed = true;
+                }
+                changed |= PropagateIntegerResult(instruction, method);
+                break;
         }
 
         return changed;
     }
-
     // A local assigned a float/double literal (a lifted rodata constant load) is that float type
     private static void SeedFloatLiterals(MethodAnalysisContext method)
     {
