@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -142,8 +143,22 @@ internal static class NonNullReceiverProof
         }
     }
 
-    private static bool IsReference(LocalVariable value) => value.Type is { IsValueType: false }
-        and not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext
+    private static bool IsReference(LocalVariable value) => value.Type is GenericParameterTypeAnalysisContext parameter
+        ? IsReferenceParameter(parameter, []) : value.Type is { IsValueType: false }
+        and not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext
             or RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
             or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext);
+
+    private static bool IsReferenceParameter(GenericParameterTypeAnalysisContext parameter, HashSet<GenericParameterTypeAnalysisContext> visited)
+    {
+        if ((parameter.Attributes & GenericParameterAttributes.NotNullableValueTypeConstraint) != 0 || !visited.Add(parameter)) return false;
+        if ((parameter.Attributes & GenericParameterAttributes.ReferenceTypeConstraint) != 0) return true;
+        return parameter.ConstraintTypes.Any(constraint => constraint is GenericParameterTypeAnalysisContext parent
+            ? IsReferenceParameter(parent, visited) : IsReferenceClass(constraint));
+    }
+
+    private static bool IsReferenceClass(TypeAnalysisContext type) => type is GenericInstanceTypeAnalysisContext generic
+        ? IsReferenceClass(generic.GenericType)
+        : type is not ReferencedTypeAnalysisContext && !type.IsValueType && !type.IsInterface
+            && !(type.Namespace == "System" && type.Name is "Object" or "ValueType" or "Enum");
 }
