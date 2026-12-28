@@ -161,6 +161,12 @@ internal static class NativeStackByRefLocals
         var regions = new List<Region>();
         var rawTargetMap = calls.Where(c => c.IsRawGeneric || c.Call.NativeArgumentRegisters != null).ToDictionary(c => c.Call, c => c.Target);
         var boxCallMap = boxCalls.ToDictionary(b => b.Call, b => b.BoxedType);
+        var reusedArguments = calls.SelectMany(pair => ManagedArguments(method, pair.Call, pair.Target)
+                .Select(argument => (Call: pair.Call, argument.Operand,
+                    Type: argument.IsReceiver ? argument.Type : (argument.Type as ByRefTypeAnalysisContext)?.ElementType)))
+            .Where(argument => argument.Type is { IsValueType: true, IsEnumType: false })
+            .Select(argument => (argument.Call, argument.Operand, argument.Type!)).ToArray();
+        NativeReusedArgumentStorage.Bind(method, reusedArguments, states);
 
         foreach (var (boxCall, boxedType) in boxCalls)
             TryAddCandidate(boxCall.Operands[3], boxedType, states[boxCall]);
