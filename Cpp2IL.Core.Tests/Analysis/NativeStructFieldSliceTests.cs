@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
@@ -195,12 +196,68 @@ public class NativeStructFieldSliceTests
         finally { first.OverrideFieldType = original; second.OverrideOffset = originalOffset; }
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ADeclaredScalarInSizedStoragePreservesItsBitsAndAllReservedBytes(bool alias)
+    {
+        RequireNative();
+        var originalFields = vector.Fields.ToArray(); var bitfield = vector.Definition!.Bitfield;
+        try
+        {
+            vector.Fields.Clear(); vector.Fields.Add(originalFields.First(field => !field.IsStatic)); vector.Definition.Bitfield &= ~(1u << 11);
+            var bytes = Hex(alias ? "488d410c89108b00c3" : "89510c8b410cc3");
+            var fixture = Compile(bytes, false, "sized-prefix");
+            using var cpu = new X86PointerMemoryTests.NativeProgram(bytes); var native = Marshal.GetDelegateForFunctionPointer<Access>(cpu.Address);
+            foreach (var image in Images(fixture.Assembly))
+            {
+                var loaded = R.Assembly.Load(image); var target = loaded.GetType("Tests.Calls")!.GetMethod("Run")!;
+                var bridge = new DynamicMethod("Access", typeof(long), [typeof(IntPtr), typeof(long)], typeof(NativeStructFieldSliceTests).Module, true);
+                var il = bridge.GetILGenerator(); il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Conv_U); il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Call, target); il.Emit(OpCodes.Ret);
+                var recovered = (Access)bridge.CreateDelegate(typeof(Access));
+                foreach (var bits in new long[] { 0, 1, -1, int.MinValue, uint.MaxValue, 0x7fc12345, 0x7f812345, long.MinValue, long.MaxValue })
+                {
+                    var original = Marshal.AllocHGlobal(32); var output = Marshal.AllocHGlobal(32);
+                    try
+                    {
+                        var before = Enumerable.Range(0, 32).Select(n => (byte)(n * 37 + 11)).ToArray();
+                        Marshal.Copy(before, 0, original, before.Length); Marshal.Copy(before, 0, output, before.Length);
+                        Assert.That(recovered(output, bits), Is.EqualTo(native(original, bits)));
+                        var expected = new byte[32]; var observed = new byte[32];
+                        Marshal.Copy(original, expected, 0, 32); Marshal.Copy(output, observed, 0, 32);
+                        Assert.That(observed, Is.EqualTo(expected), "the declared scalar is the only modified byte range");
+                    }
+                    finally { Marshal.FreeHGlobal(original); Marshal.FreeHGlobal(output); }
+                }
+            }
+        }
+        finally { vector.Fields.Clear(); vector.Fields.AddRange(originalFields); vector.Definition.Bitfield = bitfield; }
+    }
+
+    [TestCase("default-size", 0)]
+    [TestCase("sized-prefix-wrong-size", 0)]
+    [TestCase("sized-prefix", 4)]
+    [TestCase("sized-prefix", 8)]
+    [TestCase("sized-prefix", 0, true)]
+    public void SizedStorageDoesNotMakeItsReservedBytesIntoDeclaredScalars(string shape, int offset, bool wide = false)
+    {
+        var originalFields = vector.Fields.ToArray(); var bitfield = vector.Definition!.Bitfield;
+        try
+        {
+            vector.Fields.Clear(); vector.Fields.Add(originalFields.First(field => !field.IsStatic));
+            if (shape != "default-size") vector.Definition.Bitfield &= ~(1u << 11);
+            Assert.That(() => Compile(Hex((wide ? "488b41" : "8b41") + (12 + offset).ToString("x2") + "c3"), false, shape), Throws.TypeOf<DecompilerException>());
+        }
+        finally { vector.Fields.Clear(); vector.Fields.AddRange(originalFields); vector.Definition.Bitfield = bitfield; }
+    }
+
     private (AssemblyDefinition Assembly, MethodAnalysisContext Context) Compile(byte[] bytes, bool arithmetic, string? invalid = null, int floatingWidth = 0)
     {
         var assembly = new AssemblyDefinition("StructSlices" + Guid.NewGuid().ToString("N"), new Version(1,0,0,0)); var module = new ModuleDefinition("StructSlices.dll", new AssemblyReference("mscorlib", new Version(4,0,0,0))); assembly.Modules.Add(module);
         var child = Model(vector, "Vector", module); var parent = Model(bounds, "Bounds", module);
         if (invalid == "layout") child.Attributes &= ~A.TypeAttributes.LayoutMask;
         if (invalid == "size") child.ClassLayout = new ClassLayout(0, 16);
+        if (invalid is "sized-prefix" or "default-size") child.ClassLayout = new ClassLayout(0, 12);
+        if (invalid == "sized-prefix-wrong-size") child.ClassLayout = new ClassLayout(0, 16);
         if (invalid == "packing") child.ClassLayout = new ClassLayout(1, 0);
         if (invalid == "order") { var first = child.Fields[0]; child.Fields.Remove(first); child.Fields.Add(first); }
         var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);

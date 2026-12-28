@@ -93,7 +93,7 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
         var width = memory.WidthBits / 8;
         if (memory.WidthBits is not (8 or 16 or 32 or 64) || byteOffset < 0 || size is <= 0 or > 4096
             || (long)byteOffset + width > size)
-            throw new DecompilerException("Native scalar field slice exceeds its storage");
+            throw new DecompilerException($"Native scalar field slice exceeds its storage: {storage.DeclaringType.FullName}.{storage.Name}, offset {byteOffset}, width {width}, size {size}");
         var useManagedFieldPath = NativeReferenceValueCopies.ContainsReferences(storage.FieldType)
             || storage.FieldType is GenericInstanceTypeAnalysisContext
             || (size > 8 && NativeStackValueArguments.HasNestedAutoOrGenericLayout(storage.FieldType));
@@ -120,6 +120,26 @@ internal sealed class NativeScalarFieldAccessAnalysisContext : InjectedFieldAnal
                 throw new DecompilerException("Cannot recover an interior native scalar slice within managed reference storage");
             var access = Create(storage, memory);
             return new NativeScalarFieldAccessAnalysisContext(storage, access.FieldType, width, 0, memory.ClearUpper32, path, byteOffset);
+        }
+        // A sized sequential value may declare one scalar at its start and
+        // reserve trailing storage (as a compiler fixed buffer does). Access
+        // that declared scalar through its field, without treating the rest
+        // of the reserved bytes as defined scalar fields.
+        if (byteOffset == 0 && size > 8 && storage.FieldType.Definition is { ClassSizeIsDefault: false }
+            && (storage.FieldType.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.SequentialLayout
+            && storage.FieldType.BaseType?.FullName == "System.ValueType"
+            && storage.FieldType.GetExtraData<AsmResolver.DotNet.TypeDefinition>("AsmResolverType") is
+                { IsSequentialLayout: true, ClassLayout: { } sizedLayout } managed && sizedLayout.ClassSize == size
+            && managed.BaseType?.FullName == "System.ValueType"
+            && storage.FieldType.Fields.Where(field => !field.IsStatic && (field.Attributes & FieldAttributes.Literal) == 0).ToArray() is
+                [{ Offset: 0 } first] && NativeScalarValueLayout.Width(first.FieldType) is { } firstWidth && width <= firstWidth
+            && first.GetExtraData<AsmResolver.DotNet.FieldDefinition>("AsmResolverField") is { } emitted
+            && emitted.DeclaringType == managed && managed.Fields.Where(field => !field.IsStatic).ToArray() is [var declared]
+            && ReferenceEquals(declared, emitted)
+            && emitted.Signature?.FieldType.FullName == first.FieldType.FullName)
+        {
+            var access = Create(storage, memory);
+            return new NativeScalarFieldAccessAnalysisContext(storage, access.FieldType, width, 0, memory.ClearUpper32, [first], byteOffset);
         }
         if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(storage.FieldType, true, out var autoPlan))
         {
