@@ -404,23 +404,14 @@ public static class IlGenerator
                             if (DestinationType(instruction.Operands[1]) is { } refSrcType
                                 && NativeMethodInfoDispatchRecovery.SameType(refSrcType, scalar.Storage.FieldType))
                             {
-                                if (scalar.Storage.IsStatic)
-                                {
-                                    LoadOperand(instruction.Operands[1], method, locals, writeLine, scalar.Storage.FieldType);
-                                    instructions.Add(CilOpCodes.Stsfld, scalar.Storage.ToFieldDescriptor());
-                                }
-                                else
-                                {
-                                    LoadLocal(field.Local, method, locals);
-                                    LoadOperand(instruction.Operands[1], method, locals, writeLine, scalar.Storage.FieldType);
-                                    instructions.Add(CilOpCodes.Stfld, scalar.Storage.ToFieldDescriptor());
-                                }
+                                LoadOperand(instruction.Operands[1], method, locals, writeLine, scalar.Storage.FieldType);
+                                StoreToOperand(new FieldReference(scalar.Storage, field.Local, scalar.Storage.Offset), method, locals, writeLine);
                                 break;
                             }
-                            LoadScalarFieldParentAddress(field, method, locals);
                             var leafField = scalar.FieldPath[^1];
+                            LoadManagedReferenceLeafAddress(field, method, locals);
                             LoadOperand(instruction.Operands[1], method, locals, writeLine, leafField.FieldType);
-                            instructions.Add(CilOpCodes.Stfld, leafField.ToFieldDescriptor());
+                            instructions.Add(CilOpCodes.Stind_Ref);
                             break;
                         }
                         if (TryStorePrivateScalarField(field, instruction.Operands[1], method, locals, writeLine)) break;
@@ -2421,9 +2412,10 @@ public static class IlGenerator
                 LoadNativeMemoryAddress(stackAddress, method, locals, writeLine, addressType);
                 break;
             case AddressOf { Target: FieldReference addressedField }:
-                if (addressedField.Field is NativeScalarFieldAccessAnalysisContext)
+                if (addressedField.Field is NativeScalarFieldAccessAnalysisContext addressedScalar)
                 {
-                    LoadScalarFieldAddress(addressedField, method, locals);
+                    if (addressedScalar.IsManagedReferenceLeaf) LoadManagedReferenceLeafAddress(addressedField, method, locals);
+                    else LoadScalarFieldAddress(addressedField, method, locals);
                     break;
                 }
                 if (addressedField.Field is NativeAggregateFieldAnalysisContext)
@@ -2468,8 +2460,17 @@ public static class IlGenerator
                 {
                     if (scalarAccess.IsManagedReferenceLeaf)
                     {
-                        LoadScalarFieldParentAddress(field, method, locals);
-                        instructions.Add(CilOpCodes.Ldfld, scalarAccess.FieldPath[^1].ToFieldDescriptor());
+                        LoadScalarFieldParentAddress(field, method, locals, allowCopy: true);
+                        var referenceLeaf = scalarAccess.FieldPath[^1];
+                        if (NativePropertyFieldReads.IsPrivateOutsideOwner(referenceLeaf, method))
+                        {
+                            var copy = NativePropertyFieldReads.StorageHelper(referenceLeaf, false);
+                            var getter = copy == null ? NativePropertyFieldReads.FindGetter(referenceLeaf, method) : null;
+                            if (copy == null && getter == null)
+                                throw new DecompilerException("Cannot recover an inaccessible managed reference field read");
+                            instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? copy!);
+                        }
+                        else instructions.Add(CilOpCodes.Ldfld, referenceLeaf.ToFieldDescriptor());
                         break;
                     }
                     var pinned = LoadScalarFieldAddress(field, method, locals, true, true);
@@ -2781,15 +2782,68 @@ public static class IlGenerator
         body.Instructions.Add(wide ? CilOpCodes.Ldind_R8 : CilOpCodes.Ldind_R4);
     }
 
-    private static void LoadScalarFieldParentAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    private static void LoadScalarFieldParentAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals,
+        bool allowCopy = false)
     {
         var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
-        var storage = access.Storage;
-        if (!storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
-        method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
-        for (var index = 0; index < access.FieldPath.Count - 1; index++)
-            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, access.FieldPath[index].ToFieldDescriptor());
+        if (!access.Storage.IsStatic) LoadFieldOwner(field.Local, method, locals);
+        Address(access.Storage);
+        foreach (var component in access.FieldPath.Take(access.FieldPath.Count - 1)) Address(component);
+
+        void Address(FieldAnalysisContext component)
+        {
+            var il = method.CilMethodBody!.Instructions;
+            var emitted = component.GetExtraData<FieldDefinition>("AsmResolverField")!;
+            if (emitted.IsInitOnly && !CanAddressReadonlyField(emitted, method))
+            {
+                if (!allowCopy) throw new DecompilerException("Cannot expose readonly managed reference parent storage for mutation");
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(component, method))
+                {
+                    var readonlyCopy = NativePropertyFieldReads.StorageHelper(component, false);
+                    var getter = readonlyCopy == null ? NativePropertyFieldReads.FindGetter(component, method) : null;
+                    if (readonlyCopy == null && getter == null)
+                        throw new DecompilerException("Cannot recover an inaccessible readonly managed reference parent field");
+                    il.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? readonlyCopy!);
+                }
+                else il.Add(component.IsStatic ? CilOpCodes.Ldsfld : CilOpCodes.Ldfld, component.ToFieldDescriptor());
+                var readonlyLocal = new CilLocalVariable(component.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(readonlyLocal);
+                il.Add(CilOpCodes.Stloc, readonlyLocal); il.Add(CilOpCodes.Ldloca, readonlyLocal);
+                return;
+            }
+            if (!NativePropertyFieldReads.IsPrivateOutsideOwner(component, method))
+            {
+                il.Add(component.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, component.ToFieldDescriptor());
+                return;
+            }
+            var address = NativePropertyFieldReads.StorageHelper(component, true);
+            var copy = address == null && allowCopy ? NativePropertyFieldReads.StorageHelper(component, false) : null;
+            if (address == null && copy == null)
+                throw new DecompilerException("Cannot recover an inaccessible managed reference parent field");
+            il.Add(CilOpCodes.Call, address ?? copy!);
+            if (address != null) return;
+            var local = new CilLocalVariable(component.FieldType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(local);
+            il.Add(CilOpCodes.Stloc, local); il.Add(CilOpCodes.Ldloca, local);
+        }
     }
+
+    private static void LoadManagedReferenceLeafAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var leaf = ((NativeScalarFieldAccessAnalysisContext)field.Field).FieldPath[^1];
+        var emitted = leaf.GetExtraData<FieldDefinition>("AsmResolverField")!;
+        if (emitted.IsInitOnly && !CanAddressReadonlyField(emitted, method))
+            throw new DecompilerException("Cannot expose readonly managed reference field storage for mutation");
+        LoadScalarFieldParentAddress(field, method, locals);
+        if (NativePropertyFieldReads.IsPrivateOutsideOwner(leaf, method))
+        {
+            if (NativePropertyFieldReads.StorageHelper(leaf, true) is not { } address)
+                throw new DecompilerException("Cannot recover an inaccessible managed reference field address");
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, address);
+        }
+        else method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, leaf.ToFieldDescriptor());
+    }
+
+    private static bool CanAddressReadonlyField(FieldDefinition field, MethodDefinition method) =>
+        ReferenceEquals(method.DeclaringType, field.DeclaringType) && method.Name == (field.IsStatic ? ".cctor" : ".ctor");
 
     private static void LoadPrivateFieldStorage(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, bool address)
     {
@@ -3606,9 +3660,9 @@ public static class IlGenerator
                     {
                         var refVal = new CilLocalVariable(scalar.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(refVal);
                         instructions.Add(CilOpCodes.Stloc, refVal);
-                        LoadScalarFieldParentAddress(field, method, locals);
+                        LoadManagedReferenceLeafAddress(field, method, locals);
                         instructions.Add(CilOpCodes.Ldloc, refVal);
-                        instructions.Add(CilOpCodes.Stfld, scalar.FieldPath[^1].ToFieldDescriptor());
+                        instructions.Add(CilOpCodes.Stind_Ref);
                         break;
                     }
                     var value = new CilLocalVariable(scalar.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(value);
