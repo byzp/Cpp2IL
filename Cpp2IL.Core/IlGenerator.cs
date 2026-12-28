@@ -2461,6 +2461,19 @@ public static class IlGenerator
             case FieldReference field:
                 if (field.Field is NativeScalarFieldAccessAnalysisContext scalarAccess)
                 {
+                    // A complete native word consumed as its actual value type
+                    // is a typed field copy. Loading integer bits instead would
+                    // invent a numeric-to-struct conversion in IL/CSharp, and
+                    // taking a readonly field address is unnecessary for a read.
+                    if (scalarAccess.FieldPath.Count == 0
+                        && expectedType != null && NativeMethodInfoDispatchRecovery.SameType(expectedType, scalarAccess.Storage.FieldType)
+                        && NativeScalarValueLayout.MemoryWidth(scalarAccess.Storage.FieldType) is { } valueWidth)
+                    {
+                        if (scalarAccess.ByteOffset != 0 || scalarAccess.ClearUpper32 || valueWidth != scalarAccess.WidthBytes * 8)
+                            throw new DecompilerException("Native scalar field read does not provide a complete managed value");
+                        LoadFieldValue(new FieldReference(scalarAccess.Storage, field.Local, scalarAccess.Storage.Offset), method, locals);
+                        break;
+                    }
                     if (scalarAccess.IsManagedReferenceLeaf)
                     {
                         if (expectedType != null && !NativeReferenceValueCopies.IsReference(expectedType))
@@ -2547,15 +2560,7 @@ public static class IlGenerator
                     if (!span.FloatingRead) instructions.Add(CilOpCodes.Conv_U8);
                     break;
                 }
-                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
-                    LoadPrivateFieldStorage(field, method, locals, false);
-                else if (field.Field.IsStatic)
-                    instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
-                else
-                {
-                    LoadFieldOwner(field.Local, method, locals);
-                    instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
-                }
+                LoadFieldValue(field, method, locals);
                 if (expectedType?.FullName is "System.Int64" or "System.UInt64" && field.Field.FieldType.FullName == "System.Byte")
                     instructions.Add(CilOpCodes.Conv_U8);
                 break;
@@ -2893,6 +2898,17 @@ public static class IlGenerator
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? helper!);
     }
 
+    private static void LoadFieldValue(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method)) LoadPrivateFieldStorage(field, method, locals, false);
+        else if (field.Field.IsStatic) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
+        else
+        {
+            LoadFieldOwner(field.Local, method, locals);
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
+        }
+    }
+
     private static void LoadFieldOwner(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
         // A value-type receiver lives in its local or argument storage. Loading
@@ -2914,7 +2930,14 @@ public static class IlGenerator
     {
         var access = (NativeScalarFieldAccessAnalysisContext)field.Field;
         var storage = access.Storage;
-        if (NativePropertyFieldReads.IsPrivateOutsideOwner(storage, method))
+        if (storage.GetFieldDefinition() is { IsInitOnly: true } readonlyStorage && !CanAddressReadonlyField(readonlyStorage, method))
+        {
+            if (!allowGetterCopy) throw new DecompilerException("Cannot expose readonly scalar field storage for mutation");
+            LoadFieldValue(new FieldReference(storage, field.Local, storage.Offset), method, locals);
+            var copy = new CilLocalVariable(storage.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(copy);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, copy); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, copy);
+        }
+        else if (NativePropertyFieldReads.IsPrivateOutsideOwner(storage, method))
         {
             var address = NativePropertyFieldReads.StorageHelper(storage, true);
             var helper = address ?? (allowGetterCopy ? NativePropertyFieldReads.StorageHelper(storage, false) : null);
