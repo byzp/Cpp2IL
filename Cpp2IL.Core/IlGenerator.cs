@@ -2469,10 +2469,34 @@ public static class IlGenerator
                             var copy = NativePropertyFieldReads.StorageHelper(referenceLeaf, false);
                             var getter = copy == null ? NativePropertyFieldReads.FindGetter(referenceLeaf, method) : null;
                             if (copy == null && getter == null)
-                                throw new DecompilerException("Cannot recover an inaccessible managed reference field read");
-                            instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? copy!);
+                            {
+                                if (!NativePropertyFieldReads.IsSingleReferenceStorage(referenceLeaf))
+                                    throw new DecompilerException("Cannot recover an inaccessible managed reference field read");
+                                // A value containing exactly one native/CLR
+                                // reference has that reference at offset zero.
+                                // Reinterpret its managed address, preserving
+                                // GC tracking without a private field access.
+                                var from = new GenericParameterSignature(GenericParameterType.Method, 0).MakeByReferenceType();
+                                var to = new GenericParameterSignature(GenericParameterType.Method, 1).MakeByReferenceType();
+                                var api = module.DefaultImporter.ImportType(typeof(System.Runtime.CompilerServices.Unsafe))
+                                    .CreateMemberReference("As", MethodSignature.CreateStatic(to, 2, [from]));
+                                instructions.Add(CilOpCodes.Call, api.MakeGenericInstanceMethod([referenceLeaf.DeclaringType.ToTypeSignature(), referenceLeaf.FieldType.ToTypeSignature()]));
+                                instructions.Add(CilOpCodes.Ldind_Ref);
+                            }
+                            else instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? copy!);
                         }
                         else instructions.Add(CilOpCodes.Ldfld, referenceLeaf.ToFieldDescriptor());
+                        break;
+                    }
+                    if (expectedType?.FullName is "System.Single" or "System.Double"
+                        && scalarAccess.FieldType.FullName is not ("System.Single" or "System.Double"))
+                    {
+                        var bytes = expectedType.FullName == "System.Single" ? 4 : 8;
+                        if (scalarAccess.WidthBytes != bytes)
+                            throw new DecompilerException("Native scalar field bits do not supply the floating consumer width");
+                        var floatPin = LoadScalarFieldAddress(field, method, locals, true, true);
+                        instructions.Add(bytes == 4 ? CilOpCodes.Ldind_R4 : CilOpCodes.Ldind_R8);
+                        ReleaseScalarFieldPin(floatPin, method, expectedType.ToTypeSignature());
                         break;
                     }
                     var pinned = LoadScalarFieldAddress(field, method, locals, true, true);
@@ -2803,7 +2827,7 @@ public static class IlGenerator
         void Address(FieldAnalysisContext component)
         {
             var il = method.CilMethodBody!.Instructions;
-            var emitted = component.GetExtraData<FieldDefinition>("AsmResolverField")!;
+            var emitted = component.GetFieldDefinition();
             if (emitted.IsInitOnly && !CanAddressReadonlyField(emitted, method))
             {
                 if (!allowCopy) throw new DecompilerException("Cannot expose readonly managed reference parent storage for mutation");
@@ -2839,7 +2863,7 @@ public static class IlGenerator
     private static void LoadManagedReferenceLeafAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
         var leaf = ((NativeScalarFieldAccessAnalysisContext)field.Field).FieldPath[^1];
-        var emitted = leaf.GetExtraData<FieldDefinition>("AsmResolverField")!;
+        var emitted = leaf.GetFieldDefinition();
         if (emitted.IsInitOnly && !CanAddressReadonlyField(emitted, method))
             throw new DecompilerException("Cannot expose readonly managed reference field storage for mutation");
         LoadScalarFieldParentAddress(field, method, locals);

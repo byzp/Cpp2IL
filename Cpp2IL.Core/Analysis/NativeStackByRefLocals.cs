@@ -57,6 +57,14 @@ internal static class NativeStackByRefLocals
             if (!ins.IsCall || ins.Operands.Count == 0)
                 continue;
 
+            if (ins.NativeArgumentRegisters != null && ins.Operands[0] is MethodAnalysisContext resolved
+                && method.AppContext.InstructionSet.CallingConventionResolver is { } rawConvention
+                && rawConvention.HasRawArgumentLayout(ins, method.AppContext))
+            {
+                calls.Add((ins, resolved, true));
+                continue;
+            }
+
             // Composite/non-scalar boxing (`il2cpp_value_box(TypeInfo(T), &stackSlot)`):
             // scalar types (1/2/4/8B primitives/enums) stay with NativeBoxedStackStorage.
             if (ins.OpCode == OpCode.Call && ins.Operands.Count >= 4 && !ins.IsVirtualCall && !ins.HasNativeReturnBuffer && !ins.IsNonReturning
@@ -125,39 +133,47 @@ internal static class NativeStackByRefLocals
                 }
                 if (methodInfoStates.TryGetValue(ins, out var st)
                     && ResolveSharedGenericByMethodInfo(method, ins, genAddr.UnsignedValue, st) is { } concreteTarget)
+                {
+                    var convention = method.AppContext.InstructionSet.CallingConventionResolver!;
+                    if (convention.ReturnsViaHiddenBufferInCaller(concreteTarget, method)
+                        && ins.OpCode == OpCode.Call && ins.Destination is Register result
+                        && result.Name == convention.ReturnRegister(concreteTarget).Name
+                        && convention.HasCompleteRawArgumentsInCaller(ins, concreteTarget, method))
+                    {
+                        // Resolve before SSA so the complete native output
+                        // and the value-type receiver have separate storage.
+                        convention.RemapRawArgumentsInCaller(ins, concreteTarget, method);
+                        if (ins.NativeArgumentRegisters == null && ins.HasNativeReturnBuffer)
+                            ins.SetOperand(0, concreteTarget);
+                    }
                     calls.Add((ins, concreteTarget, true));
+                }
             }
         }
         if (calls.Count == 0 && boxCalls.Count == 0) return;
 
+        // A just-resolved shared call may have exposed a hidden result
+        // buffer after the stack analyzer's initial buffer binding pass.
+        if (calls.Any(pair => pair.IsRawGeneric && pair.Call.HasNativeReturnBuffer))
+            NativeStackReturnBuffers.Bind(method);
+
         var states = NativeStackReturnBuffers.StackAddresses(graph, true);
         var regions = new List<Region>();
-        var rawTargetMap = calls.Where(c => c.IsRawGeneric).ToDictionary(c => c.Call, c => c.Target);
+        var rawTargetMap = calls.Where(c => c.IsRawGeneric || c.Call.NativeArgumentRegisters != null).ToDictionary(c => c.Call, c => c.Target);
         var boxCallMap = boxCalls.ToDictionary(b => b.Call, b => b.BoxedType);
 
         foreach (var (boxCall, boxedType) in boxCalls)
             TryAddCandidate(boxCall.Operands[3], boxedType, states[boxCall]);
 
-        foreach (var (call, target, isRawGeneric) in calls)
+        foreach (var (call, target, _) in calls)
         {
-            var argStart = call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
-
-            if (!target.IsStatic && target.DeclaringType is { IsValueType: true, IsEnumType: false } receiverType
-                && NativeScalarValueLayout.Width(receiverType) == null
-                && argStart < call.Operands.Count)
+            foreach (var (operand, type, isReceiver) in ManagedArguments(method, call, target))
             {
-                TryAddCandidate(call.Operands[argStart], receiverType, states[call]);
-            }
-
-            var paramStart = argStart + (target.IsStatic ? 0 : 1);
-            var maxParamCount = isRawGeneric ? System.Math.Min(target.Parameters.Count, 4 - (target.IsStatic ? 0 : 1)) : target.Parameters.Count;
-            for (var p = 0; p < maxParamCount && paramStart + p < call.Operands.Count; p++)
-            {
-                if (target.Parameters[p].ParameterType is not ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } elemType })
-                    continue;
+                var elemType = isReceiver ? type : (type as ByRefTypeAnalysisContext)?.ElementType;
+                if (elemType is not { IsValueType: true, IsEnumType: false }) continue;
                 if (NativeScalarValueLayout.Width(elemType) != null)
                     continue;
-                TryAddCandidate(call.Operands[paramStart + p], elemType, states[call]);
+                TryAddCandidate(call.Operands[operand], elemType, states[call]);
             }
         }
 
@@ -403,7 +419,7 @@ internal static class NativeStackByRefLocals
                                 callee = cands[0];
                             if (callee != null && convention != null)
                             {
-                                var expected = convention.ResolveForManaged(callee);
+                                var expected = convention.ResolveForManagedInCaller(callee, method);
                                 var takesVecReg = expected.Any(e => e is Register er && er.Name == vecReg.Name);
                                 if (!takesVecReg)
                                 {
@@ -603,6 +619,42 @@ internal static class NativeStackByRefLocals
         }
     }
 
+    private static IEnumerable<(int Operand, TypeAnalysisContext Type, bool IsReceiver)> ManagedArguments(
+        MethodAnalysisContext caller, Instruction call, MethodAnalysisContext target)
+    {
+        var first = call.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
+        var count = (target.IsStatic ? 0 : 1) + target.Parameters.Count;
+        var convention = caller.AppContext.InstructionSet.CallingConventionResolver;
+        var raw = call.NativeArgumentRegisters != null;
+        if (raw && (convention == null || !convention.HasRawArgumentLayout(call, caller.AppContext))) yield break;
+        var slots = raw ? convention!.ResolveForManagedInCaller(target, caller) : null;
+        for (var index = 0; index < count; index++)
+        {
+            var operand = first + index;
+            if (raw)
+            {
+                if (index >= slots!.Length) continue;
+                if (slots[index] is Register register)
+                {
+                    var nativeIndex = call.NativeArgumentRegisters!.IndexOf(register.Name);
+                    if (nativeIndex < 0) continue;
+                    operand = first + nativeIndex;
+                }
+                else if (slots[index] is StackOffset stack)
+                {
+                    var nativeIndex = call.NativeStackArgumentOffsets?.IndexOf(stack.Offset) ?? -1;
+                    if (nativeIndex < 0) continue;
+                    operand = first + call.NativeArgumentRegisters!.Count + nativeIndex;
+                }
+                else continue;
+            }
+            if (operand >= call.Operands.Count) continue;
+            var receiver = !target.IsStatic && index == 0;
+            var type = receiver ? target.DeclaringType! : target.Parameters[index - (target.IsStatic ? 0 : 1)].ParameterType;
+            yield return (operand, type, receiver);
+        }
+    }
+
     private static MethodAnalysisContext? ResolveSharedGenericByMethodInfo(MethodAnalysisContext method, Instruction call,
         ulong address, Dictionary<int, ConcreteGenericMethodAnalysisContext> infoState)
     {
@@ -626,8 +678,15 @@ internal static class NativeStackByRefLocals
             var hasByRefValParam = original.Parameters.Any(p => p.ParameterType is ByRefTypeAnalysisContext { ElementType: { IsValueType: true, IsEnumType: false } });
             if (!isValInst && !hasByRefValParam)
                 continue;
-            // Verify parameter count matches the hidden MethodInfo slot position (`this` + params == i).
-            if ((original.IsStatic ? 0 : 1) + original.Parameters.Count != i) continue;
+            // A hidden return buffer consumes a native argument slot before
+            // the receiver. Match the actual MethodInfo register, rather
+            // than treating the raw slot number as a managed parameter count.
+            var convention = method.AppContext.InstructionSet.CallingConventionResolver;
+            if (convention == null || !convention.HasRawArgumentLayout(call, method.AppContext)) continue;
+            var managedCount = (original.IsStatic ? 0 : 1) + original.Parameters.Count;
+            var slots = convention.ResolveForManagedInCaller(original, method);
+            if (managedCount >= slots.Length || slots[managedCount] is not Register infoRegister
+                || infoRegister.Name != regNames[i]) continue;
             var objType = method.AppContext.SystemTypes.SystemObjectType;
             var tArgs = isOpenInShared
                 ? original.TypeGenericParameters.Select(t => TypeSizes.SubstituteOpenParamsWithObject(t, objType)).ToArray()
@@ -811,11 +870,7 @@ internal static class NativeStackByRefLocals
                     callee = cands[0];
                 if (callee != null && (instruction.NativeArgumentRegisters == null || rawTargetMap.ContainsKey(instruction)))
                 {
-                    var argStart = instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 2 : 1;
-                    var maxIdx = rawTargetMap.ContainsKey(instruction)
-                        ? System.Math.Min(instruction.Operands.Count, argStart + (callee.IsStatic ? 0 : 1) + callee.Parameters.Count)
-                        : instruction.Operands.Count;
-                    for (var opIdx = argStart; opIdx < maxIdx && opIdx < instruction.Operands.Count; opIdx++)
+                    foreach (var (opIdx, argumentType, isReceiver) in ManagedArguments(method, instruction, callee))
                     {
                         var passedAddr = NativeStackReturnBuffers.Address(instruction.Operands[opIdx], states[instruction]);
                         if (passedAddr == null) continue;
@@ -824,15 +879,7 @@ internal static class NativeStackByRefLocals
                         {
                             if (pOff < region.Start || pOff >= region.End) continue;
                             touchingBlocks[region].Add(block);
-                            TypeAnalysisContext? expected = null;
-                            if (!callee.IsStatic && opIdx == argStart)
-                                expected = callee.DeclaringType;
-                            else
-                            {
-                                var pIdx = opIdx - argStart - (callee.IsStatic ? 0 : 1);
-                                if (pIdx >= 0 && pIdx < callee.Parameters.Count)
-                                    expected = callee.Parameters[pIdx].ParameterType is ByRefTypeAnalysisContext br ? br.ElementType : callee.Parameters[pIdx].ParameterType;
-                            }
+                            var expected = argumentType is ByRefTypeAnalysisContext br ? br.ElementType : argumentType;
                             if (pOff != region.Start)
                             {
                                 var rel = pOff - region.Start;

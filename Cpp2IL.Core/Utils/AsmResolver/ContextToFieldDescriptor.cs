@@ -6,8 +6,10 @@ namespace Cpp2IL.Core.Utils.AsmResolver;
 
 public static class ContextToFieldDescriptor
 {
-    private static FieldDefinition GetFieldDefinition(this FieldAnalysisContext context)
+    internal static FieldDefinition GetFieldDefinition(this FieldAnalysisContext context)
     {
+        while (context is ConcreteGenericFieldAnalysisContext concrete)
+            context = concrete.BaseFieldContext;
         return context.GetExtraData<FieldDefinition>("AsmResolverField") ?? throw new($"AsmResolver field not found in method analysis context for {context}");
     }
 

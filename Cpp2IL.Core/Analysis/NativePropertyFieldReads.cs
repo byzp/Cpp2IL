@@ -25,6 +25,8 @@ internal static class NativePropertyFieldReads
 {
     internal static bool IsPrivateOutsideOwner(FieldAnalysisContext field, MethodDefinition caller)
     {
+        while (field is ConcreteGenericFieldAnalysisContext concrete)
+            field = concrete.BaseFieldContext;
         var emitted = field.GetExtraData<FieldDefinition>("AsmResolverField");
         if (emitted == null || emitted.IsPublic) return false;
         if ((emitted.IsAssembly || emitted.IsFamilyOrAssembly)
@@ -39,7 +41,7 @@ internal static class NativePropertyFieldReads
     internal static bool IsPrivateOutsideOwner(FieldReference reference, MethodDefinition caller)
     {
         if (!IsPrivateOutsideOwner(reference.Field, caller)) return false;
-        var emitted = reference.Field.GetExtraData<FieldDefinition>("AsmResolverField")!;
+        var emitted = reference.Field.GetFieldDefinition();
         if (!(emitted.IsFamily || emitted.IsFamilyOrAssembly || emitted.IsFamilyAndAssembly
                 && emitted.DeclaringModule?.Assembly == caller.DeclaringModule?.Assembly)
             || reference.Field.IsStatic) return true;
@@ -161,6 +163,48 @@ internal static class NativePropertyFieldReads
                 || ReferenceEquals(current.DeclaringModule?.Assembly, assembly)
                     && (current.IsNotPublic || current.IsNestedAssembly || current.IsNestedFamilyOrAssembly))) return false;
         return definition != null;
+    }
+
+    internal static bool IsSingleReferenceStorage(FieldAnalysisContext field)
+    {
+        var owner = field.DeclaringType;
+        var definition = owner is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : owner;
+        var declared = field is ConcreteGenericFieldAnalysisContext concrete ? concrete.BaseFieldContext : field;
+        var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
+        if (!owner.IsValueType || field.IsStatic || field.Offset != 0 || !NativeReferenceValueCopies.IsReference(field.FieldType)
+            || !CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringAssembly.Name)
+            || !HasPublicStorageType(owner)
+            || definition.Definition?.HasCctor == true || definition.Methods.Any(method => method.Name == ".cctor")
+            || declared.BackingData?.Field.RawFieldType is not { NumMods: 0, Byref: 0 }
+            || definition.Fields.Where(candidate => !candidate.IsStatic && (candidate.Attributes & FieldAttributes.Literal) == 0).ToArray()
+                is not [var only] || !ReferenceEquals(only, declared)
+            || TypeSizes.UnboxedSize(owner, pointerSize) != pointerSize) return false;
+        var runtime = typeof(object).Assembly.GetType(definition.FullName);
+        var runtimeFields = runtime?.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        if (runtime is not { IsValueType: true } || runtimeFields is not [var runtimeField]
+            || runtimeField.FieldType.IsValueType || runtimeField.FieldType.IsPointer || runtimeField.FieldType.IsByRef
+            || !SameTemplate(declared.FieldType, runtimeField.FieldType)) return false;
+        if (!owner.AppContext.AssembliesByName.TryGetValue("mscorlib", out var core)
+            || core.GetTypeByFullName("System.Runtime.CompilerServices.Unsafe")?.Methods.Any(method => method.Name == "As"
+                && method.IsStatic && method.Visibility == MethodAttributes.Public && method.GenericParameters.Count == 2
+                && method.Parameters is [{ ParameterType: ByRefTypeAnalysisContext source }]
+                && source.ElementType == method.GenericParameters[0]
+                && method.ReturnType is ByRefTypeAnalysisContext target && target.ElementType == method.GenericParameters[1]) != true) return false;
+        if (owner is GenericInstanceTypeAnalysisContext)
+            return GenericInstanceFieldLayout.TryCollectFieldsInRange(owner, 0, pointerSize, out var fields)
+                && fields is [{ Offset: 0, Size: var size }] && size == pointerSize;
+        return true;
+
+        bool SameTemplate(TypeAnalysisContext native, System.Type managed)
+        {
+            if (native is GenericParameterTypeAnalysisContext parameter)
+                return managed.IsGenericParameter && managed.DeclaringType == runtime && managed.GenericParameterPosition == parameter.Index;
+            if (native is GenericInstanceTypeAnalysisContext genericType)
+                return managed.IsGenericType && genericType.GenericType.FullName == managed.GetGenericTypeDefinition().FullName
+                    && genericType.GenericArguments.Count == managed.GetGenericArguments().Length
+                    && genericType.GenericArguments.Zip(managed.GetGenericArguments(), SameTemplate).All(same => same);
+            return native.FullName == managed.FullName;
+        }
     }
 
     internal static MethodDefinition? ScalarHelper(FieldAnalysisContext field, TypeAnalysisContext accessType, int width, bool write)
