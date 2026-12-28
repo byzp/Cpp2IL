@@ -16,7 +16,8 @@ namespace Cpp2IL.Core.Analysis;
 // This keeps private collection storage private in the emitted CSharp.
 internal static class NativeListClearRecovery
 {
-    internal sealed record Clear(MethodAnalysisContext Method, int VersionOffset, int SizeOffset);
+    internal sealed record Clear(MethodAnalysisContext Method, int VersionOffset, int SizeOffset,
+        int? ItemsOffset = null, MethodAnalysisContext? ArrayClear = null);
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<TypeAnalysisContext, Clear?>> Cache = new();
 
     internal static void Run(MethodAnalysisContext method) => Run(method, type => Find(method.AppContext, type));
@@ -33,7 +34,7 @@ internal static class NativeListClearRecovery
             {
                 if (body[index] is not { OpCode: OpCode.Move, Operands: [LocalVariable loaded, var storage] } load
                     || Receiver(storage) is not { Type: GenericInstanceTypeAnalysisContext type } receiver
-                    || find(type) is not { } clear || !Field(storage, receiver, clear.VersionOffset, "_version")) continue;
+                    || find(type) is not { ItemsOffset: null } clear || !Field(storage, receiver, clear.VersionOffset, "_version")) continue;
                 var end = index + 1;
                 var locals = new HashSet<LocalVariable> { loaded };
                 var value = loaded;
@@ -60,10 +61,11 @@ internal static class NativeListClearRecovery
                 index = end + 1; changed = true;
             }
         }
+        changed |= NativeReferenceListClearRecovery.Run(method, find);
         if (changed) DeadCodeEliminator.Run(method);
     }
 
-    private static LocalVariable? Mask(Instruction instruction, LocalVariable source) => instruction switch
+    internal static LocalVariable? Mask(Instruction instruction, LocalVariable source) => instruction switch
     {
         { OpCode: OpCode.And, Operands: [LocalVariable destination, var value, Immediate { UnsignedValue: uint.MaxValue }] }
             when ReferenceEquals(source, value) => destination,
@@ -72,14 +74,14 @@ internal static class NativeListClearRecovery
         _ => null,
     };
 
-    private static LocalVariable? Receiver(IOperand operand) => operand switch
+    internal static LocalVariable? Receiver(IOperand operand) => operand switch
     {
         MemoryOperand { Base: LocalVariable local, Index: null, Scale: 0, WidthBits: 32, IsFloatingPoint: false, IsLocalStorage: false } => local,
         FieldReference { Field.IsStatic: false, Field.FieldType.FullName: "System.Int32", Local: { } local } => local,
         _ => null,
     };
 
-    private static bool Field(IOperand operand, LocalVariable receiver, int offset, string name) => operand switch
+    internal static bool Field(IOperand operand, LocalVariable receiver, int offset, string name) => operand switch
     {
         MemoryOperand { Addend: var addend } => addend == offset && ReferenceEquals(Receiver(operand), receiver),
         FieldReference field => field.Offset == offset && ReferenceEquals(Receiver(field), receiver)
@@ -109,7 +111,11 @@ internal static class NativeListClearRecovery
     {
         var list = type.AppContext.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.List`1");
         if (!ReferenceEquals(type.GenericType, list) || type.GenericArguments is not [{ } argument]
-            || !ReferenceFree(argument, new HashSet<TypeAnalysisContext>()) || list!.GenericParameters.Count != 1) return null;
+            || !MetadataValueProof.IsClosedClassToken(argument) || list!.GenericParameters.Count != 1) return null;
+        var referenceFree = ReferenceFree(argument, new HashSet<TypeAnalysisContext>());
+        // The reference body consumes neither T nor MethodInfo. Its array
+        // operation is identical for every closed reference element type.
+        if (!referenceFree && argument.IsValueType) return null;
         var fields = list.Fields.Where(field => !field.IsStatic).ToArray();
         if (fields.Length != 4 || fields[0] is not { Name: "_items", FieldType: SzArrayTypeAnalysisContext items }
             || !ReferenceEquals(items.ElementType, list.GenericParameters[0])
@@ -117,6 +123,9 @@ internal static class NativeListClearRecovery
             || fields[2] is not { Name: "_version", FieldType.FullName: "System.Int32" }
             || fields[3] is not { Name: "_syncRoot", FieldType.FullName: "System.Object" }) return null;
         var clear = list.Methods.SingleOrDefault(method => method.Name == "Clear" && method.Parameters.Count == 0);
+        var arrayClear = type.AppContext.AssembliesByName["mscorlib"].GetTypeByFullName("System.Array")?.Methods.SingleOrDefault(method =>
+            method.Name == "Clear" && method.IsStatic && method.IsVoid && method.Visibility == MethodAttributes.Public
+            && method.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(new[] { "System.Array", "System.Int32", "System.Int32" }));
         foreach (var (address, method) in candidates)
         {
             if (address == 0 || method is not ConcreteGenericMethodAnalysisContext concrete || !ReferenceEquals(concrete.BaseMethodContext, clear)
@@ -127,7 +136,8 @@ internal static class NativeListClearRecovery
                     | MethodImplAttributes.InternalCall | MethodImplAttributes.Synchronized)) != 0
                 || method.GenericParameters.Count != 0 || concrete.TypeGenericParameters.Count != 1
                 || concrete.MethodGenericParameters.Count != 0
-                || !ReferenceEquals(concrete.TypeGenericParameters[0], argument)) continue;
+                || (referenceFree ? !ReferenceEquals(concrete.TypeGenericParameters[0], argument)
+                    : concrete.TypeGenericParameters[0].IsValueType || !MetadataValueProof.IsClosedClassToken(concrete.TypeGenericParameters[0]))) continue;
             var target = address; var visited = new HashSet<ulong>();
             while (target != 0 && visited.Count < 6 && visited.Add(target))
             {
@@ -135,10 +145,23 @@ internal static class NativeListClearRecovery
                 if (prefix == null) break;
                 if (prefix[0] == 0xe9)
                 { target = unchecked((ulong)((long)target + 5 + BitConverter.ToInt32(prefix, 1))); continue; }
-                if (read(target, 11) is not { } body || !Match(body, out var version, out var size)
-                    || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, version), fields[2])
-                    || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, size), fields[1])) break;
-                return new Clear(method, version, size);
+                if (referenceFree)
+                {
+                    if (read(target, 11) is not { } body || !Match(body, out var version, out var size)
+                        || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, version), fields[2])
+                        || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, size), fields[1])) break;
+                    return new Clear(method, version, size);
+                }
+                if (arrayClear is not { UnderlyingPointer: not 0, IsAbstract: false }
+                    || (arrayClear.Attributes & MethodAttributes.PinvokeImpl) != 0
+                    || (arrayClear.ImplAttributes & MethodImplAttributes.Synchronized) != 0
+                    || read(target, 34) is not { } referenceBody
+                    || !MatchReference(referenceBody, target, out var refVersion, out var refSize, out var itemsOffset, out var arrayTarget)
+                    || arrayTarget != arrayClear.UnderlyingPointer
+                    || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, refVersion), fields[2])
+                    || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, refSize), fields[1])
+                    || !ReferenceEquals(GenericInstanceFieldLayout.FindFieldAtOffset(list, itemsOffset), fields[0])) break;
+                return new Clear(new ConcreteGenericMethodAnalysisContext(clear!, type.GenericArguments, []), refVersion, refSize, itemsOffset, arrayClear);
             }
         }
         return null;
@@ -151,6 +174,23 @@ internal static class NativeListClearRecovery
             || body[6] != 0 || body[7] != 0 || body[8] != 0 || body[9] != 0 || body[10] != 0xc3) return false;
         version = (sbyte)body[2]; size = (sbyte)body[5];
         return version >= 16 && size >= 16 && version % 4 == 0 && size % 4 == 0 && version != size;
+    }
+
+    internal static bool MatchReference(ReadOnlySpan<byte> body, ulong address, out int version, out int size, out int items, out ulong arrayTarget)
+    {
+        version = size = items = 0; arrayTarget = 0;
+        // mov r8d,[rcx+size]; inc [rcx+version]; mov [rcx+size],0;
+        // test r8d,r8d; jle ret; mov rcx,[rcx+items]; xor r9d,r9d;
+        // xor edx,edx; jmp Array.Clear; ret. Include BOTH complete arms.
+        if (body.Length != 34 || !body.Slice(0, 3).SequenceEqual(new byte[] { 0x44, 0x8b, 0x41 })
+            || !body.Slice(4, 2).SequenceEqual(new byte[] { 0xff, 0x41 })
+            || !body.Slice(7, 2).SequenceEqual(new byte[] { 0xc7, 0x41 }) || body[3] != body[9]
+            || !body.Slice(10, 12).SequenceEqual(new byte[] { 0, 0, 0, 0, 0x45, 0x85, 0xc0, 0x7e, 0x0e, 0x48, 0x8b, 0x49 })
+            || !body.Slice(23, 6).SequenceEqual(new byte[] { 0x45, 0x33, 0xc9, 0x33, 0xd2, 0xe9 }) || body[33] != 0xc3) return false;
+        version = (sbyte)body[6]; size = (sbyte)body[3]; items = (sbyte)body[22];
+        arrayTarget = unchecked((ulong)((long)address + 33 + BitConverter.ToInt32(body.Slice(29, 4).ToArray(), 0)));
+        return version >= 16 && size >= 16 && items >= 16 && version % 4 == 0 && size % 4 == 0
+            && items % 8 == 0 && version != size && Math.Abs(version - items) >= 8 && Math.Abs(size - items) >= 8;
     }
 
     private static bool ReferenceFree(TypeAnalysisContext type, HashSet<TypeAnalysisContext> seen)

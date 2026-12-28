@@ -251,7 +251,7 @@ public class NativeListClearRecoveryTests
 
     private static MemoryOperand Memory(LocalVariable receiver, int offset) => new(receiver, addend: offset) { WidthBits = 32 };
 
-    private static byte[] Recompile(byte[] binary)
+    internal static byte[] Recompile(byte[] binary)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var resolver = new UniversalAssemblyResolver("InlineClear.dll", false, ".NETCoreApp,Version=v10.0"); resolver.AddSearchDirectory(runtime);
