@@ -401,10 +401,14 @@ public class ISILControlFlowGraph
                     }
                     else
                     {
-                        AddDirectedEdge(currentBlock, ExitBlock);
-
-                        if (instructions[i].OpCode == OpCode.Jump)
-                            currentBlock.Dirty = true;
+                        // Only a conditional branch can fall through the end
+                        // of this body. A resolved unconditional jump remains
+                        // entirely inside the graph, including backward jumps.
+                        if (instructions[i].OpCode == OpCode.ConditionalJump
+                            || !TryGetTargetJumpInstructionIndex(instructions[i], out _))
+                            AddDirectedEdge(currentBlock, ExitBlock);
+                        currentBlock.Dirty = TryGetTargetJumpInstructionIndex(instructions[i], out _);
+                        currentBlock.CalculateBlockType();
                     }
 
                     break;
