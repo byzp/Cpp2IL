@@ -201,4 +201,145 @@ public class PrivateMethodAccessorTests
             Assert.That(arguments[0], Is.EqualTo("original")); Assert.That(arguments[1], Is.SameAs(opaque));
         }
     }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SealedExplicitInterfaceAccessorsKeepTheMappedTargetAndReferenceEffects(bool genericMethod)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var assembly = app.InjectAssembly("ExplicitAccessor", new Version(1, 0, 0, 0));
+        var contract = assembly.InjectType("Tests", "IUpdate", null, TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        var reference = new ByRefTypeAnalysisContext(app.SystemTypes.SystemInt32Type);
+        var declaration = contract.InjectMethodContext("Update", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.NewSlot, reference);
+        var owner = assembly.InjectType("Tests", "Owner", app.SystemTypes.SystemObjectType, TypeAttributes.Public | TypeAttributes.Sealed);
+        owner.InterfaceContexts.Add(contract);
+        var target = owner.InjectMethodContext("alias::Tests.IUpdate.Update", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot, reference);
+        target.Overrides.Add(declaration);
+        if (genericMethod)
+        {
+            foreach (var method in new[] { declaration, target })
+                method.GenericParameters.Add(new GenericParameterTypeAnalysisContext("T", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
+                    GenericParameterAttributes.None, method));
+        }
+        var calls = assembly.InjectType("Tests", "Calls", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var context = calls.InjectMethodContext("Run", app.SystemTypes.SystemInt32Type, MethodAttributes.Public | MethodAttributes.Static, owner, reference);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var original = target.GetExtraData<MethodDefinition>("AsmResolverMethod")!;
+        original.CilMethodBody = new CilMethodBody();
+        var il = original.CilMethodBody.Instructions;
+        il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldind_I4);
+        il.Add(CilOpCodes.Ldc_I4, 17); il.Add(CilOpCodes.Add); il.Add(CilOpCodes.Stind_I4);
+        il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldind_I4); il.Add(CilOpCodes.Ret);
+        RecoveredMethodAccessors.Prepare(app);
+        var receiver = new LocalVariable("receiver", new Register(null, "rcx"), owner) { ParameterIndex = 0 };
+        var input = new LocalVariable("input", new Register(null, "rdx"), reference) { ParameterIndex = 1 };
+        var result = new LocalVariable("result", new Register(null, "rax"), app.SystemTypes.SystemInt32Type);
+        MethodAnalysisContext called = genericMethod ? new ConcreteGenericMethodAnalysisContext(target, [], [app.SystemTypes.SystemStringType]) : target;
+        context.ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Call, called, result, receiver, input) { IsVirtualCall = true }, new Instruction(1, OpCode.Return, result)]);
+        IlGenerator.GenerateIl(context, context.GetExtraData<MethodDefinition>("AsmResolverMethod")!);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        var resolver = new ICSharpCode.Decompiler.Metadata.UniversalAssemblyResolver("ExplicitAccessor.dll", false, ".NETCoreApp,Version=v10.0");
+        resolver.AddSearchDirectory(runtime);
+        using var pe = new ICSharpCode.Decompiler.Metadata.PEFile("ExplicitAccessor.dll", new MemoryStream(image));
+        var decompiler = new ICSharpCode.Decompiler.CSharp.CSharpDecompiler(pe, resolver, new ICSharpCode.Decompiler.DecompilerSettings { ThrowOnAssemblyResolveErrors = false });
+        decompiler.AstTransforms.Add(new ICSharpCode.Decompiler.CSharp.Transforms.EscapeInvalidIdentifiers());
+        var source = decompiler.DecompileWholeModuleAsString();
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create("ExplicitAccessorSource" + Guid.NewGuid().ToString("N"),
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source)],
+            new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(file => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(Path.Combine(runtime, file))),
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+        using var output = new MemoryStream();
+        var emitted = compilation.Emit(output);
+        Assert.That(emitted.Success, Is.True, string.Join(Environment.NewLine, emitted.Diagnostics) + Environment.NewLine + source);
+        foreach (var bytes in new[] { image, output.ToArray() })
+        {
+            var loaded = Assembly.Load(bytes);
+            var ownerType = loaded.GetType("Tests.Owner")!;
+            var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(ownerType);
+            var run = loaded.GetType("Tests.Calls")!.GetMethod("Run")!;
+            foreach (var value in new[] { 0, -1, int.MinValue, int.MaxValue })
+            {
+                object[] arguments = [instance, value];
+                Assert.That(run.Invoke(null, arguments), Is.EqualTo(unchecked(value + 17)));
+                Assert.That(arguments[1], Is.EqualTo(unchecked(value + 17)));
+            }
+            var error = Assert.Throws<TargetInvocationException>(() => run.Invoke(null, [null, 5]));
+            Assert.That(error!.InnerException, Is.TypeOf<NullReferenceException>());
+            var mapping = ownerType.GetInterfaceMap(loaded.GetType("Tests.IUpdate")!);
+            Assert.That(mapping.TargetMethods.Single().IsPrivate, Is.True);
+            Assert.That(mapping.TargetMethods.Single().IsFinal, Is.True);
+        }
+    }
+
+    [Test]
+    public void UnsealedOwnersRetainTheOriginalFinalBodyWhenADerivedTypeReimplementsTheInterface()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var assembly = app.InjectAssembly("UnsealedExplicitAccessor", new Version(1, 0, 0, 0));
+        var contract = assembly.InjectType("Tests", "IValue", null, TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        var declaration = contract.InjectMethodContext("Value", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.NewSlot);
+        var owner = assembly.InjectType("Tests", "Owner", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        owner.InterfaceContexts.Add(contract);
+        var target = owner.InjectMethodContext("Tests.IValue.Value", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot);
+        target.Overrides.Add(declaration);
+        var derived = assembly.InjectType("Tests", "Derived", owner, TypeAttributes.Public | TypeAttributes.Sealed);
+        derived.InterfaceContexts.Add(contract);
+        var replacement = derived.InjectMethodContext("Tests.IValue.Value", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot);
+        replacement.Overrides.Add(declaration);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        foreach (var pair in new[] { (target, 17), (replacement, 99) })
+        {
+            var method = pair.Item1.GetExtraData<MethodDefinition>("AsmResolverMethod")!;
+            method.CilMethodBody = new CilMethodBody();
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, pair.Item2); method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        }
+        RecoveredMethodAccessors.Prepare(app);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        var loaded = Assembly.Load(image);
+        var ownerType = loaded.GetType("Tests.Owner")!;
+        var derivedType = loaded.GetType("Tests.Derived")!;
+        var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(derivedType);
+        var accessor = ownerType.GetMethods().Single(method => method.Name.StartsWith("Cpp2IL_InvokeVirtual"));
+        Assert.That(accessor.Invoke(instance, []), Is.EqualTo(17), "the original callvirt selects the final base implementation");
+        Assert.That(loaded.GetType("Tests.IValue")!.GetMethod("Value")!.Invoke(instance, []), Is.EqualTo(99), "interface dispatch would change the selected body");
+    }
+
+    [Test]
+    public void SealedExplicitPropertyAccessorsCompileAndKeepTheOriginalInterfaceMapping()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var assembly = app.InjectAssembly("ExplicitPropertyAccessor", new Version(1, 0, 0, 0));
+        var contract = assembly.InjectType("Tests", "IValue", null, TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        var declaration = contract.InjectMethodContext("get_Value", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract | MethodAttributes.NewSlot | MethodAttributes.SpecialName);
+        contract.InjectPropertyContext("Value", app.SystemTypes.SystemInt32Type, declaration, null, PropertyAttributes.None);
+        var owner = assembly.InjectType("Tests", "Owner", app.SystemTypes.SystemObjectType, TypeAttributes.Public | TypeAttributes.Sealed);
+        owner.InterfaceContexts.Add(contract);
+        var target = owner.InjectMethodContext("alias::Tests.IValue.get_Value", app.SystemTypes.SystemInt32Type,
+            MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.NewSlot | MethodAttributes.SpecialName);
+        target.Overrides.Add(declaration);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var original = target.GetExtraData<MethodDefinition>("AsmResolverMethod")!;
+        original.CilMethodBody = new CilMethodBody();
+        original.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, 31); original.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        RecoveredMethodAccessors.Prepare(app);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        foreach (var bytes in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+        {
+            var loaded = Assembly.Load(bytes);
+            var ownerType = loaded.GetType("Tests.Owner")!;
+            var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(ownerType);
+            foreach (var method in ownerType.GetMethods().Where(method => method.Name.StartsWith("Cpp2IL_Invoke")))
+                Assert.That(method.Invoke(instance, []), Is.EqualTo(31));
+            Assert.That(loaded.GetType("Tests.IValue")!.GetProperty("Value")!.GetValue(instance), Is.EqualTo(31));
+            Assert.That(ownerType.GetInterfaceMap(loaded.GetType("Tests.IValue")!).TargetMethods.Single().IsPrivate, Is.True);
+        }
+    }
 }
