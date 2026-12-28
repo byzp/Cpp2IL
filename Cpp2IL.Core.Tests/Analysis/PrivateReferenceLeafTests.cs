@@ -33,11 +33,22 @@ public class PrivateReferenceLeafTests
     [TestCase("public readonly root", false)]
     [TestCase("public readonly parent", false)]
     [TestCase("public readonly leaf", false)]
+    [TestCase("seeded leaf", false)]
     public unsafe void PrivateNestedReferenceStorageRetainsNativeIdentityAndRecompiledCSharp(string kind, bool write)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
             Assert.Ignore("Requires an x64 native host.");
         var f = new Fixture(kind);
+        if (kind == "seeded leaf")
+        {
+            var result = (LocalVariable)f.Read.ControlFlowGraph!.Instructions.First(instruction => instruction.OpCode == OpCode.Move).Destination!;
+            result.Type = f.Read.AppContext.SystemTypes.SystemInt64Type;
+            var returned = new LocalVariable("returned", new Register(null, "returned"), f.Read.AppContext.SystemTypes.SystemObjectType);
+            var load = f.Read.ControlFlowGraph.Instructions.First(instruction => instruction.OpCode == OpCode.Move);
+            f.Read.ControlFlowGraph = new ISILControlFlowGraph([load, new Instruction(1, OpCode.Move, returned, result), new Instruction(2, OpCode.Return, returned)]);
+            LocalVariables.ResolveTypesAndFields(f.Read);
+            Assert.That(result.Type, Is.SameAs(f.Read.AppContext.SystemTypes.SystemObjectType));
+        }
         IlGenerator.GenerateIl(f.Read, f.ReadDefinition);
         if (write)
         {
@@ -133,6 +144,70 @@ public class PrivateReferenceLeafTests
         var f = new Fixture(kind);
         Assert.Throws<DecompilerException>(() => IlGenerator.GenerateIl(f.Write, f.WriteDefinition));
         Assert.Throws<DecompilerException>(() => IlGenerator.GenerateIl(f.Address, f.AddressDefinition));
+    }
+
+    [Test]
+    public void MultipleNativeDefinitionsDoNotInventAReferenceTypeOrEmitAReferenceAsIntegerBits()
+    {
+        var f = new Fixture("leaf");
+        var read = f.Read.ControlFlowGraph!.Instructions.First(instruction => instruction.OpCode == OpCode.Move);
+        var result = (LocalVariable)read.Destination!;
+        result.Type = f.Read.AppContext.SystemTypes.SystemInt64Type;
+        f.Read.ReturnType = f.Read.AppContext.SystemTypes.SystemInt64Type;
+        f.ReadDefinition.Signature!.ReturnType = f.ReadDefinition.DeclaringModule!.CorLibTypeFactory.Int64;
+        f.Read.ControlFlowGraph = new ISILControlFlowGraph([read, new Instruction(1, OpCode.Move, result, new Immediate(17)), new Instruction(2, OpCode.Return, result)]);
+        LocalVariables.ResolveTypesAndFields(f.Read);
+        Assert.That(result.Type, Is.SameAs(f.Read.AppContext.SystemTypes.SystemInt64Type));
+        var exception = Assert.Throws<DecompilerException>(() => IlGenerator.GenerateIl(f.Read, f.ReadDefinition));
+        Assert.That(exception!.Message, Does.Contain("managed reference field read as native scalar bits"));
+    }
+
+    [Test]
+    public void ProvenReferenceLeafRetainsNativeNullComparisonAfterNumericTypeGuess()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Requires an x64 native host.");
+        var f = new Fixture("leaf");
+        var load = f.Read.ControlFlowGraph!.Instructions.First(instruction => instruction.OpCode == OpCode.Move);
+        var value = (LocalVariable)load.Destination!;
+        value.Type = f.Read.AppContext.SystemTypes.SystemInt64Type;
+        var result = new LocalVariable("isNull", new Register(null, "isNull"), f.Read.AppContext.SystemTypes.SystemBooleanType);
+        f.Read.ReturnType = f.Read.AppContext.SystemTypes.SystemBooleanType;
+        f.ReadDefinition.Signature!.ReturnType = f.ReadDefinition.DeclaringModule!.CorLibTypeFactory.Boolean;
+        f.Read.ControlFlowGraph = new ISILControlFlowGraph([
+            load, new Instruction(1, OpCode.IntegerCompareFlag, result, value, new Immediate(0), new Immediate(64), new Immediate((long)IntegerFlag.Zero)),
+            new Instruction(2, OpCode.Return, result),
+        ]);
+        LocalVariables.ResolveTypesAndFields(f.Read);
+        Assert.That(value.Type, Is.SameAs(f.Read.AppContext.SystemTypes.SystemObjectType));
+        IlGenerator.GenerateIl(f.Read, f.ReadDefinition);
+        foreach (var method in new[] { f.WriteDefinition, f.AddressDefinition })
+        { method.CilMethodBody = new CilMethodBody(); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldnull); method.CilMethodBody.Instructions.Add(CilOpCodes.Throw); }
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(f.Assembly);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(Convert.FromHexString("48837920000f94c00fb6c0c3"));
+        var native = Marshal.GetDelegateForFunctionPointer<NativeRead>(cpu.Address);
+        var storage = Marshal.AllocHGlobal(64);
+        try
+        {
+            foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+            {
+                var loaded = System.Reflection.Assembly.Load(binary); var holder = loaded.GetType("Tests.Holder")!;
+                var outer = loaded.GetType("Tests.Outer")!; var inner = loaded.GetType("Tests.Inner")!;
+                var leaf = inner.GetField("Reference", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var invoke = loaded.GetType("Tests.Calls")!.GetMethod("Read")!;
+                foreach (var input in new object?[] { null, new object(), "value" })
+                {
+                    var nested = Activator.CreateInstance(inner)!; leaf.SetValue(nested, input);
+                    var parent = Activator.CreateInstance(outer)!; outer.GetField("Inner")!.SetValue(parent, nested);
+                    var root = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(holder); holder.GetField("Value")!.SetValue(root, parent);
+                    Marshal.WriteInt64(storage, 32, input == null ? 0 : 0x12345678);
+                    Assert.That(invoke.Invoke(null, [root]), Is.EqualTo(native(storage) != 0));
+                }
+                var exception = Assert.Throws<TargetInvocationException>(() => invoke.Invoke(null, [null]));
+                Assert.That(exception!.InnerException, Is.TypeOf<NullReferenceException>());
+            }
+        }
+        finally { Marshal.FreeHGlobal(storage); }
     }
 
     private sealed class Fixture

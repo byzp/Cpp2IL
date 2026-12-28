@@ -1089,7 +1089,14 @@ public static class LocalVariables
         // Move local, field: a field load types its result with the field's type. This is the edge
         // that lets the loaded value go on to be the base of a further field access.
         if (destination is LocalVariable loadDest && source is FieldReference loadField)
+        {
+            // An exact managed-reference leaf is ground truth, even when
+            // its earlier unresolved native pointer load inferred an integer.
+            if (loadField.Field is NativeScalarFieldAccessAnalysisContext { IsManagedReferenceLeaf: true }
+                && !loadDest.IsThis && loadDest.ParameterIndex == null && singleDefLocals.Contains(loadDest))
+                return SetExactReturnType(loadDest, loadField.Field.FieldType);
             return SetProducerType(loadDest, loadField.Field.FieldType, singleDefLocals);
+        }
 
         // Move field, local: a field store types the stored value with the field's type.
         if (destination is FieldReference storeField && source is LocalVariable storeSource)

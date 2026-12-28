@@ -2460,6 +2460,8 @@ public static class IlGenerator
                 {
                     if (scalarAccess.IsManagedReferenceLeaf)
                     {
+                        if (expectedType != null && !NativeReferenceValueCopies.IsReference(expectedType))
+                            throw new DecompilerException("Cannot represent a managed reference field read as native scalar bits");
                         LoadScalarFieldParentAddress(field, method, locals, allowCopy: true);
                         var referenceLeaf = scalarAccess.FieldPath[^1];
                         if (NativePropertyFieldReads.IsPrivateOutsideOwner(referenceLeaf, method))
