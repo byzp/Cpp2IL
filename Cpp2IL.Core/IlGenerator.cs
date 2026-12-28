@@ -493,7 +493,7 @@ public static class IlGenerator
                         break;
                     }
                     if (TryStoreScalarFieldBits(field, instruction.Operands[1], method, locals, writeLine)) break;
-                    if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+                    if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
                     {
                         LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
                         StoreToOperand(field, method, locals, writeLine);
@@ -2435,7 +2435,7 @@ public static class IlGenerator
                     LoadFieldSpanAddress(addressedField, method, locals);
                     break;
                 }
-                if (NativePropertyFieldReads.IsPrivateOutsideOwner(addressedField.Field, method))
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(addressedField, method))
                 {
                     LoadPrivateFieldStorage(addressedField, method, locals, true);
                     break;
@@ -2516,7 +2516,7 @@ public static class IlGenerator
                     if (!span.FloatingRead) instructions.Add(CilOpCodes.Conv_U8);
                     break;
                 }
-                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
                     LoadPrivateFieldStorage(field, method, locals, false);
                 else if (field.Field.IsStatic)
                     instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
@@ -3250,7 +3250,7 @@ public static class IlGenerator
 
         void Address()
         {
-            if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+            if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
             {
                 LoadPrivateFieldStorage(field, method, locals, true);
                 return;
@@ -3653,7 +3653,7 @@ public static class IlGenerator
                 }
                 var fieldDescriptor = field.Field.ToFieldDescriptor();
 
-                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
                 {
                     var value = new CilLocalVariable(fieldDescriptor.Signature!.FieldType);
                     method.CilMethodBody!.LocalVariables.Add(value);

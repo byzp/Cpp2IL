@@ -7,6 +7,7 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.Extensions;
+using FieldReference = Cpp2IL.Core.ISIL.FieldReference;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
@@ -32,6 +33,30 @@ internal static class NativePropertyFieldReads
         for (var current = caller.DeclaringType; current != null; current = current.DeclaringType)
         for (var declaring = owner; declaring != null; declaring = declaring.DeclaringType)
             if (ReferenceEquals(current, declaring)) return false;
+        return true;
+    }
+
+    internal static bool IsPrivateOutsideOwner(FieldReference reference, MethodDefinition caller)
+    {
+        if (!IsPrivateOutsideOwner(reference.Field, caller)) return false;
+        var emitted = reference.Field.GetExtraData<FieldDefinition>("AsmResolverField")!;
+        if (!(emitted.IsFamily || emitted.IsFamilyOrAssembly || emitted.IsFamilyAndAssembly
+                && emitted.DeclaringModule?.Assembly == caller.DeclaringModule?.Assembly)
+            || reference.Field.IsStatic) return true;
+        // C# permits protected instance storage through this caller type or
+        // a type derived from it. A base-typed or sibling receiver is illegal.
+        var throughCaller = false;
+        for (var receiver = reference.Local.Type; receiver != null; receiver = receiver.BaseType)
+        {
+            if (ReferenceEquals(receiver, reference.Field.DeclaringType)) return !throughCaller;
+            // Qualifying a hidden protected field through its base type is
+            // illegal for an arbitrary receiver in C#. Keep that case explicit.
+            if (receiver.Fields.Any(field => field.Name == reference.Field.Name)
+                || receiver.Properties.Any(property => property.Name == reference.Field.Name)
+                || receiver.Methods.Any(method => method.Name == reference.Field.Name)) return true;
+            if (ReferenceEquals(receiver.GetExtraData<TypeDefinition>("AsmResolverType"), caller.DeclaringType))
+                throughCaller = receiver.IsAssignableTo(reference.Field.DeclaringType);
+        }
         return true;
     }
 
