@@ -20,18 +20,20 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class UnusedDelegateMetadataReadsTests
 {
-    [Test]
-    public unsafe void GuardedUnusedReadsKeepNativeCallbackResultsEffectsAndRecompiledCSharp()
+    [TestCase(true)]
+    [TestCase(false)]
+    public unsafe void UnusedReadsKeepNativeCallbackResultsEffectsNullTimingAndRecompiledCSharp(bool guarded)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
             Assert.Ignore("Requires an x64 native host.");
-        var f = new Fixture("guarded");
+        var f = new Fixture(guarded ? "guarded" : "unguarded");
         IlGenerator.GenerateIl(f.Context, f.Context.GetExtraData<MethodDefinition>("AsmResolverMethod")!);
-        Assert.That(f.Reads.All(instruction => instruction.OpCode == OpCode.Nop), Is.True);
+        Assert.That(f.Reads.Skip(guarded ? 0 : 1).All(instruction => instruction.OpCode == OpCode.Nop), Is.True);
+        if (!guarded) Assert.That(f.Reads[0].OpCode, Is.EqualTo(OpCode.NullCheck));
         Assert.That(f.Context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
         var image = MetadataInitializationFlagRecoveryTests.Serialize(f.Assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
         var assembler = new Assembler(64); var noCallback = assembler.CreateLabel();
-        assembler.test(AssemblerRegisters.rcx, AssemblerRegisters.rcx); assembler.je(noCallback);
+        if (guarded) { assembler.test(AssemblerRegisters.rcx, AssemblerRegisters.rcx); assembler.je(noCallback); }
         foreach (var field in f.Fields) assembler.mov(AssemblerRegisters.rax, AssemblerRegisters.__qword_ptr[AssemblerRegisters.rcx + field.Offset]);
         assembler.inc(AssemblerRegisters.__dword_ptr[AssemblerRegisters.r8]);
         assembler.lea(AssemblerRegisters.eax, AssemblerRegisters.__dword_ptr[AssemblerRegisters.rdx + 3]); assembler.ret();
@@ -55,8 +57,16 @@ public class UnusedDelegateMetadataReadsTests
                     Assert.That(run(argument => { seen++; return unchecked(argument + 3); }, value, ref count), Is.EqualTo(expected));
                     Assert.That(count, Is.EqualTo(expectedCount)); Assert.That(seen, Is.EqualTo(1));
                     expectedCount = count = 23;
-                    Assert.That(run(null!, value, ref count), Is.EqualTo(native(IntPtr.Zero, value, &expectedCount)));
-                    Assert.That(count, Is.EqualTo(expectedCount));
+                    if (guarded)
+                    {
+                        Assert.That(run(null!, value, ref count), Is.EqualTo(native(IntPtr.Zero, value, &expectedCount)));
+                        Assert.That(count, Is.EqualTo(expectedCount));
+                    }
+                    else
+                    {
+                        Assert.Throws<NullReferenceException>(() => run(null!, value, ref count));
+                        Assert.That(count, Is.EqualTo(23), "the original load faults before the marker or invocation");
+                    }
                 }
                 var trace = 5;
                 Assert.Throws<InvalidOperationException>(() => run(_ => throw new InvalidOperationException("original callback"), 7, ref trace));
@@ -68,7 +78,6 @@ public class UnusedDelegateMetadataReadsTests
         finally { Marshal.FreeHGlobal(storage); }
     }
 
-    [TestCase("unguarded")]
     [TestCase("observed")]
     [TestCase("offset")]
     [TestCase("modified")]
@@ -99,8 +108,8 @@ public class UnusedDelegateMetadataReadsTests
             var func = corlib.GetTypeByFullName("System.Func`2")!;
             var callbackType = new GenericInstanceTypeAnalysisContext(func, [app.SystemTypes.SystemInt32Type, app.SystemTypes.SystemInt32Type]);
             var invoke = new ConcreteGenericMethodAnalysisContext(func.Methods.Single(method => method.Name == "Invoke"), callbackType.GenericArguments, []);
-            Fields = corlib.GetTypeByFullName("System.Delegate")!.Fields.Where(field => field.Name is "method" or "method_code").OrderBy(field => field.Offset).ToArray();
-            Assert.That(Fields, Has.Length.EqualTo(2));
+            Fields = corlib.GetTypeByFullName("System.Delegate")!.Fields.Where(field => field.Name is "method" or "method_code" or "invoke_impl").OrderBy(field => field.Offset).ToArray();
+            Assert.That(Fields, Has.Length.EqualTo(3));
             Assembly = app.InjectAssembly("DelegateReads" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
             var owner = Assembly.InjectType("Tests", "Calls", app.SystemTypes.SystemObjectType, R.TypeAttributes.Public);
             var reference = new ByRefTypeAnalysisContext(app.SystemTypes.SystemInt32Type);
