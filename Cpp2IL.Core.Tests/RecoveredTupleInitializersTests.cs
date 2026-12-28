@@ -120,6 +120,17 @@ public class RecoveredTupleInitializersTests
         Assert.That(type.GetMethod("Run")!.Invoke(null, null), Is.EqualTo((0, 0, 0, 0, 0, 0, 0, 0, 9)));
     }
 
+    [Test]
+    public void TupleCreationWithoutAnInitializerKeepsItsDefaultFields()
+    {
+        var creation = new ObjectCreateExpression(new TupleAstType(new TupleTypeElement(new PrimitiveType("bool"), ""),
+            new TupleTypeElement(new PrimitiveType("bool"), "")));
+        new RecoveredTupleInitializers().Run(creation, null!);
+        var source = "public static class Calls { public static (bool, bool) Run() { return " + creation + "; } }";
+        var type = System.Reflection.Assembly.Load(Compile(source)).GetType("Calls")!;
+        Assert.That(type.GetMethod("Run")!.Invoke(null, null), Is.EqualTo((false, false)));
+    }
+
     private static byte[] Compile(string source)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;

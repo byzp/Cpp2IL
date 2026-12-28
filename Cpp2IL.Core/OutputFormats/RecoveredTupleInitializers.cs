@@ -19,7 +19,7 @@ internal sealed class RecoveredTupleInitializers : IAstTransform
             var elements = tuple.Elements.ToArray();
             var names = new List<(NamedExpression Expression, string Name)>();
             var valid = true;
-            foreach (var initializer in creation.Initializer.Elements)
+            foreach (var initializer in creation.Initializer?.Elements.AsEnumerable() ?? Enumerable.Empty<Expression>())
             {
                 if (initializer is not NamedExpression named) { valid = false; break; }
                 var index = Enumerable.Range(0, System.Math.Min(7, elements.Length))

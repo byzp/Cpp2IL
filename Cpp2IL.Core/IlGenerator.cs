@@ -2933,6 +2933,7 @@ public static class IlGenerator
         if (storage.GetFieldDefinition() is { IsInitOnly: true } readonlyStorage && !CanAddressReadonlyField(readonlyStorage, method))
         {
             if (!allowGetterCopy) throw new DecompilerException("Cannot expose readonly scalar field storage for mutation");
+            if (access.FieldPath.Count == 0) RequireScalarCopyRange(storage.FieldType, access.ByteOffset, access.WidthBytes);
             LoadFieldValue(new FieldReference(storage, field.Local, storage.Offset), method, locals);
             var copy = new CilLocalVariable(storage.FieldType.ToTypeSignature()); method.CilMethodBody!.LocalVariables.Add(copy);
             method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, copy); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, copy);
@@ -2947,6 +2948,7 @@ public static class IlGenerator
             method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? helper!);
             if (address == null)
             {
+                if (access.FieldPath.Count == 0) RequireScalarCopyRange(storage.FieldType, access.ByteOffset, access.WidthBytes);
                 var copy = new CilLocalVariable(storage.FieldType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(copy);
                 method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, copy); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, copy);
             }
@@ -2966,6 +2968,7 @@ public static class IlGenerator
                 TypeSignature copyType;
                 if (NativePropertyFieldReads.FindGetter(component, method) is { } getter)
                 {
+                    RequireScalarCopyRange(component.FieldType, access.ByteOffset, access.WidthBytes);
                     method.CilMethodBody.Instructions.Add(CilOpCodes.Call, getter.ToMethodDescriptor());
                     copyType = component.FieldType.ToTypeSignature();
                 }
@@ -3008,6 +3011,14 @@ public static class IlGenerator
             method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloc, pointer);
         }
         return pinned;
+    }
+
+    private static void RequireScalarCopyRange(TypeAnalysisContext type, int offset, int width)
+    {
+        var size = NativeScalarValueLayout.Width(type)
+            ?? (NativeReferenceValueCopies.IsReference(type) ? type.AppContext.Binary.PointerSizeBytes : Utils.TypeSizes.UnboxedSize(type, type.AppContext.Binary.PointerSizeBytes));
+        if (size <= 0 || offset < 0 || (long)offset + width > size)
+            throw new DecompilerException("Native scalar read exceeds the copied managed field value");
     }
 
     private static void ReleaseScalarFieldPin(CilLocalVariable? pinned, MethodDefinition method, TypeSignature? resultType = null)

@@ -306,10 +306,16 @@ internal static class NativePropertyFieldReads
     {
         var app = field.AppContext;
         var owner = field.DeclaringType is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : field.DeclaringType;
+        var declaration = getter is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext : getter;
+        // A directly named public getter binds its final slot even when a
+        // derived type hides that property. Explicit interface implementations
+        // still need a sealed owner to exclude interface reimplementation.
+        var finalNamedProperty = getter.Visibility == MethodAttributes.Public && owner.Properties.Any(property =>
+            ReferenceEquals(property.Getter, declaration) && property.Name.IndexOf('.') < 0 && declaration.Name == "get_" + property.Name);
         if (app.Binary is not PE { is32Bit: false } pe || app.InstructionSet is not X86InstructionSet
             || field.Visibility == FieldAttributes.Public || field.IsStatic != getter.IsStatic
             || (setter && field.IsStatic)
-            || getter.IsVirtual && ((getter.Attributes & MethodAttributes.Final) == 0 || !getter.DeclaringType!.IsSealed) || getter.IsAbstract
+            || getter.IsVirtual && ((getter.Attributes & MethodAttributes.Final) == 0 || !getter.DeclaringType!.IsSealed && !finalNamedProperty) || getter.IsAbstract
             || (getter.Attributes & MethodAttributes.PinvokeImpl) != 0 || (getter.ImplAttributes & MethodImplAttributes.Synchronized) != 0
             || getter.Parameters.Count != (setter ? 1 : 0) || getter.GenericParameters.Count != 0 || field.DeclaringType.GenericParameters.Count != 0
             || !field.IsStatic && field.DeclaringType.IsValueType && (owner.Definition?.HasCctor == true || owner.Methods.Any(method => method.Name == ".cctor"))
