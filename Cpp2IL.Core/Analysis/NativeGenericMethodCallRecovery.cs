@@ -27,6 +27,7 @@ internal static class NativeGenericMethodCallRecovery
         var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
             .ToDictionary(pair => pair.instruction, pair => pair.block);
         var dominators = new DominatorInfo(cfg);
+        var originProof = new MethodInfoOrigins(definitions, homes, dominators);
         X86RegisterInputs? regInputs = null;
         var changed = false;
         foreach (var call in cfg.Instructions.ToArray())
@@ -45,6 +46,7 @@ internal static class NativeGenericMethodCallRecovery
                     homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
                         .ToDictionary(pair => pair.instruction, pair => pair.block);
                     dominators = new DominatorInfo(cfg);
+                    originProof = new MethodInfoOrigins(definitions, homes, dominators);
                     continue;
                 }
                 if (TryRecoverMethodInfoFreeConcreteGenericInstanceCall(method, cfg, call, address.UnsignedValue, firstArg, convention, ref regInputs))
@@ -268,16 +270,52 @@ internal static class NativeGenericMethodCallRecovery
         }
         return changed;
 
-        RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer)
+        RuntimeMethodInfoAnalysisContext? Origin(IOperand? value, Instruction consumer) => originProof.Resolve(value, consumer);
+    }
+
+    // Cache only origins proven relative to their own definition. A caller must
+    // still prove that the first definition dominates its particular use.
+    internal sealed class MethodInfoOrigins
+    {
+        private readonly Dictionary<LocalVariable, Instruction> definitions;
+        private readonly Dictionary<Instruction, Block> homes;
+        private readonly DominatorInfo dominators;
+        private readonly Dictionary<Instruction, int> positions;
+        private readonly Dictionary<LocalVariable, RuntimeMethodInfoAnalysisContext?> cache = new();
+
+        internal MethodInfoOrigins(Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homes, DominatorInfo dominators)
         {
+            this.definitions = definitions;
+            this.homes = homes;
+            this.dominators = dominators;
+            positions = homes.Values.Distinct().SelectMany(block => block.Instructions.Select((instruction, index) => (instruction, index)))
+                .ToDictionary(pair => pair.instruction, pair => pair.index);
+        }
+
+        internal RuntimeMethodInfoAnalysisContext? Resolve(IOperand? value, Instruction consumer)
+        {
+            var path = new List<LocalVariable>();
             var seen = new HashSet<LocalVariable>();
-            while (value is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition)
-                && definition is { OpCode: OpCode.Move, Operands: [_, var source] }
-                && (homes[definition] == homes[consumer]
-                    ? homes[definition].Instructions.IndexOf(definition) < homes[consumer].Instructions.IndexOf(consumer)
-                    : dominators.Dominates(homes[definition], homes[consumer])))
-            { value = source; consumer = definition; }
-            return value as RuntimeMethodInfoAnalysisContext;
+            RuntimeMethodInfoAnalysisContext? result;
+            while (value is LocalVariable local)
+            {
+                if (!definitions.TryGetValue(local, out var definition)
+                    || definition is not { OpCode: OpCode.Move, Operands: [_, var source] }
+                    || !(homes[definition] == homes[consumer] ? positions[definition] < positions[consumer] : dominators.Dominates(homes[definition], homes[consumer]))
+                    || !seen.Add(local))
+                { value = null; break; }
+                if (cache.TryGetValue(local, out result))
+                {
+                    foreach (var visited in path) cache[visited] = result;
+                    return result;
+                }
+                path.Add(local);
+                value = source;
+                consumer = definition;
+            }
+            result = value as RuntimeMethodInfoAnalysisContext;
+            foreach (var visited in path) cache[visited] = result;
+            return result;
         }
     }
 

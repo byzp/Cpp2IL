@@ -24,6 +24,58 @@ public unsafe class NativeGenericMethodCallRecoveryTests
 {
     private static readonly string[] Raw = ["rcx", "rdx", "r8", "r9", "xmm0", "xmm1", "xmm2", "xmm3"];
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void CachedOriginsStillRequireDominanceAndDefinitionBeforeTheUse(bool negativeFirst)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var target = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Target", app.SystemTypes.SystemObjectType, R.MethodAttributes.Static, []);
+        var token = new RuntimeMethodInfoAnalysisContext(target, target.CustomAttributeAssembly);
+        var first = new LocalVariable("first", new Register(null, "first"));
+        var second = new LocalVariable("second", new Register(null, "second"));
+        var before = new Instruction(0, OpCode.Nop);
+        var definition = new Instruction(1, OpCode.Move, first, token);
+        var positive = new Instruction(2, OpCode.Nop);
+        var invalidCopy = new Instruction(3, OpCode.Move, second, first);
+        var negative = new Instruction(4, OpCode.Nop);
+        var mergeUse = new Instruction(5, OpCode.Nop);
+        var cfg = new ISILControlFlowGraph([]);
+        var left = new Block { ID = 2, Instructions = [before, definition, positive] };
+        var right = new Block { ID = 3, Instructions = [invalidCopy, negative] };
+        var merge = new Block { ID = 4, Instructions = [mergeUse] };
+        cfg.Blocks.AddRange([left, right, merge]);
+        Edge(cfg.EntryBlock, left); Edge(cfg.EntryBlock, right); Edge(left, merge); Edge(right, merge); Edge(merge, cfg.ExitBlock);
+        var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
+            .ToDictionary(pair => pair.instruction, pair => pair.block);
+        var proof = new NativeGenericMethodCallRecovery.MethodInfoOrigins(MetadataValueProof.Definitions(cfg.Instructions), homes, new DominatorInfo(cfg));
+        if (negativeFirst) Assert.That(proof.Resolve(second, negative), Is.Null);
+        Assert.That(proof.Resolve(first, positive), Is.SameAs(token));
+        Assert.That(proof.Resolve(first, negative), Is.Null);
+        Assert.That(proof.Resolve(second, negative), Is.Null);
+        Assert.That(proof.Resolve(first, before), Is.Null);
+        Assert.That(proof.Resolve(first, mergeUse), Is.Null);
+        Assert.That(proof.Resolve(first, positive), Is.SameAs(token), "rejected uses must not poison valid cached definitions");
+
+        static void Edge(Block source, Block destination) { source.Successors.Add(destination); destination.Predecessors.Add(source); }
+    }
+
+    [Test]
+    public void LongRepeatedCopyChainsShareTheirProvenMethodInfoOrigin()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var target = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Target", app.SystemTypes.SystemObjectType, R.MethodAttributes.Static, []);
+        var token = new RuntimeMethodInfoAnalysisContext(target, target.CustomAttributeAssembly);
+        var locals = Enumerable.Range(0, 5000).Select(index => new LocalVariable("copy" + index, new Register(null, "copy" + index))).ToArray();
+        var instructions = locals.Select((local, index) => new Instruction(index, OpCode.Move, local, index == 0 ? token : (IOperand)locals[index - 1])).ToList();
+        var use = new Instruction(5000, OpCode.Nop); instructions.Add(use);
+        var cfg = new ISILControlFlowGraph(instructions);
+        var homes = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
+            .ToDictionary(pair => pair.instruction, pair => pair.block);
+        var proof = new NativeGenericMethodCallRecovery.MethodInfoOrigins(MetadataValueProof.Definitions(cfg.Instructions), homes, new DominatorInfo(cfg));
+        Assert.That(proof.Resolve(locals[^1], use), Is.SameAs(token));
+        foreach (var local in locals) Assert.That(proof.Resolve(local, use), Is.SameAs(token));
+    }
+
     [TestCase(false, false, false)]
     [TestCase(false, true, false)]
     [TestCase(true, false, false)]
