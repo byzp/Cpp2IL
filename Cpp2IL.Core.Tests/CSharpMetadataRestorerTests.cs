@@ -7,13 +7,16 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using Cpp2IL.Core.Utils;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace Cpp2IL.Core.Tests;
 
 public class CSharpMetadataRestorerTests
 {
-    [Test]
-    public void PreservesRefOperatorSignaturesAndRepairsTheirReferences()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void PreservesRefOperatorSignaturesAndRepairsTheirReferences(bool strippedHelpersType)
     {
         var root = Path.Combine(Path.GetTempPath(), "cpp2il-metadata-" + Guid.NewGuid().ToString("N"));
         var input = Path.Combine(root, "Assemblies");
@@ -24,6 +27,16 @@ public class CSharpMetadataRestorerTests
             using (var framework = typeof(CSharpMetadataRestorer).Assembly.GetManifestResourceStream("Cpp2IL.Core.Framework.mscorlib.dll")!)
             {
                 var corlib = ModuleDefinition.FromStream(framework);
+                corlib.Name = "mscorlib.dll";
+                var helpers = corlib.GetAllTypes().Single(t => t.FullName == "System.Runtime.CompilerServices.RuntimeHelpers");
+                foreach (var helperMethod in helpers.Methods.Where(m => m.Name == "RunClassConstructor").ToArray()) helpers.Methods.Remove(helperMethod);
+                if (strippedHelpersType)
+                {
+                    foreach (var fixtureType in corlib.GetAllTypes().ToArray())
+                    foreach (var removedField in fixtureType.Fields.Where(f => f.Signature!.FieldType.FullName.StartsWith(helpers.FullName + "+", StringComparison.Ordinal)).ToArray())
+                        fixtureType.Fields.Remove(removedField);
+                    corlib.TopLevelTypes.Remove(helpers);
+                }
                 // The fixture uses the framework's metadata, with IL2CPP-style
                 // placeholder bodies rather than reference-assembly implementation IL.
                 foreach (var definition in corlib.GetAllTypes().SelectMany(t => t.Methods).Where(m => m.CilMethodBody != null))
@@ -82,6 +95,15 @@ public class CSharpMetadataRestorerTests
             var faithfulType = ModuleDefinition.FromFile(Path.Combine(faithful, "MetadataTest.dll")).GetAllTypes().Single(t => t.FullName == "Tests.Vector");
             Assert.That(faithfulType.Methods.Any(m => m.Name == ".ctor"), Is.False, "metadata normalization must not invent a throwing constructor");
             Assert.That(faithfulType.Methods.Single(m => m.Name == "Cpp2IL_op_Equality").CilMethodBody!.Instructions[0].OpCode, Is.EqualTo(CilOpCodes.Ldc_I4_1));
+            var restoredCorlib = Path.Combine(faithful, "mscorlib.dll");
+            var source = CSharpSyntaxTree.ParseText("public static class Init { public static void Run() { System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(object).TypeHandle); } }");
+            var compilation = CSharpCompilation.Create("ClassInitialization", [source], [MetadataReference.CreateFromFile(restoredCorlib)],
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var image = new MemoryStream();
+            var result = compilation.Emit(image);
+            Assert.That(result.Success, Is.True, string.Join("\n", result.Diagnostics));
+            Assert.That(ModuleDefinition.FromFile(Path.Combine(input, "mscorlib.dll")).GetAllTypes()
+                .Where(t => t.FullName == "System.Runtime.CompilerServices.RuntimeHelpers").SelectMany(t => t.Methods).Any(m => m.Name == "RunClassConstructor"), Is.False);
         }
         finally
         {

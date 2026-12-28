@@ -302,6 +302,29 @@ public static class CSharpMetadataRestorer
         // Copy those constraints as well, including AllowMultiple for friend assemblies.
         var targetTypes = corlib.GetAllTypes().ToDictionary(t => t.FullName);
         var importer = new CorlibReferenceImporter(new MemberCloneContext(corlib), targetTypes);
+        // Recovery emits this standard CLR API for native class-init guards.
+        // IL2CPP may strip its declaration even though the rebuilt source needs
+        // to compile against it. Restore only its framework reference metadata.
+        var runtimeHelpers = framework.GetAllTypes().Single(t => t.FullName == "System.Runtime.CompilerServices.RuntimeHelpers");
+        if (!targetTypes.TryGetValue(runtimeHelpers.FullName, out var targetHelpers))
+        {
+            targetHelpers = new TypeDefinition(runtimeHelpers.Namespace, runtimeHelpers.Name, runtimeHelpers.Attributes, corlib.CorLibTypeFactory.Object.Type);
+            corlib.TopLevelTypes.Add(targetHelpers);
+            targetTypes.Add(targetHelpers.FullName, targetHelpers);
+        }
+        foreach (var sourceMethod in runtimeHelpers.Methods.Where(m => m.Name == "RunClassConstructor" && m.IsPublic && m.IsStatic
+                     && m.Signature!.ParameterTypes.Count == 1 && m.Signature.ParameterTypes[0].FullName == "System.RuntimeTypeHandle"))
+        {
+            var signature = importer.ImportMethodSignature(sourceMethod.Signature!);
+            if (targetHelpers.Methods.Any(m => m.Name == sourceMethod.Name && SignatureComparer.Default.Equals(m.Signature, signature))) continue;
+            var methodCloner = new MemberCloner(corlib, context => new CorlibReferenceImporter(context, targetTypes));
+            methodCloner.Include(sourceMethod);
+            var restored = methodCloner.Clone().GetClonedMember(sourceMethod);
+            restored.CustomAttributes.Clear();
+            restored.SecurityDeclarations.Clear();
+            targetHelpers.Methods.Add(restored);
+            report.Add($"{corlib.Name}: {restored.FullName}: restored framework API reference for class initialization");
+        }
         foreach (var sourceType in framework.TopLevelTypes)
         {
             if (!targetTypes.TryGetValue(sourceType.FullName, out var targetType))
