@@ -57,9 +57,11 @@ public class NativeReusedArgumentStorageTests
         Assert.That(caller.GetExtraData<object>(NativeStackReturnBuffers.TypesKey), Is.Null);
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public void ShadowAndIncomingArgumentSlotsKeepIndependentValuesAndAliasesInNativeIlAndCSharp(bool earlyAddress)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void ShadowAndIncomingArgumentSlotsKeepIndependentValuesAndAliasesInNativeIlAndCSharp(bool earlyAddress, bool privateValue)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
             Assert.Ignore("Native comparison requires an x64 host.");
@@ -70,14 +72,18 @@ public class NativeReusedArgumentStorageTests
         var assembly = new AssemblyDefinition("ReusedArguments" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("ReusedArguments.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
         assembly.Modules.Add(module);
-        var smallModel = Model(small, "Small");
+        var smallModel = Model(small, "Small", privateValue);
         var bigModel = Model(big, "Big");
         var owner = new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly, "Tests", "Calls", app.SystemTypes.SystemObjectType,
             TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
         var ownerModel = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public | A.TypeAttributes.Abstract | A.TypeAttributes.Sealed, module.CorLibTypeFactory.Object.Type);
         module.TopLevelTypes.Add(ownerModel); owner.PutExtraData("AsmResolverType", ownerModel);
         var helperBytes = Convert.FromHexString("488B014803024883310148833202C3");
-        var callerBytes = Convert.FromHexString("4C8B542428"
+        var callerBytes = Convert.FromHexString(privateValue ? "4883EC484C8B542470"
+            + (earlyAddress ? "4C8D4C24584C8D5C2430" : "")
+            + "498B024889442458498B42084889442430"
+            + (earlyAddress ? "4C89C94C89DA" : "488D4C2458488D542430")
+            + "E8000000004C8B5C24584C31D84C8B5C24304C31D84883C448C3" : "4C8B542428"
             + (earlyAddress ? "4C8D4C24104C8D5C2428" : "")
             + "498B024889442410498B420848894424284883EC28"
             + (earlyAddress ? "4C89C94C89DA" : "488D4C2438488D542450")
@@ -90,9 +96,9 @@ public class NativeReusedArgumentStorageTests
         var caller = new NativeMethod(owner, "Run", app.SystemTypes.SystemUInt64Type,
             [app.SystemTypes.SystemUInt64Type, app.SystemTypes.SystemUInt64Type, app.SystemTypes.SystemUInt64Type,
                 app.SystemTypes.SystemUInt64Type, new ByRefTypeAnalysisContext(big)], callerBytes, 0x1000);
-        var helper = new NativeMethod(owner, "Consume", app.SystemTypes.SystemUInt64Type,
+        var helper = new NativeMethod(small, "Consume", app.SystemTypes.SystemUInt64Type,
             [new ByRefTypeAnalysisContext(small), new ByRefTypeAnalysisContext(small)], helperBytes, 0x1000 + helperOffset - callerOffset);
-        owner.Methods.Add(caller); owner.Methods.Add(helper);
+        owner.Methods.Add(caller); small.Methods.Add(helper);
         app.MethodsByAddress[helper.UnderlyingPointer] = [helper];
         var run = new MethodDefinition("Run", A.MethodAttributes.Public | A.MethodAttributes.Static,
             MethodSignature.CreateStatic(module.CorLibTypeFactory.UInt64,
@@ -101,7 +107,7 @@ public class NativeReusedArgumentStorageTests
         var consume = new MethodDefinition("Consume", A.MethodAttributes.Public | A.MethodAttributes.Static,
             MethodSignature.CreateStatic(module.CorLibTypeFactory.UInt64,
                 [smallModel.ToTypeSignature().MakeByReferenceType(), smallModel.ToTypeSignature().MakeByReferenceType()]));
-        ownerModel.Methods.Add(run); ownerModel.Methods.Add(consume);
+        ownerModel.Methods.Add(run); smallModel.Methods.Add(consume);
         caller.PutExtraData("AsmResolverMethod", run); helper.PutExtraData("AsmResolverMethod", consume);
         foreach (var pair in new[] { (helper, consume), (caller, run) })
         {
@@ -111,7 +117,7 @@ public class NativeReusedArgumentStorageTests
             Assert.That(pair.Item1.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
         }
         var types = caller.GetExtraData<System.Collections.Generic.Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey)!;
-        Assert.That(types.Keys, Does.Contain("native_reused_argument_10").And.Contain("native_reused_argument_28"));
+        Assert.That(types.Keys, Does.Contain("native_reused_argument_10").And.Contain(privateValue ? "native_stack_byref_18" : "native_reused_argument_28"));
         var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
         var rebuilt = NativeScalarStackStorageTests.Recompile(image);
         var wrapper = Convert.FromHexString("4883EC3848894C2420E8000000004883C438C3");
@@ -150,14 +156,14 @@ public class NativeReusedArgumentStorageTests
         }
         finally { Marshal.FreeHGlobal(memory); }
 
-        TypeDefinition Model(TypeAnalysisContext context, string name)
+        TypeDefinition Model(TypeAnalysisContext context, string name, bool privateFields = false)
         {
             var model = new TypeDefinition("Tests", name, A.TypeAttributes.Public | A.TypeAttributes.Sealed | A.TypeAttributes.SequentialLayout,
                 module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
             module.TopLevelTypes.Add(model); context.PutExtraData("AsmResolverType", model);
             foreach (var field in context.Fields.Where(field => !field.IsStatic))
             {
-                var definition = new FieldDefinition(field.Name, A.FieldAttributes.Public, module.CorLibTypeFactory.Single);
+                var definition = new FieldDefinition(field.Name, privateFields ? A.FieldAttributes.Private : A.FieldAttributes.Public, module.CorLibTypeFactory.Single);
                 model.Fields.Add(definition); field.PutExtraData("AsmResolverField", definition);
             }
             return model;

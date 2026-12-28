@@ -243,6 +243,7 @@ internal static class NativeStackByRefLocals
                         {
                             WidthBits = stack.WidthBits,
                             RequiredAlignment = 0, // verified 16-byte Win64 stack alignment in ValidateRegion
+                            IsLocalStorage = region.Storage.LocalStorageSizeBytes == 8 && stack.Offset == region.Start && stack.WidthBits == 64,
                             IsFloatingPoint = stack.IsFloatingPoint,
                             SignExtend = stack.SignExtend,
                             ClearUpper32 = stack.ClearUpper32,
@@ -259,6 +260,7 @@ internal static class NativeStackByRefLocals
                     mem.Base = region.Storage;
                     mem.Addend = abs - region.Start;
                     mem.RequiredAlignment = 0;
+                    mem.IsLocalStorage = region.Storage.LocalStorageSizeBytes == 8 && mem.Addend == 0 && mem.WidthBits == 64;
                     instruction.SetOperand(index, mem);
                 }
             }
@@ -316,7 +318,8 @@ internal static class NativeStackByRefLocals
             var baseName = "native_stack_byref_" + (-startOff).ToString("X");
             var storageName = regions.Any(r => r.Storage.Name == baseName) ? baseName + "_" + (++storageSeq) : baseName;
             var created = new Region(startOff, checked((int)size), elemType,
-                new Register(null, storageName) { IsStorage = true });
+                new Register(null, storageName) { IsStorage = true,
+                    LocalStorageSizeBytes = size == 8 && NativeScalarValueLayout.MemoryWidth(elemType) == 64 ? 8 : 0 });
             regions.Add(created);
             return created;
         }
