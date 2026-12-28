@@ -49,8 +49,7 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                 state.Remove(Register.XMM4.GetFullRegister());
                 state.Remove(Register.XMM5.GetFullRegister());
                 if (instruction.FlowControl == FlowControl.Call && instruction.Op0Kind == OpKind.NearBranch64
-                    && context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)
-                    && callees.Count > 0)
+                    && ResolveCallees(context.AppContext, instruction.NearBranchTarget) is { Count: > 0 } callees)
                 {
                     if (callees.All(c => c.ReturnType.FullName == "System.Single")) state[Register.XMM0.GetFullRegister()] = 32;
                     else if (callees.All(c => c.ReturnType.FullName == "System.Double")) state[Register.XMM0.GetFullRegister()] = 64;
@@ -196,8 +195,8 @@ internal static class X86ScalarFloatingBitwiseControlFlow
                     {
                         toRemove.Add(alias);
                     }
-                    else if (context.AppContext.MethodsByAddress.TryGetValue(instruction.NearBranchTarget, out var callees)
-                        && callees.Count > 0 && AllCalleesExpectScalarWidth(callees, xmm, width))
+                    else if (ResolveCallees(context.AppContext, instruction.NearBranchTarget) is { Count: > 0 } callees
+                        && AllCalleesExpectScalarWidth(callees, xmm, width))
                     {
                         // Callee consumes ONLY the low scalar lane of `xmm` (exact matching precision).
                         // On Win64, if the callee always overwrites `xmm` (or no caller-visible upper bits
@@ -264,6 +263,10 @@ internal static class X86ScalarFloatingBitwiseControlFlow
             if (queued.Add(index)) queue.Enqueue(index);
         }
     }
+
+    private static List<MethodAnalysisContext>? ResolveCallees(ApplicationAnalysisContext app, ulong address) =>
+        app.MethodsByAddress.TryGetValue(address, out var mapped) ? mapped
+            : Analysis.NativeOutlinedHelperRecovery.GetMathHelper(app, address) is { } helper ? [helper] : null;
 
     private static bool AllCalleesExpectScalarWidth(List<MethodAnalysisContext> callees, Register xmm, int width)
     {

@@ -169,22 +169,24 @@ internal static class X86ScalarFloatResults
                     pending.Enqueue((index + 1, register, width));
                     continue;
                 }
-                // Call-site MethodInfo* exact LTCG duplicate: when a direct call passes a closed global
-                // MethodInfo* in its exact Win64 hidden slot and the callee is an exact CFG duplicate of
-                // that managed method, validate its ABI parameter/return widths identically to MethodsByAddress.
-                if (context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
-                    && TryResolveCallSiteExactLtcgDuplicate(body, index, branchTargets, context.AppContext, out var ltcgCallee))
+                // Proven math helpers and call-site exact LTCG duplicates have the same
+                // scalar argument contract as their corresponding managed method.
+                var provenCallee = context.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                    ? Analysis.NativeOutlinedHelperRecovery.GetMathHelper(context.AppContext, instruction.NearBranchTarget)
+                        ?? (TryResolveCallSiteExactLtcgDuplicate(body, index, branchTargets, context.AppContext, out var duplicate) ? duplicate : null)
+                    : null;
+                if (provenCallee != null)
                 {
                     var regName = XmmRegName(register);
-                    var arguments = new X64CallingConventionResolver().ResolveForManaged(ltcgCallee);
-                    for (var parameter = 0; parameter < ltcgCallee.Parameters.Count; parameter++)
+                    var arguments = new X64CallingConventionResolver().ResolveForManaged(provenCallee);
+                    for (var parameter = 0; parameter < provenCallee.Parameters.Count; parameter++)
                     {
-                        var slot = parameter + (ltcgCallee.IsStatic ? 0 : 1);
+                        var slot = parameter + (provenCallee.IsStatic ? 0 : 1);
                         if (slot < arguments.Length && arguments[slot] is ISIL.Register argument
                             && argument.Name == regName
-                            && FloatingWidth(ltcgCallee.Parameters[parameter].ParameterType.FullName) != width) return false;
+                            && FloatingWidth(provenCallee.Parameters[parameter].ParameterType.FullName) != width) return false;
                     }
-                    if (register == Register.XMM0.GetFullRegister() && FloatingWidth(ltcgCallee.ReturnType.FullName) is { } retW)
+                    if (register == Register.XMM0.GetFullRegister() && FloatingWidth(provenCallee.ReturnType.FullName) is { } retW)
                         width = System.Math.Min(width, retW);
                     if (instruction.FlowControl == FlowControl.UnconditionalBranch || nonReturning?.Contains(index) == true) continue;
                     pending.Enqueue((index + 1, register, width));
@@ -206,6 +208,21 @@ internal static class X86ScalarFloatResults
                     continue;
                 }
                 return false;
+            }
+            // Bitwise packed operations do not move any upper bits into the low
+            // lane. Track both operands' surviving bits through the result, then
+            // keep checking every later use (including packed stores and shuffles).
+            if (X86ScalarFloatingBitwise.IsBitwise(instruction.Mnemonic)
+                && instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
+            {
+                var bitwiseDestination = instruction.Op0Register.GetFullRegister();
+                var source = instruction.Op1Kind == OpKind.Register ? instruction.Op1Register.GetFullRegister() : Register.None;
+                if (bitwiseDestination == register || source == register)
+                {
+                    pending.Enqueue((index + 1, bitwiseDestination, width));
+                    if (bitwiseDestination != register) pending.Enqueue((index + 1, register, width));
+                    continue;
+                }
             }
             // Track register-to-register scalar float copies (`movaps/movups/movapd/movupd dst, src`).
             if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd or Mnemonic.Movupd

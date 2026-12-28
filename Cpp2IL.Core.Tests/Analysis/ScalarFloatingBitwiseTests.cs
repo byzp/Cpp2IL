@@ -73,6 +73,57 @@ public class ScalarFloatingBitwiseTests
         }
     }
 
+    [Test]
+    public void WidenedScalarMasksMatchNativeBitsInIlAndRecompiledSource()
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
+            Assert.Ignore("Requires an x64 native comparison.");
+        // cvtss2sd xmm0,xmm0; andps xmm0,xmm1; ret. The mnemonic is *ps,
+        // but both halves of the double's scalar lane participate in the mask.
+        var bytes = Convert.FromHexString("f30f5ac00f54c1c3");
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemDoubleType,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [app.SystemTypes.SystemSingleType, app.SystemTypes.SystemDoubleType]);
+        NativeReturnBufferMethodTests.Lift(context, bytes);
+        Assert.That(context.ControlFlowGraph!.Instructions.Count(instruction => instruction.OpCode == OpCode.FloatBitwise), Is.EqualTo(1));
+        var assembly = new AssemblyDefinition("ConvertedMask" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("ConvertedMask.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        var owner = new TypeDefinition("Tests", "Calls", IlAttributes.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        var method = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Double, [module.CorLibTypeFactory.Single, module.CorLibTypeFactory.Double])); owner.Methods.Add(method);
+        IlGenerator.GenerateIl(context, method);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
+        var binary = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(bytes);
+        var native = Marshal.GetDelegateForFunctionPointer<ConvertedMask>(cpu.Address);
+        foreach (var image in new[] { binary, NativeReturnBufferMethodTests.Recompile(binary) })
+        {
+            var run = Reflection.Assembly.Load(image).GetType("Tests.Calls")!.GetMethod("Run")!;
+            foreach (var input in new[] { 0f, -0f, 0.25f, -1.75f, float.Epsilon, -float.Epsilon, float.MaxValue, float.PositiveInfinity, float.NegativeInfinity, float.NaN })
+            foreach (var bits in new[] { 0UL, 0xffffffffffffffffUL, 0x7fffffffffffffffUL, 0x8000000000000000UL, 0x5555555555555555UL })
+            {
+                var mask = BitConverter.Int64BitsToDouble(unchecked((long)bits));
+                var expected = BitConverter.DoubleToInt64Bits(native(input, mask));
+                var actual = BitConverter.DoubleToInt64Bits((double)run.Invoke(null, [input, mask])!);
+                Assert.That(actual, Is.EqualTo(expected), $"{input}/{bits:X16}");
+            }
+        }
+    }
+
+    [TestCase("f30f5ac00f54c10f1101c3")]
+    [TestCase("f30f5ac00f54c10f28d80f1119c3")]
+    [TestCase("f30f5ac00f54c1660f73d808c3")]
+    public void ConvertedMasksCannotHideSurvivingUpperLanes(string program)
+    {
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemDoubleType,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [app.SystemTypes.SystemSingleType, app.SystemTypes.SystemDoubleType]);
+        var native = Decode(program);
+        Assert.That(X86ScalarFloatResults.CanRepresent(native, 0, context, 64), Is.False);
+        Assert.That(X86ScalarFloatingBitwise.Find(native, context), Is.Empty);
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double ConvertedMask(float input, double mask);
+
     [TestCase("0f54c70f1101c3")]
     [TestCase("0f10010f54c1c3")]
     [TestCase("0f54c10f1101c3")]

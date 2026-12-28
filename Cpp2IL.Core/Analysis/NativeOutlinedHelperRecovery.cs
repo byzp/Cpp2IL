@@ -920,6 +920,7 @@ internal static class NativeOutlinedHelperRecovery
         ?? ProveUcrtSqrtf(app, address)
         ?? ProveSingleIsNaNHelper(app, address)
         ?? ProveFloorOrCeilToIntHelper(app, address)
+        ?? ProveRoundDigitsHelper(app, address)
         ?? ProveUcrtFloorOrCeilDoubleMethod(app, address);
 
     private static MethodAnalysisContext? FindMathfFloatToIntMethod(ApplicationAnalysisContext app, string name)
@@ -975,6 +976,10 @@ internal static class NativeOutlinedHelperRecovery
         "4883ec38803d00000000000f297424200f28f07518488d0d00000000e800000000"
         + "f0830c2400c6050000000001488b0d0000000083b9e0000000007505e800000000"
         + "0f57c0f30f5ac6e8000000000f28742420f20f2cc04883c438c3");
+    private static readonly List<NativeIns> RoundDigitsTemplate = DecodeTemplate(
+        "534883ec30803d00000000008bda0f297424200f28f07518488d0d00000000e800000000"
+        + "f0830c2400c6050000000001488b0d0000000083b9e0000000007505e800000000"
+        + "4533c94533c08bd30f28c60f287424204883c4305be900000000");
 
     private static List<NativeIns> DecodeTemplate(string hex)
     {
@@ -986,18 +991,18 @@ internal static class NativeOutlinedHelperRecovery
         return body;
     }
 
-    private static List<NativeIns>? ReadLinearBody(PE pe, ulong address, int maxBytes)
+    private static List<NativeIns>? ReadLinearBody(PE pe, ulong address, int maxBytes, bool stopAtTailBranch = false)
     {
-        if (!pe.TryReadReadOnlyExecutableBytes(address, maxBytes, out var bytes)) return null;
+        if (!pe.IsExceptionHandlerFree(address) || !pe.TryReadReadOnlyExecutableBytes(address, maxBytes, out var bytes)) return null;
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
         decoder.IP = address;
         var body = new List<NativeIns>();
         while (decoder.IP < address + (ulong)bytes.Length)
         {
             var ins = decoder.Decode();
-            if (ins.IsInvalid || ins.Mnemonic == Mnemonic.Int3) return null;
+            if (ins.IsInvalid || ins.Mnemonic == Mnemonic.Int3 || !pe.IsExceptionHandlerFree(ins.IP)) return null;
             body.Add(ins);
-            if (ins.FlowControl == FlowControl.Return) return body;
+            if (ins.FlowControl == FlowControl.Return || stopAtTailBranch && ins.FlowControl == FlowControl.UnconditionalBranch) return body;
         }
         return null;
     }
@@ -1097,6 +1102,42 @@ internal static class NativeOutlinedHelperRecovery
             }
         })) return null;
         return FindMathfFloatToIntMethod(app, kernelKind == "Floor" ? "FloorToInt" : "CeilToInt");
+    }
+
+    internal static bool IsRoundDigitsWrapper(IReadOnlyList<NativeIns> body, Func<int, NativeIns, bool> externalOperand) =>
+        MatchesTemplate(body, RoundDigitsTemplate, externalOperand);
+
+    private static MethodAnalysisContext? ProveRoundDigitsHelper(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe || ReadLinearBody(pe, address, 160, stopAtTailBranch: true) is not { } body) return null;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        ulong flag = 0, slot = 0;
+        if (!IsRoundDigitsWrapper(body, (index, ins) =>
+        {
+            switch (index)
+            {
+                case 2: flag = ins.IPRelativeMemoryAddress; return pe.IsUnwrittenWritableZeroFilledByte(flag);
+                case 7: slot = ins.IPRelativeMemoryAddress; return app.LibCpp2IlContext.GetAnyGlobalByAddress(slot) is { } usage
+                    && usage.Type is MetadataUsageType.Type or MetadataUsageType.TypeInfo && app.ResolveIl2CppType(usage.AsType())?.FullName == "System.Math";
+                case 8: return ins.NearBranchTarget != 0 && (ins.NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata
+                    || ins.NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata_inline
+                    || X86ClassInitHelpers.IsMetadataInitializer(app, ins.NearBranchTarget));
+                case 10: return ins.IPRelativeMemoryAddress == flag;
+                case 11: return ins.IPRelativeMemoryAddress == slot;
+                case 14: return X86ClassInitHelpers.IsClassInitializer(app, ins.NearBranchTarget);
+                // Round(value, digits, MidpointRounding.ToEven) forwards exactly
+                // the caller's value and digits, with the enum and MethodInfo slot zeroed.
+                case 22: return app.MethodsByAddress.TryGetValue(ins.NearBranchTarget, out var mapped) && mapped.Count > 0
+                    && mapped.All(m => m.IsStatic && m.DeclaringType?.FullName == "System.Math" && m.Name == "Round"
+                        && m.ReturnType.FullName == "System.Double" && m.Parameters.Count == 3
+                        && m.Parameters[0].ParameterType.FullName == "System.Double" && m.Parameters[1].ParameterType.FullName == "System.Int32"
+                        && m.Parameters[2].ParameterType.FullName == "System.MidpointRounding");
+                default: return false;
+            }
+        })) return null;
+        return app.Assemblies.Select(assembly => assembly.GetTypeByFullName("System.Math")).Where(type => type != null)
+            .SelectMany(type => type!.Methods).FirstOrDefault(m => m.IsStatic && m.Name == "Round" && m.ReturnType.FullName == "System.Double"
+                && m.Parameters.Count == 2 && m.Parameters[0].ParameterType.FullName == "System.Double" && m.Parameters[1].ParameterType.FullName == "System.Int32");
     }
 
     private static MethodAnalysisContext? FindSingleMathMethod(ApplicationAnalysisContext app, string name, int paramCount)

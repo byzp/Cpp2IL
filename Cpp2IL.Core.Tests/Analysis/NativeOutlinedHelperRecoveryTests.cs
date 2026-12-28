@@ -75,6 +75,25 @@ public class NativeOutlinedHelperRecoveryTests
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate double RoundDouble(double value);
 
+    [TestCase("", true)]
+    [TestCase("rounding mode", false)]
+    [TestCase("digits", false)]
+    [TestCase("value", false)]
+    [TestCase("branch", false)]
+    [TestCase("target", false)]
+    public void RoundDigitsRequiresExactForwardingDefaultModeAndVerifiedExternalTargets(string mismatch, bool expected)
+    {
+        var bytes = "534883ec30803d00000000008bda0f297424200f28f07518488d0d00000000e800000000"
+            + "f0830c2400c6050000000001488b0d0000000083b9e0000000007505e800000000"
+            + "4533c94533c08bd30f28c60f287424204883c4305be900000000";
+        if (mismatch == "rounding mode") bytes = bytes.Replace("4533c0", "41b801000000");
+        if (mismatch == "digits") bytes = bytes.Replace("8bd3", "8bd0");
+        if (mismatch == "value") bytes = bytes.Replace("0f28c6", "0f28c7");
+        if (mismatch == "branch") bytes = bytes.Replace("7518", "7517");
+        Assert.That(NativeOutlinedHelperRecovery.IsRoundDigitsWrapper(Decode(bytes),
+            (index, _) => index is 2 or 7 or 8 or 10 or 11 or 14 || index == 22 && mismatch != "target"), Is.EqualTo(expected));
+    }
+
     [TestCase("8b4308f20f100b488d542420", "f20f100b488d5424208b4308", true)]
     [TestCase("4889e90f29442430", "0f294424304889e9", true)]
     [TestCase("0f2807488d542420", "0f1007488d542420", true)]

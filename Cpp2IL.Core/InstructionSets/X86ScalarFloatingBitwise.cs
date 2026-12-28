@@ -93,7 +93,11 @@ internal static class X86ScalarFloatingBitwise
         else if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetSize() == 16)
         {
             var precision = ScalarPrecision(instruction.Mnemonic);
-            if (instruction.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd
+            if (instruction.Mnemonic is Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss
+                && (second == 0 || second == (instruction.Mnemonic == Mnemonic.Cvtss2sd ? 32 : 64)
+                    || instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() * 8 == (instruction.Mnemonic == Mnemonic.Cvtss2sd ? 32 : 64)))
+                width = instruction.Mnemonic == Mnemonic.Cvtss2sd ? 64 : 32;
+            else if (instruction.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd
                 && (instruction.Op1Kind == OpKind.Memory && instruction.MemorySize.GetSize() * 8 == precision
                     || second >= 0 && (second == 0 || second == precision))) width = precision;
             else if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu && second >= 0) width = second;
