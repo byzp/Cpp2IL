@@ -53,7 +53,9 @@ internal static class RecoveredMethodAccessors
             && (context == null || instruction == null || !ProveReceiver(context, instruction)))
             throw new DecompilerException($"Cannot prove non-null receiver timing for inaccessible method {target.FullName}");
         var accessor = declaration.GetExtraData<MethodDefinition>(virtualCall ? VirtualKey : DirectKey);
-        if (accessor == null || accessor.DeclaringType != original.DeclaringType)
+        if (accessor == null || accessor.DeclaringType != original.DeclaringType
+            || accessor.IsAssembly && accessor.DeclaringModule?.Assembly != caller.DeclaringModule?.Assembly
+            || !NativePropertyFieldReads.HasAssemblyStorageType(target.DeclaringType!, caller.DeclaringModule!.Assembly!))
             throw new DecompilerException($"Cannot recover inaccessible method {target.FullName} with a prepared owner-side accessor");
         if (target is not ConcreteGenericMethodAnalysisContext closed) return accessor;
         var reference = new MemberReference(closed.TypeGenericParameters.Count == 0 ? accessor.DeclaringType
@@ -84,15 +86,18 @@ internal static class RecoveredMethodAccessors
         var key = virtualCall ? VirtualKey : DirectKey;
         if (context.GetExtraData<MethodDefinition>(key) is { } existing && existing.DeclaringType == owner) return existing;
         if (!virtualCall && (original.IsAbstract || original.IsVirtual && !original.IsFinal && !owner.IsSealed)
-            || owner.IsInterface || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
-            || !NativePropertyFieldReads.HasPublicStorageType(context.ReturnType)
-            || context.Parameters.Any(parameter => !NativePropertyFieldReads.HasPublicStorageType(parameter.ParameterType))
-            || context.GenericParameters.SelectMany(parameter => parameter.ConstraintTypes).Any(type => !NativePropertyFieldReads.HasPublicStorageType(type))) return null;
+            || owner.IsInterface || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)) return null;
+        var signatureTypes = context.Parameters.Select(parameter => parameter.ParameterType).Append(context.ReturnType)
+            .Concat(context.GenericParameters.SelectMany(parameter => parameter.ConstraintTypes)).ToArray();
+        var publicSignature = signatureTypes.All(NativePropertyFieldReads.HasPublicStorageType);
+        // An internal signature can be forwarded within its assembly without
+        // exposing the state type or making the original method public.
+        if (!publicSignature && !signatureTypes.All(type => NativePropertyFieldReads.HasAssemblyStorageType(type, owner.DeclaringModule!.Assembly!))) return null;
         var name = "Cpp2IL_" + (virtualCall ? "InvokeVirtual" : "Invoke") + "Method_" + context.Token.ToString("X8");
         var suffix = 0;
         while (owner.Methods.Any(method => method.Name == name + (suffix == 0 ? "" : "_" + suffix))) suffix++;
         var accessor = new MethodDefinition(name + (suffix == 0 ? "" : "_" + suffix),
-            MethodAttributes.Public | (original.IsStatic ? MethodAttributes.Static : 0), original.Signature);
+            (publicSignature ? MethodAttributes.Public : MethodAttributes.Assembly) | (original.IsStatic ? MethodAttributes.Static : 0), original.Signature);
         foreach (var parameter in original.ParameterDefinitions)
             accessor.ParameterDefinitions.Add(new ParameterDefinition(parameter.Sequence, parameter.Name,
                 parameter.Attributes & ~(ParameterAttributes.HasDefault | ParameterAttributes.Optional)));

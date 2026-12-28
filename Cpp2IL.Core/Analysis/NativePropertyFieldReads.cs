@@ -146,6 +146,23 @@ internal static class NativePropertyFieldReads
         return definition != null;
     }
 
+    internal static bool HasAssemblyStorageType(TypeAnalysisContext type, AssemblyDefinition assembly)
+    {
+        if (type is GenericParameterTypeAnalysisContext) return true;
+        if (type is ByRefTypeAnalysisContext reference) return HasAssemblyStorageType(reference.ElementType, assembly);
+        if (type is PointerTypeAnalysisContext pointer) return HasAssemblyStorageType(pointer.ElementType, assembly);
+        if (type is SzArrayTypeAnalysisContext array) return HasAssemblyStorageType(array.ElementType, assembly);
+        if (type is GenericInstanceTypeAnalysisContext generic)
+            return HasAssemblyStorageType(generic.GenericType, assembly)
+                && generic.GenericArguments.All(argument => HasAssemblyStorageType(argument, assembly));
+        var definition = type.GetExtraData<TypeDefinition>("AsmResolverType");
+        for (var current = definition; current != null; current = current.DeclaringType)
+            if (!(current.IsPublic || current.IsNestedPublic
+                || ReferenceEquals(current.DeclaringModule?.Assembly, assembly)
+                    && (current.IsNotPublic || current.IsNestedAssembly || current.IsNestedFamilyOrAssembly))) return false;
+        return definition != null;
+    }
+
     internal static MethodDefinition? ScalarHelper(FieldAnalysisContext field, TypeAnalysisContext accessType, int width, bool write)
     {
         var value = field.DeclaringType;
