@@ -368,6 +368,9 @@ public static class MetadataResolver
                     if (operand is not MemoryOperand memory)
                         continue;
 
+                    if (memory.IsWholeValue)
+                        continue;
+
                     if (memory.IsLocalStorage)
                     {
                         if (!(memory.WidthBits is 8 or 16 or 32 or 64

@@ -25,6 +25,10 @@ public struct MemoryOperand(IOperand? baseRegister = null, IOperand? indexRegist
     // Base denotes the storage itself rather than a pointer held in that local.
     public bool IsLocalStorage;
 
+    // Native copy recovery proved a complete managed value at this address.
+    // Offset zero denotes that value, rather than its first instance field.
+    public bool IsWholeValue;
+
     public bool IsConstant => Base == null && Index == null && Scale == 0;
 
     public override string ToString()

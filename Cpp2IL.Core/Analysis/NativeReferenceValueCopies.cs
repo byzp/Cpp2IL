@@ -391,7 +391,7 @@ internal static class NativeReferenceValueCopies
                             IOperand dstOp = targetField != null
                                 ? new FieldReference(targetField, addFieldOwner ?? destination, targetField.Offset)
                                 : isReturnBufferAlias || destination.Type is ByRefTypeAnalysisContext
-                                    ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
+                                    ? new MemoryOperand(destination, addend: 0) { IsWholeValue = true }
                                     : destination;
 
                             if (nonZeroFieldStores.Count > 0)
@@ -421,7 +421,7 @@ internal static class NativeReferenceValueCopies
                                 : sourceField != null
                                     ? new FieldReference(sourceField, sourceValue!, sourceField.Offset)
                                     : sourceValue!.Type is ByRefTypeAnalysisContext
-                                        ? new MemoryOperand(sourceValue!, addend: 0) { WidthBits = 0 }
+                                        ? new MemoryOperand(sourceValue!, addend: 0) { IsWholeValue = true }
                                         : sourceValue!;
                             // If post-copy field overrides were interleaved mid-copy, emit the whole-struct copy
                             // at stores[0] (BEFORE the overrides) so the overrides win in exact native order.

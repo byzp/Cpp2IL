@@ -706,7 +706,9 @@ internal static class NativeStructChunkCoalescer
                     key = new SourceKey(SourceKind.DirectLocal, owner, null, null, null);
                     elemType = srcType;
                     relOffset = mem.Addend;
-                    makeSrcOp = () => owner;
+                    makeSrcOp = rawSrcType is ByRefTypeAnalysisContext
+                        ? () => new MemoryOperand(owner, addend: 0) { IsWholeValue = true }
+                        : () => owner;
                     srcLocals.Add(owner);
                     return true;
                 }
@@ -831,7 +833,7 @@ internal static class NativeStructChunkCoalescer
         IOperand dstOp = targetField != null
             ? new FieldReference(targetField, addFieldOwner ?? destination, targetField.Offset)
             : isReturnBufferAlias || destination.Type is ByRefTypeAnalysisContext
-                ? new MemoryOperand(destination, addend: 0) { WidthBits = 0 }
+                ? new MemoryOperand(destination, addend: 0) { IsWholeValue = true }
                 : destination;
         info = new DestInfo(dstOp, type, baseOffset, isStorageLocal, isReturnBufferAlias, addFieldOwner ?? destination);
         return true;

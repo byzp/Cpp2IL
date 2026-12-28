@@ -13,12 +13,94 @@ using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
 using Cpp2IL.Core.Tests.Isil;
+using Cpp2IL.Core.Utils.AsmResolver;
 using A = AsmResolver.PE.DotNet.Metadata.Tables;
 
 namespace Cpp2IL.Core.Tests.Analysis;
 
 public class NativeReferenceValueCopyTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public unsafe void ACompleteManagedCopyDoesNotBecomeAStoreToItsFirstField(bool sourceByRef)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsLinux())
+            Assert.Ignore("Requires native x64 execution.");
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var vector = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Vector3")!;
+        var assembly = new AssemblyDefinition("WholeCopy" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("WholeCopy.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var model = new TypeDefinition("Tests", "Vector", A.TypeAttributes.Public | A.TypeAttributes.SequentialLayout | A.TypeAttributes.Sealed,
+            module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+        module.TopLevelTypes.Add(model);
+        vector.PutExtraData("AsmResolverType", model);
+        foreach (var field in vector.Fields.Where(field => !field.IsStatic))
+        {
+            var emitted = new FieldDefinition(field.Name, A.FieldAttributes.Public, field.FieldType.ToTypeSignature());
+            model.Fields.Add(emitted);
+            field.PutExtraData("AsmResolverField", emitted);
+        }
+        var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);
+        var reference = new ByRefTypeAnalysisContext(vector);
+        var sourceType = sourceByRef ? (TypeAnalysisContext)reference : vector;
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Copy", vector,
+            MethodAttributes.Public | MethodAttributes.Static, [sourceType]);
+        var definition = new MethodDefinition("Copy", A.MethodAttributes.Public | A.MethodAttributes.Static,
+            MethodSignature.CreateStatic(vector.ToTypeSignature(), [sourceType.ToTypeSignature()]));
+        owner.Methods.Add(definition);
+        context.PutExtraData("AsmResolverMethod", definition);
+        var program = Hex("8b4208f20f1002f20f11018941084889c8c3");
+        Lift(context, program, 0);
+        IlGenerator.GenerateIl(context, definition);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
+        Assert.That(NativeReturnBufferMethods.GetDefinition(context).CilMethodBody!.Instructions
+            .Count(instruction => instruction.OpCode == AsmResolver.PE.DotNet.Cil.CilOpCodes.Stobj), Is.EqualTo(1),
+            string.Join(Environment.NewLine, context.ControlFlowGraph!.Instructions));
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var rebuilt = NativeScalarStackStorageTests.Recompile(image);
+        using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+        var native = Marshal.GetDelegateForFunctionPointer<NativeCopy>(cpu.Address);
+        var patterns = new[] { 0, 1, int.MinValue, int.MaxValue, 0x3f800000, unchecked((int)0x7fc12345), unchecked((int)0xffc12345) };
+        int* before = stackalloc int[4];
+        int* after = stackalloc int[4];
+        foreach (var bytes in new[] { image, rebuilt })
+        {
+            var run = Assembly.Load(bytes).GetType("Tests.Calls")!.GetMethod("Copy")!;
+            var valueType = run.ReturnType;
+            foreach (var first in patterns)
+            foreach (var second in patterns)
+            {
+                var bits = new[] { first, second, first ^ second };
+                for (var i = 0; i < 3; i++) { before[i] = bits[i]; after[i] = 0x5a5a5a5a; }
+                before[3] = 0x12345678; after[3] = 0x76543210;
+                native((byte*)after, (byte*)before, 0);
+                for (var i = 0; i < 3; i++)
+                {
+                    Assert.That(after[i], Is.EqualTo(bits[i]));
+                    Assert.That(before[i], Is.EqualTo(bits[i]));
+                }
+                Assert.That(before[3], Is.EqualTo(0x12345678));
+                Assert.That(after[3], Is.EqualTo(0x76543210));
+                var source = Activator.CreateInstance(valueType)!;
+                var fields = new[] { "x", "y", "z" }.Select(name => valueType.GetField(name)!).ToArray();
+                for (var i = 0; i < 3; i++) fields[i].SetValue(source, BitConverter.Int32BitsToSingle(bits[i]));
+                object[] arguments = [source];
+                var copied = run.Invoke(null, arguments)!;
+                for (var i = 0; i < 3; i++)
+                {
+                    Assert.That(BitConverter.SingleToInt32Bits((float)fields[i].GetValue(copied)!), Is.EqualTo(bits[i]));
+                    Assert.That(BitConverter.SingleToInt32Bits((float)fields[i].GetValue(arguments[0])!), Is.EqualTo(bits[i]));
+                }
+            }
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate void NativeCopy(byte* destination, byte* source, long unused);
+
     [TestCase(0,false)] [TestCase(1,false)] [TestCase(2,false)] [TestCase(3,false)]
     [TestCase(0,true)] [TestCase(1,true)] [TestCase(2,true)] [TestCase(3,true)]
     public void ConstructorAndCompleteVectorCopyKeepReferencesAcrossCollection(int fieldIndex,bool zero)
