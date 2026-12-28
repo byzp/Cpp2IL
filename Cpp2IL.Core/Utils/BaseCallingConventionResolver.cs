@@ -51,6 +51,8 @@ public abstract class BaseCallingConventionResolver
     // false when the return buffer pointer lives outside the argument registers (e.g. arm64 uses x8)
     protected virtual bool HiddenBufferConsumesArgumentSlot => true;
 
+    internal bool HasHiddenBufferArgumentSlot => HiddenBufferConsumesArgumentSlot;
+
     public IOperand[] ResolveForUnmanaged(ApplicationAnalysisContext app, ulong target)
     {
         // We don't know the callee's signature, so preserve every argument register.

@@ -52,7 +52,7 @@ public static class DelegateInvokeRecovery
                     continue;
 
                 if (instruction.OpCode == OpCode.IndirectCall)
-                    RewriteAsInvoke(instruction, delegateLocal, invoke, definitions, mTargetOffset, methodCodeOffset);
+                    RewriteAsInvoke(method, instruction, delegateLocal, invoke, definitions, mTargetOffset, methodCodeOffset);
                 else
                     RewriteTailJumpAsInvoke(method, block, idx, instruction, delegateLocal, invoke, definitions, mTargetOffset, methodCodeOffset);
             }
@@ -121,41 +121,57 @@ public static class DelegateInvokeRecovery
         return false;
     }
 
-    private static void RewriteAsInvoke(Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke,
+    private static void RewriteAsInvoke(MethodAnalysisContext method, Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke,
         Dictionary<LocalVariable, Instruction> definitions, int mTargetOffset, int methodCodeOffset)
     {
         if (invoke.AppContext.InstructionSet.CallingConventionResolver is not { } callingConventions
             || !callingConventions.HasRawArgumentLayout(call, invoke.AppContext))
             return;
 
-        var returnsViaBuffer = callingConventions.ReturnsViaHiddenBuffer(invoke);
-        var thisSlotOffset = returnsViaBuffer && callingConventions.HiddenReturnBufferRegister(invoke) != null ? 1 : 0;
+        var returnsViaBuffer = callingConventions.ReturnsViaHiddenBufferInCaller(invoke, method);
+        var thisSlotOffset = returnsViaBuffer && callingConventions.HasHiddenBufferArgumentSlot ? 1 : 0;
         var rawReceiverIdx = 2 + thisSlotOffset;
         if (rawReceiverIdx >= call.Operands.Count)
             return;
 
-        if (call.Operands[0] is FieldReference && !IsDelegateReceiverOperand(call.Operands[rawReceiverIdx], delegateLocal, definitions, mTargetOffset, methodCodeOffset))
+        if (!IsDelegateReceiverOperand(call.Operands[rawReceiverIdx], delegateLocal, definitions, mTargetOffset, methodCodeOffset))
             return;
 
-        if (invoke.IsVoid)
-            call.RemoveOperandAt(1);
-
-        call.OpCode = invoke.IsVoid ? OpCode.CallVoid : OpCode.Call;
-        call.IsVirtualCall = true;
-        call.SetOperand(0, invoke);
-
-        // the receiver register holds invoke_impl_this rather than the delegate itself
+        // Verify the entire ABI layout before replacing any native operands.
+        // The receiver register holds invoke_impl_this rather than the delegate.
         var argBase = invoke.IsVoid ? 1 : 2;
-        var rawBufferOp = returnsViaBuffer && thisSlotOffset == 1 ? call.Operands[argBase] : null;
-        call.SetOperand(argBase + thisSlotOffset, delegateLocal);
+        var operands = call.Operands.ToList();
+        if (invoke.IsVoid) operands.RemoveAt(1);
+        operands[0] = invoke;
+        var rawBufferOp = returnsViaBuffer && thisSlotOffset == 1 ? operands[argBase] : null;
+        operands[argBase + thisSlotOffset] = delegateLocal;
+        var probe = new Instruction(call.Index, invoke.IsVoid ? OpCode.CallVoid : OpCode.Call, operands)
+        {
+            NativeArgumentRegisters = call.NativeArgumentRegisters?.ToList(),
+            NativeStackArgumentOffsets = call.NativeStackArgumentOffsets?.ToList(),
+            NativeStackArgumentWidths = call.NativeStackArgumentWidths?.ToList(),
+        };
+        if (!callingConventions.HasCompleteRawArgumentsInCaller(probe, invoke, method)) return;
 
-        callingConventions.RemapRawArguments(call, invoke);
+        callingConventions.RemapRawArgumentsInCaller(probe, invoke, method);
         if (returnsViaBuffer)
         {
-            callingConventions.AddNativeReturnBuffer(call, invoke);
+            if (!probe.HasNativeReturnBuffer)
+            {
+                if (callingConventions.HiddenReturnBufferRegisterInCaller(invoke, method) is not { } bufferRegister) return;
+                probe.AddOperands([bufferRegister]);
+                probe.HasNativeReturnBuffer = true;
+            }
             if (rawBufferOp != null)
-                call.SetOperand(call.Operands.Count - 1, rawBufferOp);
+                probe.SetOperand(probe.Operands.Count - 1, rawBufferOp);
         }
+        call.OpCode = probe.OpCode;
+        call.IsVirtualCall = true;
+        call.SetOperands(probe.Operands.ToList());
+        call.HasNativeReturnBuffer = probe.HasNativeReturnBuffer;
+        call.NativeArgumentRegisters = probe.NativeArgumentRegisters;
+        call.NativeStackArgumentOffsets = probe.NativeStackArgumentOffsets;
+        call.NativeStackArgumentWidths = probe.NativeStackArgumentWidths;
     }
 
     private static void RewriteTailJumpAsInvoke(MethodAnalysisContext method, Graphs.Block block, int idx,
@@ -213,6 +229,7 @@ public static class DelegateInvokeRecovery
         call.SetOperands(probe.Operands.ToList());
         call.NativeArgumentRegisters = probe.NativeArgumentRegisters;
         call.NativeStackArgumentOffsets = probe.NativeStackArgumentOffsets;
+        call.NativeStackArgumentWidths = probe.NativeStackArgumentWidths;
 
         var retIns = method.IsVoid
             ? new Instruction(call.Index, OpCode.Return)
