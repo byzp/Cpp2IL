@@ -40,6 +40,7 @@ public static class IlGenerator
     {
         if (NativeStringDataRecovery.TryFill(context, definition)) return;
         NativeStringDataRecovery.Run(context);
+        NativeFieldAddressForwarders.Run(context);
         if (NativePropertyFieldReads.TryFill(context, definition))
         {
             GenerationDiagnostics.Remove(definition);
