@@ -916,6 +916,7 @@ public static class IlGenerator
 
             case OpCode.Call:
             case OpCode.CallVoid:
+                if (NativeRegisteredExceptionRecovery.TryEmit(context, instruction, method)) break;
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)

@@ -576,6 +576,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
         DeadCodeEliminator.RunPostSsa(this);
 
+        NativeRegisteredExceptionRecovery.Run(this);
+
         LocalVariables.RemoveUnused(this);
     }
 
@@ -595,6 +597,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         RemoveExtraData(NativeScalarStackStorage.SizesKey);
         RemoveExtraData(NativeStackReturnBuffers.TypesKey);
         RemoveExtraData(NativeStackValueArguments.TypesKey);
+        RemoveExtraData(NativeRegisteredExceptionRecovery.PlansKey);
     }
 
     public ConcreteGenericMethodAnalysisContext MakeGenericInstanceMethod(params IEnumerable<TypeAnalysisContext> methodGenericParameters)
