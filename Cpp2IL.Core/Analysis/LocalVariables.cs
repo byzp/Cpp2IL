@@ -339,6 +339,7 @@ public static class LocalVariables
                 changed |= NativeReferenceValueCopies.Run(method);
                 changed |= StructArrayFieldRecovery.Run(method);
                 changed |= MetadataResolver.ResolveFieldOffsets(method, deferWideStructChunks: deferWide);
+                changed |= NativeSpanDataRecovery.Run(method);
                 changed |= NativeListEnumeratorRecovery.Run(method);
                 changed |= CompareExchangeRecovery.ResolveResultTypes(method);
                 changed |= RgctxResolver.Run(method);
@@ -1123,8 +1124,10 @@ public static class LocalVariables
         // A scalar or reference read through a managed pointer yields its referent.
         // Struct field accesses still require their actual field layout and width.
         if (destination is LocalVariable { Type: null } nativeLoad
-            && source is MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext pointer } } nativeMemory)
+            && source is MemoryOperand { Base: LocalVariable { Type: PointerTypeAnalysisContext or ByRefTypeAnalysisContext } pointerLocal } nativeMemory
+            && (pointerLocal.Type is PointerTypeAnalysisContext || nativeMemory.Index != null || nativeMemory.Addend != 0 || nativeMemory.Scale != 0))
         {
+            var pointer = (WrappedTypeAnalysisContext)pointerLocal.Type!;
             var loadedType = nativeMemory.WidthBits == 0 ? pointer.ElementType
                 : nativeMemory.IsFloatingPoint ? nativeMemory.WidthBits == 32 ? pointer.AppContext.SystemTypes.SystemSingleType : pointer.AppContext.SystemTypes.SystemDoubleType
                 : nativeMemory.WidthBits <= 32 ? pointer.AppContext.SystemTypes.SystemInt32Type : pointer.AppContext.SystemTypes.SystemInt64Type;

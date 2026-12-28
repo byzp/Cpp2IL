@@ -2560,6 +2560,14 @@ public static class IlGenerator
                     };
                     instructions.Add(loadCode == CilOpCodes.Ldobj
                         ? new CilInstruction(loadCode, memoryType.ToTypeSignature().ToTypeDefOrRef()) : new CilInstruction(loadCode));
+                    // A byte/char interior reference can be consumed by a
+                    // signed native load. Retain its explicit interpretation
+                    // when a C# decompiler follows the reference's type.
+                    if (memory.Base is LocalVariable { Type: ByRefTypeAnalysisContext })
+                    {
+                        if (memoryType.FullName == "System.SByte") instructions.Add(CilOpCodes.Conv_I1);
+                        else if (memoryType.FullName == "System.Int16") instructions.Add(CilOpCodes.Conv_I2);
+                    }
                     if (expectedType?.FullName is "System.Int64" or "System.UInt64"
                         && memoryType.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Char" or "System.Boolean")
                     {
