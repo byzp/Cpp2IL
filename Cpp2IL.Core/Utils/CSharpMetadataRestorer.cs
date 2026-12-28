@@ -36,6 +36,7 @@ public static class CSharpMetadataRestorer
         var report = new List<string>();
         var renamed = new Dictionary<(string Type, string Name), List<(MethodSignature Signature, string Name)>>();
         RestoreCompilerAttributes(modules.Single(m => m.Assembly!.Name == "mscorlib"), report);
+        RestoreNativeReferenceApis(modules, report);
         var uniqueTypes = modules.SelectMany(m => m.GetAllTypes()).GroupBy(t => t.FullName)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var sourceNames = modules.Select(m => m.Assembly!.Name!.ToString())
@@ -262,6 +263,33 @@ public static class CSharpMetadataRestorer
                 report.Add($"{module.Name}: {type.FullName}.{oldName}: renamed private CLR return-only overload to {newName}");
             }
         }
+    }
+
+    private static void RestoreNativeReferenceApis(List<ModuleDefinition> modules, List<string> report)
+    {
+        // The C# decompiler synthesizes this CLR reference-to-pointer API for
+        // native address comparisons. Its declaration can be stripped even
+        // when other Unsafe APIs survive. Add only the missing exact overload.
+        var helper = modules.SelectMany(module => module.GetAllTypes()).Where(type => type.FullName == "System.Runtime.CompilerServices.Unsafe")
+            .OrderBy(type => type.DeclaringModule?.Assembly?.Name == "System.Runtime.CompilerServices.Unsafe" ? 0 : type.IsPublic ? 1 : 2).FirstOrDefault();
+        var corlib = helper?.DeclaringModule ?? modules.Single(module => module.Assembly!.Name == "mscorlib");
+        if (helper == null)
+        {
+            helper = new TypeDefinition("System.Runtime.CompilerServices", "Unsafe",
+                TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, corlib.CorLibTypeFactory.Object.Type);
+            corlib.TopLevelTypes.Add(helper);
+        }
+        var argument = new GenericParameterSignature(GenericParameterType.Method, 0).MakeByReferenceType();
+        var signature = MethodSignature.CreateStatic(corlib.CorLibTypeFactory.Void.MakePointerType(), 1, [argument]);
+        if (helper.Methods.Any(method => method.Name == "AsPointer" && SignatureComparer.Default.Equals(method.Signature, signature))) return;
+        var method = new MethodDefinition("AsPointer", MethodAttributes.Public | MethodAttributes.Static, signature);
+        method.GenericParameters.Add(new GenericParameter("T"));
+        helper.Methods.Add(method);
+        method.CilMethodBody = new CilMethodBody();
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Conv_U);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        report.Add($"{corlib.Name}: {method.FullName}: restored native reference API");
     }
 
     private static void RestoreCompilerAttributes(ModuleDefinition corlib, List<string> report)

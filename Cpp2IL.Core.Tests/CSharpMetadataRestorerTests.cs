@@ -14,9 +14,11 @@ namespace Cpp2IL.Core.Tests;
 
 public class CSharpMetadataRestorerTests
 {
-    [TestCase(false)]
-    [TestCase(true)]
-    public void PreservesRefOperatorSignaturesAndRepairsTheirReferences(bool strippedHelpersType)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void PreservesRefOperatorSignaturesAndRepairsTheirReferences(bool strippedHelpersType, bool separateReferenceApi)
     {
         var root = Path.Combine(Path.GetTempPath(), "cpp2il-metadata-" + Guid.NewGuid().ToString("N"));
         var input = Path.Combine(root, "Assemblies");
@@ -45,7 +47,25 @@ public class CSharpMetadataRestorerTests
                     definition.CilMethodBody.Instructions.Add(CilOpCodes.Ldnull);
                     definition.CilMethodBody.Instructions.Add(CilOpCodes.Throw);
                 }
+                if (separateReferenceApi)
+                    corlib.TopLevelTypes.Add(new TypeDefinition("System.Runtime.CompilerServices", "Unsafe",
+                        TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed, corlib.CorLibTypeFactory.Object.Type));
                 corlib.Write(Path.Combine(input, "mscorlib.dll"));
+            }
+            const string referenceApiAssembly = "System.Runtime.CompilerServices.Unsafe";
+            if (separateReferenceApi)
+            {
+                var apiAssembly = new AssemblyDefinition(referenceApiAssembly, new Version(1, 0, 0, 0));
+                var corlibReference = new AssemblyReference("mscorlib", new Version(4, 0, 0, 0))
+                {
+                    PublicKeyOrToken = Convert.FromHexString("B77A5C561934E089"),
+                };
+                var apiModule = new ModuleDefinition(referenceApiAssembly + ".dll", corlibReference);
+                apiAssembly.Modules.Add(apiModule);
+                apiModule.TopLevelTypes.Add(new TypeDefinition("System.Runtime.CompilerServices", "Unsafe",
+                    TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, apiModule.CorLibTypeFactory.Object.Type));
+                using var file = File.Create(Path.Combine(input, referenceApiAssembly + ".dll"));
+                apiAssembly.WriteManifest(file);
             }
             var assembly = new AssemblyDefinition("MetadataTest", new Version(1, 0));
             var module = new ModuleDefinition("MetadataTest.dll", new AssemblyReference("mscorlib", new Version(4, 0)));
@@ -107,6 +127,30 @@ public class CSharpMetadataRestorerTests
             using var image = new MemoryStream();
             var result = compilation.Emit(image);
             Assert.That(result.Success, Is.True, string.Join("\n", result.Diagnostics));
+            var pointerSource = CSharpSyntaxTree.ParseText("public static class Addresses { public static unsafe void* Address(ref int value) => System.Runtime.CompilerServices.Unsafe.AsPointer(ref value); }");
+            var apiFile = separateReferenceApi ? referenceApiAssembly + ".dll" : "mscorlib.dll";
+            var pointerReferences = new[] { restoredCorlib, Path.Combine(faithful, apiFile) }.Distinct().Select(path => MetadataReference.CreateFromFile(path));
+            var pointerCompilation = CSharpCompilation.Create("ReferenceAddresses", [pointerSource], pointerReferences,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+            using var pointerImage = new MemoryStream();
+            var pointerResult = pointerCompilation.Emit(pointerImage);
+            Assert.That(pointerResult.Success, Is.True, string.Join("\n", pointerResult.Diagnostics));
+            var pointerApi = ModuleDefinition.FromFile(Path.Combine(faithful, apiFile)).GetAllTypes()
+                .Single(t => t.FullName == "System.Runtime.CompilerServices.Unsafe").Methods.Single(m => m.Name == "AsPointer");
+            Assert.That(pointerApi.IsPublic && pointerApi.IsStatic, Is.True);
+            Assert.That(pointerApi.GenericParameters, Has.Count.EqualTo(1));
+            Assert.That(pointerApi.Signature!.ReturnType, Is.TypeOf<PointerTypeSignature>());
+            Assert.That(pointerApi.Signature.ParameterTypes.Single(), Is.TypeOf<ByReferenceTypeSignature>());
+            Assert.That(pointerApi.CilMethodBody!.Instructions.Select(i => i.OpCode), Is.EqualTo(new[] { CilOpCodes.Ldarg_0, CilOpCodes.Conv_U, CilOpCodes.Ret }));
+            Assert.That(ModuleDefinition.FromFile(Path.Combine(input, "mscorlib.dll")).GetAllTypes()
+                .Where(t => t.FullName == "System.Runtime.CompilerServices.Unsafe").SelectMany(t => t.Methods).Any(m => m.Name == "AsPointer"), Is.False);
+            if (separateReferenceApi)
+                Assert.That(ModuleDefinition.FromFile(restoredCorlib).GetAllTypes().Any(t => t.FullName == referenceApiAssembly && t.IsPublic), Is.False,
+                    "a reference API must remain in its declaring assembly");
+            var idempotent = Path.Combine(root, "RepeatedReferences");
+            CSharpMetadataRestorer.Restore(faithful, idempotent, preserveMethodBodies: true);
+            Assert.That(ModuleDefinition.FromFile(Path.Combine(idempotent, apiFile)).GetAllTypes()
+                .Single(t => t.FullName == "System.Runtime.CompilerServices.Unsafe").Methods.Count(m => m.Name == "AsPointer"), Is.EqualTo(1));
             Assert.That(ModuleDefinition.FromFile(Path.Combine(input, "mscorlib.dll")).GetAllTypes()
                 .Where(t => t.FullName == "System.Runtime.CompilerServices.RuntimeHelpers").SelectMany(t => t.Methods).Any(m => m.Name == "RunClassConstructor"), Is.False);
             caller.CilMethodBody.Instructions.Single(i => i.OpCode == CilOpCodes.Call).Operand = new MetadataToken(0u);

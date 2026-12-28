@@ -1130,8 +1130,8 @@ public static class IlGenerator
                 var pointerDifference32 = pointerDifference && context.AppContext.Binary.is32Bit;
                 var pointerArithmetic = !hasFloatConversion && !pointerDifference
                     && LocalVariables.TryGetNativePointerArithmeticType(instruction) != null;
-                var leftIsPointer = pointerArithmetic && DestinationType(instruction.Operands[1]) is PointerTypeAnalysisContext;
-                var rightIsPointer = pointerArithmetic && DestinationType(instruction.Operands[2]) is PointerTypeAnalysisContext;
+                var leftIsPointer = pointerArithmetic && LocalVariables.PointerOperand(instruction.Operands[1]);
+                var rightIsPointer = pointerArithmetic && LocalVariables.PointerOperand(instruction.Operands[2]);
                 var integer64 = !hasFloatConversion && !pointerArithmetic && (scalarArithmetic || enumArithmetic || pointerDifference && !pointerDifference32
                     || Is64BitIntegerOperand(instruction.Operands[1]) || Is64BitIntegerOperand(instruction.Operands[2])
                     || isNumericOp && DestinationType(instruction.Operands[0])?.FullName is "System.Int64" or "System.UInt64");

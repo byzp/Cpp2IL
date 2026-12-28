@@ -589,7 +589,9 @@ public unsafe class X86PointerMemoryTests
         var resolver = new UniversalAssemblyResolver("Test.dll", false, ".NETCoreApp,Version=v10.0");
         resolver.AddSearchDirectory(root);
         using var pe = new PEFile("Test.dll", new MemoryStream(bytes));
-        var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
+        var decompiler = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false });
+        decompiler.AstTransforms.Add(new RecoveredRefLocalInitializers());
+        var source = decompiler.DecompileWholeModuleAsString();
         var compilation = CSharpCompilation.Create("PointerSource" + Guid.NewGuid().ToString("N"), [CSharpSyntaxTree.ParseText(source)],
             new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(p => MetadataReference.CreateFromFile(Path.Combine(root, p))),
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));

@@ -748,6 +748,48 @@ public static class LocalVariables
                 }
             }
         }
+        return PropagateManagedAddressPhis(instructions, singleDefLocals) || changed;
+    }
+
+    // A loop-carried reference can depend on its own phi through copies and
+    // byte offsets. Prove that recurrence from a typed entry reference instead
+    // of waiting for every back-edge type, or typing unrelated unknown arms.
+    private static bool PropagateManagedAddressPhis(IReadOnlyList<Instruction> instructions, HashSet<LocalVariable> singleDefLocals)
+    {
+        var candidates = instructions.Where(instruction => instruction is { OpCode: OpCode.Phi, Destination: LocalVariable { Type: null } }
+            && instruction.Operands.Skip(1).Any(operand => operand is LocalVariable { Type: ByRefTypeAnalysisContext })).ToArray();
+        if (candidates.Length == 0) return false;
+        var definitions = instructions.Where(instruction => instruction.Destination is LocalVariable local && singleDefLocals.Contains(local))
+            .ToDictionary(instruction => (LocalVariable)instruction.Destination!);
+        var changed = false;
+        foreach (var phi in candidates)
+        {
+            var root = (LocalVariable)phi.Destination!;
+            var expected = phi.Operands.Skip(1).OfType<LocalVariable>().Select(local => local.Type).OfType<ByRefTypeAnalysisContext>().First();
+            var path = new HashSet<LocalVariable>();
+            if (phi.Operands.Skip(1).All(operand => ProvesReference(operand, 0)))
+                changed |= SetTypeIfUnknown(root, expected);
+
+            bool ProvesReference(IOperand operand, int depth)
+            {
+                if (ReferenceEquals(operand, root)) return true;
+                if (PointerOperandType(operand) is { } known) return SameRuntimeOrManagedType(known, expected);
+                if (depth >= 64 || operand is not LocalVariable { Type: null, IsThis: false, ParameterIndex: null } local
+                    || !definitions.TryGetValue(local, out var definition) || !path.Add(local)) return false;
+                var proven = definition switch
+                {
+                    { OpCode: OpCode.Move, Operands: [_, var source] } => ProvesReference(source, depth + 1),
+                    { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var left, var right] } when IsIntegerOffsetOperand(right)
+                        => ProvesReference(left, depth + 1),
+                    { OpCode: OpCode.Add, Operands: [_, var left, var right] } when IsIntegerOffsetOperand(left)
+                        => ProvesReference(right, depth + 1),
+                    { OpCode: OpCode.Phi, Operands.Count: > 1 } => definition.Operands.Skip(1).All(input => ProvesReference(input, depth + 1)),
+                    _ => false,
+                };
+                path.Remove(local);
+                return proven;
+            }
+        }
         return changed;
     }
 
@@ -860,42 +902,48 @@ public static class LocalVariables
     internal static bool IsNativePointerDifference(Instruction instruction) => instruction is { OpCode: OpCode.Subtract, Operands: [_, var left, var right] }
         && PointerOperand(left) && PointerOperand(right);
 
-    internal static PointerTypeAnalysisContext? TryGetNativePointerArithmeticType(Instruction instruction)
+    internal static TypeAnalysisContext? TryGetNativePointerArithmeticType(Instruction instruction)
     {
         if (instruction is not { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var left, var right] })
             return null;
         var leftPtr = PointerOperandType(left);
         var rightPtr = PointerOperandType(right);
-        if (leftPtr != null && rightPtr == null && IsIntegerOffsetOperand(right))
+        if (leftPtr != null && rightPtr == null && IsIntegerOffsetOperand(right, leftPtr is PointerTypeAnalysisContext))
             return leftPtr;
-        if (instruction.OpCode == OpCode.Add && rightPtr != null && leftPtr == null && IsIntegerOffsetOperand(left))
+        if (instruction.OpCode == OpCode.Add && rightPtr != null && leftPtr == null && IsIntegerOffsetOperand(left, rightPtr is PointerTypeAnalysisContext))
             return rightPtr;
         return null;
-
-        static bool IsIntegerOffsetOperand(IOperand op) => op switch
-        {
-            Immediate => true,
-            LocalVariable { Type: null } => true,
-            LocalVariable { Type: { } t } => IsIntegerOffsetType(t),
-            FieldReference { Field.FieldType: { } t } => IsIntegerOffsetType(t),
-            _ => false,
-        };
-
-        static bool IsIntegerOffsetType(TypeAnalysisContext t)
-        {
-            if (t.IsEnumType && t.EnumUnderlyingType is { } u) t = u;
-            return t.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
-                or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
-                or "System.IntPtr" or "System.UIntPtr" or "System.Char";
-        }
     }
 
-    private static bool PointerOperand(IOperand operand) => PointerOperandType(operand) != null;
-
-    private static PointerTypeAnalysisContext? PointerOperandType(IOperand operand) => operand switch
+    private static bool IsIntegerOffsetOperand(IOperand op, bool allowUnknown = false) => op switch
     {
-        LocalVariable { Type: PointerTypeAnalysisContext ptr } => ptr,
-        FieldReference { Field.FieldType: PointerTypeAnalysisContext ptr } => ptr,
+        Immediate => true,
+        LocalVariable { Type: null } => allowUnknown,
+        LocalVariable { Type: { } t } => IsIntegerOffsetType(t),
+        FieldReference { Field.FieldType: { } t } => IsIntegerOffsetType(t),
+        _ => false,
+    };
+
+    private static bool IsIntegerOffsetType(TypeAnalysisContext t)
+    {
+        if (t.IsEnumType && t.EnumUnderlyingType is { } u) t = u;
+        return t.FullName is "System.SByte" or "System.Byte" or "System.Int16" or "System.UInt16"
+            or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+            or "System.IntPtr" or "System.UIntPtr" or "System.Char";
+    }
+
+    internal static bool PointerOperand(IOperand operand) => PointerOperandType(operand) != null;
+
+    // Interior managed references are addresses too. Keep the reference on
+    // addition/subtraction of byte offsets so it remains tracked across GC;
+    // subtracting two addresses produces an integer byte distance instead.
+    private static TypeAnalysisContext? PointerOperandType(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: PointerTypeAnalysisContext or ByRefTypeAnalysisContext } local => local.Type,
+        FieldReference { Field.FieldType: PointerTypeAnalysisContext or ByRefTypeAnalysisContext } field => field.Field.FieldType,
+        AddressOf { Target: FieldReference field } => new ByRefTypeAnalysisContext(field.Field.FieldType),
+        AddressOf { Target: LocalVariable { Type: { } type } } when type is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext)
+            => new ByRefTypeAnalysisContext(type),
         _ => null,
     };
 
