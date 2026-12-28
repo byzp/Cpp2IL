@@ -27,7 +27,11 @@ public unsafe class ScalarSingleArithmeticTests
     [TestCase("c5fa5cc1", false)]
     [TestCase("c5fa59c1", false)]
     [TestCase("c5fa5ec1", false)]
-    public void PackedLoadsUseSingleArithmeticAndKeepIndependentUpperLaneCopies(string operation, bool useUpperCopy)
+    [TestCase("f30f58c1", false, true)]
+    [TestCase("f30f5cc1", false, true)]
+    [TestCase("f30f59c1", false, true)]
+    [TestCase("f30f5ec1", false, true)]
+    public void PackedLoadsUseSingleArithmeticAndKeepIndependentUpperLaneCopies(string operation, bool useUpperCopy, bool useResultUpper = false)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             Assert.Ignore("Requires native Linux x64 execution.");
@@ -39,10 +43,10 @@ public unsafe class ScalarSingleArithmeticTests
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemSingleType,
             MethodAttributes.Public | MethodAttributes.Static, [pointer, pointer]);
         var program = Convert.FromHexString("f20f1001f20f100a" + (useUpperCopy ? "0f28d0" : "") + operation
-            + (useUpperCopy ? "0fc6d255f30f58c2" : "") + "c3");
+            + (useResultUpper ? "0f28d00fc6c055f30f58c2" : useUpperCopy ? "0fc6d255f30f58c2" : "") + "c3");
         NativeReturnBufferMethodTests.Lift(context, program);
         Assert.That(context.ControlFlowGraph!.Instructions.Count(instruction => instruction.OpCode == OpCode.FloatArithmetic),
-            Is.EqualTo(useUpperCopy ? 2 : 1));
+            Is.EqualTo(useUpperCopy || useResultUpper ? 2 : 1));
         var assembly = new AssemblyDefinition("SingleArithmetic" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("SingleArithmetic.dll", new AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
         assembly.Modules.Add(module);
@@ -80,9 +84,11 @@ public unsafe class ScalarSingleArithmeticTests
         }
     }
 
-    [TestCase("f30f58c10fc6c055c3")]
+    [TestCase("f30f58c10fc6c0aac3")]
     [TestCase("f30f59c10f1101c3")]
     [TestCase("c5fa58c10fc6c055c3")]
+    [TestCase("f30f58c14585c074040fc6c055c3")]
+    [TestCase("f30f58c1e8000000000fc6c055c3")]
     public void ObservedUpperResultLanesKeepAnExplicitDiagnostic(string suffix)
     {
         var app = TestGameLoader.LoadSimple2019Game();

@@ -30,7 +30,8 @@ internal static class X86ScalarFloatResults
         ISet<int>? nonReturning = null,
         ISet<int>? lane0OnlyReads = null,
         ISet<int>? packedSinglePairs = null,
-        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null)
+        IReadOnlyDictionary<int, MethodAnalysisContext>? icallSites = null,
+        bool preserveSinglePair = false)
     {
         var startRegister = body[conversion].Op0Register.GetFullRegister();
         var addresses = body.Select((instruction, index) => (instruction.IP, index)).GroupBy(pair => pair.IP)
@@ -66,6 +67,10 @@ internal static class X86ScalarFloatResults
             if (!seen.Add(state)) continue;
             var instruction = body[index];
             if (instruction.IsInvalid) return false;
+            // A packed result and a scalar result have different managed
+            // storage types. Do not introduce that representation across a
+            // merge or a call without a separate proof of the entire web.
+            if (preserveSinglePair && instruction.FlowControl is not (FlowControl.Next or FlowControl.Return)) return false;
             if (instruction.Mnemonic is Mnemonic.Fxsave or Mnemonic.Fxsave64 or Mnemonic.Xsave or Mnemonic.Xsave64
                 or Mnemonic.Xsavec or Mnemonic.Xsavec64 or Mnemonic.Xsaveopt or Mnemonic.Xsaveopt64 or Mnemonic.Xsaves or Mnemonic.Xsaves64
                 or Mnemonic.Stmxcsr or Mnemonic.Ldmxcsr)
@@ -262,6 +267,22 @@ internal static class X86ScalarFloatResults
             }
             var used = info.GetInfo(instruction).GetUsedRegisters().Where(used => used.Register.GetFullRegister() == register).ToArray();
             var reads = used.Any(used => used.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite);
+            if (preserveSinglePair && reads && lane0OnlyReads?.Contains(index) == true
+                && instruction.Mnemonic is Mnemonic.Shufps or Mnemonic.Movshdup)
+            {
+                var source = instruction.Mnemonic == Mnemonic.Shufps ? instruction.Op0Register.GetFullRegister()
+                    : instruction.Op1Register.GetFullRegister();
+                var offset = instruction.Mnemonic == Mnemonic.Shufps ? (instruction.Immediate8 & 3) * 4 : 4;
+                if (source == register)
+                {
+                    if (offset + 4 > width / 8) return false;
+                    var destinationRegister = instruction.Op0Register.GetFullRegister();
+                    pending.Enqueue((index + 1, destinationRegister, 32));
+                    if (destinationRegister != register) pending.Enqueue((index + 1, register, width));
+                }
+                else pending.Enqueue((index + 1, register, width));
+                continue;
+            }
             // Proven local 4-float pack starting with a lane-0-only scalar capture: only lane 0 is observed
             // and the pack register is proven dead after the pack stores.
             if (reads && width == 32 && lane0OnlyReads?.Contains(index) == true
@@ -269,7 +290,7 @@ internal static class X86ScalarFloatResults
                 continue;
             // Proven packed single pair (`unpcklps op0, op1`): only lane 0 of both operands is observed;
             // op0's high 64 bits are proven dead by X86PackedSinglePairs, while op1 continues unchanged.
-            if (reads && width == 32 && packedSinglePairs?.Contains(index) == true && instruction.Mnemonic == Mnemonic.Unpcklps)
+            if (reads && (width == 32 || preserveSinglePair) && packedSinglePairs?.Contains(index) == true && instruction.Mnemonic == Mnemonic.Unpcklps)
             {
                 if (instruction.Op0Register.GetFullRegister() == register) continue;
                 if (instruction.Op1Register.GetFullRegister() == register)
@@ -297,14 +318,16 @@ internal static class X86ScalarFloatResults
                     || instruction.Mnemonic is Mnemonic.Movss or Mnemonic.Movsd && operand == 0) continue;
                 var readWidth = ReadWidth(instruction.Mnemonic);
                 if (readWidth == null || readWidth > width) return false;
-                if (readWidth < width && instruction.Mnemonic is not (Mnemonic.Movd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd)
+                if (readWidth < width && !(preserveSinglePair && IsLegacySingleArithmetic(instruction.Mnemonic))
+                    && instruction.Mnemonic is not (Mnemonic.Movd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd)
                     && !(instruction.Mnemonic == Mnemonic.Movss && instruction.Op0Kind == OpKind.Memory)) return false;
             }
             if (reads && !explicitRead) return false;
             var destination = instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == register;
             if (destination)
             {
-                if (OutputPrecision(instruction.Mnemonic) is { } resultWidth) width = resultWidth;
+                if (OutputPrecision(instruction.Mnemonic) is { } resultWidth)
+                    width = preserveSinglePair && width == 64 && IsLegacySingleArithmetic(instruction.Mnemonic) ? 64 : resultWidth;
                 else if (ReadWidth(instruction.Mnemonic) is { } scalarWidth
                     && instruction.Mnemonic is not (Mnemonic.Comiss or Mnemonic.Ucomiss or Mnemonic.Comisd or Mnemonic.Ucomisd
                         or Mnemonic.Cvttss2si or Mnemonic.Cvttsd2si or Mnemonic.Vcvttss2si or Mnemonic.Vcvttsd2si)) width = scalarWidth;
@@ -329,6 +352,9 @@ internal static class X86ScalarFloatResults
         fullReg is >= Register.ZMM0 and <= Register.ZMM15
             ? X86Utils.GetRegisterName((Register)((int)Register.XMM0 + (int)fullReg - (int)Register.ZMM0))
             : X86Utils.GetRegisterName(fullReg);
+
+    internal static bool IsLegacySingleArithmetic(Mnemonic mnemonic) =>
+        mnemonic is Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss;
 
     private static int? FloatingWidth(string type) => type switch { "System.Single" => 32, "System.Double" => 64, _ => null };
 

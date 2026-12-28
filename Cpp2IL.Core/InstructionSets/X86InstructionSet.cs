@@ -93,6 +93,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var constantAddresses = X86ConstantEffectiveAddresses.Find(native, context.AppContext.Binary.is32Bit, constantCode);
         var scalarShuffleInputs = X86ScalarShuffleInputs.Find(native, context, packedSinglePairs);
         var scalarLaneShuffles = X86ScalarLaneShuffle.Find(native, context, packedSinglePairs, dispatches, nonReturning, icallSites);
+        var pairScalarReads = new HashSet<int>(scalarLaneShuffles.Keys);
         var scalarDoubleDivisions = X86ScalarDoubleDivision.Find(native, context);
         var floatingBitwise = X86ScalarFloatingBitwise.Find(native, context, nonReturning, new HashSet<int>(scalarLaneShuffles.Keys), dispatches);
         var scalarVectorLanes = X86ScalarVectorLanes.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
@@ -158,8 +159,24 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 var start = instructions.Count;
                 if (X86ScalarFloatResults.OutputPrecision(native[index].Mnemonic) is { } conversionPrecision
                     && !X86ScalarFloatResults.CanRepresent(native, index, context, conversionPrecision, dispatches, nonReturning, localFloat4Lane0Starts, packedSinglePairs, icallSites))
-                    Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
+                {
+                    if (X86ScalarFloatResults.IsLegacySingleArithmetic(native[index].Mnemonic)
+                        && X86ScalarFloatResults.CanRepresent(native, index, context, 64, dispatches, nonReturning,
+                            pairScalarReads, packedSinglePairs, icallSites, preserveSinglePair: true))
+                    {
+                        var destination = ConvertOperand(native[index], 0);
+                        var high = new ISIL.Register(null, "TEMP_SINGLE_HIGH_" + index);
+                        var low = new ISIL.Register(null, "TEMP_SINGLE_LOW_" + index);
+                        var operation = native[index].Mnemonic switch
+                        { Mnemonic.Addss => 0, Mnemonic.Subss => 1, Mnemonic.Mulss => 2, _ => 3 };
+                        Append(new ISIL.Instruction(-1, ISIL.OpCode.FloatExtract, high, destination, Imm(4)), native[index].IP);
+                        Append(new ISIL.Instruction(-1, ISIL.OpCode.FloatArithmetic, low, destination,
+                            ConvertScalarFloatOperand(native[index], 1, true, context), Imm(operation), Imm(32)), native[index].IP);
+                        Append(new ISIL.Instruction(-1, ISIL.OpCode.PackFloat32Pair, destination, low, high), native[index].IP);
+                    }
+                    else Append(new ISIL.Instruction(-1, ISIL.OpCode.NotImplemented,
                         new ISIL.StringLiteral("Unproven upper SIMD scalar result lanes: " + FormatInstruction(native[index]))), native[index].IP);
+                }
                 else
                 {
                     var emitIndirectXmm0 = !context.AppContext.Binary.is32Bit
@@ -925,7 +942,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                 if (context.IsVoid)
                     Add(instruction.IP, ISIL.OpCode.Return);
-                else if (context.ReturnType.FullName is "System.Single" or "System.Double")
+                else if (context.ReturnType.FullName == "System.Single")
+                {
+                    // A packed qword still returns only its low float bits.
+                    var returned = new ISIL.Register(null, "TEMP_SINGLE_RETURN");
+                    Add(instruction.IP, ISIL.OpCode.FloatConvert, returned, new ISIL.Register(null, "xmm0"), Imm(32), Imm(32));
+                    Add(instruction.IP, ISIL.OpCode.Return, returned);
+                }
+                else if (context.ReturnType.FullName == "System.Double")
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
                 else if (context.AppContext.Binary.PointerSizeBytes == 8
                     && (IntegerSignature.WidthOf(context.ReturnType) ?? NativeScalarValueLayout.AbiRegisterWidth(context.ReturnType)) is { } returnWidth)
