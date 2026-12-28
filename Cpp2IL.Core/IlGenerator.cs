@@ -119,6 +119,7 @@ public static class IlGenerator
         }
 
         var constructorCalls = PrepareConstructorCalls(context);
+        UnusedDelegateMetadataReads.Run(context);
 
         /* foreach (var instruction in context.ControlFlowGraph!.Instructions)
         {
