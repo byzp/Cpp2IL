@@ -53,6 +53,11 @@ public class Instruction : IOperand
     public bool HasNativeReturnBuffer;
     public IOperand? NativeReturnBuffer => HasNativeReturnBuffer ? _operands[^1] : null;
 
+    // A complete inlined operation was proven equivalent to this managed API.
+    // Its synthesized call has no native return-address operand. Keep the
+    // exact target so later operand rewrites cannot inherit that proof.
+    internal MethodAnalysisContext? ManagedCallTarget;
+
     // A recovered vtable dispatch must remain virtual even when its declaration is known.
     public bool IsVirtualCall;
 
@@ -454,7 +459,8 @@ public class Instruction : IOperand
         if (other is null)
             return false;
 
-        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall || IsVirtualDelegateMethod != other.IsVirtualDelegateMethod || HasNativeReturnBuffer != other.HasNativeReturnBuffer)
+        if (OpCode != other.OpCode || IsVirtualCall != other.IsVirtualCall || IsVirtualDelegateMethod != other.IsVirtualDelegateMethod || HasNativeReturnBuffer != other.HasNativeReturnBuffer
+            || !ReferenceEquals(ManagedCallTarget, other.ManagedCallTarget))
             return false;
 
         if (Index != other.Index)

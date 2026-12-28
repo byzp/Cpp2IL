@@ -923,10 +923,13 @@ public static class IlGenerator
                     break;
                 }
 
-                var nativeBufferCall = NativeReturnBufferMethods.UsesBuffer(targetMethod)
+                if (instruction.ManagedCallTarget != null && (!ReferenceEquals(instruction.ManagedCallTarget, targetMethod)
+                    || instruction.HasNativeReturnBuffer || instruction.NativeArgumentRegisters != null || instruction.NativeStackArgumentOffsets != null))
+                    throw new DecompilerException("Recovered managed operation no longer matches its proven target");
+                var nativeBufferCall = instruction.ManagedCallTarget == null && (NativeReturnBufferMethods.UsesBuffer(targetMethod)
                     || (context is OpenGenericSharedMethodAnalysisContext
                         && instruction.HasNativeReturnBuffer
-                        && context.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBufferInCaller(targetMethod, context) == true);
+                        && context.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBufferInCaller(targetMethod, context) == true));
                 if (instruction.HasNativeReturnBuffer && !nativeBufferCall)
                     throw new DecompilerException("Native return-buffer call disagrees with the resolved signature");
                 if (nativeBufferCall && !instruction.HasNativeReturnBuffer)
