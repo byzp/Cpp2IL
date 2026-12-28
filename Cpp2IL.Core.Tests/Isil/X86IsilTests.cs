@@ -55,10 +55,10 @@ public class X86IsilTests
         Add(6, OpCode.Move, condition, ZF);
         Add(7, OpCode.ConditionalJump, 25, condition);
         Add(8, OpCode.Move, rdx, rcx);
-        Add(9, OpCode.IntegerInsert, r9, r9, 0, 32, 0);
+        Add(9, OpCode.Move, r9, 0);
         AddLogicalFlags(10);
         Add(15, OpCode.Move, rcx, rax);
-        Add(16, OpCode.IntegerInsert, r8, r8, 0, 32, 0);
+        Add(16, OpCode.Move, r8, 0);
         AddLogicalFlags(17);
         Add(22, OpCode.CallVoid, (ulong)0x180267A70, rcx, rdx, r8, r9);
         Add(23, OpCode.UnknownValue, rax, new StringLiteral("return register of a void call"));

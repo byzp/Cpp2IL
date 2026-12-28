@@ -152,7 +152,10 @@ public class FloatingReturnBufferInitializationTests
             [singleInput ? app.SystemTypes.SystemSingleType : app.SystemTypes.SystemDoubleType, app.SystemTypes.SystemDoubleType]);
         var native = Decode(program);
         Assert.That(X86ScalarDoubleDivision.Find(native, context), Is.Empty);
-        Assert.That(new X86InstructionSet().ConvertMethodInstructions(context, native).Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.True);
+        // The general floating operation can preserve native bits without
+        // authorizing the scalar-only Divide substitution.
+        Assert.That(new X86InstructionSet().ConvertMethodInstructions(context, native)
+            .Any(instruction => instruction.OpCode == OpCode.Divide), Is.False);
     }
 
     [TestCase("f20f5ec1c3", 1)]

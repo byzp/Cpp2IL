@@ -246,7 +246,7 @@ public class X86IntegerCallArgumentTests
         var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
         var compilation = CSharpCompilation.Create("IntegerCallSource" + Guid.NewGuid().ToString("N"), [CSharpSyntaxTree.ParseText(source)],
             new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(path => MetadataReference.CreateFromFile(Path.Combine(root, path))),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
         using var output = new MemoryStream(); var emit = compilation.Emit(output);
         Assert.That(emit.Success, Is.True, string.Join(Environment.NewLine, emit.Diagnostics) + source);
         return [Assembly.Load(bytes).GetType("Tests.Calls")!, Assembly.Load(output.ToArray()).GetType("Tests.Calls")!];

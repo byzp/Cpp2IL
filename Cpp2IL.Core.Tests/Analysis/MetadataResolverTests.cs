@@ -97,7 +97,7 @@ public class MetadataResolverTests
     }
 
     [Test]
-    public void ResolveFieldOffsets_BailsOnGenericBaseWithSubPointerTailPaddingOrValueTypeArg()
+    public void ResolveFieldOffsets_RejectsBasePaddingAndResolvesKnownValueTypeArguments()
     {
         var appContext = TestGameLoader.LoadSimple2019Game();
         var ptrSize = appContext.Binary.PointerSizeBytes;
@@ -127,7 +127,9 @@ public class MetadataResolverTests
         var derivedValueArg = new InjectedTypeAnalysisContext(assembly, "Synthetic", "DerivedValueArg", cleanGenericDef.MakeGenericInstanceType(appContext.SystemTypes.SystemInt32Type), TypeAttributes.Public);
         var receiver2 = new LocalVariable("this", new Register(null, "rcx")) { Type = derivedValueArg };
         var load2 = new Instruction(0, OpCode.Move, dest, new MemoryOperand(receiver2, addend: 2 * ptrSize));
-        Assert.That(MetadataResolver.ResolveFieldOffsets(CreateMethod(load2, new Instruction(1, OpCode.Return, dest))), Is.False);
+        Assert.That(MetadataResolver.ResolveFieldOffsets(CreateMethod(load2, new Instruction(1, OpCode.Return, dest))), Is.True);
+        Assert.That(load2.Operands[1], Is.TypeOf<FieldReference>());
+        Assert.That(((FieldReference)load2.Operands[1]).Field.FieldType, Is.SameAs(appContext.SystemTypes.SystemInt32Type));
     }
 
     [Test]

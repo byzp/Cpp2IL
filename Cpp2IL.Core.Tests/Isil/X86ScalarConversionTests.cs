@@ -114,19 +114,20 @@ public unsafe class X86ScalarConversionTests
     [TestCase("f30f2ac10f1102c3")]
     [TestCase("f30f2ac1f20f1102c3")]
     [TestCase("f30f5ac00f1102c3")]
-    [TestCase("f30f2ac10f28c8c3")]
+    [TestCase("f30f2ac10f28c8c3", true)]
     [TestCase("f30f2ac1ff10c3")]
     [TestCase("f30f2ac1740590eb01c30f1102c3")]
     [TestCase("f2480f2ac1f30f58c1c3")]
     [TestCase("f2480f2ac1f30f10c8c3")]
     [TestCase("f30f2ac10fae02c3")]
     [TestCase("f20f59c10f1102c3")]
-    public void WiderOrUnknownConsumersCannotDiscardUpperSimdBits(string program)
+    public void ScalarConversionRequiresProvenSurvivingLaneUses(string program, bool scalarOnly = false)
     {
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemVoidType,
             Reflection.MethodAttributes.Static, [app.SystemTypes.SystemInt64Type]);
         var isil = new X86InstructionSet().ConvertMethodInstructions(context, Decode(Convert.FromHexString(program)));
-        Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.True);
+        Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.EqualTo(!scalarOnly));
+        if (scalarOnly) Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.IntegerToFloat), Is.True);
     }
 
     [Test]

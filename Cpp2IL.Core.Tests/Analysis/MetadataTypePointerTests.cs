@@ -90,7 +90,7 @@ public class MetadataTypePointerTests
     [TestCase("closed", true)]
     [TestCase("open", false)]
     [TestCase("type pointer", false)]
-    [TestCase("class pointer", false)]
+    [TestCase("class pointer", true)]
     [TestCase("byref", false)]
     [TestCase("pointer", false)]
     [TestCase("mixed phi", false)]

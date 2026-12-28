@@ -274,7 +274,7 @@ public class NativeArrayHelperTests
         return (context, call);
     }
 
-    internal static MethodInfo[] Compile(MethodAnalysisContext context, bool allowUnsafe = false)
+    internal static MethodInfo[] Compile(MethodAnalysisContext context, bool allowUnsafe = true)
     {
         var assembly = new AssemblyDefinition("ArrayTest" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("Test.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));

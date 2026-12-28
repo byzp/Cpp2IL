@@ -79,7 +79,11 @@ public unsafe class X86TruncatedMultiplyTests
         var prefix = width == 16 ? "66" : width == 64 ? "48" : "";
         var bytes = Convert.FromHexString("4889c84839c0" + prefix + "0faf02410f9000c3");
         var (assembly, method) = Compile(bytes, true);
-        Assert.That(method.CilMethodBody!.Instructions.Count(instruction => instruction.OpCode.Mnemonic.StartsWith("ldind", StringComparison.Ordinal)),
+        var sourceRead = width == 16 ? AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_U2
+            : width == 32 ? AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_U4 : AsmResolver.PE.DotNet.Cil.CilOpCodes.Ldind_I8;
+        // Reading the computed Boolean's local bytes is separate from the
+        // single native operand read shared by the product and overflow flag.
+        Assert.That(method.CilMethodBody!.Instructions.Count(instruction => instruction.OpCode == sourceRead),
             Is.EqualTo(1), "one native operand read must supply both halves of the product");
         using var cpu = new X86PointerMemoryTests.NativeProgram(bytes);
         var native = Marshal.GetDelegateForFunctionPointer<MemoryMultiply>(cpu.Address);

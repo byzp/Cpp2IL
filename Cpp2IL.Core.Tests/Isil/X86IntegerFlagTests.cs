@@ -461,7 +461,7 @@ public class X86IntegerFlagTests
         var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
         var compilation = CSharpCompilation.Create("IntegerFlagSource" + Guid.NewGuid().ToString("N"), [CSharpSyntaxTree.ParseText(source)],
             new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(p => MetadataReference.CreateFromFile(Path.Combine(root, p))),
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
         using var output = new MemoryStream();
         var emit = compilation.Emit(output);
         Assert.That(emit.Success, Is.True, string.Join(Environment.NewLine, emit.Diagnostics));

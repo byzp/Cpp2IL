@@ -101,19 +101,20 @@ public class X86ScalarIntegerToFloatTests
 
     [TestCase("66 0f 6e c1 0f 5b c0 0f 11 02 c3")]
     [TestCase("66 0f 6e c1 0f 5b c0 f2 0f 11 02 c3")]
-    [TestCase("66 0f 6e c1 0f 5b c0 0f 28 c8 f3 0f 11 0a c3")]
+    [TestCase("66 0f 6e c1 0f 5b c0 0f 28 c8 f3 0f 11 0a c3", true)]
     [TestCase("0f 5b c0 f3 0f 11 02 c3")]
     [TestCase("0f 5b 01 f3 0f 11 02 c3")]
     [TestCase("66 0f 6e c1 0f 5b c0 ff d0 c3")]
     [TestCase("66 0f 6e c1 0f 5b c0 74 03 0f 11 02 c3")] // branch reaching packed movups [rdx], xmm0
     [TestCase("eb 04 66 0f 6e c1 0f 5b c0 f3 0f 11 02 c3")]
-    public void PackedOrUnprovenConversionUsesCannotBecomeAnOrdinaryMove(string program)
+    public void PackedConversionRequiresProvenScalarConsumers(string program, bool scalarOnly = false)
     {
         var app = TestGameLoader.LoadSimple2019Game();
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Unproven", app.SystemTypes.SystemVoidType,
             Reflection.MethodAttributes.Static, [app.SystemTypes.SystemInt32Type]);
         var body = Decode(Hex(program)); var isil = new X86InstructionSet().ConvertMethodInstructions(context, body);
-        Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.True);
+        Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.NotImplemented), Is.EqualTo(!scalarOnly));
+        if (scalarOnly) Assert.That(isil.Any(instruction => instruction.OpCode == OpCode.Int32ToFloatSingle), Is.True);
     }
 
     [Test]

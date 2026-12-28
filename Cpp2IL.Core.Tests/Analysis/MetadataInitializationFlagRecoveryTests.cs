@@ -172,7 +172,7 @@ public unsafe class MetadataInitializationFlagRecoveryTests
             using var pe = new PEFile("Flags.dll", new MemoryStream(binaries[index]));
             var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
             var compilation = CSharpCompilation.Create(assemblies[index].Name!.ToString(), [CSharpSyntaxTree.ParseText(source)], references,
-                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
             using var stream = new MemoryStream();
             var emit = compilation.Emit(stream);
             Assert.That(emit.Success, Is.True, string.Join(Environment.NewLine, emit.Diagnostics) + Environment.NewLine + source);
