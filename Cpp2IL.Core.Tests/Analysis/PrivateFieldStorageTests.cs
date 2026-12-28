@@ -89,6 +89,31 @@ public class PrivateFieldStorageTests
     }
 
     [Test]
+    public void LiteralFieldsDoNotAcquireStorageOrReferenceAccessors()
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var assembly = app.InjectAssembly("LiteralFields" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var owner = assembly.InjectType("Tests", "Constants", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var field = new InjectedFieldAnalysisContext("Limit", app.SystemTypes.SystemInt32Type, FieldAttributes.Private | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault, owner, constantValue: 256);
+        owner.Fields.Add(field);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        NativePropertyFieldReads.PrepareStorageHelpers(app);
+        Assert.That(NativePropertyFieldReads.StorageHelper(field, false), Is.Null);
+        Assert.That(NativePropertyFieldReads.StorageHelper(field, true), Is.Null);
+        var definition = owner.GetExtraData<TypeDefinition>("AsmResolverType")!;
+        var getter = new MethodDefinition("Read", A.MethodAttributes.Public | A.MethodAttributes.Static, MethodSignature.CreateStatic(definition.DeclaringModule!.CorLibTypeFactory.Int32));
+        definition.Methods.Add(getter); getter.CilMethodBody = new CilMethodBody();
+        getter.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, 256); getter.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        foreach (var bytes in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+        {
+            var type = Assembly.Load(bytes).GetType("Tests.Constants")!;
+            Assert.That(type.GetField("Limit", BindingFlags.NonPublic | BindingFlags.Static)!.GetRawConstantValue(), Is.EqualTo(256));
+            Assert.That(type.GetMethod("Read")!.Invoke(null, []), Is.EqualTo(256));
+        }
+    }
+
+    [Test]
     public void StaticReadonlyValueCopyRetainsTheOriginalInitializerAndReadonlyMetadata()
     {
         var app = TestGameLoader.LoadSimple2019Game();

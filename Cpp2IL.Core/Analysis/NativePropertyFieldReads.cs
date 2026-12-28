@@ -89,7 +89,7 @@ internal static class NativePropertyFieldReads
         var value = field.DeclaringType;
         var owner = value.GetExtraData<TypeDefinition>("AsmResolverType");
         var emitted = field.GetExtraData<FieldDefinition>("AsmResolverField");
-        if (owner == null || emitted == null || emitted.DeclaringType != owner || emitted.IsPublic
+        if (owner == null || emitted == null || emitted.DeclaringType != owner || emitted.IsPublic || emitted.IsLiteral
             || field.Name.StartsWith("<", StringComparison.Ordinal) || value.GenericParameters.Count != 0
             || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
             || address && emitted.IsInitOnly
