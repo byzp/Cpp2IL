@@ -176,11 +176,14 @@ internal static class NativeInternalCallRecovery
         {
             // Fast canonical 1-arm diamond.
         }
+        else if (TryVerifyClosedFanIn(method, graph, keys, callBlock, cacheAddr, ptrReg, resolvedMethod,
+                     out matchedChecks, out matchedStores))
+        {
+            // Single-target multi-arm closed fan-in.
+        }
         else
         {
-            if (!TryVerifyClosedFanIn(method, graph, keys, callBlock, cacheAddr, ptrReg, resolvedMethod,
-                    out matchedChecks, out matchedStores))
-                return false;
+            return TryRecoverMultiTargetFanIn(method, graph, keys, convention, callBlock, ptrReg, copyStackState, hoistedLoads);
         }
 
         if (!TryFindIndirectDispatch(callBlock, ptrReg, out var callIdx, out var dispatchIns, out var isTailCall))
@@ -197,7 +200,7 @@ internal static class NativeInternalCallRecovery
             }
             else
             {
-                if (resolvedMethod.IsVoid)
+                if (resolvedMethod.IsVoid || !CompatibleTailReturn(method, resolvedMethod))
                     return false;
                 if (retReg!.Value.Name != convention.ReturnRegister(method).Name)
                     return false;
@@ -619,6 +622,286 @@ internal static class NativeInternalCallRecovery
 
         return true;
     }
+
+    // Recovers a tail-merged indirect call fan-in whose predecessors belong to >=2 distinct verified icall diamonds
+    // (e.g. `Camera.get_current` and `Camera.get_main` tail-merged onto a single `call rax`) by splitting per target.
+    private static bool TryRecoverMultiTargetFanIn(
+        MethodAnalysisContext method,
+        ISILControlFlowGraph graph,
+        BaseKeyFunctionAddresses keys,
+        BaseCallingConventionResolver convention,
+        Block callBlock,
+        Register ptrReg,
+        Action<Instruction, Instruction> copyStackState,
+        List<(Block LoadBlock, int LoadIdx, Register PtrReg)> hoistedLoads)
+    {
+        if (!TryFindIndirectDispatch(callBlock, ptrReg, out var callIdx, out var dispatchIns, out var isTailCall))
+            return false;
+
+        // A moved dispatch pointer would leave a cloned assignment reading the removed cache load.
+        if (dispatchIns.Operands[0] is not Register dispatchReg || dispatchReg.Number != ptrReg.Number)
+            return false;
+
+        // Pre-call instructions inside callBlock (if any) must be pure and safely clonable per arm.
+        for (var i = 0; i < callIdx; i++)
+        {
+            var pre = callBlock.Instructions[i];
+            if (pre.OpCode is OpCode.Nop or OpCode.ShiftStack) continue;
+            if (pre.Operands.Any(operand => ReferencesRegister(operand, ptrReg))
+                || pre.Destination is not Register || pre.NativeValueProducer != null || pre.ImplicitDefinition != null
+                || pre.OpCode is not (OpCode.Move or OpCode.IntegerExtract or OpCode.IntegerInsert
+                    or OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or or OpCode.Xor
+                    or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned))
+                return false;
+        }
+
+        // Pass 1: classify all storeBlock predecessors of callBlock.
+        var storesByBlock = new Dictionary<Block, long>();
+        var checkPreds = new List<Block>();
+        foreach (var pred in callBlock.Predecessors)
+        {
+            if (TryMatchStoreBlock(pred, out var stCache, out var stPtr, out var stCall, allowSharedStore: true)
+                && stPtr.Number == ptrReg.Number && stCall == callBlock)
+            {
+                storesByBlock[pred] = stCache;
+            }
+            else
+            {
+                checkPreds.Add(pred);
+            }
+        }
+        if (storesByBlock.Count < 2 || checkPreds.Count < 2)
+            return false;
+
+        // Pass 2: verify every remaining predecessor is a complete icall checkBlock whose slowBlock resolves
+        // to a valid InternalCall method, throws canonically on null, and feeds one of storesByBlock.
+        var groups = new Dictionary<(long CacheAddr, MethodAnalysisContext Method), List<(Block Check, Block Slow, Block LoadBlock, int LoadIdx, int TestStartIdx)>>();
+        var verifiedStorePreds = new Dictionary<Block, HashSet<Block>>();
+        foreach (var chk in checkPreds)
+        {
+            if (chk.Successors.Count != 2) return false;
+            var slw = chk.Successors.FirstOrDefault(s => s != callBlock);
+            if (slw == null || slw.Predecessors.Count != 1 || slw.Predecessors[0] != chk) return false;
+
+            if (!TryMatchSlowBlock(method, graph, keys, slw, out var armNameVa, out var armMethod, out var armStore, out var armThrow, out _))
+                return false;
+            if (!IsCanonicalMissingMethodThrowBlock(method, graph, keys, armThrow, armNameVa))
+                return false;
+
+            var lastBeforeStore = slw.Successors.Count == 1 ? slw.Successors[0] : slw;
+            var cur = armStore;
+            var seenBridge = new HashSet<Block>();
+            while (!storesByBlock.ContainsKey(cur))
+            {
+                if (!seenBridge.Add(cur) || cur.Predecessors.Count != 1 || cur.Successors.Count != 1 || !IsPureJumpBridge(cur))
+                    return false;
+                lastBeforeStore = cur;
+                cur = cur.Successors[0];
+            }
+
+            var armCache = storesByBlock[cur];
+            if (!TryMatchCheckBlock(graph, chk, slw, callBlock, armCache, ptrReg, out var chkPtr, out var lBlk, out var lIdx, out var tIdx)
+                || chkPtr.Number != ptrReg.Number)
+                return false;
+
+            if (!verifiedStorePreds.TryGetValue(cur, out var srcSet))
+                verifiedStorePreds[cur] = srcSet = [];
+            srcSet.Add(lastBeforeStore);
+
+            var gKey = (armCache, armMethod);
+            if (!groups.TryGetValue(gKey, out var list))
+                groups[gKey] = list = [];
+            list.Add((chk, slw, lBlk, lIdx, tIdx));
+        }
+
+        if (groups.Count < 2 || groups.Keys.GroupBy(key => key.CacheAddr).Any(group => group.Count() != 1))
+            return false;
+        var firstTarget = groups.Keys.First().Method;
+        if (groups.Keys.Any(key => !NativeMethodInfoDispatchRecovery.SameType(key.Method.ReturnType, firstTarget.ReturnType)
+            || convention.ReturnsViaHiddenBuffer(key.Method) != convention.ReturnsViaHiddenBuffer(firstTarget)))
+            return false;
+
+        // Pass 3: every storeBlock in storesByBlock must come exclusively from verified slow arms.
+        foreach (var st in storesByBlock.Keys)
+        {
+            if (!verifiedStorePreds.TryGetValue(st, out var allowed) || st.Predecessors.Count == 0
+                || st.Predecessors.Any(p => !allowed.Contains(p)))
+                return false;
+        }
+
+        // Pass 4: verify tail-call / liveness / calling-convention validity for EVERY target group before mutating CFG.
+        var groupPlans = new List<(MethodAnalysisContext Method, Register? RetReg, IOperand[] IcallArgs, List<(Block Check, Block Slow, Block LoadBlock, int LoadIdx, int TestStartIdx)> Checks)>();
+        foreach (var kv in groups)
+        {
+            var armMethod = kv.Key.Method;
+            Register? retReg = armMethod.IsVoid ? null : convention.ReturnRegister(armMethod);
+            if (isTailCall)
+            {
+                if (method.IsVoid)
+                {
+                    if (!armMethod.IsVoid && convention.ReturnsViaHiddenBuffer(armMethod))
+                        return false;
+                }
+                else
+                {
+                    if (armMethod.IsVoid || !CompatibleTailReturn(method, armMethod)) return false;
+                    if (retReg!.Value.Name != convention.ReturnRegister(method).Name) return false;
+                    if (convention.ReturnsViaHiddenBuffer(armMethod) != convention.ReturnsViaHiddenBuffer(method)) return false;
+                }
+                if (callBlock.Successors.Count != 1 || callBlock.Successors[0] != graph.ExitBlock)
+                    return false;
+            }
+            else if (!IsRegisterDeadAfterCall(callBlock, callIdx, ptrReg, retReg))
+            {
+                return false;
+            }
+
+            var managedArgs = isTailCall
+                ? convention.ResolveForManagedAtEntry(armMethod)
+                : convention.ResolveForManaged(armMethod);
+            if (managedArgs.Length == 0)
+                return false;
+            var icallArgs = managedArgs.Take(managedArgs.Length - 1).ToArray();
+            groupPlans.Add((armMethod, retReg, icallArgs, kv.Value));
+        }
+
+        // Pass 5: split callBlock right after callIdx (reusing callBlock as postCallBlock for non-tail calls)
+        // and emit one dedicated armCallBlock per icall target group.
+        var preInsns = callBlock.Instructions.Take(callIdx).ToList();
+        var removeCount = callIdx + 1;
+        if (!isTailCall && callIdx + 1 < callBlock.Instructions.Count
+            && callBlock.Instructions[callIdx + 1] is { OpCode: OpCode.UnknownValue } linkedUnk
+            && ReferenceEquals(linkedUnk.NativeValueProducer, dispatchIns))
+        {
+            removeCount++;
+        }
+        callBlock.Instructions.RemoveRange(0, removeCount);
+
+        // Detach all storeBlocks and checkBlocks from callBlock.
+        foreach (var st in storesByBlock.Keys)
+        {
+            st.Successors.Remove(callBlock);
+            callBlock.Predecessors.Remove(st);
+        }
+        foreach (var chk in checkPreds)
+        {
+            chk.Successors.Remove(callBlock);
+            callBlock.Predecessors.Remove(chk);
+        }
+
+        var nextId = graph.Blocks.Count == 0 ? 1 : graph.Blocks.Max(b => b.ID) + 1;
+        foreach (var (armMethod, retReg, icallArgs, armChecks) in groupPlans)
+        {
+            var armBlock = new Block { ID = nextId++ };
+            graph.Blocks.Add(armBlock);
+
+            foreach (var pre in preInsns)
+            {
+                var cloned = new Instruction(pre.Index, pre.OpCode, pre.Operands.ToList());
+                copyStackState(cloned, pre);
+                armBlock.Instructions.Add(cloned);
+            }
+
+            Instruction callIns;
+            if (armMethod.IsVoid)
+            {
+                var ops = new List<IOperand>(1 + icallArgs.Length) { armMethod };
+                ops.AddRange(icallArgs);
+                callIns = new Instruction(dispatchIns.Index, OpCode.CallVoid, ops);
+            }
+            else
+            {
+                var ops = new List<IOperand>(2 + icallArgs.Length) { armMethod, retReg!.Value };
+                ops.AddRange(icallArgs);
+                callIns = new Instruction(dispatchIns.Index, OpCode.Call, ops);
+            }
+            convention.AddNativeReturnBuffer(callIns, armMethod);
+            copyStackState(callIns, dispatchIns);
+            armBlock.Instructions.Add(callIns);
+
+            if (isTailCall)
+            {
+                Instruction retIns;
+                if (method.IsVoid)
+                {
+                    retIns = new Instruction(dispatchIns.Index, OpCode.Return);
+                }
+                else if (method.AppContext.Binary.PointerSizeBytes == 8
+                    && (IntegerSignature.WidthOf(method.ReturnType) ?? NativeScalarValueLayout.RegisterWidth(method.ReturnType)) is { } returnWidth
+                    && retReg!.Value.Name == "rax")
+                {
+                    var returned = new Register(null, "TEMP_INTEGER_RETURN");
+                    var extract = new Instruction(dispatchIns.Index, OpCode.IntegerExtract, returned, retReg.Value,
+                        new Immediate(returnWidth), new Immediate(0), new Immediate(0));
+                    copyStackState(extract, dispatchIns);
+                    armBlock.Instructions.Add(extract);
+                    retIns = new Instruction(dispatchIns.Index, OpCode.Return, returned);
+                }
+                else
+                {
+                    retIns = new Instruction(dispatchIns.Index, OpCode.Return, retReg!.Value);
+                }
+                copyStackState(retIns, dispatchIns);
+                armBlock.Instructions.Add(retIns);
+                armBlock.Successors.Add(graph.ExitBlock);
+                if (!graph.ExitBlock.Predecessors.Contains(armBlock))
+                    graph.ExitBlock.Predecessors.Add(armBlock);
+            }
+            else
+            {
+                var jmp = new Instruction(dispatchIns.Index, OpCode.Jump, callBlock);
+                copyStackState(jmp, dispatchIns);
+                armBlock.Instructions.Add(jmp);
+                armBlock.Successors.Add(callBlock);
+                callBlock.Predecessors.Add(armBlock);
+            }
+            armBlock.CalculateBlockType();
+
+            foreach (var (chk, slw, lBlk, lIdx, tIdx) in armChecks)
+            {
+                if (lBlk == chk)
+                {
+                    chk.Instructions[lIdx].OpCode = OpCode.Nop;
+                    chk.Instructions[lIdx].SetOperands();
+                }
+                else
+                {
+                    hoistedLoads.Add((lBlk, lIdx, ptrReg));
+                }
+                for (var i = tIdx; i < chk.Instructions.Count - 1; i++)
+                {
+                    chk.Instructions[i].OpCode = OpCode.Nop;
+                    chk.Instructions[i].SetOperands();
+                }
+                var terminator = chk.Instructions[^1];
+                terminator.OpCode = OpCode.Jump;
+                terminator.SetOperands(armBlock);
+
+                chk.Successors.Remove(slw);
+                slw.Predecessors.Remove(chk);
+                if (!chk.Successors.Contains(armBlock))
+                    chk.Successors.Add(armBlock);
+                if (!armBlock.Predecessors.Contains(chk))
+                    armBlock.Predecessors.Add(chk);
+                chk.CalculateBlockType();
+            }
+        }
+
+        if (isTailCall)
+        {
+            callBlock.Successors.Remove(graph.ExitBlock);
+            graph.ExitBlock.Predecessors.Remove(callBlock);
+        }
+        else
+        {
+            callBlock.CalculateBlockType();
+        }
+        return true;
+    }
+
+    private static bool CompatibleTailReturn(MethodAnalysisContext caller, MethodAnalysisContext target) =>
+        NativeMethodInfoDispatchRecovery.SameType(caller.ReturnType, target.ReturnType)
+        || IntegerSignature.WidthOf(caller.ReturnType) != null && IntegerSignature.WidthOf(target.ReturnType) != null;
 
     private static bool TryMatchStoreBlock(
         Block storeBlock,

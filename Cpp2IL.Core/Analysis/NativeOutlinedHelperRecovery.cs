@@ -918,7 +918,186 @@ internal static class NativeOutlinedHelperRecovery
         ?? ProveUcrtExpf(app, address)
         ?? ProveIl2CppRoundf(app, address)
         ?? ProveUcrtSqrtf(app, address)
-        ?? ProveSingleIsNaNHelper(app, address);
+        ?? ProveSingleIsNaNHelper(app, address)
+        ?? ProveFloorOrCeilToIntHelper(app, address)
+        ?? ProveUcrtFloorOrCeilDoubleMethod(app, address);
+
+    private static MethodAnalysisContext? FindMathfFloatToIntMethod(ApplicationAnalysisContext app, string name)
+    {
+        foreach (var asm in app.Assemblies)
+        {
+            var mathf = asm.GetTypeByFullName("UnityEngine.Mathf");
+            if (mathf == null) continue;
+            var found = mathf.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name
+                && m.Parameters.Count == 1
+                && m.Parameters[0].ParameterType.FullName == "System.Single"
+                && m.ReturnType.FullName == "System.Int32");
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static MethodAnalysisContext? FindDoubleMathMethod(ApplicationAnalysisContext app, string name)
+    {
+        foreach (var asm in app.Assemblies)
+        {
+            var math = asm.GetTypeByFullName("System.Math");
+            if (math == null) continue;
+            var found = math.Methods.FirstOrDefault(m => m.IsStatic && m.Name == name
+                && m.Parameters.Count == 1
+                && m.Parameters[0].ParameterType.FullName == "System.Double"
+                && m.ReturnType.FullName == "System.Double");
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static bool TryReadUInt64Const(PE pe, ulong va, out ulong value)
+    {
+        value = 0;
+        if (!pe.TryReadReadOnlyUnrelocatedBytes(va, 8, out var raw) || raw.Length != 8) return false;
+        value = BitConverter.ToUInt64(raw, 0);
+        return true;
+    }
+
+    // Compare the entire rounding algorithm, including all branch targets, the two
+    // immutable constants and the quiet-NaN tail. A collection of matching constants
+    // does not prove that an arbitrary native body implements Math.Floor.
+    private static readonly List<NativeIns> FloorKernelTemplate = DecodeTemplate(
+        "4533c0f20f11442408488b54240848b9ffffffffffffff7f488bc24823c148b90000000000004043"
+        + "483bd0410f95c0483bc1721748b9000000000000f07f483bc1766c488bcae900ffffff"
+        + "48b9000000000000f03f483bc173194885c074504d85c0740af20f100500000000eb410f57c0eb3c"
+        + "488bc2b93300000048c1e8342ac8b80100000048d3e048ffc848f7d04823c24889442408"
+        + "f20f104424084d85c0740d483bc27408f20f5c0500000000c3");
+    private static readonly List<NativeIns> QuietNaNTemplate = DecodeTemplate(
+        "48b80000000000000800480bc848894c2408f20f10442408c3");
+    private static readonly List<NativeIns> FloatToIntTemplate = DecodeTemplate(
+        "4883ec38803d00000000000f297424200f28f07518488d0d00000000e800000000"
+        + "f0830c2400c6050000000001488b0d0000000083b9e0000000007505e800000000"
+        + "0f57c0f30f5ac6e8000000000f28742420f20f2cc04883c438c3");
+
+    private static List<NativeIns> DecodeTemplate(string hex)
+    {
+        var bytes = new byte[hex.Length / 2];
+        for (var i = 0; i < bytes.Length; i++) bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        var body = new List<NativeIns>();
+        while (decoder.IP < (ulong)bytes.Length) body.Add(decoder.Decode());
+        return body;
+    }
+
+    private static List<NativeIns>? ReadLinearBody(PE pe, ulong address, int maxBytes)
+    {
+        if (!pe.TryReadReadOnlyExecutableBytes(address, maxBytes, out var bytes)) return null;
+        var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes));
+        decoder.IP = address;
+        var body = new List<NativeIns>();
+        while (decoder.IP < address + (ulong)bytes.Length)
+        {
+            var ins = decoder.Decode();
+            if (ins.IsInvalid || ins.Mnemonic == Mnemonic.Int3) return null;
+            body.Add(ins);
+            if (ins.FlowControl == FlowControl.Return) return body;
+        }
+        return null;
+    }
+
+    private static bool MatchesTemplate(IReadOnlyList<NativeIns> body, IReadOnlyList<NativeIns> template,
+        Func<int, NativeIns, bool> externalOperand)
+    {
+        if (body.Count != template.Count) return false;
+        var positions = body.Select((ins, index) => (ins.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
+        var expectedPositions = template.Select((ins, index) => (ins.IP, index)).ToDictionary(pair => pair.IP, pair => pair.index);
+        for (var i = 0; i < body.Count; i++)
+        {
+            var ins = body[i]; var expected = template[i];
+            if (ins.Code != expected.Code || ins.HasLockPrefix != expected.HasLockPrefix
+                || ins.HasRepPrefix != expected.HasRepPrefix || ins.HasRepnePrefix != expected.HasRepnePrefix
+                || ins.SegmentPrefix != expected.SegmentPrefix) return false;
+            for (var op = 0; op < ins.OpCount; op++)
+            {
+                var kind = ins.GetOpKind(op);
+                if (kind != expected.GetOpKind(op)) return false;
+                if (kind == OpKind.Register && ins.GetOpRegister(op) != expected.GetOpRegister(op)) return false;
+                if (kind.IsImmediate() && ins.GetImmediate(op) != expected.GetImmediate(op)) return false;
+                if (kind == OpKind.Memory)
+                {
+                    if (ins.IsIPRelativeMemoryOperand != expected.IsIPRelativeMemoryOperand || ins.MemorySize != expected.MemorySize) return false;
+                    if (ins.IsIPRelativeMemoryOperand)
+                    {
+                        if (!externalOperand(i, ins)) return false;
+                    }
+                    else if (ins.MemoryBase != expected.MemoryBase || ins.MemoryIndex != expected.MemoryIndex
+                        || ins.MemoryIndexScale != expected.MemoryIndexScale || ins.MemoryDisplacement64 != expected.MemoryDisplacement64) return false;
+                }
+                if (kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                {
+                    if (ins.FlowControl == FlowControl.Call || !expectedPositions.TryGetValue(expected.NearBranchTarget, out var target))
+                    {
+                        if (!externalOperand(i, ins)) return false;
+                    }
+                    else if (!positions.TryGetValue(ins.NearBranchTarget, out var actualTarget) || actualTarget != target) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    internal static bool IsUcrtFloorKernel(IReadOnlyList<NativeIns> body, Func<ulong, ulong?> readConstant,
+        Func<ulong, IReadOnlyList<NativeIns>?> readHelper) => MatchesTemplate(body, FloorKernelTemplate, (index, ins) => index switch
+        {
+            15 => readHelper(ins.NearBranchTarget) is { } helper && MatchesTemplate(helper, QuietNaNTemplate, (_, _) => false),
+            23 => readConstant(ins.IPRelativeMemoryAddress) == 0xBFF0000000000000UL,
+            42 => readConstant(ins.IPRelativeMemoryAddress) == 0x3FF0000000000000UL,
+            _ => false,
+        });
+
+    private static string? ClassifyUcrtFloorOrCeilDouble(PE pe, ulong address)
+    {
+        var body = ReadLinearBody(pe, address, 220);
+        return body != null && IsUcrtFloorKernel(body,
+            va => TryReadUInt64Const(pe, va, out var value) ? value : null,
+            va => ReadLinearBody(pe, va, 32)) ? "Floor" : null;
+    }
+
+    private static MethodAnalysisContext? ProveUcrtFloorOrCeilDoubleMethod(ApplicationAnalysisContext app, ulong address) =>
+        app.Binary is PE { is32Bit: false } pe && ClassifyUcrtFloorOrCeilDouble(pe, address) is { } kind
+            ? FindDoubleMathMethod(app, kind) : null;
+
+    private static MethodAnalysisContext? ProveFloorOrCeilToIntHelper(ApplicationAnalysisContext app, ulong address)
+    {
+        if (app.Binary is not PE { is32Bit: false } pe || ReadLinearBody(pe, address, 128) is not { } body) return null;
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        ulong flag = 0, slot = 0;
+        string? kernelKind = null;
+        if (!MatchesTemplate(body, FloatToIntTemplate, (index, ins) =>
+        {
+            switch (index)
+            {
+                case 1: flag = ins.IPRelativeMemoryAddress; return pe.IsUnwrittenWritableZeroFilledByte(flag);
+                case 5: slot = ins.IPRelativeMemoryAddress; return app.LibCpp2IlContext.GetAnyGlobalByAddress(slot) is { } usage
+                    && usage.Type is MetadataUsageType.Type or MetadataUsageType.TypeInfo && app.ResolveIl2CppType(usage.AsType())?.FullName == "System.Math";
+                case 6: return ins.NearBranchTarget != 0 && (ins.NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata
+                    || ins.NearBranchTarget == keys.il2cpp_codegen_initialize_runtime_metadata_inline
+                    || X86ClassInitHelpers.IsMetadataInitializer(app, ins.NearBranchTarget));
+                case 8: return ins.IPRelativeMemoryAddress == flag;
+                case 9: return ins.IPRelativeMemoryAddress == slot;
+                case 12: return X86ClassInitHelpers.IsClassInitializer(app, ins.NearBranchTarget);
+                case 15:
+                    if (app.MethodsByAddress.TryGetValue(ins.NearBranchTarget, out var mapped))
+                    {
+                        var kinds = mapped.Where(m => m.IsStatic && m.DeclaringType?.FullName == "System.Math"
+                            && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Double"
+                            && m.ReturnType.FullName == "System.Double" && m.Name is "Floor" or "Ceiling").Select(m => m.Name).Distinct().ToArray();
+                        if (kinds.Length == 1) kernelKind = kinds[0];
+                    }
+                    kernelKind ??= ClassifyUcrtFloorOrCeilDouble(pe, ins.NearBranchTarget);
+                    return kernelKind != null;
+                default: return false;
+            }
+        })) return null;
+        return FindMathfFloatToIntMethod(app, kernelKind == "Floor" ? "FloorToInt" : "CeilToInt");
+    }
 
     private static MethodAnalysisContext? FindSingleMathMethod(ApplicationAnalysisContext app, string name, int paramCount)
     {
@@ -1934,8 +2113,14 @@ internal static class NativeOutlinedHelperRecovery
         var cfgA = DecodeBoundedFunction(pe, vaA, 256);
         var cfgB = DecodeBoundedFunction(pe, vaB, 256);
         if (cfgA == null || cfgB == null) return false;
-        var listA = cfgA.Instructions.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
-        var listB = cfgB.Instructions.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
+        return AreEquivalentNativeBodies(cfgA.Instructions, cfgB.Instructions, app);
+    }
+
+    internal static bool AreEquivalentNativeBodies(IEnumerable<NativeIns> bodyA, IEnumerable<NativeIns> bodyB,
+        ApplicationAnalysisContext? app = null)
+    {
+        var listA = bodyA.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
+        var listB = bodyB.Where(ins => ins.Mnemonic != Mnemonic.Nop).ToList();
         if (listA.Count == 0 || listA.Count != listB.Count)
             return false;
 
@@ -1951,11 +2136,112 @@ internal static class NativeOutlinedHelperRecovery
             idxB[listB[i].IP] = i;
         }
 
-        for (var i = 0; i < listA.Count; i++)
+        // Split into basic blocks at branch targets and right after non-Next instructions.
+        var blocksA = PartitionBasicBlocks(listA, idxA);
+        var blocksB = PartitionBasicBlocks(listB, idxB);
+        if (blocksA.Count != blocksB.Count)
+            return false;
+
+        var blockOfA = new int[listA.Count];
+        var blockOfB = new int[listB.Count];
+        for (var bi = 0; bi < blocksA.Count; bi++)
         {
-            var a = listA[i];
-            var b = listB[i];
-            if (a.Mnemonic != b.Mnemonic || a.OpCount != b.OpCount || a.FlowControl != b.FlowControl)
+            var (sa, la) = blocksA[bi];
+            var (sb, lb) = blocksB[bi];
+            if (la != lb) return false;
+            for (var k = 0; k < la; k++)
+            {
+                blockOfA[sa + k] = bi;
+                blockOfB[sb + k] = bi;
+            }
+        }
+
+        InstructionInfoFactory? infoFactory = null;
+        for (var bi = 0; bi < blocksA.Count; bi++)
+        {
+            var (sa, len) = blocksA[bi];
+            var (sb, _) = blocksB[bi];
+            var savedFlagMap = flagMap.Count > 0 || flagsA != null ? new Dictionary<ulong, ulong>(flagMap) : null;
+            var lockstepOk = true;
+            for (var k = 0; k < len; k++)
+            {
+                if (!InstructionsEquivalent(listA[sa + k], listB[sb + k], idxA, idxB, blockOfA, blockOfB, flagsA, flagsB, flagMap))
+                {
+                    lockstepOk = false;
+                    break;
+                }
+            }
+            if (lockstepOk) continue;
+            if (savedFlagMap != null) flagMap = savedFlagMap;
+
+            // Allow proven data-independent straight-line scheduling swaps inside a matched basic block
+            // (preserving exact terminator/call at the block end).
+            var hasTerminator = listA[sa + len - 1].FlowControl != FlowControl.Next || listB[sb + len - 1].FlowControl != FlowControl.Next;
+            var interiorLen = hasTerminator ? len - 1 : len;
+            if (hasTerminator
+                && !InstructionsEquivalent(listA[sa + len - 1], listB[sb + len - 1], idxA, idxB, blockOfA, blockOfB, flagsA, flagsB, flagMap))
+                return false;
+            if (interiorLen <= 1 || interiorLen > 32)
+                return false;
+
+            infoFactory ??= new InstructionInfoFactory();
+            var matchedB = new bool[interiorLen];
+            for (var ka = 0; ka < interiorLen; ka++)
+            {
+                var insA = listA[sa + ka];
+                var found = false;
+                for (var kb = 0; kb < interiorLen; kb++)
+                {
+                    if (matchedB[kb]) continue;
+                    var insB = listB[sb + kb];
+                    var candidateFlagMap = flagsA != null ? new Dictionary<ulong, ulong>(flagMap) : null;
+                    if (!InstructionsEquivalent(insA, insB, idxA, idxB, blockOfA, blockOfB, flagsA, flagsB, flagMap))
+                    {
+                        if (candidateFlagMap != null) flagMap = candidateFlagMap;
+                        continue;
+                    }
+                    // Verify insB can legally commute past every still-unmatched earlier instruction in block B.
+                    var canHoist = true;
+                    for (var m = 0; m < kb; m++)
+                    {
+                        if (!matchedB[m] && !AreDataIndependent(listB[sb + m], insB, infoFactory))
+                        {
+                            canHoist = false;
+                            break;
+                        }
+                    }
+                    if (!canHoist)
+                    {
+                        if (candidateFlagMap != null) flagMap = candidateFlagMap;
+                        continue;
+                    }
+                    matchedB[kb] = true;
+                    found = true;
+                    break;
+                }
+                if (!found) return false;
+            }
+        }
+        return true;
+
+        static bool MnemonicsEquivalent(Mnemonic a, Mnemonic b) => a == b || (a, b) switch
+        {
+            (Mnemonic.Movaps, Mnemonic.Movups) or (Mnemonic.Movups, Mnemonic.Movaps) => true,
+            (Mnemonic.Movapd, Mnemonic.Movupd) or (Mnemonic.Movupd, Mnemonic.Movapd) => true,
+            (Mnemonic.Movdqa, Mnemonic.Movdqu) or (Mnemonic.Movdqu, Mnemonic.Movdqa) => true,
+            _ => false,
+        };
+
+        static bool InstructionsEquivalent(
+            NativeIns a, NativeIns b,
+            Dictionary<ulong, int> idxA, Dictionary<ulong, int> idxB,
+            int[] blockOfA, int[] blockOfB,
+            HashSet<ulong>? flagsA, HashSet<ulong>? flagsB,
+            Dictionary<ulong, ulong> flagMap)
+        {
+            if (!MnemonicsEquivalent(a.Mnemonic, b.Mnemonic) || a.OpCount != b.OpCount || a.FlowControl != b.FlowControl
+                || a.HasLockPrefix != b.HasLockPrefix || a.HasRepPrefix != b.HasRepPrefix
+                || a.HasRepnePrefix != b.HasRepnePrefix || a.SegmentPrefix != b.SegmentPrefix)
                 return false;
             for (var op = 0; op < a.OpCount; op++)
             {
@@ -1980,7 +2266,7 @@ internal static class NativeOutlinedHelperRecovery
                                 if (a.MemorySize.GetSize() == 1 && flagsA != null && flagsB != null
                                     && flagsA.Contains(addrA) && flagsB.Contains(addrB))
                                 {
-                                    if (flagMap.TryGetValue(addrA, out var mapped) && mapped != addrB) return false;
+                                    if (flagMap.TryGetValue(addrA, out var mapped) ? mapped != addrB : flagMap.ContainsValue(addrB)) return false;
                                     flagMap[addrA] = addrB;
                                 }
                                 else return false;
@@ -1996,15 +2282,129 @@ internal static class NativeOutlinedHelperRecovery
                         var aIn = idxA.TryGetValue(a.NearBranchTarget, out var ta);
                         var bIn = idxB.TryGetValue(b.NearBranchTarget, out var tb);
                         if (aIn != bIn) return false;
-                        if (aIn ? ta != tb : a.NearBranchTarget != b.NearBranchTarget) return false;
+                        if (aIn ? blockOfA[ta] != blockOfB[tb] : a.NearBranchTarget != b.NearBranchTarget) return false;
                         break;
                     default:
                         if (ka.IsImmediate() && a.GetImmediate(op) != b.GetImmediate(op)) return false;
                         break;
                 }
             }
+            return true;
         }
-        return true;
+
+        static List<(int Start, int Length)> PartitionBasicBlocks(List<NativeIns> insns, Dictionary<ulong, int> idxMap)
+        {
+            var leaders = new bool[insns.Count];
+            leaders[0] = true;
+            for (var i = 0; i < insns.Count; i++)
+            {
+                var ins = insns[i];
+                if (ins.FlowControl != FlowControl.Next && i + 1 < insns.Count)
+                    leaders[i + 1] = true;
+                if (ins.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    && ins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
+                    && idxMap.TryGetValue(ins.NearBranchTarget, out var targetIdx))
+                    leaders[targetIdx] = true;
+            }
+            var blocks = new List<(int Start, int Length)>();
+            var start = 0;
+            for (var i = 1; i < insns.Count; i++)
+            {
+                if (leaders[i])
+                {
+                    blocks.Add((start, i - start));
+                    start = i;
+                }
+            }
+            blocks.Add((start, insns.Count - start));
+            return blocks;
+        }
+
+        static bool Schedulable(Mnemonic mnemonic) => mnemonic is Mnemonic.Mov or Mnemonic.Movzx or Mnemonic.Movsx
+            or Mnemonic.Movsxd or Mnemonic.Lea or Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movapd or Mnemonic.Movupd
+            or Mnemonic.Movdqa or Mnemonic.Movdqu or Mnemonic.Movss or Mnemonic.Movsd or Mnemonic.Movd or Mnemonic.Movq
+            or Mnemonic.Add or Mnemonic.Sub or Mnemonic.Xor or Mnemonic.And or Mnemonic.Or or Mnemonic.Not
+            or Mnemonic.Neg or Mnemonic.Cmp or Mnemonic.Test or Mnemonic.Shl or Mnemonic.Shr or Mnemonic.Sar
+            or Mnemonic.Addss or Mnemonic.Addsd or Mnemonic.Subss or Mnemonic.Subsd or Mnemonic.Mulss or Mnemonic.Mulsd
+            or Mnemonic.Cvtss2sd or Mnemonic.Cvtsd2ss or Mnemonic.Cvtsi2ss or Mnemonic.Cvtsi2sd
+            or Mnemonic.Cvttss2si or Mnemonic.Cvttsd2si;
+
+        static bool AreDataIndependent(NativeIns earlier, NativeIns later, InstructionInfoFactory factory)
+        {
+            if (earlier.FlowControl != FlowControl.Next || later.FlowControl != FlowControl.Next
+                || !Schedulable(earlier.Mnemonic) || !Schedulable(later.Mnemonic)) return false;
+            if (earlier.HasLockPrefix || later.HasLockPrefix || earlier.Mnemonic == Mnemonic.Xchg || later.Mnemonic == Mnemonic.Xchg) return false;
+            // Disallow reordering across flag producer/consumer pairs or two flag producers.
+            var eModFlags = earlier.RflagsModified != RflagsBits.None;
+            var lModFlags = later.RflagsModified != RflagsBits.None;
+            var eReadFlags = earlier.RflagsRead != RflagsBits.None;
+            var lReadFlags = later.RflagsRead != RflagsBits.None;
+            if ((eModFlags && (lReadFlags || lModFlags)) || (lModFlags && eReadFlags)) return false;
+
+            // Iced reuses the factory's backing arrays. Consume each result before requesting the next.
+            var eInfo = factory.GetInfo(earlier);
+            var eMemory = eInfo.GetUsedMemory().ToArray();
+            var eReads = new HashSet<NativeReg>();
+            var eWrites = new HashSet<NativeReg>();
+            foreach (var r in eInfo.GetUsedRegisters())
+            {
+                var full = r.Register.GetFullRegister();
+                if (r.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite) eReads.Add(full);
+                if (r.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite) eWrites.Add(full);
+            }
+            var lInfo = factory.GetInfo(later);
+            var lReads = new HashSet<NativeReg>();
+            var lWrites = new HashSet<NativeReg>();
+            foreach (var r in lInfo.GetUsedRegisters())
+            {
+                var full = r.Register.GetFullRegister();
+                if (r.Access is OpAccess.Read or OpAccess.CondRead or OpAccess.ReadWrite or OpAccess.ReadCondWrite) lReads.Add(full);
+                if (r.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite) lWrites.Add(full);
+            }
+            foreach (var w in eWrites)
+                if (lReads.Contains(w) || lWrites.Contains(w)) return false;
+            foreach (var w in lWrites)
+                if (eReads.Contains(w)) return false;
+
+            // Memory dependence check (Lea does not access memory).
+            var eMem = false;
+            var eWritesMem = false;
+            if (earlier.Mnemonic != Mnemonic.Lea)
+            {
+                foreach (var m in eMemory)
+                {
+                    eMem = true;
+                    if (m.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
+                        eWritesMem = true;
+                }
+            }
+            var lMem = false;
+            var lWritesMem = false;
+            if (later.Mnemonic != Mnemonic.Lea)
+            {
+                foreach (var m in lInfo.GetUsedMemory())
+                {
+                    lMem = true;
+                    if (m.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
+                        lWritesMem = true;
+                }
+            }
+            if (eMem && lMem && (eWritesMem || lWritesMem))
+            {
+                // Allow disjoint fixed-offset accesses off the same base register (e.g. [rsp+20h] vs [rsp+30h]).
+                if (earlier.MemoryBase == NativeReg.None || earlier.MemoryBase != later.MemoryBase
+                    || earlier.MemoryIndex != NativeReg.None || later.MemoryIndex != NativeReg.None
+                    || earlier.IsIPRelativeMemoryOperand || later.IsIPRelativeMemoryOperand)
+                    return false;
+                var eOff = unchecked((long)earlier.MemoryDisplacement64);
+                var lOff = unchecked((long)later.MemoryDisplacement64);
+                var eSize = earlier.MemorySize.GetSize();
+                var lSize = later.MemorySize.GetSize();
+                if (eSize <= 0 || lSize <= 0) return false;
+                if (eOff < lOff + lSize && lOff < eOff + eSize) return false;
+            }
+            return true;
+        }
 
         static HashSet<ulong> CollectInitGuardFlags(List<NativeIns> insns, ApplicationAnalysisContext appCtx)
         {
