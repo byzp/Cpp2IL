@@ -11,6 +11,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.OutputFormats;
 using Cpp2IL.Core.Utils.AsmResolver;
 
 namespace Cpp2IL.Core;
@@ -1278,6 +1279,7 @@ public static class IlGenerator
         if (target.Name != ".ctor" || target.IsStatic || !target.IsVoid || call.IsVirtualCall
             || target.DeclaringType is not { IsValueType: false } owner
             || owner.IsDelegate || owner.IsAbstract || (owner.Attributes & TypeAttributes.Import) != 0
+            || owner.GenericParameters.Count != 0
             || owner.FullName == "System.String" || owner is WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext
             || call.Operands.Count < receiverIndex + 1 + target.Parameters.Count
             || call.Operands[receiverIndex] is not LocalVariable receiver
@@ -1322,10 +1324,11 @@ public static class IlGenerator
     {
         PointerTypeAnalysisContext or ByRefTypeAnalysisContext => false,
         GenericParameterTypeAnalysisContext => false,
-        GenericInstanceTypeAnalysisContext generic => generic.GenericArguments.All(BoxableConstructorArgument),
+        GenericInstanceTypeAnalysisContext generic => generic.GenericType.Definition?.IsByRefLike != true
+            && generic.GenericArguments.All(BoxableConstructorArgument),
         WrappedTypeAnalysisContext wrapped => BoxableConstructorArgument(wrapped.ElementType),
         _ => type.FullName is not ("System.TypedReference" or "System.ArgIterator" or "System.RuntimeArgumentHandle")
-            && (type.Definition == null || !type.Definition.IsByRefLike),
+            && type.GenericParameters.Count == 0 && (type.Definition == null || !type.Definition.IsByRefLike),
     };
 
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
@@ -2985,10 +2988,51 @@ public static class IlGenerator
     {
         var helper = NativePropertyFieldReads.StorageHelper(field.Field, address);
         var getter = helper == null && !address ? NativePropertyFieldReads.FindGetter(field.Field, method) : null;
+        if (helper == null && getter == null && !address && FrameworkFieldMethod(field, method, false) is { } reflected)
+        {
+            LoadFrameworkFieldIdentity(field, method, locals);
+            method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, reflected);
+            method.CilMethodBody.Instructions.Add(field.Field.FieldType.IsValueType ? CilOpCodes.Unbox_Any : CilOpCodes.Castclass,
+                field.Field.FieldType.ToTypeSignature().ToTypeDefOrRef());
+            return;
+        }
         if (helper == null && getter == null)
             throw new DecompilerException($"Cannot recover inaccessible field storage {field.Field.DeclaringType.FullName}.{field.Field.Name} with an exact owner-side accessor");
         if (!field.Field.IsStatic) LoadFieldOwner(field.Local, method, locals);
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? helper!);
+    }
+
+    private static MethodDefinition? FrameworkFieldMethod(FieldReference field, MethodDefinition method, bool write)
+    {
+        var owner = field.Field.DeclaringType;
+        var declaration = field.Field.GetFieldDefinition();
+        var template = owner is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : owner;
+        if (field.Field is NativeScalarFieldAccessAnalysisContext or NativeAggregateFieldAnalysisContext or NativeFieldSpanAnalysisContext
+            || template.GetExtraData<TypeDefinition>("AsmResolverType") != declaration.DeclaringType
+            || declaration.Name != field.Field.Name
+            || declaration.DeclaringType!.Fields.Count(candidate => candidate.Name == declaration.Name) != 1
+            || field.Field.IsStatic || declaration.IsStatic || declaration.IsLiteral || write && declaration.IsInitOnly
+            || declaration.Signature!.FieldType is CustomModifierTypeSignature
+            || owner.IsValueType || owner.IsInterface || owner.IsDelegate || owner.FullName == "System.String"
+            || owner.GenericParameters.Count != 0 || (owner.Attributes & TypeAttributes.Import) != 0
+            || field.Local.Type is not { IsValueType: false } receiver || receiver is WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext
+            || !receiver.IsAssignableTo(owner)
+            || !CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringAssembly.Name)
+            || !NativePropertyFieldReads.HasAssemblyStorageType(owner, method.DeclaringModule!.Assembly!)
+            || !NativePropertyFieldReads.HasAssemblyStorageType(field.Field.FieldType, method.DeclaringModule!.Assembly!)
+            || !BoxableConstructorArgument(field.Field.FieldType)) return null;
+        return FrameworkReferenceFieldEmitter.GetPrepared(method.DeclaringModule!, write);
+    }
+
+    private static void LoadFrameworkFieldIdentity(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var il = method.CilMethodBody!.Instructions; var factory = method.DeclaringModule!.CorLibTypeFactory;
+        LoadLocal(field.Local, method, locals);
+        il.Add(CilOpCodes.Ldtoken, field.Field.DeclaringType.ToTypeSignature().ToTypeDefOrRef());
+        var type = factory.CorLibScope.CreateTypeReference("System", "Type");
+        il.Add(CilOpCodes.Call, type.CreateMemberReference("GetTypeFromHandle", MethodSignature.CreateStatic(type.ToTypeSignature(false),
+            [factory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
+        il.Add(CilOpCodes.Ldstr, field.Field.Name);
     }
 
     private static void LoadFieldValue(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
@@ -3875,6 +3919,16 @@ public static class IlGenerator
 
                 if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
                 {
+                    if (FrameworkFieldMethod(field, method, true) is { } reflected)
+                    {
+                        var storedType = field.Field.FieldType.ToTypeSignature();
+                        var stored = new CilLocalVariable(storedType); method.CilMethodBody!.LocalVariables.Add(stored);
+                        instructions.Add(CilOpCodes.Stloc, stored);
+                        LoadFrameworkFieldIdentity(field, method, locals); instructions.Add(CilOpCodes.Ldloc, stored);
+                        if (field.Field.FieldType.IsValueType) instructions.Add(CilOpCodes.Box, storedType.ToTypeDefOrRef());
+                        instructions.Add(CilOpCodes.Call, reflected);
+                        break;
+                    }
                     var value = new CilLocalVariable(fieldDescriptor.Signature!.FieldType);
                     method.CilMethodBody!.LocalVariables.Add(value);
                     instructions.Add(CilOpCodes.Stloc, value);
