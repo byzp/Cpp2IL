@@ -164,6 +164,7 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             for (var i = 0; i < decompiler.AstTransforms.Count; i++)
                 if (decompiler.AstTransforms[i] is DeclareVariables)
                     decompiler.AstTransforms[i] = new ScopedVariableDeclarations();
+            decompiler.AstTransforms.Add(new RecoveredNativeIntegerOffsets());
             return decompiler;
         }
     }
