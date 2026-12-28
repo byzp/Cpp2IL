@@ -380,6 +380,23 @@ public static class MetadataResolver
                             continue;
                     }
 
+                    // x64 SIB can place the reference in the index slot. For
+                    // scale one, exchanging two pure locals preserves the byte
+                    // address and exposes the tracked reference to typed loads.
+                    if (!memory.IsLocalStorage && memory.WidthBits is 8 or 16 or 32 or 64 && memory.RequiredAlignment == 0
+                        && memory.Scale is 0 or 1 && memory.Base is LocalVariable { Type: { } offsetType } integer
+                        && (offsetType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr"
+                            || method.AppContext.Binary.is32Bit && offsetType.FullName is "System.Int32" or "System.UInt32")
+                        && memory.Index is LocalVariable { Type: ByRefTypeAnalysisContext or PointerTypeAnalysisContext } reference
+                        && reference.Type is WrappedTypeAnalysisContext { ElementType: { } element }
+                        && element is not (GenericParameterTypeAnalysisContext or GenericInstanceTypeAnalysisContext) && element.GenericParameters.Count == 0
+                        && !NativeReferenceValueCopies.ContainsReferences(element))
+                    {
+                        memory.Base = reference; memory.Index = integer; memory.Scale = 1;
+                        instruction.SetOperand(i, memory);
+                        changed = true;
+                    }
+
                     // Has to be [base (local) + addend (field offset)]
                     if (memory.Index != null || memory.Scale != 0)
                         continue;

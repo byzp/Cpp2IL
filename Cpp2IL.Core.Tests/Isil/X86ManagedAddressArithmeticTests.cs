@@ -109,6 +109,7 @@ public unsafe class X86ManagedAddressArithmeticTests
         {
             ("Add", "48 8d 04 11 44 89 00 8b 00 c3"),
             ("Subtract", "48 8b c1 48 2b c2 44 89 00 8b 00 c3"),
+            ("SwappedSib", "44 89 04 0a 8b 04 0a c3"),
             // Form an interior reference, subtract its origin, then add that
             // byte distance back in the opposite operand order.
             ("Distance", "48 8d 41 04 48 2b c1 48 03 c1 44 89 00 8b 00 c3"),
