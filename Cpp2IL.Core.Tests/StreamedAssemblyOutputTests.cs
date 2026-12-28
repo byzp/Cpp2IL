@@ -8,11 +8,43 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils.AsmResolver;
 
 namespace Cpp2IL.Core.Tests;
 
 public class StreamedAssemblyOutputTests
 {
+    [Test]
+    public void PreparedNativeFillRemainsCallableWhenItsCallerIsGeneratedAfterMetadataCollection()
+    {
+        var assembly = Assembly("StreamFill" + Guid.NewGuid().ToString("N")); var module = assembly.ManifestModule!;
+        NativeMemoryFillEmitter.Prepare(module); var helper = NativeMemoryFillEmitter.GetPrepared(module);
+        var owner = new TypeDefinition("Tests", "Fill", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        var run = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
+                [module.CorLibTypeFactory.Byte.MakeByReferenceType(), module.CorLibTypeFactory.Byte, module.CorLibTypeFactory.UInt64])); owner.Methods.Add(run);
+        var directory = Path.Combine(Path.GetTempPath(), "Cpp2IL-StreamFill-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            AsmResolverDllOutputFormat.WriteAssemblyImages([assembly], directory, releaseMethodBodies: true, fillOneMethod: method =>
+            {
+                if (!ReferenceEquals(method, run)) return;
+                run.CilMethodBody = new CilMethodBody(); var il = run.CilMethodBody.Instructions;
+                il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldarg_2); il.Add(CilOpCodes.Call, helper); il.Add(CilOpCodes.Ret);
+            });
+            var image = File.ReadAllBytes(Path.Combine(directory, module.Name!));
+            var read = ModuleDefinition.FromBytes(image).GetAllTypes().Single(type => type.FullName == "Tests.Fill").Methods.Single();
+            Assert.That(read.CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call).Operand,
+                Is.AssignableTo<IMethodDescriptor>(), "the prepared helper must resolve to a member, not a zero metadata token");
+            var fill = (StreamFill)System.Reflection.Assembly.Load(image).GetType("Tests.Fill")!.GetMethod("Run")!.CreateDelegate(typeof(StreamFill));
+            byte[] bytes = [17, 18, 19, 20, 21, 22]; fill(ref bytes[1], 0xa5, 4);
+            Assert.That(bytes, Is.EqualTo(new byte[] { 17, 0xa5, 0xa5, 0xa5, 0xa5, 22 }));
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    private delegate void StreamFill(ref byte destination, byte value, ulong count);
+
     [Test]
     public void StreamingReleasesBodiesAndKeepsCrossAssemblyCallsAndOriginalStrings()
     {

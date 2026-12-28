@@ -54,6 +54,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             if (name.StartsWith("System.") || name is "System.dll" or "mscorlib.dll"
                 || !RecoverUnityMethods && (name.StartsWith("UnityEngine.") || name.StartsWith("Unity."))) continue;
             _ = IntegerDivisionEmitter.GetMethod(module, false);
+            NativeMemoryFillEmitter.Prepare(module);
         }
         return assemblies;
     }

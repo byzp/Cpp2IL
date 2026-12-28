@@ -912,6 +912,7 @@ public static class IlGenerator
             case OpCode.Call:
             case OpCode.CallVoid:
                 if (NativeRegisteredExceptionRecovery.TryEmit(context, instruction, method)) break;
+                if (TryEmitNativeMemoryFill(context, instruction, method, locals, writeLine)) break;
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
                     if (instruction.Operands[0] is Immediate targetAddress)
@@ -1300,6 +1301,37 @@ public static class IlGenerator
         ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
         _ => null,
     };
+
+    private static bool TryEmitNativeMemoryFill(MethodAnalysisContext context, Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.OpCode != OpCode.CallVoid || instruction.HasNativeReturnBuffer
+            || instruction.Operands is not [Immediate target, LocalVariable destination, var value, var count, ..]
+            || context.AppContext.Binary is not LibCpp2IL.PE.PE { is32Bit: false } pe
+            || destination.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+            || destination.Type is not WrappedTypeAnalysisContext { ElementType: { } element }
+            || element is GenericParameterTypeAnalysisContext or GenericInstanceTypeAnalysisContext || element.GenericParameters.Count != 0
+            || NativeReferenceValueCopies.ContainsReferences(element) || !Integral(value, false) || !Integral(count, true)
+            || instruction.Operands.Skip(4).Any(operand => operand is not (LocalVariable or Immediate))
+            || !NativeMemoryFillProof.TryProve(pe, target.UnsignedValue)) return false;
+        var helper = NativeMemoryFillEmitter.GetPrepared(method.DeclaringModule!);
+        var il = method.CilMethodBody!.Instructions;
+        LoadOperand(destination, method, locals, writeLine, new ByRefTypeAnalysisContext(context.AppContext.SystemTypes.SystemByteType));
+        LoadOperand(value, method, locals, writeLine, context.AppContext.SystemTypes.SystemByteType); il.Add(CilOpCodes.Conv_U1);
+        LoadOperand(count, method, locals, writeLine, context.AppContext.SystemTypes.SystemUInt64Type); il.Add(CilOpCodes.Conv_U8);
+        il.Add(CilOpCodes.Call, helper);
+        return true;
+
+        static bool Integral(IOperand operand, bool nativeWidth)
+        {
+            if (operand is Immediate) return true;
+            var type = DestinationType(operand);
+            if (type?.IsEnumType == true) type = type.EnumUnderlyingType;
+            return type?.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr"
+                || !nativeWidth && type?.FullName is "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+                    or "System.Int32" or "System.UInt32" or "System.Char";
+        }
+    }
 
     private static CilOpCode? FloatConversionOf(IOperand operand) => operand switch
     {
