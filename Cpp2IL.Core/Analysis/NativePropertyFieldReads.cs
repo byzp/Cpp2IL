@@ -17,7 +17,7 @@ using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.Analysis;
 
-// An inlined property read can expose a private backing field in another
+// An inlined property read can expose an inaccessible backing field in another
 // type. Use the original accessor only after proving its entire native body
 // is exactly that field read, with no calls, branches or other effects.
 internal static class NativePropertyFieldReads
@@ -25,7 +25,9 @@ internal static class NativePropertyFieldReads
     internal static bool IsPrivateOutsideOwner(FieldAnalysisContext field, MethodDefinition caller)
     {
         var emitted = field.GetExtraData<FieldDefinition>("AsmResolverField");
-        if (emitted?.IsPrivate != true) return false;
+        if (emitted == null || emitted.IsPublic) return false;
+        if ((emitted.IsAssembly || emitted.IsFamilyOrAssembly)
+            && emitted.DeclaringModule?.Assembly == caller.DeclaringModule?.Assembly) return false;
         var owner = emitted.DeclaringType;
         for (var current = caller.DeclaringType; current != null; current = current.DeclaringType)
         for (var declaring = owner; declaring != null; declaring = declaring.DeclaringType)
@@ -62,7 +64,7 @@ internal static class NativePropertyFieldReads
         var value = field.DeclaringType;
         var owner = value.GetExtraData<TypeDefinition>("AsmResolverType");
         var emitted = field.GetExtraData<FieldDefinition>("AsmResolverField");
-        if (owner == null || emitted == null || emitted.DeclaringType != owner || !emitted.IsPrivate
+        if (owner == null || emitted == null || emitted.DeclaringType != owner || emitted.IsPublic
             || field.Name.StartsWith("<", StringComparison.Ordinal) || value.GenericParameters.Count != 0
             || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
             || address && emitted.IsInitOnly
@@ -129,7 +131,7 @@ internal static class NativePropertyFieldReads
         // their original property accessors so source compilation retains the
         // original compiler-generated field names and readonly flags.
         if (field.Name.StartsWith("<", StringComparison.Ordinal) || field.IsStatic || emitted == null || owner == null
-            || emitted.DeclaringType != owner || !emitted.IsPrivate || !value.IsValueType || value.GenericParameters.Count != 0
+            || emitted.DeclaringType != owner || emitted.IsPublic || !value.IsValueType || value.GenericParameters.Count != 0
             || value.Definition?.HasCctor == true || value.Methods.Any(method => method.Name == ".cctor")
             || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
             || NativeScalarValueLayout.Width(field.FieldType) is not { } size || width is not (1 or 2 or 4 or 8) || width > size
@@ -206,7 +208,7 @@ internal static class NativePropertyFieldReads
     {
         var app = field.AppContext;
         if (app.Binary is not PE { is32Bit: false } pe || app.InstructionSet is not X86InstructionSet
-            || field.Visibility != FieldAttributes.Private || field.IsStatic != getter.IsStatic
+            || field.Visibility == FieldAttributes.Public || field.IsStatic != getter.IsStatic
             || (setter && field.IsStatic)
             || getter.IsVirtual || getter.IsAbstract
             || (getter.Attributes & MethodAttributes.PinvokeImpl) != 0 || (getter.ImplAttributes & MethodImplAttributes.Synchronized) != 0

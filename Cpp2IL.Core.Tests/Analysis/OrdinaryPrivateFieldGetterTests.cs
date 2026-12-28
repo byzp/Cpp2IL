@@ -18,12 +18,18 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class OrdinaryPrivateFieldGetterTests
 {
-    [Test]
-    public void OriginalStringLengthStorageUsesItsProvenPublicGetterInCilAndRecompiledCSharp()
+    [TestCase(FieldAttributes.Private)]
+    [TestCase(FieldAttributes.Assembly)]
+    [TestCase(FieldAttributes.Family)]
+    [TestCase(FieldAttributes.FamORAssem)]
+    public void OriginalStringLengthStorageUsesItsProvenPublicGetterInCilAndRecompiledCSharp(FieldAttributes access)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
             Assert.Ignore("Native comparison requires an x64 host.");
         var fixture = Fixture();
+        fixture.Field.Visibility = access;
+        var emittedField = fixture.Field.GetExtraData<FieldDefinition>("AsmResolverField")!;
+        emittedField.Attributes = (emittedField.Attributes & ~A.FieldAttributes.FieldAccessMask) | (A.FieldAttributes)access;
         var getter = NativePropertyFieldReads.FindGetter(fixture.Field, fixture.Method);
         Assert.That(getter, Is.Not.Null);
         Assert.That(getter!.Name, Is.EqualTo("get_Length"));

@@ -24,13 +24,16 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class PrivateFieldStorageTests
 {
-    [Test]
-    public void FrameworkPrivateStorageIsRegisteredBeforeStreamingAndRetainsItsAliasAcrossAssemblies()
+    [TestCase(FieldAttributes.Private)]
+    [TestCase(FieldAttributes.Assembly)]
+    [TestCase(FieldAttributes.Family)]
+    [TestCase(FieldAttributes.FamORAssem)]
+    public void FrameworkPrivateStorageIsRegisteredBeforeStreamingAndRetainsItsAliasAcrossAssemblies(FieldAttributes access)
     {
         var app = TestGameLoader.LoadSimple2019Game();
         var ownerAssembly = app.InjectAssembly("UnityEngine.PrivateStorage", new Version(1, 0, 0, 0));
         var holder = ownerAssembly.InjectType("Tests", "Holder", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
-        holder.Fields.Add(new InjectedFieldAnalysisContext("Storage", app.SystemTypes.SystemInt64Type, FieldAttributes.Private, holder, 16));
+        holder.Fields.Add(new InjectedFieldAnalysisContext("Storage", app.SystemTypes.SystemInt64Type, access, holder, 16));
         var callerAssembly = app.InjectAssembly("PrivateStorageCalls", new Version(1, 0, 0, 0));
         var calls = callerAssembly.InjectType("Tests", "Calls", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
         var read = new NativeMethod(calls, "Read", app.SystemTypes.SystemInt64Type, [holder], "488b4110c3");
@@ -58,7 +61,7 @@ public class PrivateFieldStorageTests
                     var caller = loader.LoadFromStream(new MemoryStream(pair.Item2));
                     var holderType = owner.GetType("Tests.Holder")!;
                     var field = holderType.GetField("Storage", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                    Assert.That(field.IsPrivate, Is.True);
+                    Assert.That(field.Attributes & FieldAttributes.FieldAccessMask, Is.EqualTo(access));
                     var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(holderType);
                     var callerType = caller.GetType("Tests.Calls")!;
                     foreach (var value in new[] { 0L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
