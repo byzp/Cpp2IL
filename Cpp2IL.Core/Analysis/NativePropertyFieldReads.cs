@@ -142,7 +142,6 @@ internal static class NativePropertyFieldReads
             types.SystemInt32Type, types.SystemUInt32Type, types.SystemUInt64Type, types.SystemSingleType, types.SystemDoubleType };
         foreach (var field in app.AllTypes.SelectMany(type => type.Fields))
         {
-            if (!HasPublicStorageType(field.FieldType)) continue;
             _ = StorageHelper(field, false);
             _ = StorageHelper(field, true);
             foreach (var scalar in scalarTypes)
