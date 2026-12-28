@@ -450,7 +450,8 @@ public static class IlGenerator
                             }
                             throw new DecompilerException("Cannot prove all native aggregate bits from a scalar source");
                         }
-                        if (source is not VectorZeroLiteral && DestinationType(source) == null)
+                        if (source is not VectorZeroLiteral && DestinationType(source) == null
+                            && !(source is MemoryOperand constant && NativeReadOnlyValueConstants.TryRead(constant, aggregate.ValueType.AppContext.Binary, out _)))
                             throw new DecompilerException("Cannot prove all native aggregate bits from a scalar source");
                         LoadOperand(source, method, locals, writeLine, aggregate.ValueType);
                         StoreToOperand(field, method, locals, writeLine);
@@ -2476,7 +2477,7 @@ public static class IlGenerator
                 }
                 if (field.Field is NativeAggregateFieldAnalysisContext aggregate)
                 {
-                    LoadAggregateAddress(field, method, locals);
+                    LoadAggregateAddress(field, method, locals, allowCopy: true);
                     instructions.Add(CilOpCodes.Ldobj, aggregate.ValueType.ToTypeSignature().ToTypeDefOrRef());
                     break;
                 }
@@ -2500,6 +2501,12 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Conv_U8);
                 break;
             case MemoryOperand memory:
+                if (expectedType is { IsValueType: true } constantType
+                    && NativeReadOnlyValueConstants.TryRead(memory, constantType.AppContext.Binary, out var constantBytes))
+                {
+                    NativeReadOnlyValueConstants.Emit(constantType, method, constantBytes);
+                    break;
+                }
                 if (memory.Base is LocalVariable { Type.FullName: "System.IntPtr" or "System.UIntPtr" }
                     && expectedType is { IsValueType: false } and not PointerTypeAnalysisContext)
                     throw new DecompilerException("Cannot recover a managed reference through an opaque native address");
@@ -3231,13 +3238,27 @@ public static class IlGenerator
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, span.First.ToFieldDescriptor());
     }
 
-    private static void LoadAggregateAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    private static void LoadAggregateAddress(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, bool allowCopy = false)
     {
         var aggregate = (NativeAggregateFieldAnalysisContext)field.Field;
         aggregate.RequireManagedLayout();
         if (aggregate.StorageField is { } member)
         {
-            if (member.IsStatic) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldsflda, member.ToFieldDescriptor());
+            if (NativePropertyFieldReads.IsPrivateOutsideOwner(member, method))
+            {
+                var address = NativePropertyFieldReads.StorageHelper(member, true);
+                var helper = address ?? (allowCopy && NativeMethodInfoDispatchRecovery.SameType(member.FieldType, aggregate.ValueType)
+                    ? NativePropertyFieldReads.StorageHelper(member, false) : null)
+                    ?? throw new DecompilerException("Cannot recover inaccessible native aggregate storage");
+                if (!member.IsStatic) LoadFieldOwner(field.Local, method, locals);
+                method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, helper);
+                if (address == null)
+                {
+                    var copy = new CilLocalVariable(member.FieldType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(copy);
+                    method.CilMethodBody.Instructions.Add(CilOpCodes.Stloc, copy); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, copy);
+                }
+            }
+            else if (member.IsStatic) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldsflda, member.ToFieldDescriptor());
             else
             {
                 LoadFieldOwner(field.Local, method, locals);

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Text;
 using LibCpp2IL.PE;
 
@@ -108,6 +109,25 @@ public class PeImageMemoryTests
         Assert.That(relocated.TryReadReadOnlyBytes(imageBase + 0x4000, 8, out _), Is.True);
         Assert.That(relocated.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x4000, 8, out _), Is.False);
         Assert.That(relocated.TryReadReadOnlyUnrelocatedBytes(imageBase + 0x4008, 8, out _), Is.True);
+    }
+
+    [TestCase("readonly", true)]
+    [TestCase("writable", false)]
+    [TestCase("relocated", false)]
+    [TestCase("boundary", false)]
+    [TestCase("alignment", false)]
+    [TestCase("scalar", false)]
+    [TestCase("indexed", false)]
+    [TestCase("x86", false)]
+    public void ImmutableAggregateReadsRequireEveryOriginalByteAndAlignment(string kind, bool expected)
+    {
+        var (pe, imageBase) = kind == "relocated" ? LoaderImage(false, "readonly-relocation") : Image(kind == "x86");
+        var address = imageBase + (kind == "relocated" ? 0x4000u : kind == "writable" ? 0x1000u : kind == "boundary" ? 0x2018u : kind == "alignment" ? 0x2001u : 0x2000u);
+        var memory = new Cpp2IL.Core.ISIL.MemoryOperand(addend: unchecked((long)address)) { WidthBits = kind == "scalar" ? 64 : 128, RequiredAlignment = 16 };
+        if (kind == "indexed") memory.Index = new Cpp2IL.Core.ISIL.Immediate(0);
+        Assert.That(Cpp2IL.Core.Analysis.NativeReadOnlyValueConstants.TryRead(memory, pe, out var bytes), Is.EqualTo(expected));
+        if (expected) Assert.That(bytes, Is.EqualTo(Enumerable.Repeat((byte)0xa5, 16).ToArray()));
+        else Assert.That(bytes, Is.Empty);
     }
     [TestCase(false)]
     [TestCase(true)]
