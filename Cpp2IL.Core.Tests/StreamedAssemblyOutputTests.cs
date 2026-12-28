@@ -15,6 +15,40 @@ namespace Cpp2IL.Core.Tests;
 public class StreamedAssemblyOutputTests
 {
     [Test]
+    public void PreparedExistingConstructorKeepsItsCatchHandlerAndTargetInStreamedOutput()
+    {
+        var assembly = Assembly("StreamConstructor" + Guid.NewGuid().ToString("N")); var module = assembly.ManifestModule!;
+        ExistingObjectConstructorEmitter.Prepare(module); var helper = ExistingObjectConstructorEmitter.GetPrepared(module)!;
+        var owner = new TypeDefinition("Tests", "Target", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
+        var value = new FieldDefinition("Value", FieldAttributes.Public, module.CorLibTypeFactory.Int32); owner.Fields.Add(value);
+        var constructor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RuntimeSpecialName,
+            MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.Int32])); owner.Methods.Add(constructor);
+        constructor.CilMethodBody = new CilMethodBody(); var ctorIl = constructor.CilMethodBody.Instructions;
+        ctorIl.Add(CilOpCodes.Ldarg_0); ctorIl.Add(CilOpCodes.Call, module.CorLibTypeFactory.Object.Type.CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void)));
+        ctorIl.Add(CilOpCodes.Ldarg_0); ctorIl.Add(CilOpCodes.Ldarg_1); ctorIl.Add(CilOpCodes.Stfld, value); ctorIl.Add(CilOpCodes.Ret);
+        var run = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Static, helper.Signature); owner.Methods.Add(run);
+        var directory = Path.Combine(Path.GetTempPath(), "Cpp2IL-StreamConstructor-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            AsmResolverDllOutputFormat.WriteAssemblyImages([assembly], directory, releaseMethodBodies: true, fillOneMethod: method =>
+            {
+                if (!ReferenceEquals(method, run)) return;
+                run.CilMethodBody = new CilMethodBody(); var il = run.CilMethodBody.Instructions;
+                il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldarg_2); il.Add(CilOpCodes.Ldarg_3);
+                il.Add(CilOpCodes.Call, helper); il.Add(CilOpCodes.Ret);
+            });
+            var image = File.ReadAllBytes(Path.Combine(directory, module.Name!));
+            var read = ModuleDefinition.FromBytes(image).GetAllTypes().Single(type => type.FullName == "Cpp2ILInjected.ExistingObjectConstructor").Methods.Single();
+            Assert.That(read.CilMethodBody!.ExceptionHandlers, Has.Count.EqualTo(1));
+            var loaded = System.Reflection.Assembly.Load(image); var target = loaded.GetType("Tests.Target")!;
+            var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(target);
+            target.GetMethod("Run")!.Invoke(null, [instance, target, new[] { typeof(int) }, new object[] { -71 }]);
+            Assert.That(target.GetField("Value")!.GetValue(instance), Is.EqualTo(-71));
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    [Test]
     public void PreparedNativeFillRemainsCallableWhenItsCallerIsGeneratedAfterMetadataCollection()
     {
         var assembly = Assembly("StreamFill" + Guid.NewGuid().ToString("N")); var module = assembly.ManifestModule!;

@@ -12,6 +12,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils.AsmResolver;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -129,24 +130,112 @@ public class ObjectAllocationRecoveryTests
             var derived = new InjectedTypeAnalysisContext(app.AssembliesByName["mscorlib"], "Tests", "Derived", fixture.Owner, TypeAttributes.Public);
             var definition = new TypeDefinition("Tests", "Derived", IlAttributes.TypeAttributes.Public, fixture.TargetDefinition);
             fixture.Module.TopLevelTypes.Add(definition); derived.PutExtraData("AsmResolverType", definition);
+            var unusedConstructor = new MethodDefinition(".ctor", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.SpecialName
+                | IlAttributes.MethodAttributes.RuntimeSpecialName, MethodSignature.CreateInstance(fixture.Module.CorLibTypeFactory.Void));
+            definition.Methods.Add(unusedConstructor); unusedConstructor.CilMethodBody = new CilMethodBody();
+            unusedConstructor.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0); unusedConstructor.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4_0);
+            unusedConstructor.CilMethodBody.Instructions.Add(CilOpCodes.Call, fixture.TargetDefinition.Methods.Single(method => method.Name == ".ctor"));
+            unusedConstructor.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
             allocation.SetOperand(1, derived); fixture.Object.Type = derived;
         }
         instructions.Add(call); instructions.Add(fixture.Return());
         var context = fixture.Context(instructions, argument);
         var allocatedType = ObjectAllocationRecovery.ResolveType(context, allocation);
         Assert.That(ObjectAllocationRecovery.FindConstructorCall(context, allocation, allocatedType), Is.Null);
-        var assembly = fixture.Compile(context, false).Single();
-        if (kind == "conditional")
+        ExistingObjectConstructorEmitter.Prepare(fixture.Module);
+        foreach (var assembly in fixture.Compile(context, true))
         {
-            Assert.That(fixture.Value(fixture.Run(assembly, 0)!), Is.Zero);
-            Assert.That(fixture.Trace(assembly), Is.Zero);
+            if (kind == "conditional")
+            {
+                Assert.That(fixture.Value(fixture.Run(assembly, 0)!), Is.Zero);
+                Assert.That(fixture.Trace(assembly), Is.Zero);
+            }
+            var result = fixture.Run(assembly, 51)!;
+            Assert.That(fixture.Value(result), Is.EqualTo(kind switch { "effect" => 41, "late-value" => 123, "self" => 7, _ => 51 }));
+            Assert.That(fixture.Trace(assembly), Is.EqualTo(kind == "effect" ? 23 : 3));
+            if (kind == "self") Assert.That(result.GetType().GetField("Parent")!.GetValue(result), Is.SameAs(result));
+            if (kind == "base-constructor") Assert.That(result.GetType().FullName, Is.EqualTo("Tests.Derived"));
         }
-        var result = fixture.Run(assembly, 51)!;
-        Assert.That(fixture.Value(result), Is.EqualTo(kind switch { "effect" => 41, "late-value" => 123, "self" => 7, _ => 51 }));
-        Assert.That(fixture.Trace(assembly), Is.EqualTo(kind == "effect" ? 23 : 3));
-        if (kind == "self") Assert.That(result.GetType().GetField("Parent")!.GetValue(result), Is.SameAs(result));
-        if (kind == "base-constructor") Assert.That(result.GetType().FullName, Is.EqualTo("Tests.Derived"));
         Assert.That(call.OpCode, Is.EqualTo(OpCode.CallVoid));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ExistingObjectConstructorPreservesPublishedIdentityPartialWritesAndOriginalFailure(bool bridge)
+    {
+        var fixture = new Fixture(app, false, true);
+        var effects = fixture.Module.TopLevelTypes.Single(type => type.Name == "Effects");
+        var published = new FieldDefinition("Published", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static,
+            fixture.Module.CorLibTypeFactory.Object);
+        effects.Fields.Add(published);
+        var constructor = fixture.TargetDefinition.Methods.Single(method => method.Name == ".ctor");
+        var il = constructor.CilMethodBody!.Instructions;
+        il.Insert(2, new CilInstruction(CilOpCodes.Ldarg_0));
+        il.Insert(3, new CilInstruction(CilOpCodes.Stsfld, published));
+        var recorded = new LocalVariable("recorded", new Register(null, "recorded"), app.SystemTypes.SystemInt32Type);
+        var allocation = fixture.Allocation(); var call = fixture.ConstructorCall(fixture.Parameter);
+        var context = fixture.Context([allocation, new Instruction(1, OpCode.Call, fixture.Record, recorded), call, fixture.Return()], recorded);
+        Assert.That(ObjectAllocationRecovery.FindConstructorCall(context, allocation, fixture.Owner), Is.Null);
+        if (bridge) ExistingObjectConstructorEmitter.Prepare(fixture.Module);
+        foreach (var assembly in fixture.Compile(context, bridge))
+        {
+            object? previous = null;
+            foreach (var value in new[] { 51, -17 })
+            {
+                var failure = Assert.Throws<TargetInvocationException>(() => fixture.Run(assembly, value));
+                Assert.That(failure!.InnerException, Is.TypeOf<InvalidOperationException>().With.Message.EqualTo("original instance constructor failure"));
+                var instance = assembly.GetType("Tests.Effects")!.GetField("Published")!.GetValue(null)!;
+                Assert.That(instance, Is.Not.Null.And.Not.SameAs(previous));
+                Assert.That(fixture.Value(instance), Is.EqualTo(value));
+                previous = instance;
+            }
+            Assert.That(fixture.Trace(assembly), Is.EqualTo(2323));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ExistingObjectConstructorUsesDeclaredOverloadForANullArgument(bool privateConstructor)
+    {
+        var fixture = new Fixture(app, false, false, self: true);
+        if (privateConstructor) fixture.TargetDefinition.Methods.Single(method => method.Name == ".ctor").IsPrivate = true;
+        var overload = new MethodDefinition(".ctor", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.SpecialName
+            | IlAttributes.MethodAttributes.RuntimeSpecialName, MethodSignature.CreateInstance(fixture.Module.CorLibTypeFactory.Void, [fixture.Module.CorLibTypeFactory.String]));
+        fixture.TargetDefinition.Methods.Add(overload);
+        overload.CilMethodBody = new CilMethodBody();
+        overload.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        overload.CilMethodBody.Instructions.Add(CilOpCodes.Call, fixture.Module.CorLibTypeFactory.Object.Type.CreateMemberReference(".ctor",
+            MethodSignature.CreateInstance(fixture.Module.CorLibTypeFactory.Void)));
+        overload.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0); overload.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4, 99);
+        overload.CilMethodBody.Instructions.Add(CilOpCodes.Stfld, fixture.TargetDefinition.Fields.Single(field => field.Name == "Value"));
+        overload.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        var recorded = new LocalVariable("recorded", new Register(null, "recorded"), app.SystemTypes.SystemInt32Type);
+        var context = fixture.Context([fixture.Allocation(), new Instruction(1, OpCode.Call, fixture.Record, recorded),
+            fixture.ConstructorCall(new Immediate(0)), fixture.Return()], recorded);
+        ExistingObjectConstructorEmitter.Prepare(fixture.Module);
+        foreach (var assembly in fixture.Compile(context, true))
+        {
+            var instance = fixture.Run(assembly, 51)!;
+            Assert.That(fixture.Value(instance), Is.EqualTo(7));
+            Assert.That(fixture.Trace(assembly), Is.EqualTo(23));
+            Assert.That(instance.GetType().GetField("Parent")!.GetValue(instance), Is.Null);
+            Assert.That(instance.GetType().GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null, [typeof(object)], null)!.IsPrivate, Is.EqualTo(privateConstructor));
+        }
+    }
+
+    [Test]
+    public void AnOverwrittenReceiverKeepsTheDirectConstructorsNullFailureAfterItsOwnEffects()
+    {
+        var fixture = new Fixture(app, false, false);
+        var recorded = new LocalVariable("recorded", new Register(null, "recorded"), app.SystemTypes.SystemInt32Type);
+        var context = fixture.Context([fixture.Allocation(), new Instruction(1, OpCode.Move, fixture.Object, new Immediate(0)),
+            new Instruction(2, OpCode.Call, fixture.Record, recorded), fixture.ConstructorCall(fixture.Parameter), fixture.Return()], recorded);
+        ExistingObjectConstructorEmitter.Prepare(fixture.Module);
+        var assembly = fixture.Compile(context, false).Single();
+        var failure = Assert.Throws<TargetInvocationException>(() => fixture.Run(assembly, 51));
+        Assert.That(failure!.InnerException, Is.TypeOf<NullReferenceException>());
+        Assert.That(fixture.Trace(assembly), Is.EqualTo(23), "the direct constructor's own effects occur before its first null field access");
     }
 
     [TestCase("same-block")]

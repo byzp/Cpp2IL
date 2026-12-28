@@ -97,6 +97,8 @@ internal static class NonNullReceiverProof
             {
                 { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } => state.NonNull.Contains(source),
                 { OpCode: OpCode.Move, Operands: [_, StringLiteral] } => true,
+                { OpCode: OpCode.Newobj, Operands: [_, TypeAnalysisContext allocated] }
+                    when ObjectAllocationRecovery.CanAllocate(allocated, context) => true,
                 { OpCode: OpCode.CastClass, Operands: [_, _, LocalVariable source] } => state.NonNull.Contains(source),
                 _ => false,
             };

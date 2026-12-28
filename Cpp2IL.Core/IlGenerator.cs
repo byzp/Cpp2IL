@@ -8,6 +8,7 @@ using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
+using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
@@ -946,6 +947,8 @@ public static class IlGenerator
                     && context.ControlFlowGraph!.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(constructorResult)))
                     throw new DecompilerException("Cannot recover an observed void constructor result");
 
+                if (TryEmitExistingObjectConstructor(instruction, targetMethod, context, method, locals, writeLine)) break;
+
                 CilLocalVariable? directBufferAddr = null;
                 if (useDirectManagedStore)
                 {
@@ -1267,6 +1270,64 @@ public static class IlGenerator
                 or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64";
     }
     
+    private static bool TryEmitExistingObjectConstructor(Instruction call, MethodAnalysisContext target, MethodAnalysisContext context,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var module = method.DeclaringModule!;
+        var receiverIndex = ConstructorReceiverIndex(call);
+        if (target.Name != ".ctor" || target.IsStatic || !target.IsVoid || call.IsVirtualCall
+            || target.DeclaringType is not { IsValueType: false } owner
+            || owner.IsDelegate || owner.IsAbstract || (owner.Attributes & TypeAttributes.Import) != 0
+            || owner.FullName == "System.String" || owner is WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext
+            || call.Operands.Count < receiverIndex + 1 + target.Parameters.Count
+            || call.Operands[receiverIndex] is not LocalVariable receiver
+            || receiver.Type == null || !receiver.Type.IsAssignableTo(owner)
+            // C# constructors perform mandatory chaining. Keep all their
+            // bodies outside this bridge, including aliases of their this.
+            || context.Name == ".ctor"
+            || !NativePropertyFieldReads.HasAssemblyStorageType(owner, module.Assembly!)
+            || !ObjectAllocationRecovery.IsInitializedBefore(context, call, owner)
+            || target.Parameters.Any(parameter => !BoxableConstructorArgument(parameter.ParameterType)
+                || !NativePropertyFieldReads.HasAssemblyStorageType(parameter.ParameterType, module.Assembly!))
+            || !NonNullReceiverProof.Prove(context, call, receiver)
+            || ExistingObjectConstructorEmitter.GetPrepared(module) is not { } helper) return false;
+        var il = method.CilMethodBody!.Instructions;
+        LoadOperand(receiver, method, locals, writeLine, owner);
+        LoadOperand(owner, method, locals, writeLine, context.AppContext.SystemTypes.SystemTypeType);
+        var typeType = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type");
+        var getType = typeType.CreateMemberReference("GetTypeFromHandle", MethodSignature.CreateStatic(typeType.ToTypeSignature(false),
+            [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+        il.Add(CilOpCodes.Ldc_I4, target.Parameters.Count); il.Add(CilOpCodes.Newarr, typeType);
+        for (var index = 0; index < target.Parameters.Count; index++)
+        {
+            il.Add(CilOpCodes.Dup); il.Add(CilOpCodes.Ldc_I4, index);
+            il.Add(CilOpCodes.Ldtoken, target.Parameters[index].ParameterType.ToTypeSignature().ToTypeDefOrRef());
+            il.Add(CilOpCodes.Call, getType); il.Add(CilOpCodes.Stelem_Ref);
+        }
+        il.Add(CilOpCodes.Ldc_I4, target.Parameters.Count); il.Add(CilOpCodes.Newarr, module.CorLibTypeFactory.Object.Type);
+        for (var index = 0; index < target.Parameters.Count; index++)
+        {
+            var parameter = target.Parameters[index].ParameterType;
+            il.Add(CilOpCodes.Dup); il.Add(CilOpCodes.Ldc_I4, index);
+            LoadOperand(call.Operands[receiverIndex + 1 + index], method, locals, writeLine, parameter);
+            if (parameter.IsValueType || parameter is GenericParameterTypeAnalysisContext)
+                il.Add(CilOpCodes.Box, parameter.ToTypeSignature().ToTypeDefOrRef());
+            il.Add(CilOpCodes.Stelem_Ref);
+        }
+        il.Add(CilOpCodes.Call, helper);
+        return true;
+    }
+
+    private static bool BoxableConstructorArgument(TypeAnalysisContext type) => type switch
+    {
+        PointerTypeAnalysisContext or ByRefTypeAnalysisContext => false,
+        GenericParameterTypeAnalysisContext => false,
+        GenericInstanceTypeAnalysisContext generic => generic.GenericArguments.All(BoxableConstructorArgument),
+        WrappedTypeAnalysisContext wrapped => BoxableConstructorArgument(wrapped.ElementType),
+        _ => type.FullName is not ("System.TypedReference" or "System.ArgIterator" or "System.RuntimeArgumentHandle")
+            && (type.Definition == null || !type.Definition.IsByRefLike),
+    };
+
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 
     private static (CilOpCode? Left, CilOpCode? Right) FloatOperandConversions(Instruction instruction)
