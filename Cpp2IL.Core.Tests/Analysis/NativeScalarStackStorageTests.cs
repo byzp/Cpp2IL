@@ -204,10 +204,85 @@ public unsafe class NativeScalarStackStorageTests
         }
     }
 
-    private Reflection.MethodInfo[] Compile(string program, TypeAnalysisContext returnType, TypeAnalysisContext? inputType = null)
+    [Test]
+    public void AnIncomingHiddenPointerKeepsItsLifetimeWhenTheSlotBecomesScalarScratch()
+    {
+        RequireNative();
+        var vector = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Vector3")!;
+        const string program = "48 8b 44 24 28 44 8b 10 89 54 24 28 44 89 44 24 2c 48 8b 44 24 28 4c 01 d0 c3";
+        var integer = app.SystemTypes.SystemInt64Type;
+        var runs = Compile(program, integer, parameterTypes: [integer, integer, integer, integer, vector], configure: module =>
+        {
+            var model = new TypeDefinition("Tests", "Vector", A.TypeAttributes.Public | A.TypeAttributes.SequentialLayout | A.TypeAttributes.Sealed,
+                module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+            module.TopLevelTypes.Add(model);
+            vector.PutExtraData("AsmResolverType", model);
+            foreach (var field in vector.Fields.Where(field => !field.IsStatic))
+            {
+                var definition = new FieldDefinition(field.Name, A.FieldAttributes.Public, field.FieldType.ToTypeSignature());
+                model.Fields.Add(definition);
+                field.PutExtraData("AsmResolverField", definition);
+            }
+        });
+        // Supply the fifth native argument's hidden pointer in its Win64 slot,
+        // with a private caller frame rather than touching the host's stack.
+        var adapter = Hex("48 83 ec 38 48 89 4c 24 20 e8 05 00 00 00 48 83 c4 38 c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(adapter.Concat(Hex(program)).ToArray());
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerCall>(cpu.Address);
+        long* storage = stackalloc long[2];
+        foreach (var bits in new[] { 0, 1, int.MinValue, int.MaxValue, unchecked((int)0x7fc12345) })
+        foreach (var x in new[] { 0L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
+        foreach (var y in new[] { 0L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
+        {
+            storage[0] = unchecked((long)(0x5a5a5a5a00000000UL | (uint)bits));
+            storage[1] = 0x123456789abcdefL;
+            var expected = unchecked((long)(((ulong)x & uint.MaxValue) | ((ulong)(uint)y << 32)) + (uint)bits);
+            Assert.That(native((byte*)storage, x, y), Is.EqualTo(expected));
+            Assert.That(storage[0], Is.EqualTo(unchecked((long)(0x5a5a5a5a00000000UL | (uint)bits))));
+            Assert.That(storage[1], Is.EqualTo(0x123456789abcdefL));
+            foreach (var run in runs)
+            {
+                var model = run.GetParameters()[4].ParameterType;
+                var argument = Activator.CreateInstance(model)!;
+                model.GetField("x")!.SetValue(argument, BitConverter.Int32BitsToSingle(bits));
+                model.GetField("y")!.SetValue(argument, 13.0f);
+                model.GetField("z")!.SetValue(argument, -7.0f);
+                Assert.That(run.Invoke(null, [0L, x, y, 0L, argument]), Is.EqualTo(expected));
+                Assert.That(BitConverter.SingleToInt32Bits((float)model.GetField("x")!.GetValue(argument)!), Is.EqualTo(bits));
+                Assert.That(model.GetField("y")!.GetValue(argument), Is.EqualTo(13.0f));
+                Assert.That(model.GetField("z")!.GetValue(argument), Is.EqualTo(-7.0f));
+            }
+        }
+    }
+
+    [Test]
+    public void ASelectedWebStillSeedsTheIncomingScalarBytes()
+    {
+        RequireNative();
+        const string program = "8b 44 24 2c 49 89 c2 4c 89 44 24 28 89 54 24 28 48 8b 44 24 28 4c 01 d0 c3";
+        var integer = app.SystemTypes.SystemInt64Type;
+        var runs = Compile(program, integer, parameterTypes: [integer, integer, integer, integer, integer]);
+        var adapter = Hex("48 83 ec 38 48 89 54 24 20 e8 05 00 00 00 48 83 c4 38 c3");
+        using var cpu = new X86PointerMemoryTests.NativeProgram(adapter.Concat(Hex(program)).ToArray());
+        var native = Marshal.GetDelegateForFunctionPointer<IntegerCall>(cpu.Address);
+        foreach (var x in new[] { 0L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
+        foreach (var y in new[] { 0L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
+        {
+            var expected = unchecked((long)(((ulong)y & ~((ulong)uint.MaxValue)) | (uint)x) + (uint)((ulong)x >> 32));
+            Assert.That(native(null, x, y), Is.EqualTo(expected));
+            foreach (var run in runs)
+                Assert.That(run.Invoke(null, [0L, x, y, 0L, x]), Is.EqualTo(expected));
+        }
+    }
+
+    private Reflection.MethodInfo[] Compile(string program, TypeAnalysisContext returnType, TypeAnalysisContext? inputType = null,
+        TypeAnalysisContext[]? parameterTypes = null, Action<ModuleDefinition>? configure = null)
     {
         var pointer = new PointerTypeAnalysisContext(app.SystemTypes.SystemByteType);
-        var parameters = new[] { pointer, app.SystemTypes.SystemInt64Type, inputType ?? returnType };
+        var parameters = parameterTypes ?? new[] { pointer, app.SystemTypes.SystemInt64Type, inputType ?? returnType };
+        var assembly = new AssemblyDefinition("ScalarStack" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("ScalarStack.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
+        configure?.Invoke(module);
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", returnType,
             Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, parameters);
         var bytes = Hex(program); var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(bytes));
@@ -218,8 +293,6 @@ public unsafe class NativeScalarStackStorageTests
         SsaForm.Build(context); LocalVariables.CreateAll(context); IntegerSliceRecovery.Run(context.ControlFlowGraph);
         FlagConditionRecovery.Run(context); DeadCodeEliminator.Run(context); LocalVariables.ResolveTypesAndFields(context);
         DeadCodeEliminator.Run(context); SsaSimplifier.Run(context); SsaForm.Remove(context); Simplifier.Simplify(context);
-        var assembly = new AssemblyDefinition("ScalarStack" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
-        var module = new ModuleDefinition("ScalarStack.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
         var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type); module.TopLevelTypes.Add(owner);
         var method = new MethodDefinition("Run", A.MethodAttributes.Public | A.MethodAttributes.Static,
             MethodSignature.CreateStatic(returnType.ToTypeSignature(), parameters.Select(p => p.ToTypeSignature()).ToArray())); owner.Methods.Add(method);

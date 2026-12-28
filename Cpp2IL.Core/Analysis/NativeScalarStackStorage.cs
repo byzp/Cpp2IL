@@ -173,6 +173,9 @@ internal static class NativeScalarStackStorage
                 || method.ParameterOperands[parameter + displacement] is not StackOffset slot) continue;
             var region = regions.FirstOrDefault(candidate => slot.Offset >= candidate.Start && slot.Offset < candidate.End);
             if (region == null) continue;
+            // A selective web contains no read of the incoming parameter. Its
+            // later byte stores have a separate lifetime in the same stack slot.
+            if (region.BoundOperands != null) continue;
             var type = method.Parameters[parameter].ParameterType;
             var width = NativeFieldSpanAnalysisContext.Width(type) ?? TypeSizes.UnboxedSize(type, method.AppContext.Binary.PointerSizeBytes);
             if (width is not (1 or 2 or 4 or 8)) throw new DecompilerException("Cannot bind the width of an incoming scalar stack value");
@@ -421,6 +424,10 @@ internal static class NativeScalarStackStorage
             if (paramSlot.Offset >= end || paramSlot.Offset < start) continue;
             var type = method.Parameters[p].ParameterType;
             var w = NativeFieldSpanAnalysisContext.Width(type) ?? TypeSizes.UnboxedSize(type, method.AppContext.Binary.PointerSizeBytes);
+            if (w is not (1 or 2 or 4 or 8) && w > 0 && type.IsValueType
+                && method.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                && paramSlot.WidthBits == 64)
+                w = 8; // Win64 passes this value through a hidden pointer.
             if (w is not (1 or 2 or 4 or 8)) return true;
             var shape = new DefShape(paramSlot.Offset, (int)w * 8, type.FullName is "System.Single" or "System.Double", false);
             for (var b = paramSlot.Offset - start; b < paramSlot.Offset - start + (int)w && b < size; b++)
@@ -524,7 +531,7 @@ internal static class NativeScalarStackStorage
 
         void MarkNeed((Instruction, int) x) => webNeedsByteStorage[Find(x)] = true;
 
-        var anyParamOverlap = false;
+        var parameterReads = new HashSet<(Instruction, int)>();
         foreach (var block in graph.Blocks)
         {
             HashSet<DefShape>[] state;
@@ -554,7 +561,7 @@ internal static class NativeScalarStackStorage
                         foreach (var def in state[b])
                         {
                             if (def.Writer != null) Union(boxOcc, (def.Writer, def.WriteOpIdx));
-                            else if (!def.IsUninitialized) anyParamOverlap = true;
+                            else if (!def.IsUninitialized) parameterReads.Add(boxOcc);
                         }
                     }
                 }
@@ -580,7 +587,7 @@ internal static class NativeScalarStackStorage
                             foreach (var def in state[b])
                             {
                                 if (def.Writer != null) Union(addrOcc, (def.Writer, def.WriteOpIdx));
-                                else if (!def.IsUninitialized) anyParamOverlap = true;
+                                else if (!def.IsUninitialized) parameterReads.Add(addrOcc);
                             }
                             if (!ba.IsReadOnlyBox) state[b].Add(weakDef);
                         }
@@ -601,7 +608,7 @@ internal static class NativeScalarStackStorage
                         foreach (var def in state[b])
                         {
                             if (def.Writer != null) Union(occ, (def.Writer, def.WriteOpIdx));
-                            else if (!def.IsUninitialized) anyParamOverlap = true;
+                            else if (!def.IsUninitialized) parameterReads.Add(occ);
                             if (def.IsUninitialized || def.Offset != readSlot.Offset
                                 || def.WidthBits != readSlot.WidthBits || def.IsFloatingPoint != readSlot.IsFloatingPoint)
                                 MarkNeed(occ);
@@ -635,7 +642,7 @@ internal static class NativeScalarStackStorage
         if (selected.Count == 0) return false;
         // If an incoming stack parameter overlaps this region and is read in a byte-storage web,
         // keep full-region binding so entry parameter seeding stays consistent.
-        if (anyParamOverlap) return true;
+        if (selected.Overlaps(parameterReads)) return true;
         boundOperands = selected;
         return true;
     }
