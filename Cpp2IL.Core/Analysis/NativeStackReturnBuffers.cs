@@ -198,8 +198,9 @@ internal static class NativeStackReturnBuffers
                             return true;
                         continue;
                     }
-                    if (op is AddressOf { Target: Register addrReg } && ReferenceEquals(addrReg, reg.Storage))
+                    if (op is AddressOf { Target: Register addrReg } && addrReg == reg.Storage)
                         return true;
+                    if (op is AddressOf { Target: MemoryOperand addressedMemory }) op = addressedMemory;
                     if (op is StackOffset readSlot)
                     {
                         var w = System.Math.Max(1, readSlot.WidthBits / 8);
@@ -209,7 +210,8 @@ internal static class NativeStackReturnBuffers
                     }
                     if (op is MemoryOperand { Base: Register br } mem)
                     {
-                        if (ReferenceEquals(br, reg.Storage)) return true;
+                        if (br == reg.Storage) return true;
+                        if (mem.Index != null) return true;
                         if (state.TryGetValue(br.Number, out var baseOff))
                         {
                             var abs = (long)baseOff + mem.Addend;
@@ -217,13 +219,25 @@ internal static class NativeStackReturnBuffers
                             if (abs < reg.End && abs + w > reg.Start)
                                 return true;
                         }
+                        else if (!br.IsStorage)
+                        {
+                            // The must-alias state does not prove non-aliasing.
+                            // A pointer can refer to this buffer on only one
+                            // incoming edge and still observe the store.
+                            return true;
+                        }
                         continue;
                     }
                     // Passing a register that holds an alias into `[reg.Start..reg.End)` to any call/indirect-call counts as a live use.
-                    if (op is Register r && (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
-                        && state.TryGetValue(r.Number, out var regOff)
-                        && regOff >= reg.Start && regOff < reg.End)
-                        return true;
+                    if (op is Register r && (ins.IsCall || ins.OpCode is OpCode.IndirectCall or OpCode.IndirectJump))
+                    {
+                        if (r == reg.Storage) return true;
+                        if (state.TryGetValue(r.Number, out var regOff))
+                        {
+                            if (regOff >= reg.Start && regOff < reg.End) return true;
+                        }
+                        else if (!r.IsStorage) return true;
+                    }
                 }
             }
             return false;
@@ -662,16 +676,19 @@ internal static class NativeStackReturnBuffers
             .Where(register => register.Name is "rbx" or "rbp" or "r12" or "r13" or "r14" or "r15"
                 || windows && register.Name is "rsi" or "rdi").Select(register => register.Number));
         var outputs = graph.Blocks.ToDictionary(block => block, _ => new Dictionary<int, int>());
-        var queue = new Queue<Block>(graph.Blocks); var queued = new HashSet<Block>(graph.Blocks);
+        var initialized = new HashSet<Block>();
+        var queue = new Queue<Block>(); queue.Enqueue(graph.EntryBlock);
+        var queued = new HashSet<Block> { graph.EntryBlock };
         var visits = 0;
         while (queue.Count > 0)
         {
             if (++visits > 500000) throw new DecompilerException("Native stack address analysis did not settle");
             var block = queue.Dequeue(); queued.Remove(block);
-            var state = EntryState(graph, block, outputs);
+            var state = EntryState(graph, block, outputs, initialized);
             foreach (var instruction in block.Instructions)
                 Step(instruction, state, savedRegisters, windows);
-            if (state.Count == outputs[block].Count && state.All(pair => outputs[block].TryGetValue(pair.Key, out var value) && value == pair.Value)) continue;
+            var firstVisit = initialized.Add(block);
+            if (!firstVisit && state.Count == outputs[block].Count && state.All(pair => outputs[block].TryGetValue(pair.Key, out var value) && value == pair.Value)) continue;
             outputs[block] = state;
             foreach (var successor in block.Successors) if (queued.Add(successor)) queue.Enqueue(successor);
         }
@@ -679,7 +696,7 @@ internal static class NativeStackReturnBuffers
         var inputs = new Dictionary<Instruction, Dictionary<int, int>>();
         foreach (var block in graph.Blocks)
         {
-            var state = EntryState(graph, block, outputs);
+            var state = EntryState(graph, block, outputs, initialized);
             foreach (var instruction in block.Instructions)
             {
                 inputs[instruction] = state.Count == 0 ? empty : new Dictionary<int, int>(state);
@@ -688,15 +705,20 @@ internal static class NativeStackReturnBuffers
         }
         return inputs;
 
-        static Dictionary<int, int> EntryState(ISILControlFlowGraph g, Block b, Dictionary<Block, Dictionary<int, int>> outs)
+        static Dictionary<int, int> EntryState(ISILControlFlowGraph g, Block b, Dictionary<Block, Dictionary<int, int>> outs, HashSet<Block> initialized)
         {
             if (b == g.EntryBlock || b.Predecessors.Count == 0) return new Dictionary<int, int>();
-            var first = outs[b.Predecessors[0]];
+            // An unvisited backedge has no facts yet, rather than proving that
+            // all aliases were killed. Seed from reachable predecessors and
+            // intersect every edge once its transfer has been evaluated.
+            var predecessors = b.Predecessors.Where(initialized.Contains).ToArray();
+            if (predecessors.Length == 0) return new Dictionary<int, int>();
+            var first = outs[predecessors[0]];
             if (first.Count == 0) return new Dictionary<int, int>();
             var s = new Dictionary<int, int>(first);
-            for (var p = 1; p < b.Predecessors.Count && s.Count > 0; p++)
+            for (var p = 1; p < predecessors.Length && s.Count > 0; p++)
             {
-                var predOut = outs[b.Predecessors[p]];
+                var predOut = outs[predecessors[p]];
                 foreach (var pair in s.ToArray())
                     if (!predOut.TryGetValue(pair.Key, out var value) || value != pair.Value) s.Remove(pair.Key);
             }
