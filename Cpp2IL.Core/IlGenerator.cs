@@ -2854,9 +2854,10 @@ public static class IlGenerator
             }
             var address = NativePropertyFieldReads.StorageHelper(component, true);
             var copy = address == null && allowCopy ? NativePropertyFieldReads.StorageHelper(component, false) : null;
-            if (address == null && copy == null)
+            var copyGetter = address == null && copy == null && allowCopy ? NativePropertyFieldReads.FindGetter(component, method) : null;
+            if (address == null && copy == null && copyGetter == null)
                 throw new DecompilerException("Cannot recover an inaccessible managed reference parent field");
-            il.Add(CilOpCodes.Call, address ?? copy!);
+            il.Add(CilOpCodes.Call, copyGetter?.ToMethodDescriptor() ?? address ?? copy!);
             if (address != null) return;
             var local = new CilLocalVariable(component.FieldType.ToTypeSignature()); method.CilMethodBody.LocalVariables.Add(local);
             il.Add(CilOpCodes.Stloc, local); il.Add(CilOpCodes.Ldloca, local);

@@ -64,6 +64,18 @@ internal static class NativePropertyFieldReads
 
     internal static MethodAnalysisContext? FindGetter(FieldAnalysisContext field, MethodDefinition caller)
     {
+        if (field.DeclaringType is GenericInstanceTypeAnalysisContext generic)
+        {
+            // A closed generic context has no copied property table. Resolve
+            // each original getter through the actual runtime registration,
+            // retaining the closed managed signature and native body proof.
+            var candidates = generic.GenericType.Properties.Select(property => property.Getter)
+                .Where(getter => getter != null)
+                .Select(getter => RuntimeGenericMethodResolution.Resolve(getter!, generic.GenericArguments.ToArray(), [], true))
+                .Where(getter => getter != null && getter.IsStatic == field.IsStatic && IsAccessible(getter, caller) && Prove(field, getter))
+                .ToArray();
+            return candidates.Length == 1 ? candidates[0] : null;
+        }
         var autoCandidates = field.DeclaringType.Properties.Where(property => field.Name == "<" + property.Name + ">k__BackingField"
             && property.Getter is { } getter && IsAccessible(getter, caller) && Prove(field, getter)).Select(property => property.Getter!).ToArray();
         if (autoCandidates.Length == 1) return autoCandidates[0];
@@ -293,16 +305,17 @@ internal static class NativePropertyFieldReads
     private static bool Prove(FieldAnalysisContext field, MethodAnalysisContext getter, bool setter = false)
     {
         var app = field.AppContext;
+        var owner = field.DeclaringType is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : field.DeclaringType;
         if (app.Binary is not PE { is32Bit: false } pe || app.InstructionSet is not X86InstructionSet
             || field.Visibility == FieldAttributes.Public || field.IsStatic != getter.IsStatic
             || (setter && field.IsStatic)
-            || getter.IsVirtual || getter.IsAbstract
+            || getter.IsVirtual && ((getter.Attributes & MethodAttributes.Final) == 0 || !getter.DeclaringType!.IsSealed) || getter.IsAbstract
             || (getter.Attributes & MethodAttributes.PinvokeImpl) != 0 || (getter.ImplAttributes & MethodImplAttributes.Synchronized) != 0
             || getter.Parameters.Count != (setter ? 1 : 0) || getter.GenericParameters.Count != 0 || field.DeclaringType.GenericParameters.Count != 0
-            || !field.IsStatic && field.DeclaringType.IsValueType && (field.DeclaringType.Definition?.HasCctor == true || field.DeclaringType.Methods.Any(method => method.Name == ".cctor"))
+            || !field.IsStatic && field.DeclaringType.IsValueType && (owner.Definition?.HasCctor == true || owner.Methods.Any(method => method.Name == ".cctor"))
             || !(setter ? getter.ReturnType.FullName == "System.Void" && getter.Parameters[0].ParameterType.FullName == field.FieldType.FullName
                     && field.FieldType.IsValueType && (field.Attributes & FieldAttributes.InitOnly) == 0
-                : getter.ReturnType.FullName == field.FieldType.FullName) || getter.DeclaringType != field.DeclaringType
+                : NativeMethodInfoDispatchRecovery.SameType(getter.ReturnType, field.FieldType)) || !NativeMethodInfoDispatchRecovery.SameType(getter.DeclaringType!, field.DeclaringType)
             || getter.UnderlyingPointer == 0 || !pe.IsExceptionHandlerFree(getter.UnderlyingPointer)) return false;
         getter.EnsureRawBytes();
         var bytes = getter.RawBytes.ToArray();
@@ -547,9 +560,12 @@ internal static class NativePropertyFieldReads
             if (!NativeStackValueArguments.IsManagedWholeValueLayout(field.FieldType)) return false;
             size = checked((int)TypeSizes.UnboxedSize(field.FieldType, field.AppContext.Binary.PointerSizeBytes));
         }
-        if (field.DeclaringType.IsValueType || field.IsStatic || field.Offset < 0 || size <= 8 || body.Count == 0
+        var ownerSize = field.DeclaringType.IsValueType
+            ? TypeSizes.UnboxedSize(field.DeclaringType, field.AppContext.Binary.PointerSizeBytes)
+            : field.DeclaringType.Definition?.RawSizes.instance_size ?? 0;
+        if (field.IsStatic || field.Offset < 0 || size <= 8 || body.Count == 0
             || body[^1].Mnemonic != Mnemonic.Ret || body[^1].OpCount != 0
-            || field.DeclaringType.Definition is not { } owner || (long)field.Offset + size > owner.RawSizes.instance_size) return false;
+            || (long)field.Offset + size > ownerSize) return false;
         var words = new Dictionary<Register, (long Offset, int Width)>(); var covered = new bool[size]; var returned = false;
         foreach (var instruction in body.Take(body.Count - 1))
         {
