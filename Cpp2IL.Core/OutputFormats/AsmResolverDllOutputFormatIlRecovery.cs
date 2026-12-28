@@ -43,6 +43,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         NativeReturnBufferMethods.Prepare(context, method => !ShouldSkip(method));
         NativeScalarStackTypes.Prepare(context, method => !ShouldSkip(method));
         NativePropertyFieldReads.PrepareStorageHelpers(context);
+        RecoveredMethodAccessors.Prepare(context);
         // The streamed writer collects the member tree before calling the
         // method-body callback. Its referenced helper members must exist then.
         foreach (var assembly in assemblies)

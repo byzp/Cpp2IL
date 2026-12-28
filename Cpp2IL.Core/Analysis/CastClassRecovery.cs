@@ -360,7 +360,7 @@ internal static class CastClassRecovery
         var canonical = PeelNonNullIdentity(obj, definitions) ?? obj;
         var visited = new HashSet<Block>();
         var cur = atBlock;
-        while (cur != null && cur != cfg.EntryBlock && visited.Add(cur))
+        while (cur != null && visited.Add(cur))
         {
             // A dominating NullCheck on obj proves obj != null at atBlock.
             if (cur != atBlock && cur.Instructions.Any(i => i.OpCode == OpCode.NullCheck && i.Operands.Count >= 1

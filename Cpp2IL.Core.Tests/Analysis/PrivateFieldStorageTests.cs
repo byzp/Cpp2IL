@@ -120,7 +120,7 @@ public class PrivateFieldStorageTests
         }
     }
 
-    private static byte[] Recompile(string directory, string name, byte[][] dependencies)
+    internal static byte[] Recompile(string directory, string name, byte[][] dependencies)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var path = Path.Combine(directory, name + ".dll");

@@ -105,8 +105,9 @@ internal static class NativePropertyFieldReads
         app.PutExtraData("NativePrivateStoragePrepared", new object());
     }
 
-    private static bool HasPublicStorageType(TypeAnalysisContext type)
+    internal static bool HasPublicStorageType(TypeAnalysisContext type)
     {
+        if (type is GenericParameterTypeAnalysisContext) return true;
         if (type is ByRefTypeAnalysisContext reference) return HasPublicStorageType(reference.ElementType);
         if (type is PointerTypeAnalysisContext pointer) return HasPublicStorageType(pointer.ElementType);
         if (type is SzArrayTypeAnalysisContext array) return HasPublicStorageType(array.ElementType);

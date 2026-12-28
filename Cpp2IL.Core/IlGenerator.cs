@@ -916,7 +916,7 @@ public static class IlGenerator
                     || targetMethod.GetExtraData<string>("NativeReturnBufferUnavailable") != null);
                 var importedMethod = nativeBufferCall && !useDirectManagedStore
                     ? NativeReturnBufferMethods.GetDescriptor(targetMethod)
-                    : targetMethod.ToMethodDescriptor();
+                    : RecoveredMethodAccessors.GetDescriptor(targetMethod, method, instruction.IsVirtualCall, context, instruction);
                 if (targetMethod.Name == ".ctor" && instruction.OpCode == OpCode.Call && instruction.Operands[1] is LocalVariable constructorResult
                     && context.ControlFlowGraph!.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(constructorResult)))
                     throw new DecompilerException("Cannot recover an observed void constructor result");
