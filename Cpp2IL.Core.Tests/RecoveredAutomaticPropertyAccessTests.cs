@@ -18,6 +18,76 @@ namespace Cpp2IL.Core.Tests;
 public class RecoveredAutomaticPropertyAccessTests
 {
     [Test]
+    public void VirtualPropertyDispatchCannotReplaceDirectBackingFieldEffects()
+    {
+        var module = ModuleDefinition.FromBytes(Compile("""
+            namespace Tests {
+                public class Item { public virtual int Value { get; set; }
+                    public static int Read(Item receiver) { return receiver.Value; }
+                    public static void Write(Item receiver, int value) { receiver.Value = value; }
+                }
+                public class Derived : Item { public static int Changes;
+                    public override int Value { get { return 91; } set { Changes++; } }
+                }
+            }
+            """));
+        var item = module.GetAllTypes().Single(type => type.FullName == "Tests.Item");
+        RemoveAccessorMarkers(item);
+        var field = item.Fields.Single(field => field.Name == "<Value>k__BackingField");
+        foreach (var method in item.Methods.Where(method => method.Name == "Read" || method.Name == "Write"))
+        foreach (var instruction in method.CilMethodBody!.Instructions)
+            if (instruction.Operand is IMethodDescriptor { Name: { } name } && (name == "get_Value" || name == "set_Value"))
+            { instruction.OpCode = name == "get_Value" ? CilOpCodes.Ldfld : CilOpCodes.Stfld; instruction.Operand = field; }
+        using var image = new MemoryStream(); module.Write(image);
+        var loaded = System.Reflection.Assembly.Load(image.ToArray());
+        var receiver = Activator.CreateInstance(loaded.GetType("Tests.Derived")!)!;
+        var baseType = loaded.GetType("Tests.Item")!;
+        baseType.GetField("<Value>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(receiver, 17);
+        Assert.That(baseType.GetMethod("Read")!.Invoke(null, [receiver]), Is.EqualTo(17));
+        baseType.GetMethod("Write")!.Invoke(null, [receiver, 23]);
+        Assert.That(baseType.GetMethod("Read")!.Invoke(null, [receiver]), Is.EqualTo(23));
+        Assert.That(receiver.GetType().GetField("Changes")!.GetValue(null), Is.EqualTo(0));
+        var tree = Decompile(image.ToArray());
+        var fields = tree.Descendants.OfType<Expression>().Where(expression => expression.GetSymbol() is IField { Name: "<Value>k__BackingField" }).ToArray();
+        Assert.That(fields, Is.Not.Empty);
+        var before = fields.Select(expression => expression.ToString()).ToArray();
+        new RecoveredAutomaticPropertyAccess().Run(tree, null!);
+        Assert.That(fields.Select(expression => expression.ToString()), Is.EqualTo(before), "An override would change the field read, write and side effects.");
+    }
+
+    [Test]
+    public void ParenthesizedMutableValueReceiversKeepTheirOriginalStorage()
+    {
+        var module = ModuleDefinition.FromBytes(Compile("""
+            namespace Tests {
+                public struct Counter { public int Count; public void Increment() { Count++; } }
+                public class Item { public Counter Value { get; private set; }
+                    public void Increment() { var value = Value; value.Increment(); Value = value; }
+                }
+            }
+            """));
+        var item = module.GetAllTypes().Single(type => type.FullName == "Tests.Item");
+        RemoveAccessorMarkers(item);
+        var field = item.Fields.Single(field => field.Name == "<Value>k__BackingField");
+        var method = item.Methods.Single(method => method.Name == "Increment");
+        method.CilMethodBody = new CilMethodBody();
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0); method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, field);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Call, module.GetAllTypes().Single(type => type.FullName == "Tests.Counter").Methods.Single(method => method.Name == "Increment"));
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        using var image = new MemoryStream(); module.Write(image);
+        var type = System.Reflection.Assembly.Load(image.ToArray()).GetType("Tests.Item")!;
+        var instance = Activator.CreateInstance(type)!; type.GetMethod("Increment")!.Invoke(instance, null);
+        var counter = type.GetProperty("Value")!.GetValue(instance)!;
+        Assert.That(counter.GetType().GetField("Count")!.GetValue(counter), Is.EqualTo(1));
+        var tree = Decompile(image.ToArray());
+        var expression = tree.Descendants.OfType<Expression>().Single(expression => expression.GetSymbol() is IField { Name: "<Value>k__BackingField" });
+        var wrapped = new ParenthesizedExpression(expression.Clone()); expression.ReplaceWith(wrapped);
+        var before = wrapped.ToString();
+        new RecoveredAutomaticPropertyAccess().Run(tree, null!);
+        Assert.That(wrapped.ToString(), Is.EqualTo(before), "A property getter would increment a copy rather than the original field.");
+    }
+
+    [Test]
     public void ABackingFieldAddressCannotBecomeAPropertyValue()
     {
         var module = ModuleDefinition.FromBytes(Compile("namespace Tests { public class Item { public int Value { get; private set; } } }"));

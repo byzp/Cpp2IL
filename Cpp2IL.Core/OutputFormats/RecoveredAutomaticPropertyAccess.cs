@@ -20,17 +20,22 @@ internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
         {
             if (property.Getter == null || property.Getter.Body != null || property.Setter?.Body != null
                 || property.GetSymbol() is not IProperty { IsAbstract: false } symbol) continue;
+            if (symbol.DeclaringTypeDefinition?.IsSealed != true
+                && (symbol.Getter?.IsOverridable == true || symbol.Setter?.IsOverridable == true)) continue;
             var fields = symbol.DeclaringTypeDefinition?.Fields.Where(field => field.Name == "<" + symbol.Name + ">k__BackingField").ToArray();
             if (fields is [var field] && !visible.Contains(field)) properties[field] = property;
         }
         foreach (var expression in root.DescendantsAndSelf.OfType<Expression>())
         {
-            if (expression.GetSymbol() is not IField field || !properties.TryGetValue(field, out var property)
-                || expression.Parent is DirectionExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf }) continue;
+            if (expression.GetSymbol() is not IField field || !properties.TryGetValue(field, out var property)) continue;
+            AstNode receiverNode = expression;
+            while (receiverNode.Parent is ParenthesizedExpression parentheses && ReferenceEquals(parentheses.Expression, receiverNode))
+                receiverNode = parentheses;
+            if (receiverNode.Parent is DirectionExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf }) continue;
             // A value-type property returns a copy. Keep address-bearing member
             // receivers explicit rather than change mutation or aliasing.
-            if (field.Type.IsReferenceType != true && expression.Parent is MemberReferenceExpression receiver
-                && ReferenceEquals(receiver.Target, expression)) continue;
+            if (field.Type.IsReferenceType != true && receiverNode.Parent is MemberReferenceExpression receiver
+                && ReferenceEquals(receiver.Target, receiverNode)) continue;
             switch (expression)
             {
                 case IdentifierExpression identifier: identifier.Identifier = property.Name; break;
