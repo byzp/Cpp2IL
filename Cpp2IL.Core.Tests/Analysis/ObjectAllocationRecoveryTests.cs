@@ -75,6 +75,36 @@ public class ObjectAllocationRecoveryTests
         Assert.That(call.OpCode, Is.EqualTo(OpCode.Nop));
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void AConstructorBlockEmittedBeforeItsAllocationRunsTheConstructorExactlyOnce(bool throws, bool csharp)
+    {
+        var fixture = new Fixture(app, false, throws);
+        var allocation = fixture.Allocation(); var call = fixture.ConstructorCall(fixture.Parameter);
+        // Native hot/cold layout can place the constructor call before the
+        // allocation in storage order while control flow executes allocation first.
+        var context = fixture.Context([new Instruction(0, OpCode.Jump, allocation), call, fixture.Return(), allocation,
+            new Instruction(4, OpCode.Jump, call), fixture.Return()]);
+        Assert.That(ObjectAllocationRecovery.FindConstructorCall(context, allocation, fixture.Owner), Is.SameAs(call));
+        var binaries = fixture.Compile(context, csharp);
+        foreach (var binary in binaries)
+        {
+            if (throws)
+            {
+                var error = Assert.Throws<TargetInvocationException>(() => fixture.Run(binary, 51));
+                Assert.That(error!.InnerException, Is.TypeOf<InvalidOperationException>().With.Message.EqualTo("original instance constructor failure"));
+            }
+            else Assert.That(fixture.Value(fixture.Run(binary, 51)!), Is.EqualTo(51));
+            Assert.That(fixture.Trace(binary), Is.EqualTo(3));
+        }
+        var emitted = fixture.Module.TopLevelTypes.Single(type => type.Name == "Caller").Methods.Single(method => method.Name == "Run");
+        Assert.That(emitted.CilMethodBody!.Instructions.Count(instruction => instruction.OpCode == CilOpCodes.Newobj), Is.EqualTo(1));
+        Assert.That(emitted.CilMethodBody.Instructions.Any(instruction => instruction.OpCode == CilOpCodes.Call
+            && instruction.Operand is IMethodDescriptor method && method.Name == ".ctor"), Is.False);
+    }
+
     [TestCase("effect")]
     [TestCase("late-value")]
     [TestCase("conditional")]

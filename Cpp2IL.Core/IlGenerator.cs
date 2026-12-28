@@ -118,6 +118,8 @@ public static class IlGenerator
             locals.Add(local, ilLocal);
         }
 
+        var constructorCalls = PrepareConstructorCalls(context);
+
         /* foreach (var instruction in context.ControlFlowGraph!.Instructions)
         {
             body.Instructions.Add(CilOpCodes.Ldstr, instruction.ToString());
@@ -143,7 +145,7 @@ public static class IlGenerator
 
             foreach (var instruction in block.Instructions)
             {
-                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine);
+                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine, constructorCalls);
                 instructionMap.Add(instruction, generated);
 
                 if (!blockEntryMap.ContainsKey(block) && generated.Count > 0)
@@ -284,8 +286,32 @@ public static class IlGenerator
         return null;
     }
 
+    private static Dictionary<Instruction, Instruction> PrepareConstructorCalls(MethodAnalysisContext context)
+    {
+        var result = new Dictionary<Instruction, Instruction>();
+        var removed = new HashSet<Instruction>();
+        // Stored block order need not match execution order. Plan every proven
+        // fusion before emitting a body, so a hot constructor block cannot
+        // leave an already-emitted call behind a later cold allocation block.
+        foreach (var allocation in context.ControlFlowGraph!.Instructions.Where(instruction => instruction.OpCode == OpCode.Newobj))
+        {
+            var type = ObjectAllocationRecovery.ResolveType(context, allocation);
+            if (ObjectAllocationRecovery.FindConstructorCall(context, allocation, type) is not { } call) continue;
+            if (!removed.Add(call)) throw new DecompilerException("A constructor call cannot initialize multiple native allocations");
+            var copy = new Instruction(call.Index, call.OpCode, call.Operands.ToList()) { IsVirtualDelegateMethod = call.IsVirtualDelegateMethod };
+            result.Add(allocation, copy);
+        }
+        foreach (var call in removed)
+        {
+            call.OpCode = OpCode.Nop;
+            call.SetOperands();
+        }
+        return result;
+    }
+
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
-        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
+        Dictionary<Instruction, Instruction> constructorCalls)
     {
         var body = method.CilMethodBody!;
         var instructions = body.Instructions;
@@ -741,7 +767,7 @@ public static class IlGenerator
                             [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
                     instructions.Add(CilOpCodes.Call, allocationInitializer);
                 }
-                if (ObjectAllocationRecovery.FindConstructorCall(context, instruction, allocatedType) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
+                if (constructorCalls.TryGetValue(instruction, out var constructorCall) && constructorCall.Operands[0] is MethodAnalysisContext constructor)
                 {
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
                     // the constructor declares (i.e. drop methodInfo)
@@ -803,8 +829,6 @@ public static class IlGenerator
                     instructions.Add(CilOpCodes.Newobj, constructor.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
 
-                    constructorCall.OpCode = OpCode.Nop;
-                    constructorCall.SetOperands();
                 }
                 else if (allocatedType.IsDelegate)
                 {
