@@ -14,7 +14,9 @@ internal static class X86ScalarFloatResults
     {
         Mnemonic.Cvtsi2ss or Mnemonic.Vcvtsi2ss or Mnemonic.Cvtsd2ss or Mnemonic.Vcvtsd2ss
             or Mnemonic.Cvtpd2ps or Mnemonic.Vcvtpd2ps
-            or Mnemonic.Sqrtss or Mnemonic.Vsqrtss => 32,
+            or Mnemonic.Sqrtss or Mnemonic.Vsqrtss
+            or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
+            or Mnemonic.Vaddss or Mnemonic.Vsubss or Mnemonic.Vmulss or Mnemonic.Vdivss => 32,
         Mnemonic.Cvtsi2sd or Mnemonic.Vcvtsi2sd or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd
             or Mnemonic.Cvtps2pd or Mnemonic.Vcvtps2pd
             or Mnemonic.Sqrtsd or Mnemonic.Vsqrtsd or Mnemonic.Sqrtpd => 64,
@@ -333,6 +335,7 @@ internal static class X86ScalarFloatResults
     private static int? ReadWidth(Mnemonic mnemonic) => mnemonic switch
     {
         Mnemonic.Movss or Mnemonic.Movd or Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Mulss or Mnemonic.Divss
+            or Mnemonic.Vaddss or Mnemonic.Vsubss or Mnemonic.Vmulss or Mnemonic.Vdivss
             or Mnemonic.Minss or Mnemonic.Maxss or Mnemonic.Sqrtss or Mnemonic.Vsqrtss
             or Mnemonic.Comiss or Mnemonic.Ucomiss
             or Mnemonic.Cvtss2sd or Mnemonic.Vcvtss2sd or Mnemonic.Cvttss2si or Mnemonic.Vcvttss2si => 32,
