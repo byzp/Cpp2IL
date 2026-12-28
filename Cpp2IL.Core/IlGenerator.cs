@@ -463,6 +463,12 @@ public static class IlGenerator
                         break;
                     }
                     if (TryStoreScalarFieldBits(field, instruction.Operands[1], method, locals, writeLine)) break;
+                    if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+                    {
+                        LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
+                        StoreToOperand(field, method, locals, writeLine);
+                        break;
+                    }
                     if (!field.Field.IsStatic)
                         LoadFieldOwner(field.Local, method, locals);
 
@@ -2400,6 +2406,11 @@ public static class IlGenerator
                     LoadFieldSpanAddress(addressedField, method, locals);
                     break;
                 }
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(addressedField.Field, method))
+                {
+                    LoadPrivateFieldStorage(addressedField, method, locals, true);
+                    break;
+                }
                 if (addressedField.Field.IsStatic)
                     instructions.Add(CilOpCodes.Ldsflda, addressedField.Field.ToFieldDescriptor());
                 else
@@ -2476,7 +2487,9 @@ public static class IlGenerator
                     if (!span.FloatingRead) instructions.Add(CilOpCodes.Conv_U8);
                     break;
                 }
-                if (field.Field.IsStatic)
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+                    LoadPrivateFieldStorage(field, method, locals, false);
+                else if (field.Field.IsStatic)
                     instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
                 else
                 {
@@ -2740,6 +2753,14 @@ public static class IlGenerator
         method.CilMethodBody!.Instructions.Add(storage.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, storage.ToFieldDescriptor());
         for (var index = 0; index < access.FieldPath.Count - 1; index++)
             method.CilMethodBody.Instructions.Add(CilOpCodes.Ldflda, access.FieldPath[index].ToFieldDescriptor());
+    }
+
+    private static void LoadPrivateFieldStorage(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, bool address)
+    {
+        var helper = NativePropertyFieldReads.StorageHelper(field.Field, address)
+            ?? throw new DecompilerException($"Cannot recover inaccessible field storage {field.Field.DeclaringType.FullName}.{field.Field.Name} with an exact owner-side accessor");
+        if (!field.Field.IsStatic) LoadFieldOwner(field.Local, method, locals);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, helper);
     }
 
     private static void LoadFieldOwner(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
@@ -3192,6 +3213,11 @@ public static class IlGenerator
 
         void Address()
         {
+            if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+            {
+                LoadPrivateFieldStorage(field, method, locals, true);
+                return;
+            }
             if (!field.Field.IsStatic) LoadFieldOwner(field.Local, method, locals);
             method.CilMethodBody!.Instructions.Add(field.Field.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, field.Field.ToFieldDescriptor());
         }
@@ -3575,6 +3601,17 @@ public static class IlGenerator
                     break;
                 }
                 var fieldDescriptor = field.Field.ToFieldDescriptor();
+
+                if (NativePropertyFieldReads.IsPrivateOutsideOwner(field.Field, method))
+                {
+                    var value = new CilLocalVariable(fieldDescriptor.Signature!.FieldType);
+                    method.CilMethodBody!.LocalVariables.Add(value);
+                    instructions.Add(CilOpCodes.Stloc, value);
+                    LoadPrivateFieldStorage(field, method, locals, true);
+                    instructions.Add(CilOpCodes.Ldloc, value);
+                    instructions.Add(CilOpCodes.Stobj, fieldDescriptor.Signature.FieldType.ToTypeDefOrRef());
+                    break;
+                }
 
                 if (field.Field.IsStatic)
                 {

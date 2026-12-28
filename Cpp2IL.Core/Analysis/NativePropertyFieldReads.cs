@@ -66,9 +66,10 @@ internal static class NativePropertyFieldReads
             || field.Name.StartsWith("<", StringComparison.Ordinal) || value.GenericParameters.Count != 0
             || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
             || address && emitted.IsInitOnly
-            || value.IsValueType && (value.Definition?.HasCctor == true || value.Methods.Any(method => method.Name == ".cctor"))) return null;
+            || !field.IsStatic && value.IsValueType && (value.Definition?.HasCctor == true || value.Methods.Any(method => method.Name == ".cctor"))) return null;
         var key = address ? "NativePrivateStorageAddressHelper" : "NativePrivateStorageCopyHelper";
         if (field.GetExtraData<MethodDefinition>(key) is { } existing && existing.DeclaringType == owner) return existing;
+        if (field.AppContext.GetExtraData<object>("NativePrivateStoragePrepared") != null || !HasPublicStorageType(field.FieldType)) return null;
         var resultType = address ? emitted.Signature!.FieldType.MakeByReferenceType() : emitted.Signature!.FieldType;
         var isStatic = emitted.IsStatic || value.IsValueType;
         var signature = !isStatic ? MethodSignature.CreateInstance(resultType)
@@ -87,6 +88,34 @@ internal static class NativePropertyFieldReads
         result.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         field.PutExtraData(key, result);
         return result;
+    }
+
+    internal static void PrepareStorageHelpers(ApplicationAnalysisContext app)
+    {
+        // Streamed output fixes the member table before recovering any body.
+        // Owner-side accessors must already belong to that table, including
+        // owners in assemblies that are written before their callers.
+        app.RemoveExtraData("NativePrivateStoragePrepared");
+        foreach (var field in app.AllTypes.SelectMany(type => type.Fields))
+        {
+            if (!HasPublicStorageType(field.FieldType)) continue;
+            _ = StorageHelper(field, false);
+            _ = StorageHelper(field, true);
+        }
+        app.PutExtraData("NativePrivateStoragePrepared", new object());
+    }
+
+    private static bool HasPublicStorageType(TypeAnalysisContext type)
+    {
+        if (type is ByRefTypeAnalysisContext reference) return HasPublicStorageType(reference.ElementType);
+        if (type is PointerTypeAnalysisContext pointer) return HasPublicStorageType(pointer.ElementType);
+        if (type is SzArrayTypeAnalysisContext array) return HasPublicStorageType(array.ElementType);
+        if (type is GenericInstanceTypeAnalysisContext generic)
+            return HasPublicStorageType(generic.GenericType) && generic.GenericArguments.All(HasPublicStorageType);
+        var definition = type.GetExtraData<TypeDefinition>("AsmResolverType");
+        for (var current = definition; current != null; current = current.DeclaringType)
+            if (!(current.IsPublic || current.IsNestedPublic)) return false;
+        return definition != null;
     }
 
     internal static MethodDefinition? ScalarHelper(FieldAnalysisContext field, TypeAnalysisContext accessType, int width, bool write)
