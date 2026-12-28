@@ -8,7 +8,6 @@ using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Extensions;
-using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
@@ -76,26 +75,7 @@ internal static class RecoveredMethodAccessors
     {
         var receiverIndex = call.OpCode == OpCode.Call ? 2 : 1;
         if (call.Operands.Count <= receiverIndex || call.Operands[receiverIndex] is not LocalVariable receiver) return false;
-        var graph = context.ControlFlowGraph!;
-        var definitions = MetadataValueProof.Definitions(graph.Instructions);
-        var canonical = MetadataValueProof.Origin(receiver, definitions) as LocalVariable ?? receiver;
-        var values = new[] { receiver, canonical };
-        if (values.Any(local => graph.Instructions.Count(instruction => ReferenceEquals(instruction.Destination, local))
-                > (local.ParameterIndex != null || local.IsThis ? 0 : 1))
-            || graph.Instructions.Any(instruction => instruction.Operands.Any(operand => operand is AddressOf { Target: LocalVariable local } && values.Contains(local)))) return false;
-        var block = graph.FindBlockByInstruction(call)!;
-        if (CastClassRecovery.IsDominatedByNonNullCheck(graph, definitions, receiver, block)) return true;
-        var dominators = new DominatorInfo(graph);
-        foreach (var predecessor in graph.Blocks.Where(candidate => dominators.Dominates(candidate, block)))
-        foreach (var previous in predecessor.Instructions.TakeWhile(instruction => !ReferenceEquals(instruction, call)))
-        {
-            if (previous.OpCode == OpCode.NullCheck && previous.Operands.Count != 0 && Same(previous.Operands[0])) return true;
-            if (previous.OpCode == OpCode.Move && previous.Operands.Count == 2
-                && previous.Operands[1] is FieldReference { Field.IsStatic: false } field && Same(field.Local)) return true;
-        }
-        return false;
-
-        bool Same(IOperand operand) => ReferenceEquals(MetadataValueProof.Origin(operand, definitions), canonical);
+        return NonNullReceiverProof.Prove(context, call, receiver);
     }
 
     private static MethodDefinition? Create(MethodAnalysisContext context, MethodDefinition original, bool virtualCall)
