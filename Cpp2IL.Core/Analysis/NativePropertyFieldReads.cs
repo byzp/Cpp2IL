@@ -209,6 +209,7 @@ internal static class NativePropertyFieldReads
             || field.Visibility != FieldAttributes.Private || field.IsStatic != getter.IsStatic
             || (setter && field.IsStatic)
             || getter.IsVirtual || getter.IsAbstract
+            || (getter.Attributes & MethodAttributes.PinvokeImpl) != 0 || (getter.ImplAttributes & MethodImplAttributes.Synchronized) != 0
             || getter.Parameters.Count != (setter ? 1 : 0) || getter.GenericParameters.Count != 0 || field.DeclaringType.GenericParameters.Count != 0
             || !field.IsStatic && field.DeclaringType.IsValueType && (field.DeclaringType.Definition?.HasCctor == true || field.DeclaringType.Methods.Any(method => method.Name == ".cctor"))
             || !(setter ? getter.ReturnType.FullName == "System.Void" && getter.Parameters[0].ParameterType.FullName == field.FieldType.FullName

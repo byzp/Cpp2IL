@@ -2788,10 +2788,12 @@ public static class IlGenerator
 
     private static void LoadPrivateFieldStorage(FieldReference field, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, bool address)
     {
-        var helper = NativePropertyFieldReads.StorageHelper(field.Field, address)
-            ?? throw new DecompilerException($"Cannot recover inaccessible field storage {field.Field.DeclaringType.FullName}.{field.Field.Name} with an exact owner-side accessor");
+        var helper = NativePropertyFieldReads.StorageHelper(field.Field, address);
+        var getter = helper == null && !address ? NativePropertyFieldReads.FindGetter(field.Field, method) : null;
+        if (helper == null && getter == null)
+            throw new DecompilerException($"Cannot recover inaccessible field storage {field.Field.DeclaringType.FullName}.{field.Field.Name} with an exact owner-side accessor");
         if (!field.Field.IsStatic) LoadFieldOwner(field.Local, method, locals);
-        method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, helper);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? helper!);
     }
 
     private static void LoadFieldOwner(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
