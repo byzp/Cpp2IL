@@ -23,6 +23,16 @@ public static class CSharpMetadataRestorer
         Directory.CreateDirectory(referencesRoot);
         var modules = Directory.GetFiles(assembliesRoot, "*.dll").OrderBy(p => p, StringComparer.Ordinal)
             .Select(p => ModuleDefinition.FromFile(p)).ToList();
+        // Resolve and validate CIL tokens against the input tables. In particular,
+        // a raw zero token is non-null but cannot identify a callable member.
+        if (preserveMethodBodies)
+            foreach (var method in modules.SelectMany(module => module.GetAllTypes()).SelectMany(type => type.Methods))
+                if (method.CilMethodBody is { } body)
+                    foreach (var instruction in body.Instructions)
+                        if (instruction.OpCode.OperandType is CilOperandType.InlineMethod or CilOperandType.InlineField
+                            or CilOperandType.InlineType or CilOperandType.InlineTok or CilOperandType.InlineSig
+                            && instruction.Operand is null or MetadataToken)
+                            throw new InvalidOperationException($"Cannot preserve {method.FullName}: unresolved member token at IL_{instruction.Offset:X4} ({instruction.OpCode}).");
         var report = new List<string>();
         var renamed = new Dictionary<(string Type, string Name), List<(MethodSignature Signature, string Name)>>();
         RestoreCompilerAttributes(modules.Single(m => m.Assembly!.Name == "mscorlib"), report);

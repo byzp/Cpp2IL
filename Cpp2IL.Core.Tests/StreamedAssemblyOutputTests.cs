@@ -209,6 +209,39 @@ public class StreamedAssemblyOutputTests
         }
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AMethodAddedDuringBodyRecoveryCannotBecomeAZeroTokenCall(bool generic)
+    {
+        var assembly = Assembly("LateMethod" + Guid.NewGuid().ToString("N"));
+        var module = assembly.ManifestModule!;
+        var type = new TypeDefinition("Tests", "LateMethods", TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(type);
+        var run = new MethodDefinition("Run", MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+        type.Methods.Add(run);
+        var outputRoot = Path.Combine(Path.GetTempPath(), "Cpp2IL-Late-Method-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var failure = Assert.Catch(() => AsmResolverDllOutputFormat.WriteAssemblyImages([assembly], outputRoot,
+                releaseMethodBodies: true, fillOneMethod: method =>
+                {
+                    var target = new MethodDefinition("Late", MethodAttributes.Public | MethodAttributes.Static,
+                        generic ? MethodSignature.CreateStatic(module.CorLibTypeFactory.Void, 1, []) : MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+                    if (generic) target.GenericParameters.Add(new GenericParameter("T"));
+                    type.Methods.Add(target);
+                    target.CilMethodBody = new CilMethodBody(); target.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+                    method.CilMethodBody = new CilMethodBody();
+                    method.CilMethodBody.Instructions.Add(CilOpCodes.Call, generic
+                        ? (IMethodDescriptor)target.MakeGenericInstanceMethod([module.CorLibTypeFactory.Int32]) : target);
+                    method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+                }));
+            Assert.That(failure!.ToString(), Does.Contain("was not prepared before collecting metadata"));
+            Assert.That(run.CilMethodBody, Is.Null);
+            Assert.That(Directory.GetFiles(outputRoot, "*.dll"), Is.Empty);
+        }
+        finally { if (Directory.Exists(outputRoot)) Directory.Delete(outputRoot, true); }
+    }
+
     private static AssemblyDefinition Assembly(string name)
     {
         var assembly = new AssemblyDefinition(name, new Version(1, 0, 0, 0));

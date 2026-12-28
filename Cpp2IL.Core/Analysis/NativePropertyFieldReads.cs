@@ -137,11 +137,20 @@ internal static class NativePropertyFieldReads
         // Owner-side accessors must already belong to that table, including
         // owners in assemblies that are written before their callers.
         app.RemoveExtraData("NativePrivateStoragePrepared");
+        var types = app.SystemTypes;
+        var scalarTypes = new[] { types.SystemSByteType, types.SystemByteType, types.SystemInt16Type, types.SystemUInt16Type,
+            types.SystemInt32Type, types.SystemUInt32Type, types.SystemUInt64Type, types.SystemSingleType, types.SystemDoubleType };
         foreach (var field in app.AllTypes.SelectMany(type => type.Fields))
         {
             if (!HasPublicStorageType(field.FieldType)) continue;
             _ = StorageHelper(field, false);
             _ = StorageHelper(field, true);
+            foreach (var scalar in scalarTypes)
+            {
+                var width = NativeScalarValueLayout.Width(scalar)!.Value;
+                _ = ScalarHelper(field, scalar, width, false);
+                _ = ScalarHelper(field, scalar, width, true);
+            }
         }
         app.PutExtraData("NativePrivateStoragePrepared", new object());
     }
@@ -237,6 +246,7 @@ internal static class NativePropertyFieldReads
         var key = (write ? "Write_" : "Read_") + accessType.FullName + "_" + width;
         var helpers = field.GetExtraData<Dictionary<string, MethodDefinition>>("NativePrivateScalarHelpers") ?? new();
         if (helpers.TryGetValue(key, out var existing) && existing.DeclaringType == owner) return existing;
+        if (field.AppContext.GetExtraData<object>("NativePrivateStoragePrepared") != null) return null;
         var module = owner.DeclaringModule!;
         var integer = width switch { 1 => module.CorLibTypeFactory.Byte, 2 => module.CorLibTypeFactory.UInt16,
             4 => module.CorLibTypeFactory.UInt32, _ => module.CorLibTypeFactory.UInt64 };

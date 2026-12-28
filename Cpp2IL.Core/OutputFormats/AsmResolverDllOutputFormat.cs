@@ -236,6 +236,14 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             try
             {
                 fillOneMethod?.Invoke(method);
+                if (method.CilMethodBody is { } body)
+                    foreach (var instruction in body.Instructions)
+                    {
+                        var target = instruction.Operand as MethodDefinition
+                            ?? (instruction.Operand as MethodSpecification)?.Method as MethodDefinition;
+                        if (target != null && context.TokenProvider.GetOrImportMethodDefinitionToken(target, method).Rid == 0)
+                            throw new InvalidOperationException($"Cannot serialize {method.FullName}: method {target.FullName} was not prepared before collecting metadata.");
+                    }
                 return serializer.SerializeMethodBody(context, method);
             }
             finally
