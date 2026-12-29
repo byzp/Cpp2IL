@@ -94,6 +94,7 @@ internal static class NativeReusedArgumentStorage
             }
             bound.Add(offset);
         }
+        NativeShadowValueStorage.Bind(method, arguments, addresses, bound);
 
         bool Before(Instruction first, Instruction second) => homes[first].block == homes[second].block
             ? homes[first].index < homes[second].index
