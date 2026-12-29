@@ -170,6 +170,7 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             decompiler.AstTransforms.Add(new RecoveredTupleInitializers());
             decompiler.AstTransforms.Add(new RecoveredAutomaticPropertyAccess());
             decompiler.AstTransforms.Add(new RecoveredConstructorInitializers());
+            decompiler.AstTransforms.Add(new RecoveredExplicitInterfaceCalls());
             return decompiler;
         }
     }
