@@ -38,6 +38,8 @@ public static class CSharpMetadataRestorer
         RestoreCompilerAttributes(modules.Single(m => m.Assembly!.Name == "mscorlib"), report);
         RestoreNativeReferenceApis(modules, report);
         if (preserveMethodBodies)
+            CSharpValueTypeMethodAccessors.Restore(modules, report);
+        if (preserveMethodBodies)
             CSharpExistingObjectConstructors.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         if (preserveMethodBodies)
             CSharpArrayInitializerData.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);

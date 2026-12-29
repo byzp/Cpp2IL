@@ -120,14 +120,20 @@ internal static class RecoveredMethodAccessors
         foreach (var parameter in accessor.Parameters.Where(parameter => !ReferenceEquals(parameter, accessor.Parameters.ThisParameter)))
             il.Add(CilOpCodes.Ldarg, parameter);
         IMethodDefOrRef destination = original;
+        ITypeDefOrRef receiverType = owner;
         if (owner.GenericParameters.Count != 0)
-            destination = new MemberReference(new GenericInstanceTypeSignature(owner, context.DeclaringType!.IsValueType,
-                owner.GenericParameters.Select((_, index) => new GenericParameterSignature(GenericParameterType.Type, index))).ToTypeDefOrRef(), original.Name, original.Signature);
+        {
+            receiverType = new GenericInstanceTypeSignature(owner, context.DeclaringType!.IsValueType,
+                owner.GenericParameters.Select((_, index) => new GenericParameterSignature(GenericParameterType.Type, index))).ToTypeDefOrRef();
+            destination = new MemberReference(receiverType, original.Name, original.Signature);
+        }
         // A callvirt to an explicit implementation is not a named C# member
         // invocation. Use its exact interface declaration only when a sealed
         // owner and the MethodImpl row prove that dispatch selects this body.
         // An unsealed owner can reimplement the interface in a derived type.
-        var interfaceDeclaration = !original.IsStatic && original.IsVirtual && original.IsFinal && owner.IsSealed
+        // For structs, keep the exact body token. Representing it as an
+        // interface cast in C# would box a copy of the mutable receiver.
+        var interfaceDeclaration = !context.DeclaringType!.IsValueType && !original.IsStatic && original.IsVirtual && original.IsFinal && owner.IsSealed
             ? context.Overrides.FirstOrDefault(declaration => declaration.DeclaringType?.IsInterface == true
                 && owner.MethodImplementations.Any(implementation => ReferenceEquals(implementation.Body, original)
                     && SignatureComparer.Default.Equals(implementation.Declaration, declaration.ToMethodDescriptor())))
@@ -136,6 +142,10 @@ internal static class RecoveredMethodAccessors
             destination = (IMethodDefOrRef)interfaceDeclaration.ToMethodDescriptor();
         IMethodDescriptor call = accessor.GenericParameters.Count == 0 ? destination
             : destination.MakeGenericInstanceMethod(accessor.GenericParameters.Select((_, index) => new GenericParameterSignature(GenericParameterType.Method, index)));
+        // A value-type this is a managed reference. Constrain callvirt to its
+        // actual (possibly open generic) owner instead of treating it as an object.
+        if ((virtualCall || interfaceDeclaration != null) && context.DeclaringType!.IsValueType)
+            il.Add(CilOpCodes.Constrained, receiverType);
         il.Add(virtualCall || interfaceDeclaration != null ? CilOpCodes.Callvirt : CilOpCodes.Call, call);
         il.Add(CilOpCodes.Ret);
         context.PutExtraData(key, accessor);
