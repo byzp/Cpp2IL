@@ -318,6 +318,7 @@ public static class CSharpMetadataRestorer
                 TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, storageModule.CorLibTypeFactory.Object.Type);
             storageModule.TopLevelTypes.Add(storage);
         }
+        RestoreNullReferenceApi(storage, report);
         var writableSignature = MethodSignature.CreateStatic(argument, 1, [argument]);
         if (storage.Methods.Any(method => method.Name == "WritableReference" && SignatureComparer.Default.Equals(method.Signature, writableSignature))) return;
         var writable = new MethodDefinition("WritableReference", MethodAttributes.Public | MethodAttributes.Static, writableSignature);
@@ -333,6 +334,22 @@ public static class CSharpMetadataRestorer
         writable.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
         writable.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         report.Add($"{storageModule.Name}: {writable.FullName}: restored writable managed reference API");
+    }
+
+    internal static MethodDefinition RestoreNullReferenceApi(TypeDefinition storage, List<string> report)
+    {
+        var signature = MethodSignature.CreateStatic(new GenericParameterSignature(GenericParameterType.Method, 0).MakeByReferenceType(), 1, []);
+        var existing = storage.Methods.FirstOrDefault(method => method.Name == "NullReference" && SignatureComparer.Default.Equals(method.Signature, signature));
+        if (existing != null) return existing;
+        var method = new MethodDefinition("NullReference", MethodAttributes.Public | MethodAttributes.Static, signature);
+        method.GenericParameters.Add(new GenericParameter("T"));
+        storage.Methods.Add(method);
+        method.CilMethodBody = new CilMethodBody();
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldc_I4_0);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Conv_U);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        report.Add($"{storage.DeclaringModule!.Name}: {method.FullName}: restored null managed reference API");
+        return method;
     }
 
     private static void RestoreCompilerAttributes(ModuleDefinition corlib, List<string> report)

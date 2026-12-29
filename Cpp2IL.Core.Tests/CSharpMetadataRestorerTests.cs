@@ -15,6 +15,7 @@ namespace Cpp2IL.Core.Tests;
 public class CSharpMetadataRestorerTests
 {
     private delegate ref T Writable<T>(in T source);
+    private delegate ref T NullReference<T>();
     [TestCase(false, false)]
     [TestCase(true, false)]
     [TestCase(false, true)]
@@ -160,6 +161,22 @@ public class CSharpMetadataRestorerTests
             writableObject(in referenceValue) = replacement;
             GC.Collect();
             Assert.That(referenceValue, Is.SameAs(replacement));
+            var nullSource = CSharpSyntaxTree.ParseText("public static class Nulls { public static ref T Address<T>() => ref Cpp2ILInjected.NativeReferenceStorage.NullReference<T>(); }");
+            var nullCompilation = CSharpCompilation.Create("NullReferences", [nullSource], pointerReferences
+                .Append(MetadataReference.CreateFromFile(Path.Combine(faithful, "Cpp2IL.NativeReferences.dll"))),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var nullImage = new MemoryStream();
+            var nullResult = nullCompilation.Emit(nullImage);
+            Assert.That(nullResult.Success, Is.True, string.Join("\n", nullResult.Diagnostics));
+            var nullApi = ModuleDefinition.FromFile(Path.Combine(faithful, "Cpp2IL.NativeReferences.dll")).GetAllTypes()
+                .Single(t => t.FullName == "Cpp2ILInjected.NativeReferenceStorage").Methods.Single(m => m.Name == "NullReference");
+            Assert.That(nullApi.CilMethodBody!.Instructions.Select(instruction => instruction.OpCode),
+                Is.EqualTo(new[] { CilOpCodes.Ldc_I4_0, CilOpCodes.Conv_U, CilOpCodes.Ret }));
+            var nullRuntime = runtimeApi.DeclaringType!.GetMethod("NullReference")!;
+            var nullInt = nullRuntime.MakeGenericMethod(typeof(int)).CreateDelegate<NullReference<int>>();
+            Assert.That(System.Runtime.CompilerServices.Unsafe.IsNullRef(ref nullInt()), Is.True);
+            var nullObject = nullRuntime.MakeGenericMethod(typeof(object)).CreateDelegate<NullReference<object>>();
+            Assert.That(System.Runtime.CompilerServices.Unsafe.IsNullRef(ref nullObject()), Is.True);
             var pointerApi = ModuleDefinition.FromFile(Path.Combine(faithful, apiFile)).GetAllTypes()
                 .Single(t => t.FullName == "System.Runtime.CompilerServices.Unsafe").Methods.Single(m => m.Name == "AsPointer");
             Assert.That(pointerApi.IsPublic && pointerApi.IsStatic, Is.True);

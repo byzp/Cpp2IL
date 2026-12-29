@@ -17,16 +17,30 @@ internal sealed class RecoveredRefLocalInitializers : IAstTransform
             if (declaration.Type is not ComposedType { HasRefSpecifier: true } referenceType) continue;
             foreach (var variable in declaration.Variables)
             {
-                if (variable.Initializer != null || variable.GetILVariable() is not
+                if (variable.Initializer is not (null or DefaultValueExpression) || variable.GetILVariable() is not
                     { InitialValueIsInitialized: true, Type: ByReferenceType }) continue;
+                if (declaration.Variables.Count == 1 && DoesNotEscape(variable, declaration)) declaration.Modifiers |= Modifiers.Scoped;
                 var elementType = (ComposedType)referenceType.Clone();
                 elementType.HasRefSpecifier = false;
                 elementType.HasReadOnlySpecifier = false;
-                var system = new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true };
-                var helper = new MemberType(new MemberType(new MemberType(system, "Runtime"), "CompilerServices"), "Unsafe");
+                var scope = new MemberType(new SimpleType("global"), "Cpp2ILInjected") { IsDoubleColon = true };
+                var helper = new MemberType(scope, "NativeReferenceStorage");
                 variable.Initializer = new DirectionExpression(FieldDirection.Ref,
-                    new InvocationExpression(new MemberReferenceExpression(new TypeReferenceExpression(helper), "NullRef", elementType)));
+                    new InvocationExpression(new MemberReferenceExpression(new TypeReferenceExpression(helper), "NullReference", elementType)));
             }
         }
+    }
+
+    private static bool DoesNotEscape(VariableInitializer variable, VariableDeclarationStatement declaration)
+    {
+        var owner = declaration.Ancestors.OfType<EntityDeclaration>().FirstOrDefault();
+        if (owner == null) return false;
+        foreach (var identifier in owner.Descendants.OfType<IdentifierExpression>().Where(identifier => identifier.Identifier == variable.Name))
+        {
+            AstNode expression = identifier;
+            while (expression.Parent is ParenthesizedExpression parentheses) expression = parentheses;
+            if (expression.Parent is DirectionExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf }) return false;
+        }
+        return true;
     }
 }
