@@ -65,6 +65,7 @@ public class StackAnalyzer
             NativeFakeBoxRecovery.Bind(method);
             NativeZeroVectorStackWrites.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
             NativeSmallReferenceStackValues.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
+            NativeSmallReferenceArguments.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
             NativeStackValueArguments.Bind(method);
             NativeStackReturnBuffers.Bind(method);
             NativeStackByRefLocals.Bind(method);
