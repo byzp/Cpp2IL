@@ -22,10 +22,14 @@ namespace Cpp2IL.Core.Tests;
 
 public class RecoveredArrayInitializerDataTests
 {
-    [Test]
-    public void OriginalIlRecoveredIlAndUnmodifiedSourceInitializeTheSameObservedArrays()
+    [TestCase("struct")]
+    [TestCase("scalar")]
+    [TestCase("scalar getter")]
+    [TestCase("scalar int32")]
+    [TestCase("scalar int32 getter")]
+    public void OriginalIlRecoveredIlAndUnmodifiedSourceInitializeTheSameObservedArrays(string kind)
     {
-        var (module, first, second) = Fixture();
+        var (module, first, second) = Fixture(kind);
         var original = Load(Write(module)).GetType("Tests.Initializer")!;
         var before = module.GetAllTypes().SelectMany(type => type.Methods).Where(method => method.CilMethodBody != null)
             .Select(method => (method, instructions: method.CilMethodBody!.Instructions.ToArray())).ToArray();
@@ -33,7 +37,7 @@ public class RecoveredArrayInitializerDataTests
         var report = new List<string>();
         CSharpArrayInitializerData.Restore([module, storage], storage, report);
         Assert.That(report, Has.Count.EqualTo(2));
-        Assert.That(storage.GetAllTypes().SelectMany(type => type.Fields).Count(), Is.EqualTo(2));
+        Assert.That(storage.GetAllTypes().SelectMany(type => type.Fields).Count(), Is.EqualTo(kind == "struct" ? 2 : 3));
         Assert.That(storage.AssemblyReferences.Any(reference => reference.Name == module.Assembly!.Name), Is.False,
             "The data DLL must not bind to hidden types in the original assembly.");
         foreach (var (method, instructions) in before)
@@ -69,10 +73,14 @@ public class RecoveredArrayInitializerDataTests
                 Assert.That(type.GetField("Seen")!.GetValue(null), Is.SameAs(array), "Initialization must keep the array exposed before the branch.");
                 Assert.That(type.GetField("Trace")!.GetValue(null), Is.EqualTo(1));
                 Assert.That(Bytes(array), Is.EqualTo(chooseSecond ? Data(second) : originalData));
+                var scalarValue = kind == "struct" ? 0L : originalData.Length == 4 ? BitConverter.ToInt32(originalData) : BitConverter.ToInt64(originalData);
+                Assert.That(type.GetMethod("ReadFirst")!.ReturnType, Is.EqualTo(original.GetMethod("ReadFirst")!.ReturnType));
+                Assert.That(type.GetMethod("ReadFirst")!.Invoke(null, null), Is.EqualTo(scalarValue),
+                    "An immutable scalar read must keep the same bits as the array initializer.");
                 GC.Collect();
                 Assert.That(type.GetField("Seen")!.GetValue(null), Is.SameAs(array));
             }
-            foreach (var create in Targets())
+            foreach (var create in Targets(originalData.Length))
             foreach (var chooseSecond in new[] { false, true })
             {
                 var results = new List<(Type? Failure, string? Message, byte[]? Data)>();
@@ -108,6 +116,7 @@ public class RecoveredArrayInitializerDataTests
     [TestCase("custom helper")]
     [TestCase("reference data")]
     [TestCase("wrong data size")]
+    [TestCase("struct read")]
     public void UnsupportedOrObservableFieldStorageKeepsItsOriginalTokens(string reason)
     {
         var (module, first, _) = Fixture();
@@ -124,13 +133,14 @@ public class RecoveredArrayInitializerDataTests
             constructor.CilMethodBody = new CilMethodBody();
             constructor.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         }
-        if (reason is "address" or "escaped handle" or "local handle" or "custom helper")
+        if (reason is "address" or "escaped handle" or "local handle" or "custom helper" or "struct read")
         {
             var consumer = new MethodDefinition("Unsupported", MethodAttributes.Public | MethodAttributes.Static,
                 MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
             module.GetAllTypes().Single(type => type.FullName == "Tests.Initializer").Methods.Add(consumer);
             var body = consumer.CilMethodBody = new CilMethodBody();
             if (reason == "address") body.Instructions.Add(CilOpCodes.Ldsflda, first);
+            else if (reason == "struct read") body.Instructions.Add(CilOpCodes.Ldsfld, first);
             else
             {
                 if (reason == "custom helper") body.Instructions.Add(CilOpCodes.Ldnull);
@@ -155,7 +165,7 @@ public class RecoveredArrayInitializerDataTests
                     body.Instructions.Add(CilOpCodes.Ret);
                 }
             }
-            if (reason is "address" or "escaped handle")
+            if (reason is "address" or "escaped handle" or "struct read")
             { body.Instructions.Add(CilOpCodes.Pop); body.Instructions.Add(CilOpCodes.Ret); }
         }
         var tokens = module.GetAllTypes().SelectMany(type => type.Methods).Where(method => method.CilMethodBody != null)
@@ -185,15 +195,31 @@ public class RecoveredArrayInitializerDataTests
         Assert.That(storage.GetAllTypes().SelectMany(type => type.Methods).Count(), Is.EqualTo(1));
     }
 
-    private static IEnumerable<Func<Array?>> Targets()
+    [Test]
+    public void AGetterWithAdditionalBehaviorKeepsItsCall()
+    {
+        var (module, first, _) = Fixture("scalar getter");
+        var getter = first.DeclaringType!.Methods.Single(method => method.Name == "CopyStorage");
+        getter.CilMethodBody!.Instructions.Insert(1, new CilInstruction(CilOpCodes.Ldc_I8, 1L));
+        getter.CilMethodBody.Instructions.Insert(2, new CilInstruction(CilOpCodes.Add));
+        var read = module.GetAllTypes().Single(type => type.FullName == "Tests.Initializer").Methods.Single(method => method.Name == "ReadFirst");
+        var storage = Storage(module);
+        CSharpArrayInitializerData.Restore([module, storage], storage, []);
+        Assert.That(read.CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call).Operand, Is.SameAs(getter),
+            "An accessor's arithmetic or other behavior cannot be skipped.");
+        Assert.That(getter.CilMethodBody.Instructions.Select(instruction => instruction.OpCode),
+            Is.EqualTo(new[] { CilOpCodes.Call, CilOpCodes.Ldc_I8, CilOpCodes.Add, CilOpCodes.Ret }));
+    }
+
+    private static IEnumerable<Func<Array?>> Targets(int bytes)
     {
         yield return () => null;
-        yield return () => new byte[16]; yield return () => new sbyte[16]; yield return () => new bool[16];
-        yield return () => new char[8]; yield return () => new short[8]; yield return () => new ushort[8];
-        yield return () => new int[4]; yield return () => new uint[4]; yield return () => new float[4];
-        yield return () => new long[2]; yield return () => new ulong[2]; yield return () => new double[2];
-        yield return () => new int[2, 2]; yield return () => new int[0]; yield return () => new int[1];
-        yield return () => new int[5]; yield return () => new object[4];
+        yield return () => new byte[bytes]; yield return () => new sbyte[bytes]; yield return () => new bool[bytes];
+        yield return () => new char[bytes / 2]; yield return () => new short[bytes / 2]; yield return () => new ushort[bytes / 2];
+        yield return () => new int[bytes / 4]; yield return () => new uint[bytes / 4]; yield return () => new float[bytes / 4];
+        yield return () => new long[bytes / 8]; yield return () => new ulong[bytes / 8]; yield return () => new double[bytes / 8];
+        yield return () => new int[2, bytes / 8]; yield return () => new int[0]; yield return () => new int[1];
+        yield return () => new int[bytes / 4 + 1]; yield return () => new object[4];
     }
 
     private static byte[] Bytes(Array array)
@@ -212,9 +238,12 @@ public class RecoveredArrayInitializerDataTests
         return module;
     }
 
-    private static (ModuleDefinition Module, FieldDefinition First, FieldDefinition Second) Fixture()
+    private static (ModuleDefinition Module, FieldDefinition First, FieldDefinition Second) Fixture(string kind = "struct")
     {
-        var module = ModuleDefinition.FromBytes(Compile("""
+        var scalar = kind != "struct";
+        var int32 = kind.StartsWith("scalar int32", StringComparison.Ordinal);
+        var scalarSize = int32 ? 4 : 8;
+        var module = ModuleDefinition.FromBytes(Compile($$"""
             namespace Tests {
                 public static class Initializer {
                     public static System.Array Seen; public static int Trace;
@@ -222,6 +251,7 @@ public class RecoveredArrayInitializerDataTests
                     public static int[] BlobB() => new int[] { -1, 0, 0x7f800001, unchecked((int)0xff800000) };
                     public static int[] Build(bool second) => new int[4];
                     public static void Fill(System.Array target, bool second) { }
+                    public static long ReadFirst() => 0;
                     private static void Observe(System.Array value) { Seen = value; Trace++; }
                 }
             }
@@ -233,6 +263,36 @@ public class RecoveredArrayInitializerDataTests
         var first = (FieldDefinition)type.Methods.Single(method => method.Name == "BlobA").CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Ldtoken).Operand!;
         var second = (FieldDefinition)type.Methods.Single(method => method.Name == "BlobB").CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Ldtoken).Operand!;
         var initialize = (IMethodDescriptor)type.Methods.Single(method => method.Name == "BlobA").CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call).Operand!;
+        if (scalar)
+        {
+            // Roslyn expands short literals as element stores. Model the valid
+            // primitive RVA fields found in recovered compiler data explicitly.
+            foreach (var field in new[] { first, second })
+            {
+                field.FieldRva = new DataSegment(Data(field).Take(scalarSize).ToArray());
+                field.Signature!.FieldType = int32 ? module.CorLibTypeFactory.Int32 : module.CorLibTypeFactory.Int64;
+            }
+            foreach (var blob in type.Methods.Where(method => method.Name == "BlobA" || method.Name == "BlobB"))
+            {
+                var allocation = blob.CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Newarr);
+                var length = blob.CilMethodBody.Instructions[blob.CilMethodBody.Instructions.IndexOf(allocation) - 1];
+                length.OpCode = CilOpCodes.Ldc_I4; length.Operand = scalarSize / 4;
+            }
+            Assert.That(first.Signature!.FieldType, Is.EqualTo(int32 ? module.CorLibTypeFactory.Int32 : module.CorLibTypeFactory.Int64));
+            var read = type.Methods.Single(method => method.Name == "ReadFirst");
+            read.Signature!.ReturnType = first.Signature.FieldType;
+            read.CilMethodBody = new CilMethodBody();
+            if (kind.EndsWith("getter", StringComparison.Ordinal))
+            {
+                var getter = new MethodDefinition("CopyStorage", MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(first.Signature.FieldType));
+                first.DeclaringType!.Methods.Add(getter);
+                getter.CilMethodBody = new CilMethodBody();
+                getter.CilMethodBody.Instructions.Add(CilOpCodes.Ldsfld, first); getter.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+                read.CilMethodBody.Instructions.Add(CilOpCodes.Call, getter);
+            }
+            else read.CilMethodBody.Instructions.Add(CilOpCodes.Ldsfld, first);
+            read.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        }
         foreach (var method in type.Methods.Where(method => method.Name == "Build" || method.Name == "Fill"))
         {
             var build = method.Name == "Build";
@@ -241,7 +301,7 @@ public class RecoveredArrayInitializerDataTests
             if (build)
             {
                 body.LocalVariables.Add(array);
-                body.Instructions.Add(CilOpCodes.Ldc_I4_4); body.Instructions.Add(CilOpCodes.Newarr, module.CorLibTypeFactory.Int32.Type);
+                body.Instructions.Add(CilOpCodes.Ldc_I4, scalar ? scalarSize / 4 : 4); body.Instructions.Add(CilOpCodes.Newarr, module.CorLibTypeFactory.Int32.Type);
                 body.Instructions.Add(CilOpCodes.Stloc, array); body.Instructions.Add(CilOpCodes.Ldloc, array);
             }
             else body.Instructions.Add(CilOpCodes.Ldarg_0);

@@ -26,6 +26,9 @@ internal static class CSharpArrayInitializerData
             .Where(field => field.IsStatic && field.IsInitOnly && field.HasFieldRva && field.FieldRva is IReadableSegment)
             .ToDictionary(field => field, _ => new List<(ModuleDefinition Module, CilInstruction Instruction)>());
         if (candidates.Count == 0) return;
+        var scalarReads = candidates.Keys.ToDictionary(field => field, _ => new List<(ModuleDefinition Module, CilInstruction Instruction)>());
+        var scalarGetters = new Dictionary<MethodDefinition, FieldDefinition>();
+        var getterCalls = new List<(ModuleDefinition Module, CilInstruction Instruction)>();
         var byName = candidates.Keys.GroupBy(field => field.FullName).ToDictionary(group => group.Key, group => group.ToArray());
         var rejected = new HashSet<FieldDefinition>();
         foreach (var module in modules)
@@ -36,10 +39,25 @@ internal static class CSharpArrayInitializerData
             for (var index = 0; index < instructions.Count; index++)
             {
                 var instruction = instructions[index];
+                if (instruction.OpCode == CilOpCodes.Call && instruction.Operand is IMethodDescriptor { DeclaringType.Name: "<PrivateImplementationDetails>" })
+                    getterCalls.Add((module, instruction));
                 if (instruction.Operand is not IFieldDescriptor operand || !byName.TryGetValue(operand.FullName, out var fields)) continue;
                 foreach (var field in fields)
                 {
                     if (!SignatureComparer.Default.Equals(operand, field)) continue;
+                    // An ordinary immutable primitive read observes the same
+                    // typed bits. It does not expose the original data address.
+                    if (instruction.OpCode == CilOpCodes.Ldsfld && field.Signature?.FieldType is CorLibTypeSignature primitive
+                        && PrimitiveSize(primitive) != 0)
+                    {
+                        scalarReads[field].Add((module, instruction));
+                        if (method.DeclaringType == field.DeclaringType && method.IsStatic && method.GenericParameters.Count == 0
+                            && method.Signature is { HasThis: false, GenericParameterCount: 0, ParameterTypes.Count: 0 } signature
+                            && SignatureComparer.Default.Equals(signature.ReturnType, field.Signature.FieldType)
+                            && body.ExceptionHandlers.Count == 0 && instructions.Count == 2 && index == 0
+                            && instructions[1].OpCode == CilOpCodes.Ret) scalarGetters[method] = field;
+                        continue;
+                    }
                     if (instruction.OpCode != CilOpCodes.Ldtoken || index + 1 == instructions.Count
                         || !IsInitializeArray(instructions[index + 1], module)) rejected.Add(field);
                     else candidates[field].Add((module, instruction));
@@ -48,6 +66,8 @@ internal static class CSharpArrayInitializerData
         }
         TypeDefinition? storage = null;
         var handles = new Dictionary<string, (MethodDefinition Method, byte[] Data)>();
+        var readers = new Dictionary<(string Identity, ElementType Type), MethodDefinition>();
+        var fieldReaders = new Dictionary<FieldDefinition, MethodDefinition>();
         foreach (var pair in candidates)
         {
             if (rejected.Contains(pair.Key) || pair.Value.Count == 0) continue;
@@ -70,7 +90,35 @@ internal static class CSharpArrayInitializerData
                 instruction.OpCode = CilOpCodes.Call;
                 instruction.Operand = module.DefaultImporter.ImportMethod(entry.Method);
             }
+            if (scalarReads[pair.Key].Count != 0)
+            {
+                var primitive = (CorLibTypeSignature)pair.Key.Signature!.FieldType;
+                var readerKey = (identity, primitive.ElementType);
+                if (!readers.TryGetValue(readerKey, out var reader))
+                {
+                    reader = AddScalarReader(storageModule, storage, identity, data, primitive);
+                    readers.Add(readerKey, reader);
+                }
+                fieldReaders.Add(pair.Key, reader);
+                foreach (var (module, instruction) in scalarReads[pair.Key])
+                {
+                    instruction.OpCode = CilOpCodes.Call;
+                    instruction.Operand = module.DefaultImporter.ImportMethod(reader);
+                }
+            }
             report.Add($"{pair.Key.DeclaringModule!.Name}: {pair.Key.FullName}: preserved {pair.Value.Count} array initializer tokens with {data.Length} bytes in a reference DLL");
+        }
+        var getterTargets = scalarGetters.Where(pair => fieldReaders.ContainsKey(pair.Value))
+            .GroupBy(pair => pair.Key.FullName).ToDictionary(group => group.Key, group => group.ToArray());
+        foreach (var (module, instruction) in getterCalls)
+        {
+            if (instruction.Operand is not IMethodDescriptor target || !getterTargets.TryGetValue(target.FullName, out var getters)) continue;
+            foreach (var getter in getters)
+                if (SignatureComparer.Default.Equals(target, getter.Key))
+                {
+                    instruction.Operand = module.DefaultImporter.ImportMethod(fieldReaders[getter.Value]);
+                    break;
+                }
         }
     }
 
@@ -78,19 +126,36 @@ internal static class CSharpArrayInitializerData
     {
         var size = field.FieldRva!.GetPhysicalSize();
         if (field.Signature?.FieldType is CorLibTypeSignature primitive)
-            return size == (primitive.ElementType switch
-            {
-                ElementType.Boolean or ElementType.I1 or ElementType.U1 => 1u,
-                ElementType.Char or ElementType.I2 or ElementType.U2 => 2u,
-                ElementType.I4 or ElementType.U4 or ElementType.R4 => 4u,
-                ElementType.I8 or ElementType.U8 or ElementType.R8 => 8u,
-                _ => 0u,
-            });
+            return size == PrimitiveSize(primitive);
         return field.Signature?.FieldType is TypeDefOrRefSignature { IsValueType: true, Type: TypeDefinition type }
             && type.IsExplicitLayout && type.Fields.Count == 0 && type.GenericParameters.Count == 0
             && type.ClassLayout?.ClassSize == size
             && SignatureComparer.Default.Equals(type.BaseType,
                 field.DeclaringModule!.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+    }
+
+    private static uint PrimitiveSize(CorLibTypeSignature primitive) => primitive.ElementType switch
+    {
+        ElementType.Boolean or ElementType.I1 or ElementType.U1 => 1u,
+        ElementType.Char or ElementType.I2 or ElementType.U2 => 2u,
+        ElementType.I4 or ElementType.U4 or ElementType.R4 => 4u,
+        ElementType.I8 or ElementType.U8 or ElementType.R8 => 8u,
+        _ => 0u,
+    };
+
+    private static MethodDefinition AddScalarReader(ModuleDefinition module, TypeDefinition storage, string identity, byte[] data, CorLibTypeSignature primitive)
+    {
+        var signature = module.DefaultImporter.ImportTypeSignature(primitive);
+        var name = identity + "_" + primitive.ElementType;
+        var field = new FieldDefinition("Scalar_" + name, FieldAttributes.Private | FieldAttributes.Static | FieldAttributes.InitOnly | FieldAttributes.HasFieldRva,
+            signature) { FieldRva = new DataSegment(data) };
+        storage.Fields.Add(field);
+        var reader = new MethodDefinition("Read_" + name, MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(signature));
+        storage.Methods.Add(reader);
+        reader.CilMethodBody = new CilMethodBody();
+        reader.CilMethodBody.Instructions.Add(CilOpCodes.Ldsfld, field);
+        reader.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        return reader;
     }
 
     private static bool IsInitializeArray(CilInstruction instruction, ModuleDefinition module)
