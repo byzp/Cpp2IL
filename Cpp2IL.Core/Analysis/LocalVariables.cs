@@ -1075,8 +1075,10 @@ public static class LocalVariables
         var source = move.Operands[1];
 
         if (destination is LocalVariable pointerToStorage
-            && source is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: LocalVariable storageOwner } })
-            return SetTypeIfUnknown(pointerToStorage, new PointerTypeAnalysisContext(storageOwner.Type!.AppContext.SystemTypes.SystemByteType));
+            && source is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: LocalVariable storageOwner } memoryAddress })
+            return SetTypeIfUnknown(pointerToStorage, memoryAddress.ValueViewType is { } view
+                ? new ByRefTypeAnalysisContext(view)
+                : new PointerTypeAnalysisContext(storageOwner.Type!.AppContext.SystemTypes.SystemByteType));
 
         if (destination is LocalVariable byRefDest
             && source is AddressOf { Target: LocalVariable addressedLocal })

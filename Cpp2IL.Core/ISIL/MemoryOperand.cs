@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Text;
+using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.ISIL;
 
@@ -28,6 +29,10 @@ public struct MemoryOperand(IOperand? baseRegister = null, IOperand? indexRegist
     // Native copy recovery proved a complete managed value at this address.
     // Offset zero denotes that value, rather than its first instance field.
     public bool IsWholeValue;
+
+    // A proved reference-free value view of the same local storage. Its
+    // managed address preserves identity with other views of that storage.
+    internal TypeAnalysisContext? ValueViewType;
 
     public bool IsConstant => Base == null && Index == null && Scale == 0;
 

@@ -53,6 +53,12 @@ internal static class NativeReturnBufferInitialization
             var writes = new List<(string, int)>();
             for (var index = 0; index < instruction.Operands.Count; index++)
             {
+                if (validate && instruction.Operands[index] is AddressOf { Target: MemoryOperand
+                    { ValueViewType: not null, IsLocalStorage: true, Base: Register viewOwner } view }
+                    && sizes.ContainsKey(viewOwner.Name))
+                    foreach (var offset in Enumerable.Range(checked((int)view.Addend), view.WidthBits / 8))
+                        if (!initialized.Contains((viewOwner.Name, offset)))
+                            throw new DecompilerException("Native value view reads an uninitialized stack byte");
                 if (instruction.Operands[index] is Register { IsStorage: true } whole && sizes.TryGetValue(whole.Name, out var wholeSize))
                 {
                     var wholeWrite = instruction.OpCode == OpCode.Move && Equals(instruction.Destination, whole);
@@ -92,6 +98,13 @@ internal static class NativeReturnBufferInitialization
                 {
                     if (instruction.NativeReturnBuffer is AddressOf { Target: Register outputBuffer } && outputBuffer.Name == argument.Name)
                         throw new DecompilerException("Native value argument aliases its call return buffer");
+                    if (instruction.Operands.Any(operand => operand switch
+                        {
+                            AddressOf { Target: Register reference } => reference.Name == argument.Name,
+                            AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: Register reference } } => reference.Name == argument.Name,
+                            _ => false,
+                        }))
+                        throw new DecompilerException("Native value argument aliases a managed reference");
                     // The native callee owns this copy and may change it. A
                     // managed by-value call does not publish those changes.
                     // Require new native writes before any subsequent read.
@@ -236,6 +249,8 @@ internal static class NativeReturnBufferInitialization
                 }
                 if (operand is AddressOf { Target: MemoryOperand addressedMem })
                 {
+                    if (addressedMem.IsLocalStorage && addressedMem.Base is Register { IsStorage: true } storage
+                        && known.Contains(storage.Name)) esc.Add(storage.Name);
                     if (addressedMem.Base is Register ab && regs.TryGetValue(ab.Number, out var abNames)) esc.UnionWith(abNames);
                     if (addressedMem.Index is Register ai && regs.TryGetValue(ai.Number, out var aiNames)) esc.UnionWith(aiNames);
                     continue;
@@ -307,6 +322,9 @@ internal static class NativeReturnBufferInitialization
         for (var i = 0; i < last; i++)
         {
             if (call.Operands[i] is AddressOf { Target: Register r } && r.Name == buffer.Name)
+                return true;
+            if (call.Operands[i] is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: Register storage } }
+                && storage.Name == buffer.Name)
                 return true;
             if (call.Operands[i] is Register r2 && r2.Name == buffer.Name)
                 return true;

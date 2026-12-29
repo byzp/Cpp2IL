@@ -54,6 +54,7 @@ internal static class NativeStackValueArguments
         var regions = new List<Region>();
         var arguments = new Dictionary<(ISIL.Instruction Call, int Index), Region>();
         var receivers = new HashSet<(ISIL.Instruction Call, int Index)>();
+        var views = new Dictionary<(ISIL.Instruction Call, int Index), TypeAnalysisContext>();
         var sinkMoves = new Dictionary<ISIL.Instruction, (Graphs.Block Block, Register DestReg, Region Region)>();
         var multiArgCalls = new HashSet<(ISIL.Instruction Call, int Index)>();
         foreach (var (call, target) in calls)
@@ -212,6 +213,12 @@ internal static class NativeStackValueArguments
                     arguments[(call, opIdx)] = matchingRegion;
                     receivers.Add((call, opIdx));
                 }
+                else if (expectedByRefElem != null && IsBoundedValueView(expectedByRefElem, matchingRegion))
+                {
+                    arguments[(call, opIdx)] = matchingRegion;
+                    receivers.Add((call, opIdx));
+                    views[(call, opIdx)] = expectedByRefElem;
+                }
             }
         }
 
@@ -223,7 +230,13 @@ internal static class NativeStackValueArguments
             var operand = instruction.Operands[index];
             if (arguments.TryGetValue((instruction, index), out var argument))
             {
-                instruction.SetOperand(index, receivers.Contains((instruction, index)) ? new AddressOf(argument.Storage) : argument.Storage);
+                instruction.SetOperand(index, views.TryGetValue((instruction, index), out var view)
+                    ? new AddressOf(new MemoryOperand(argument.Storage)
+                    {
+                        IsLocalStorage = true, IsWholeValue = true, ValueViewType = view,
+                        WidthBits = checked((int)TypeSizes.UnboxedSize(view, method.AppContext.Binary.PointerSizeBytes) * 8),
+                    })
+                    : receivers.Contains((instruction, index)) ? new AddressOf(argument.Storage) : argument.Storage);
                 continue;
             }
             var addressed = operand as AddressOf;
@@ -306,6 +319,17 @@ internal static class NativeStackValueArguments
         foreach (var pair in types) storageTypes[pair.Key] = pair.Value;
         method.PutExtraData(NativeStackReturnBuffers.TypesKey, storageTypes);
         NativeReturnBufferInitialization.Verify(method, storageTypes);
+
+        bool IsBoundedValueView(TypeAnalysisContext view, Region owner)
+        {
+            if (!view.IsValueType || view.IsEnumType || view is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext
+                || owner.Type is GenericInstanceTypeAnalysisContext or GenericParameterTypeAnalysisContext
+                || NativeReferenceValueCopies.ContainsReferences(view) || NativeReferenceValueCopies.ContainsReferences(owner.Type)) return false;
+            var size = TypeSizes.UnboxedSize(view, method.AppContext.Binary.PointerSizeBytes);
+            if (size <= 0 || size > owner.Size) return false;
+            try { RequireLayout(view, false); RequireLayout(owner.Type, false); return true; }
+            catch (DecompilerException) { return false; }
+        }
 
         Region RegionAt(int start, int size, TypeAnalysisContext type)
         {

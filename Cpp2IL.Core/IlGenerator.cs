@@ -981,6 +981,10 @@ public static class IlGenerator
                             };
                         if (constrainedType != null && receiver is LocalVariable { Type: { IsValueType: true } or GenericParameterTypeAnalysisContext } value)
                             LoadLocalAddress(value, method, locals);
+                        else if (receiver is AddressOf { Target: MemoryOperand { ValueViewType: { } receiverView } }
+                            && targetMethod.DeclaringType is { IsValueType: true } valueOwner
+                            && NativeMethodInfoDispatchRecovery.SameType(receiverView, valueOwner))
+                            LoadOperand(receiver, method, locals, writeLine, new ByRefTypeAnalysisContext(valueOwner));
                         else
                             LoadOperand(receiver, method, locals, writeLine, targetMethod.DeclaringType);
                     }
@@ -2518,6 +2522,25 @@ public static class IlGenerator
                 break;
             case AddressOf { Target: LocalVariable addressed }:
                 LoadLocalAddress(addressed, method, locals);
+                break;
+            case AddressOf { Target: MemoryOperand { IsLocalStorage: true, ValueViewType: { } valueView } viewAddress }:
+                if (viewAddress.Base is not LocalVariable { Type: { } viewOwnerType } viewOwner
+                    || viewAddress.Index != null || viewAddress.Scale != 0 || viewAddress.Addend != 0
+                    || expectedType is not ByRefTypeAnalysisContext expectedReference
+                    || !NativeMethodInfoDispatchRecovery.SameType(expectedReference.ElementType, valueView)
+                    || NativeReferenceValueCopies.ContainsReferences(viewOwnerType) || NativeReferenceValueCopies.ContainsReferences(valueView))
+                    throw new DecompilerException("Cannot prove a managed native value storage view");
+                NativeStackValueArguments.RequireLayout(viewOwnerType, true);
+                NativeStackValueArguments.RequireLayout(valueView, true);
+                var viewSize = Utils.TypeSizes.UnboxedSize(valueView, valueView.AppContext.Binary.PointerSizeBytes);
+                if (viewSize <= 0 || viewSize > NativeLocalStorageSize(viewOwner) || viewAddress.WidthBits != viewSize * 8)
+                    throw new DecompilerException("Native value view exceeds its original storage");
+                LoadLocalAddress(viewOwner, method, locals);
+                var viewFrom = new GenericParameterSignature(GenericParameterType.Method, 0).MakeByReferenceType();
+                var viewTo = new GenericParameterSignature(GenericParameterType.Method, 1).MakeByReferenceType();
+                var viewApi = module.DefaultImporter.ImportType(typeof(System.Runtime.CompilerServices.Unsafe))
+                    .CreateMemberReference("As", MethodSignature.CreateStatic(viewTo, 2, [viewFrom]));
+                instructions.Add(CilOpCodes.Call, viewApi.MakeGenericInstanceMethod([viewOwnerType.ToTypeSignature(), valueView.ToTypeSignature()]));
                 break;
             case AddressOf { Target: MemoryOperand { IsLocalStorage: true } stackAddress }:
                 var addressType = expectedType is ByRefTypeAnalysisContext reference ? reference.ElementType
