@@ -281,15 +281,52 @@ public static class CSharpMetadataRestorer
         }
         var argument = new GenericParameterSignature(GenericParameterType.Method, 0).MakeByReferenceType();
         var signature = MethodSignature.CreateStatic(corlib.CorLibTypeFactory.Void.MakePointerType(), 1, [argument]);
-        if (helper.Methods.Any(method => method.Name == "AsPointer" && SignatureComparer.Default.Equals(method.Signature, signature))) return;
-        var method = new MethodDefinition("AsPointer", MethodAttributes.Public | MethodAttributes.Static, signature);
-        method.GenericParameters.Add(new GenericParameter("T"));
-        helper.Methods.Add(method);
-        method.CilMethodBody = new CilMethodBody();
-        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
-        method.CilMethodBody.Instructions.Add(CilOpCodes.Conv_U);
-        method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
-        report.Add($"{corlib.Name}: {method.FullName}: restored native reference API");
+        if (!helper.Methods.Any(method => method.Name == "AsPointer" && SignatureComparer.Default.Equals(method.Signature, signature)))
+        {
+            var method = new MethodDefinition("AsPointer", MethodAttributes.Public | MethodAttributes.Static, signature);
+            method.GenericParameters.Add(new GenericParameter("T"));
+            helper.Methods.Add(method);
+            method.CilMethodBody = new CilMethodBody();
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Conv_U);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+            report.Add($"{corlib.Name}: {method.FullName}: restored native reference API");
+        }
+        // Keep surviving Unsafe overloads and their parameter contracts intact.
+        // Source-only init-only writes need an explicit readonly input reference.
+        // Ship the identity operation as a separate reference assembly. Adding
+        // a type to mscorlib would make it unavailable on an ordinary CLR.
+        var storageModule = modules.SingleOrDefault(module => module.Assembly!.Name == "Cpp2IL.NativeReferences");
+        if (storageModule == null)
+        {
+            var assembly = new AssemblyDefinition("Cpp2IL.NativeReferences", new Version(1, 0, 0, 0));
+            storageModule = new ModuleDefinition("Cpp2IL.NativeReferences.dll", new AssemblyReference(
+                modules.Single(module => module.Assembly!.Name == "mscorlib").Assembly!));
+            assembly.Modules.Add(storageModule);
+            modules.Add(storageModule);
+        }
+        var storage = storageModule.GetAllTypes().FirstOrDefault(type => type.FullName == "Cpp2ILInjected.NativeReferenceStorage");
+        if (storage == null)
+        {
+            storage = new TypeDefinition("Cpp2ILInjected", "NativeReferenceStorage",
+                TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, storageModule.CorLibTypeFactory.Object.Type);
+            storageModule.TopLevelTypes.Add(storage);
+        }
+        var writableSignature = MethodSignature.CreateStatic(argument, 1, [argument]);
+        if (storage.Methods.Any(method => method.Name == "WritableReference" && SignatureComparer.Default.Equals(method.Signature, writableSignature))) return;
+        var writable = new MethodDefinition("WritableReference", MethodAttributes.Public | MethodAttributes.Static, writableSignature);
+        writable.GenericParameters.Add(new GenericParameter("T"));
+        var parameter = new ParameterDefinition(1, "source", ParameterAttributes.In);
+        var readonlyAttribute = modules.Single(module => module.Assembly!.Name == "mscorlib").GetAllTypes()
+            .Single(type => type.FullName == "System.Runtime.CompilerServices.IsReadOnlyAttribute");
+        parameter.CustomAttributes.Add(new CustomAttribute(storageModule.DefaultImporter.ImportMethod(
+            readonlyAttribute.Methods.Single(method => method.Name == ".ctor" && method.Signature!.ParameterTypes.Count == 0))));
+        writable.ParameterDefinitions.Add(parameter);
+        storage.Methods.Add(writable);
+        writable.CilMethodBody = new CilMethodBody();
+        writable.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        writable.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        report.Add($"{storageModule.Name}: {writable.FullName}: restored writable managed reference API");
     }
 
     private static void RestoreCompilerAttributes(ModuleDefinition corlib, List<string> report)

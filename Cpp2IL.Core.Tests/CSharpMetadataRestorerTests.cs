@@ -14,6 +14,7 @@ namespace Cpp2IL.Core.Tests;
 
 public class CSharpMetadataRestorerTests
 {
+    private delegate ref T Writable<T>(in T source);
     [TestCase(false, false)]
     [TestCase(true, false)]
     [TestCase(false, true)]
@@ -135,6 +136,30 @@ public class CSharpMetadataRestorerTests
             using var pointerImage = new MemoryStream();
             var pointerResult = pointerCompilation.Emit(pointerImage);
             Assert.That(pointerResult.Success, Is.True, string.Join("\n", pointerResult.Diagnostics));
+            var writableSource = CSharpSyntaxTree.ParseText("public static class Writes { public static ref T Address<T>(in T value) => ref Cpp2ILInjected.NativeReferenceStorage.WritableReference(in value); }");
+            var writableCompilation = CSharpCompilation.Create("WritableReferences", [writableSource], pointerReferences
+                    .Append(MetadataReference.CreateFromFile(Path.Combine(faithful, "Cpp2IL.NativeReferences.dll"))),
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var writableImage = new MemoryStream();
+            var writableResult = writableCompilation.Emit(writableImage);
+            Assert.That(writableResult.Success, Is.True, string.Join("\n", writableResult.Diagnostics));
+            var writableApi = ModuleDefinition.FromFile(Path.Combine(faithful, "Cpp2IL.NativeReferences.dll")).GetAllTypes()
+                .Single(t => t.FullName == "Cpp2ILInjected.NativeReferenceStorage").Methods.Single(m => m.Name == "WritableReference");
+            Assert.That(writableApi.Signature!.ReturnType, Is.TypeOf<ByReferenceTypeSignature>());
+            Assert.That(writableApi.ParameterDefinitions.Single().IsIn, Is.True);
+            Assert.That(writableApi.CilMethodBody!.Instructions.Select(instruction => instruction.OpCode), Is.EqualTo(new[] { CilOpCodes.Ldarg_0, CilOpCodes.Ret }));
+            var runtimeApi = System.Reflection.Assembly.Load(File.ReadAllBytes(Path.Combine(faithful, "Cpp2IL.NativeReferences.dll")))
+                .GetType("Cpp2ILInjected.NativeReferenceStorage")!.GetMethod("WritableReference")!;
+            var writableInt = runtimeApi.MakeGenericMethod(typeof(int)).CreateDelegate<Writable<int>>();
+            var integer = 11;
+            writableInt(in integer) = 37;
+            Assert.That(integer, Is.EqualTo(37));
+            var writableObject = runtimeApi.MakeGenericMethod(typeof(object)).CreateDelegate<Writable<object>>();
+            var referenceValue = new object();
+            var replacement = new object();
+            writableObject(in referenceValue) = replacement;
+            GC.Collect();
+            Assert.That(referenceValue, Is.SameAs(replacement));
             var pointerApi = ModuleDefinition.FromFile(Path.Combine(faithful, apiFile)).GetAllTypes()
                 .Single(t => t.FullName == "System.Runtime.CompilerServices.Unsafe").Methods.Single(m => m.Name == "AsPointer");
             Assert.That(pointerApi.IsPublic && pointerApi.IsStatic, Is.True);
@@ -151,6 +176,9 @@ public class CSharpMetadataRestorerTests
             CSharpMetadataRestorer.Restore(faithful, idempotent, preserveMethodBodies: true);
             Assert.That(ModuleDefinition.FromFile(Path.Combine(idempotent, apiFile)).GetAllTypes()
                 .Single(t => t.FullName == "System.Runtime.CompilerServices.Unsafe").Methods.Count(m => m.Name == "AsPointer"), Is.EqualTo(1));
+            Assert.That(ModuleDefinition.FromFile(Path.Combine(idempotent, "Cpp2IL.NativeReferences.dll")).GetAllTypes()
+                .Single(t => t.FullName == "Cpp2ILInjected.NativeReferenceStorage").Methods.Count(m => m.Name == "WritableReference"), Is.EqualTo(1));
+            Assert.That(ModuleDefinition.FromFile(restoredCorlib).GetAllTypes().Any(type => type.FullName == "Cpp2ILInjected.NativeReferenceStorage"), Is.False);
             Assert.That(ModuleDefinition.FromFile(Path.Combine(input, "mscorlib.dll")).GetAllTypes()
                 .Where(t => t.FullName == "System.Runtime.CompilerServices.RuntimeHelpers").SelectMany(t => t.Methods).Any(m => m.Name == "RunClassConstructor"), Is.False);
             caller.CilMethodBody.Instructions.Single(i => i.OpCode == CilOpCodes.Call).Operand = new MetadataToken(0u);
