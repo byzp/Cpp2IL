@@ -36,6 +36,7 @@ internal static class RecoveredMethodAccessors
     internal static IMethodDescriptor GetDescriptor(MethodAnalysisContext target, MethodDefinition caller, bool virtualCall,
         MethodAnalysisContext? context = null, Instruction? instruction = null)
     {
+        if (NativeSequenceEqualProof.TryProve(target)) return NativeSequenceEqualEmitter.GetPrepared(caller.DeclaringModule!);
         var declaration = target is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext : target;
         var original = declaration.GetExtraData<MethodDefinition>("AsmResolverMethod");
         if (original == null || !RequiresAccessor(original, caller) || original.Name == ".ctor") return target.ToMethodDescriptor();
