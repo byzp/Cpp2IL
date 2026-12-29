@@ -52,6 +52,12 @@ internal static class RecoveredMethodAccessors
         if (!original.IsStatic && !target.DeclaringType!.IsValueType && !virtualCall
             && (context == null || instruction == null || !ProveReceiver(context, instruction)))
             throw new DecompilerException($"Cannot prove non-null receiver timing for inaccessible method {target.FullName}");
+        if (context != null && instruction != null
+            && CsRecoveryOutputFormat.IsFrameworkAssembly(original.DeclaringModule!.Assembly!.Name!)
+            && ObjectAllocationRecovery.IsInitializedBefore(context, instruction, target.DeclaringType!)
+            && NativePropertyFieldReads.HasAssemblyStorageType(target.DeclaringType!, caller.DeclaringModule!.Assembly!)
+            && NativePublicMethodForwarders.Find(target) is { } forwarder)
+            return forwarder.ToMethodDescriptor();
         var accessor = declaration.GetExtraData<MethodDefinition>(virtualCall ? VirtualKey : DirectKey);
         if (accessor == null || accessor.DeclaringType != original.DeclaringType
             || accessor.IsAssembly && accessor.DeclaringModule?.Assembly != caller.DeclaringModule?.Assembly

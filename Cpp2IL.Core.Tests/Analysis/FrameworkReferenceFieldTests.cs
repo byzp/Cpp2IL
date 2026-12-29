@@ -32,7 +32,8 @@ public class FrameworkReferenceFieldTests
         var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
         var listDefinition = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.List`1")!;
         var list = new GenericInstanceTypeAnalysisContext(listDefinition, [app.SystemTypes.SystemInt32Type]);
-        var field = new ConcreteGenericFieldAnalysisContext(listDefinition.Fields.Single(candidate => candidate.Name == name), list);
+        var field = new ConcreteGenericFieldAnalysisContext(listDefinition.Fields.Single(candidate => candidate.Name == name),
+            new GenericInstanceTypeAnalysisContext(listDefinition, [app.SystemTypes.SystemInt32Type]));
         var reference = name == "_items";
         var owner = new InjectedTypeAnalysisContext(app.SystemTypes.SystemObjectType.DeclaringAssembly, "Tests", "Calls", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
         var assembly = new AssemblyDefinition("FrameworkFields" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));

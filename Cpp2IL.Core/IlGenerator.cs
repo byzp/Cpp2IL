@@ -1283,7 +1283,7 @@ public static class IlGenerator
             || owner.FullName == "System.String" || owner is WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext
             || call.Operands.Count < receiverIndex + 1 + target.Parameters.Count
             || call.Operands[receiverIndex] is not LocalVariable receiver
-            || receiver.Type == null || !receiver.Type.IsAssignableTo(owner)
+            || receiver.Type == null || !NativeMethodInfoDispatchRecovery.IsReferenceAssignableTo(receiver.Type, owner)
             // C# constructors perform mandatory chaining. Keep all their
             // bodies outside this bridge, including aliases of their this.
             || context.Name == ".ctor"
@@ -3016,7 +3016,7 @@ public static class IlGenerator
             || owner.IsValueType || owner.IsInterface || owner.IsDelegate || owner.FullName == "System.String"
             || owner.GenericParameters.Count != 0 || (owner.Attributes & TypeAttributes.Import) != 0
             || field.Local.Type is not { IsValueType: false } receiver || receiver is WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext
-            || !receiver.IsAssignableTo(owner)
+            || !NativeMethodInfoDispatchRecovery.IsReferenceAssignableTo(receiver, owner)
             || !CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringAssembly.Name)
             || !NativePropertyFieldReads.HasAssemblyStorageType(owner, method.DeclaringModule!.Assembly!)
             || !NativePropertyFieldReads.HasAssemblyStorageType(field.Field.FieldType, method.DeclaringModule!.Assembly!)
