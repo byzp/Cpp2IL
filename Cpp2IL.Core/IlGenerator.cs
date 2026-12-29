@@ -3954,6 +3954,9 @@ public static class IlGenerator
                     break;
                 }
                 var fieldDescriptor = field.Field.ToFieldDescriptor();
+                // The descriptor retains the definition's generic variables.
+                // Locals and stobj need this field's instantiated value type.
+                var fieldStorageType = field.Field.FieldType.ToTypeSignature();
 
                 if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
                 {
@@ -3967,12 +3970,12 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Call, reflected);
                         break;
                     }
-                    var value = new CilLocalVariable(fieldDescriptor.Signature!.FieldType);
+                    var value = new CilLocalVariable(fieldStorageType);
                     method.CilMethodBody!.LocalVariables.Add(value);
                     instructions.Add(CilOpCodes.Stloc, value);
                     LoadPrivateFieldStorage(field, method, locals, true);
                     instructions.Add(CilOpCodes.Ldloc, value);
-                    instructions.Add(CilOpCodes.Stobj, fieldDescriptor.Signature.FieldType.ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Stobj, fieldStorageType.ToTypeDefOrRef());
                     break;
                 }
 
@@ -3984,7 +3987,7 @@ public static class IlGenerator
 
                 // stfld wants the object underneath the value, but the value is already on the stack, so
                 // park it in a temporary while we load the object.
-                var scratch = new CilLocalVariable(fieldDescriptor.Signature!.FieldType);
+                var scratch = new CilLocalVariable(fieldStorageType);
                 method.CilMethodBody!.LocalVariables.Add(scratch);
 
                 instructions.Add(CilOpCodes.Stloc, scratch);

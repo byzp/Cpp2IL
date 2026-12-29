@@ -98,13 +98,19 @@ internal static class NativePropertyFieldReads
         return candidates.Length == 1 ? candidates[0] : null;
     }
 
-    internal static MethodDefinition? StorageHelper(FieldAnalysisContext field, bool address)
+    internal static IMethodDescriptor? StorageHelper(FieldAnalysisContext field, bool address)
     {
+        if (field is ConcreteGenericFieldAnalysisContext concrete)
+        {
+            var definition = StorageHelper(concrete.BaseFieldContext, address);
+            return definition == null ? null : new MemberReference(concrete.DeclaringType.ToTypeSignature().ToTypeDefOrRef(),
+                definition.Name, definition.Signature);
+        }
         var value = field.DeclaringType;
         var owner = value.GetExtraData<TypeDefinition>("AsmResolverType");
         var emitted = field.GetExtraData<FieldDefinition>("AsmResolverField");
         if (owner == null || emitted == null || emitted.DeclaringType != owner || emitted.IsPublic || emitted.IsLiteral
-            || field.Name.StartsWith("<", StringComparison.Ordinal) || value.GenericParameters.Count != 0
+            || field.Name.StartsWith("<", StringComparison.Ordinal)
             || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
             || address && emitted.IsInitOnly
             || !field.IsStatic && value.IsValueType && (value.Definition?.HasCctor == true || value.Methods.Any(method => method.Name == ".cctor"))) return null;
@@ -113,8 +119,10 @@ internal static class NativePropertyFieldReads
         if (field.AppContext.GetExtraData<object>("NativePrivateStoragePrepared") != null || !HasPublicStorageType(field.FieldType)) return null;
         var resultType = address ? emitted.Signature!.FieldType.MakeByReferenceType() : emitted.Signature!.FieldType;
         var isStatic = emitted.IsStatic || value.IsValueType;
+        var receiverType = value.GenericParameters.Count == 0 ? owner.ToTypeSignature()
+            : new GenericInstanceTypeSignature(owner, value.IsValueType, value.GenericParameters.Select(parameter => parameter.ToTypeSignature()));
         var signature = !isStatic ? MethodSignature.CreateInstance(resultType)
-            : MethodSignature.CreateStatic(resultType, emitted.IsStatic ? [] : [owner.ToTypeSignature().MakeByReferenceType()]);
+            : MethodSignature.CreateStatic(resultType, emitted.IsStatic ? [] : [receiverType.MakeByReferenceType()]);
         var name = "Cpp2IL_" + (address ? "Address" : "Copy") + "PrivateStorage_" + field.Token.ToString("X8");
         var suffix = 0;
         while (owner.Methods.Any(method => method.Name == name + (suffix == 0 ? "" : "_" + suffix))) suffix++;
@@ -124,8 +132,10 @@ internal static class NativePropertyFieldReads
         owner.Methods.Add(result);
         result.CilMethodBody = new CilMethodBody { InitializeLocals = true, ComputeMaxStackOnBuild = false, MaxStack = 1 };
         if (!emitted.IsStatic) result.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        IFieldDescriptor storage = value.GenericParameters.Count == 0 ? emitted
+            : new MemberReference(receiverType.ToTypeDefOrRef(), emitted.Name, emitted.Signature);
         result.CilMethodBody.Instructions.Add(emitted.IsStatic ? address ? CilOpCodes.Ldsflda : CilOpCodes.Ldsfld
-            : address ? CilOpCodes.Ldflda : CilOpCodes.Ldfld, emitted);
+            : address ? CilOpCodes.Ldflda : CilOpCodes.Ldfld, storage);
         result.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         field.PutExtraData(key, result);
         return result;
