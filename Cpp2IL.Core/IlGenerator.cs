@@ -2249,6 +2249,16 @@ public static class IlGenerator
             return;
         }
 
+        // Pointer and byref contexts consume an address, not an object reference.
+        // Keep native zero on the integer stack instead of emitting ldnull.
+        if (IsZeroConstant(operand) && (expectedType is PointerTypeAnalysisContext or ByRefTypeAnalysisContext
+            || expectedType?.FullName is "System.IntPtr" or "System.UIntPtr"))
+        {
+            instructions.Add(CilOpCodes.Ldc_I4_0);
+            instructions.Add(CilOpCodes.Conv_U);
+            return;
+        }
+
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
         if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
