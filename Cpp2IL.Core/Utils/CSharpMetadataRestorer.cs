@@ -38,6 +38,8 @@ public static class CSharpMetadataRestorer
         RestoreCompilerAttributes(modules.Single(m => m.Assembly!.Name == "mscorlib"), report);
         RestoreNativeReferenceApis(modules, report);
         if (preserveMethodBodies)
+            CSharpExistingObjectConstructors.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
+        if (preserveMethodBodies)
             CSharpArrayInitializerData.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         var uniqueTypes = modules.SelectMany(m => m.GetAllTypes()).GroupBy(t => t.FullName)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
