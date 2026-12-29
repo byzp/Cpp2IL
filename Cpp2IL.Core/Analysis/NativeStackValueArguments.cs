@@ -282,7 +282,9 @@ internal static class NativeStackValueArguments
             }
             if (operand is Register alias && states[instruction].TryGetValue(alias.Number, out var address)
                 && regions.Any(region => address >= region.Start && address < region.End)
-                && !(index == 0 && instruction.Destination is Register)
+                // Register definitions overwrite the old address. A call's
+                // result is operand 1; an indirect target at operand 0 reads it.
+                && !(index == instruction.DestinationOperandIndex && instruction.Destination is Register)
                 && !(instruction.OpCode == OpCode.Move && index == 1 && instruction.Destination is Register)
                 && !(index == 1 && instruction is { OpCode: OpCode.IntegerInsert,
                     Operands: [_, _, _, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }))

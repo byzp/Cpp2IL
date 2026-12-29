@@ -30,10 +30,13 @@ public class NativeStackValueArgumentTests
         vector = app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Vector3")!;
     }
 
-    [TestCase(false, false)]
-    [TestCase(true, false)]
-    [TestCase(false, true)]
-    public void ACompletePrivateCopyKeepsEveryBitAndTheOriginalSource(bool mutate, bool dwords)
+    [TestCase(false, false, false)]
+    [TestCase(true, false, false)]
+    [TestCase(false, true, false)]
+    [TestCase(false, false, true)]
+    [TestCase(true, false, true)]
+    [TestCase(false, true, true)]
+    public void ACompletePrivateCopyKeepsEveryBitAndTheOriginalSource(bool mutate, bool dwords, bool reuseResultRegister)
     {
         RequireNative();
         var assembly = new AssemblyDefinition("ValueArgument" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
@@ -65,7 +68,8 @@ public class NativeStackValueArgumentTests
         owner.Methods.Add(callerDefinition);
         var head = Convert.FromHexString("534883ec404889cb" + (dwords
             ? "8b03488d4c2420894424208b4304894424248b43088944242831d2"
-            : "8b4b08488d542420f20f10034531c0894c24284889d1f20f1144242031d2"));
+            : "8b4b08488d542420f20f10034531c0894c24284889d1f20f1144242031d2")
+            + (reuseResultRegister ? "4889c8" : ""));
         var program = head.Concat(new byte[] { 0xe8 }).Concat(BitConverter.GetBytes(128 - head.Length - 5))
             .Concat(Convert.FromHexString("4883c4405bc3")).ToArray();
         try { Lift(caller, program); }
@@ -205,6 +209,37 @@ public class NativeStackValueArgumentTests
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemUInt64Type,
             Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, []) { ControlFlowGraph = new ISILControlFlowGraph(instructions) };
         Assert.That(() => StackAnalyzer.Analyze(context), Throws.TypeOf<DecompilerException>());
+    }
+
+    [TestCase(OpCode.Call, 2)]
+    [TestCase(OpCode.CallVoid, 1)]
+    [TestCase(OpCode.IndirectCall, 0)]
+    public void CallSourcesStillObserveTheAddressEvenWhenTheSameRegisterIsDefined(OpCode opCode, int sourceIndex)
+    {
+        var pointer = new Register(null, "rax");
+        var observer = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "ObserveAddress",
+            opCode == OpCode.CallVoid ? app.SystemTypes.SystemVoidType : app.SystemTypes.SystemUInt64Type,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [app.SystemTypes.SystemUInt64Type]);
+        var observation = opCode switch
+        {
+            OpCode.Call => new Instruction(3, opCode, observer, pointer, pointer),
+            OpCode.CallVoid => new Instruction(3, opCode, observer, pointer) { ImplicitDefinition = pointer },
+            _ => new Instruction(3, opCode, pointer, pointer),
+        };
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", app.SystemTypes.SystemUInt64Type,
+            Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.Move, new StackOffset(-0x20) { WidthBits = 64 }, new Immediate(1)),
+                new Instruction(1, OpCode.Move, new StackOffset(-0x18) { WidthBits = 32 }, new Immediate(2)),
+                new Instruction(2, OpCode.Move, pointer, new AddressOf(new StackOffset(-0x20))),
+                observation,
+                new Instruction(4, OpCode.Call, Target(), pointer, new AddressOf(new StackOffset(-0x20))),
+                new Instruction(5, OpCode.Return, pointer),
+            ])
+        };
+        Assert.That(() => NativeStackValueArguments.Bind(context), Throws.TypeOf<DecompilerException>()
+            .With.Message.Contains("observed or escaped address").And.Message.Contains("operand " + sourceIndex));
     }
 
     [Test]
