@@ -2339,8 +2339,13 @@ public static class IlGenerator
             throw new DecompilerException("Cannot recover a scalar stack value with an unproven layout");
         }
 
+        // A scalar floating register can hold every byte of a small native
+        // value. Read those bytes with the same layout and width proof as an
+        // integer register, without introducing a numeric conversion.
         if (expectedType is { IsValueType: true, IsEnumType: false }
-            && NativeFieldSpanAnalysisContext.Width(expectedType) == null && IsNativeIntegerValue(operand)
+            && NativeFieldSpanAnalysisContext.Width(expectedType) == null
+            && (IsNativeIntegerValue(operand) || operand is FloatLiteral or DoubleLiteral
+                || DestinationType(operand)?.FullName is "System.Single" or "System.Double")
             && expectedType.FullName is not ("System.IntPtr" or "System.UIntPtr")
             && expectedType.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
             && expectedType.AppContext.InstructionSet is InstructionSets.X86InstructionSet)
