@@ -22,6 +22,12 @@ internal static class MetadataInitializationFlagRecovery
     internal const string AssemblyName = "Cpp2IL.NativeState";
     private const string StateKey = "MetadataInitializationFlags";
     private const string FlagSlotsKey = "MetadataInitializationFlagSlots";
+    private static readonly byte[] CopiedPublicationBytes = Enumerable.Range(0, 83).Select(index =>
+        Convert.ToByte(("48895C2408574883EC20803D0000000000488BDA488BF97529488D0D00000000E800000000F0830C2400" +
+            "488B07488903C6050000000001488B5C24304883C4205FC3488B01488B5C24304889024883C4205FC3").Substring(index * 2, 2), 16)).ToArray();
+    private static readonly List<Instruction> CopiedPublication = NativeRegisteredExceptionRecovery.Decode(CopiedPublicationBytes);
+
+    internal static byte[] CopiedPublicationTemplate() => (byte[])CopiedPublicationBytes.Clone();
 
     internal static void Prepare(ApplicationAnalysisContext app)
     {
@@ -45,7 +51,12 @@ internal static class MetadataInitializationFlagRecovery
             if (!ContainsDirectCallToInitializer(span, address, initializer, app)) continue;
 
             var body = X86Utils.Disassemble(span, address, false);
-            foreach (var (flag, slots) in FindAllWithSlots(body, initializer, target => X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, target)))
+            var publications = FindAllWithSlots(body, initializer, target => X86RuntimeMetadataProtocol.IsOutlinedFencedWrapper(app, target));
+            if (FindCopiedPublication(body, initializer) is { } copied
+                && pe.TryReadReadOnlyExecutableBytes(address, CopiedPublicationBytes.Length, out _)
+                && body.Take(CopiedPublication.Count).All(instruction => pe.IsExceptionHandlerFree(instruction.IP)))
+                publications.Add(copied);
+            foreach (var (flag, slots) in publications)
             {
                 if (!pe.IsUnwrittenWritableZeroFilledByte(flag)) continue;
                 addresses.Add(flag);
@@ -58,6 +69,23 @@ internal static class MetadataInitializationFlagRecovery
         }
         Install(app, addresses);
         app.PutExtraData(FlagSlotsKey, flagSlots);
+    }
+
+    // A successful scalar copy can precede publication, with separate return
+    // paths for initialized and uninitialized calls. Prove the complete native
+    // body rather than treating arbitrary writes as an initialization prefix.
+    // This discovers storage only; the original copy, faults and store stay put.
+    internal static (ulong Flag, HashSet<ulong> Slots)? FindCopiedPublication(IReadOnlyList<Instruction> body, ulong initializer)
+    {
+        if (initializer == 0 || body.Count < CopiedPublication.Count
+            || body[10].Code != Code.Mov_r64_rm64 || body[11].Code != Code.Mov_rm64_r64) return null;
+        var copy = body.Take(CopiedPublication.Count).ToArray();
+        if (!NativeRegisteredExceptionRecovery.Match(copy, CopiedPublication)
+            || copy[8].NearBranchTarget != initializer
+            || copy[3].IPRelativeMemoryAddress == 0
+            || copy[12].IPRelativeMemoryAddress != copy[3].IPRelativeMemoryAddress
+            || copy[7].IPRelativeMemoryAddress == 0 || copy[7].IPRelativeMemoryAddress % 8 != 0) return null;
+        return (copy[3].IPRelativeMemoryAddress, new HashSet<ulong> { copy[7].IPRelativeMemoryAddress });
     }
 
     private static bool ContainsDirectCallToInitializer(ReadOnlySpan<byte> bytes, ulong baseAddress, ulong initializer, ApplicationAnalysisContext app)
