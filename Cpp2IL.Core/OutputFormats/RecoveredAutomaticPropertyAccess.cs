@@ -15,6 +15,7 @@ namespace Cpp2IL.Core.OutputFormats;
 internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
 {
     private static readonly ConditionalWeakTable<ICompilation, HashSet<string>> PreparedBridges = new();
+    private sealed record StorageType(IType Type);
 
     public void Run(AstNode root, TransformContext context)
     {
@@ -60,6 +61,7 @@ internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
                 foreach (var argument in typeArguments.Count == 0 ? owner.TypeParameters.Cast<IType>() : typeArguments)
                     target.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(argument));
                 var call = new InvocationExpression(target);
+                if (!store) call.AddAnnotation(new StorageType(field.Type));
                 if (!field.IsStatic)
                 {
                     var instance = expression is MemberReferenceExpression access ? access.Target.Clone() : new ThisReferenceExpression();
@@ -81,5 +83,37 @@ internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
                 case NamedExpression named when property.Setter != null: named.Name = property.Name; break;
             }
         }
+        foreach (var call in root.DescendantsAndSelf.OfType<InvocationExpression>().Reverse().ToArray())
+        {
+            var storage = call.Annotation<StorageType>()?.Type;
+            if (storage == null && call.GetSymbol() is IMethod { ReturnType: ByReferenceType reference } method
+                && method.DeclaringTypeDefinition?.FullName == CSharpAutomaticPropertyStorage.HelperType
+                && method.Name.StartsWith("Address_", System.StringComparison.Ordinal)) storage = reference.ElementType;
+            if (storage != null) RewritePointerRead(call, storage);
+        }
+    }
+
+    private static void RewritePointerRead(InvocationExpression storage, IType type)
+    {
+        // A bridge returns managed storage, including storage on the heap.
+        // Load the same scalar bits through a byref instead of taking an
+        // unpinned pointer to that returned reference.
+        if (type.IsReferenceType != false
+            || Parenthesized(storage).Parent is not UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf } address
+            || Parenthesized(address).Parent is not CastExpression { Type: ComposedType { PointerRank: 1, ArraySpecifiers.Count: 0, BaseType: PrimitiveType scalar } } cast
+            || scalar.Keyword is not ("byte" or "sbyte" or "short" or "ushort" or "int" or "uint" or "long" or "ulong" or "float" or "double" or "nint" or "nuint" or "char" or "bool")
+            || Parenthesized(cast).Parent is not UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference } load) return;
+        AstType helper = new MemberType(new SimpleType("global"), "System") { IsDoubleColon = true };
+        helper = new MemberType(new MemberType(new MemberType(helper, "Runtime"), "CompilerServices"), "Unsafe");
+        var target = new MemberReferenceExpression(new TypeReferenceExpression(helper), "As");
+        target.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(type));
+        target.TypeArguments.Add(scalar.Clone());
+        load.ReplaceWith(new InvocationExpression(target, new DirectionExpression(FieldDirection.Ref, storage.Clone())));
+    }
+
+    private static AstNode Parenthesized(AstNode node)
+    {
+        while (node.Parent is ParenthesizedExpression parentheses && ReferenceEquals(parentheses.Expression, node)) node = parentheses;
+        return node;
     }
 }

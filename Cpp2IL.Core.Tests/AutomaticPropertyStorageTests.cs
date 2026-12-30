@@ -174,6 +174,82 @@ public class AutomaticPropertyStorageTests
 
     public class Tag { }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void ScalarPointerReadsOfHiddenStorageKeepTheirBitsAcrossCollection(bool valueOwner, bool readonlyField)
+    {
+        var identity = "AutomaticScalar" + Guid.NewGuid().ToString("N");
+        var module = ModuleDefinition.FromBytes(Compile($$"""
+            namespace Tests { public {{(valueOwner ? "struct" : "class")}} Item {
+                public long Value { get; {{(readonlyField ? "" : "set;")}} }
+                public static double Read(Item receiver) { return 0; }
+                public static double ReadCollected(Item receiver) { return 0; }
+            } }
+            """, identity));
+        foreach (var attribute in module.CustomAttributes.Where(attribute => attribute.Constructor?.DeclaringType?.FullName == "System.Runtime.CompilerServices.RefSafetyRulesAttribute").ToArray())
+            module.CustomAttributes.Remove(attribute);
+        var owner = module.GetAllTypes().Single(type => type.Name == "Item");
+        foreach (var method in owner.Methods.Where(method => method.IsSpecialName))
+        foreach (var attribute in method.CustomAttributes.Where(attribute => attribute.Constructor?.DeclaringType?.FullName == "System.Runtime.CompilerServices.CompilerGeneratedAttribute").ToArray())
+            method.CustomAttributes.Remove(attribute);
+        var field = owner.Fields.Single(field => field.Name == "<Value>k__BackingField");
+        foreach (var read in owner.Methods.Where(method => method.Name == "Read" || method.Name == "ReadCollected"))
+        {
+            var body = read.CilMethodBody = new CilMethodBody();
+            if (valueOwner) body.Instructions.Add(CilOpCodes.Ldarga, read.Parameters[0]);
+            else body.Instructions.Add(CilOpCodes.Ldarg_0);
+            body.Instructions.Add(CilOpCodes.Ldflda, field);
+            if (read.Name == "ReadCollected")
+                body.Instructions.Add(CilOpCodes.Call, module.DefaultImporter.ImportMethod(typeof(GC).GetMethod(nameof(GC.Collect), Type.EmptyTypes)!));
+            body.Instructions.Add(CilOpCodes.Ldind_R8); body.Instructions.Add(CilOpCodes.Ret);
+        }
+        var original = Write(module);
+        var helperAssembly = new AssemblyDefinition("Cpp2IL.NativeReferences", new Version(1, 0, 0, 0));
+        var helper = new ModuleDefinition("Cpp2IL.NativeReferences.dll", (AsmResolver.DotNet.AssemblyReference)module.CorLibTypeFactory.CorLibScope);
+        helperAssembly.Modules.Add(helper); CSharpAutomaticPropertyStorage.Restore([module, helper], helper, []);
+        var root = Path.Combine(Path.GetTempPath(), identity); Directory.CreateDirectory(root);
+        try
+        {
+            var helperImage = Write(helper); var helperPath = Path.Combine(root, helper.Name!); File.WriteAllBytes(helperPath, helperImage);
+            File.WriteAllBytes(Path.Combine(root, module.Name!), Write(module));
+            var resolver = new UniversalAssemblyResolver(module.Name!, false, ".NETCoreApp,Version=v10.0");
+            resolver.AddSearchDirectory(root); resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
+            using var pe = new PEFile(module.Name!, new MemoryStream(Write(module)));
+            var decompiler = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings());
+            decompiler.AstTransforms.Add(new RecoveredAutomaticPropertyAccess());
+            var source = decompiler.DecompileWholeModuleAsString();
+            var rebuilt = Compile(source, identity, helperPath);
+            foreach (var image in new[] { original, rebuilt })
+            {
+                var loader = new AssemblyLoadContext(identity, true);
+                try
+                {
+                    var loaded = loader.LoadFromStream(new MemoryStream(image));
+                    if (ReferenceEquals(image, rebuilt)) loader.LoadFromStream(new MemoryStream(helperImage));
+                    var item = loaded.GetType("Tests.Item")!;
+                    var backing = item.GetField("<Value>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    Assert.That(backing.IsPrivate && backing.IsInitOnly == readonlyField, Is.True);
+                    foreach (var method in new[] { item.GetMethod("Read")!, item.GetMethod("ReadCollected")! })
+                    {
+                        foreach (var bits in new[] { 0L, long.MinValue, 0x3FF0000000000000, 0x7FF0000000000000,
+                            unchecked((long)0xFFF0000000000000), 0x7FF8000000000023, 0x0123456789ABCDEF })
+                        {
+                            var receiver = Activator.CreateInstance(item)!; backing.SetValue(receiver, bits);
+                            Assert.That(BitConverter.DoubleToInt64Bits((double)method.Invoke(null, [receiver])!), Is.EqualTo(bits), source);
+                            Assert.That(backing.GetValue(receiver), Is.EqualTo(bits));
+                        }
+                        if (!valueOwner)
+                            Assert.That(Assert.Throws<TargetInvocationException>(() => method.Invoke(null, [null]))!.InnerException, Is.TypeOf<NullReferenceException>());
+                    }
+                }
+                finally { loader.Unload(); }
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Test]
     public void GenericReferenceFieldAliasesKeepTheExactInstantiatedTypeAndGcStorage()
     {
