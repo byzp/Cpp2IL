@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +15,7 @@ using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils;
 using Cpp2IL.Core.Utils.AsmResolver;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
@@ -68,6 +70,52 @@ public unsafe class X86PointerMemoryTests
                     fixed (byte* original = nativeBytes, output = recoveredBytes)
                         Assert.That(recovered(output + 64, index, bits), Is.EqualTo(native(original + 64, index, bits)), name + " in " + type.Assembly.GetName().Name);
                     Assert.That(recoveredBytes, Is.EqualTo(nativeBytes), name + " must write exactly the native byte range");
+                }
+            }
+        }
+    }
+
+    [TestCase("System.Byte")]
+    [TestCase("System.Int64")]
+    public void PrimitiveReferenceAccessesPreserveEveryNativeScalarWidthInCilAndUnchangedSource(string referentName)
+    {
+        RequireNativeHost();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixtures = new[]
+        {
+            ("Load8", "48 0f b6 01 c3"), ("Load16", "48 0f b7 01 c3"),
+            ("Load32", "8b 01 c3"), ("Load64", "48 8b 01 c3"),
+            ("Signed8", "48 0f be 01 c3"), ("Signed16", "48 0f bf 01 c3"),
+            ("Signed32", "48 63 01 c3"),
+            ("Store8", "44 88 01 48 0f b6 01 c3"), ("Store16", "66 44 89 01 48 0f b7 01 c3"),
+            ("Store32", "44 89 01 8b 01 c3"), ("Store64", "4c 89 01 48 8b 01 c3"),
+        };
+        var referent = app.AssembliesByName["mscorlib"].GetTypeByFullName(referentName)!;
+        var types = Compile(app, fixtures, app.SystemTypes.SystemInt64Type, new ByRefTypeAnalysisContext(referent));
+        foreach (var (name, program) in fixtures)
+        {
+            using var cpu = new NativeProgram(Hex(program));
+            var native = Marshal.GetDelegateForFunctionPointer<IntegerAccess>(cpu.Address);
+            foreach (var type in types)
+            {
+                ByteReferenceAccess recovered;
+                if (referentName == "System.Byte") recovered = type.GetMethod(name)!.CreateDelegate<ByteReferenceAccess>();
+                else
+                {
+                    var read = type.GetMethod(name)!.CreateDelegate<LongReferenceAccess>();
+                    recovered = (ref byte pointer, long index, long value) => read(ref Unsafe.As<byte, long>(ref pointer), index, value);
+                }
+                Assert.Throws<NullReferenceException>(() => recovered(ref Unsafe.NullRef<byte>(), 0, 1));
+                foreach (var offset in Enumerable.Range(8, 8))
+                foreach (var value in new[] { 0L, 1L, 255L, 65535L, (long)uint.MaxValue, long.MinValue, long.MaxValue, -1L })
+                {
+                    var original = Enumerable.Range(0, 40).Select(i => (byte)(i * 37 + 11)).ToArray();
+                    BitConverter.GetBytes(value).CopyTo(original, offset);
+                    var output = (byte[])original.Clone();
+                    fixed (byte* pointer = original)
+                        Assert.That(recovered(ref output[offset], 0, ~value), Is.EqualTo(native(pointer + offset, 0, ~value)), name);
+                    Assert.That(output, Is.EqualTo(original), name + " must preserve bytes outside the native store");
                 }
             }
         }
@@ -581,6 +629,12 @@ public unsafe class X86PointerMemoryTests
             Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty,
                 name + (recoverIntegerSlices ? Environment.NewLine + string.Join(Environment.NewLine, context.ControlFlowGraph!.Instructions) : ""));
         }
+        // The production source pipeline ships this dependency alongside
+        // rewritten ref-local initializers. Keep the isolated fixture whole.
+        var referenceStorage = new TypeDefinition("Cpp2ILInjected", "NativeReferenceStorage",
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(referenceStorage);
+        CSharpMetadataRestorer.RestoreNullReferenceApi(referenceStorage, []);
         using var managed = new MemoryStream();
         assembly.WriteManifest(managed);
         var bytes = managed.ToArray();
@@ -603,6 +657,7 @@ public unsafe class X86PointerMemoryTests
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long IntegerAccess(byte* pointer, long index, long value);
     private delegate long ReferenceAccess(ref int pointer, long index, long value);
+    private delegate long ByteReferenceAccess(ref byte pointer, long index, long value);
     private delegate long LongReferenceAccess(ref long pointer, long index, long value);
     private delegate object ObjectExchange(ref object pointer, object comparand, object value);
     private static void ActionTarget() { }

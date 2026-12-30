@@ -1193,11 +1193,17 @@ public static class LocalVariables
         }
 
         if (destination is LocalVariable derefDest
-            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
+            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } } referenceMemory
             && (!referent.IsValueType || referent.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Char"
                 or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
                 or "System.Single" or "System.Double" or "System.IntPtr" or "System.UIntPtr"))
-            return SetProducerType(derefDest, referent, singleDefLocals);
+        {
+            // The managed referent describes the address, while the native
+            // load supplies the width. A qword through ref byte is still a
+            // qword, including when that value is later copied to ref byte.
+            var loadedType = IlGenerator.NativeIntegerReferenceMemoryType(referenceMemory) ?? referent;
+            return SetProducerType(derefDest, loadedType, singleDefLocals);
+        }
 
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
         // Refine single-def `Il2CppClass<Base>` strictly downward to `Il2CppClass<Derived>` after CastClassRecovery.

@@ -517,6 +517,12 @@ public static class IlGenerator
 
                 if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefTarget } byRefMemory)
                 {
+                    if (NativeIntegerReferenceMemoryType(byRefMemory) != null)
+                    {
+                        LoadScalarStackBits(instruction.Operands[1], byRefMemory.WidthBits / 8, method, locals, writeLine);
+                        StoreToOperand(byRefMemory, method, locals, writeLine);
+                        break;
+                    }
                     LoadLocal(byRefTarget, method, locals);
                     // A native integer store to float storage copies its bits;
                     // converting the integer numerically changes the value.
@@ -3761,6 +3767,18 @@ public static class IlGenerator
         StoreToOperand(result, method, locals, writeLine);
     }
 
+    internal static TypeAnalysisContext? NativeIntegerReferenceMemoryType(MemoryOperand memory)
+    {
+        if (memory is not { IsLocalStorage: false, Index: null, Scale: 0, Addend: 0, RequiredAlignment: 0,
+                IsFloatingPoint: false, WidthBits: 8 or 16 or 32 or 64,
+                Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
+            || referent.FullName is not ("System.Boolean" or "System.Byte" or "System.SByte" or "System.Char"
+                or "System.Int16" or "System.UInt16" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64")
+            || NativeScalarValueLayout.Width(referent) == null) return null;
+        var physical = NativeMemoryStorageType(memory);
+        return physical?.FullName == referent.FullName ? null : physical;
+    }
+
     private static TypeAnalysisContext? NativeMemoryStorageType(MemoryOperand memory)
     {
         if (memory.IsLocalStorage)
@@ -3851,7 +3869,21 @@ public static class IlGenerator
             // Byte-pointer arithmetic needs no modern Unsafe.AddByteOffset.
             instructions.Add(CilOpCodes.Conv_U);
         }
-        else LoadOperand(memory.Base!, method, locals, writeLine);
+        else
+        {
+            LoadOperand(memory.Base!, method, locals, writeLine);
+            if (NativeIntegerReferenceMemoryType(memory) != null
+                && memory.Base is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } })
+            {
+                // Carry the physical type into source while retaining a
+                // tracked managed reference through the reinterpretation.
+                var input = new GenericParameterSignature(GenericParameterType.Method, 0);
+                var output = new GenericParameterSignature(GenericParameterType.Method, 1);
+                var reinterpret = method.DeclaringModule!.DefaultImporter.ImportType(typeof(System.Runtime.CompilerServices.Unsafe))
+                    .CreateMemberReference("As", MethodSignature.CreateStatic(output.MakeByReferenceType(), 2, [input.MakeByReferenceType()]));
+                instructions.Add(CilOpCodes.Call, reinterpret.MakeGenericInstanceMethod([referent.ToTypeSignature(), storageType.ToTypeSignature()]));
+            }
+        }
         if (memory.Index != null)
         {
             LoadOperand(memory.Index, method, locals, writeLine);
