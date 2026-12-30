@@ -589,8 +589,10 @@ public static class MetadataResolver
             var key = (relByte, widthBits, isFp, signed);
             if (!cacheBySlice.TryGetValue(key, out var snap))
             {
+                // The snapshot is explicitly assigned here. Its register is
+                // available even when this recovery runs after SSA construction.
                 snap = new LocalVariable($"vecSlice_{block.ID}_{loadIdx}_{relByte}_{widthBits}",
-                    new Register(null, $"TEMP_VEC_SLICE_{block.ID}_{loadIdx}_{relByte}_{widthBits}"), null);
+                    new Register(null, $"TEMP_VEC_SLICE_{block.ID}_{loadIdx}_{relByte}_{widthBits}", 0), null);
                 method.Locals.Add(snap);
                 var sliceMem = new MemoryOperand(srcBase, srcMem.Index, srcMem.Addend + relByte, srcMem.Scale)
                 {
