@@ -914,6 +914,7 @@ public static class IlGenerator
             case OpCode.Call:
             case OpCode.CallVoid:
                 if (NativeRegisteredExceptionRecovery.TryEmit(context, instruction, method)) break;
+                if (TryEmitNativeSpanClear(context, instruction, method, locals, writeLine)) break;
                 if (TryEmitNativeMemoryFill(context, instruction, method, locals, writeLine)) break;
                 if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
                 {
@@ -1384,6 +1385,20 @@ public static class IlGenerator
         ArrayAccess { Array.Type: SzArrayTypeAnalysisContext array } => array.ElementType,
         _ => null,
     };
+
+    private static bool TryEmitNativeSpanClear(MethodAnalysisContext context, Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction is not { OpCode: OpCode.CallVoid, HasNativeReturnBuffer: false, IsVirtualCall: false,
+                Operands: [MethodAnalysisContext target, LocalVariable { Type: ByRefTypeAnalysisContext { ElementType.FullName: "System.Byte" } } address, var count] }
+            || count is not Immediate && DestinationType(count)?.FullName is not ("System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr")
+            || !NativeSpanClearProof.TryProve(target)) return false;
+        LoadOperand(address, method, locals, writeLine, new ByRefTypeAnalysisContext(context.AppContext.SystemTypes.SystemByteType));
+        LoadOperand(count, method, locals, writeLine, context.AppContext.SystemTypes.SystemUInt64Type);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Conv_U8);
+        method.CilMethodBody.Instructions.Add(CilOpCodes.Call, NativeMemoryFillEmitter.GetClearPrepared(method.DeclaringModule!));
+        return true;
+    }
 
     private static bool TryEmitNativeMemoryFill(MethodAnalysisContext context, Instruction instruction, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)

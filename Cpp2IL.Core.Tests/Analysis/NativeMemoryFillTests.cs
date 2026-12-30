@@ -154,7 +154,7 @@ public class NativeMemoryFillTests
         return [binary.ToArray(), rebuilt.ToArray()];
     }
 
-    private static (PE Pe, ulong Entry, byte[] Raw, ulong Base) Image(string variant = "")
+    internal static (PE Pe, ulong Entry, byte[] Raw, ulong Base) Image(string variant = "")
     {
         var (original, imageBase) = PeImageMemoryTests.Image(false);
         var raw = new byte[0x1400]; original.GetRawBinaryContent().CopyTo(raw);

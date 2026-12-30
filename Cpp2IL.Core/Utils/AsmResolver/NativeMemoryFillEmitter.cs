@@ -36,10 +36,26 @@ internal static class NativeMemoryFillEmitter
             il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Stind_I1);
             il.Add(CilOpCodes.Ldloc, index); il.Add(CilOpCodes.Ldc_I8, 1L); il.Add(CilOpCodes.Add); il.Add(CilOpCodes.Stloc, index);
             il.Add(CilOpCodes.Br, check.CreateLabel()); il.Add(done);
+            var clear = new MethodDefinition("ClearBytes", MethodAttributes.Public | MethodAttributes.Static,
+                MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
+                    [module.CorLibTypeFactory.Byte.MakeByReferenceType(), module.CorLibTypeFactory.UInt64]));
+            type.Methods.Add(clear); clear.CilMethodBody = new CilMethodBody { InitializeLocals = true };
+            var count = new CilLocalVariable(module.CorLibTypeFactory.UInt64); clear.CilMethodBody.LocalVariables.Add(count);
+            var clearing = clear.CilMethodBody.Instructions;
+            var fill = new CilInstruction(CilOpCodes.Ldarg_0);
+            clearing.Add(CilOpCodes.Ldarg_1); clearing.Add(CilOpCodes.Stloc, count);
+            clearing.Add(CilOpCodes.Ldarg_1); clearing.Add(CilOpCodes.Ldc_I8, 512L); clearing.Add(CilOpCodes.Blt_Un, fill.CreateLabel());
+            // The original large-count tail consumes R8D, even for a UInt64
+            // managed parameter. Keep this truncation at precisely its guard.
+            clearing.Add(CilOpCodes.Ldarg_1); clearing.Add(CilOpCodes.Conv_U4); clearing.Add(CilOpCodes.Conv_U8); clearing.Add(CilOpCodes.Stloc, count);
+            clearing.Add(fill); clearing.Add(CilOpCodes.Ldc_I4_0); clearing.Add(CilOpCodes.Ldloc, count);
+            clearing.Add(CilOpCodes.Call, method); clearing.Add(CilOpCodes.Ret);
             Installed.Add(module, method);
         }
     }
 
     internal static MethodDefinition GetPrepared(ModuleDefinition module) => Installed.TryGetValue(module, out var method) ? method
         : throw new DecompilerException("Native memory fill helper was not prepared before metadata collection");
+
+    internal static MethodDefinition GetClearPrepared(ModuleDefinition module) => GetPrepared(module).DeclaringType!.Methods.Single(method => method.Name == "ClearBytes");
 }
