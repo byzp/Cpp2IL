@@ -20,8 +20,11 @@ public static class CSharpSourceRestorer
             .Where(p => !p.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
                 && !p.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
             .Select(p => CSharpSyntaxTree.ParseText(File.ReadAllText(p), path: p)).ToList();
+        // Large recovered bodies need the complete project graph, but binding
+        // them concurrently also retains several temporary graphs at once.
         var compilation = CSharpCompilation.Create(name, trees, references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true,
+                concurrentBuild: false,
                 assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default));
         var errors = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
         foreach (var error in errors)
@@ -29,11 +32,13 @@ public static class CSharpSourceRestorer
         var semanticFailures = 0;
         foreach (var tree in trees)
         {
+            var calls = tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>().Where(call =>
+                call.Expression is IdentifierNameSyntax { Identifier.ValueText: "NoteDecompilerIssue" }
+                    or MemberAccessExpressionSyntax { Name.Identifier.ValueText: "NoteDecompilerIssue" }).ToArray();
+            if (calls.Length == 0) continue;
             var model = compilation.GetSemanticModel(tree);
-            foreach (var call in tree.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>())
+            foreach (var call in calls)
             {
-                if (call.Expression is not (IdentifierNameSyntax { Identifier.ValueText: "NoteDecompilerIssue" }
-                    or MemberAccessExpressionSyntax { Name.Identifier.ValueText: "NoteDecompilerIssue" })) continue;
                 if (model.GetSymbolInfo(call).Symbol is not IMethodSymbol { ContainingType.Name: "Cpp2ILHelpers" } method
                     || method.ContainingNamespace.ToDisplayString() != "Cpp2ILInjected") continue;
                 semanticFailures++;
