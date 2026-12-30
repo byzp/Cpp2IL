@@ -576,6 +576,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
         DeadCodeEliminator.RunPostSsa(this);
 
+        NativeArrayDataRecovery.Run(this);
         NativeRegisteredExceptionRecovery.Run(this);
 
         LocalVariables.RemoveUnused(this);
