@@ -40,6 +40,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         NativeEmptyStringGetterRecovery.Prepare(context);
         NativeStringDataRecovery.Prepare(context);
 
+        FrameworkMethodAccessors.PrepareAssembly(context);
+
         var assemblies = base.PrepareAssemblies(context);
         NativeReturnBufferMethods.Prepare(context, method => !ShouldSkip(method));
         NativeScalarStackTypes.Prepare(context, method => !ShouldSkip(method));

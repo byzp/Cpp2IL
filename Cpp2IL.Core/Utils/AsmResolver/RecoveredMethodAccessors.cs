@@ -24,6 +24,7 @@ internal static class RecoveredMethodAccessors
 
     internal static void Prepare(ApplicationAnalysisContext app)
     {
+        FrameworkMethodAccessors.Prepare(app);
         foreach (var method in app.AllTypes.SelectMany(type => type.Methods))
         {
             var original = method.GetExtraData<MethodDefinition>("AsmResolverMethod");
@@ -50,15 +51,24 @@ internal static class RecoveredMethodAccessors
         // C# can insert callvirt at an instance invocation. Preserve the native
         // timing of a null failure by requiring the receiver to be non-null
         // before adding an instance accessor for a direct reference-type call.
-        if (!original.IsStatic && !target.DeclaringType!.IsValueType && !virtualCall
-            && (context == null || instruction == null || !ProveReceiver(context, instruction)))
-            throw new DecompilerException($"Cannot prove non-null receiver timing for inaccessible method {target.FullName}");
-        if (context != null && instruction != null
+        var requiresReceiverProof = !original.IsStatic && !target.DeclaringType!.IsValueType && !virtualCall;
+        var receiverProven = !requiresReceiverProof || context != null && instruction != null && ProveReceiver(context, instruction);
+        if (receiverProven && context != null && instruction != null
             && CsRecoveryOutputFormat.IsFrameworkAssembly(original.DeclaringModule!.Assembly!.Name!)
             && ObjectAllocationRecovery.IsInitializedBefore(context, instruction, target.DeclaringType!)
             && NativePropertyFieldReads.HasAssemblyStorageType(target.DeclaringType!, caller.DeclaringModule!.Assembly!)
             && NativePublicMethodForwarders.Find(target) is { } forwarder)
             return forwarder.ToMethodDescriptor();
+        // A reference-type constrained invocation consumes a managed address,
+        // rather than the value accepted by an ordinary static bridge.
+        var receiverIndex = instruction?.OpCode == OpCode.Call ? 2 : 1;
+        var constrainedReceiver = virtualCall && !original.IsStatic && !target.DeclaringType!.IsValueType
+            && instruction != null && instruction.Operands.Count > receiverIndex
+            && instruction.Operands[receiverIndex] is AddressOf or LocalVariable { Type: ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext or { IsValueType: true } };
+        if (!constrainedReceiver && FrameworkMethodAccessors.GetDescriptor(target, virtualCall) is { } frameworkAccessor)
+            return frameworkAccessor;
+        if (!receiverProven)
+            throw new DecompilerException($"Cannot prove non-null receiver timing for inaccessible method {target.FullName}");
         var accessor = declaration.GetExtraData<MethodDefinition>(virtualCall ? VirtualKey : DirectKey);
         if (accessor == null || accessor.DeclaringType != original.DeclaringType
             || accessor.IsAssembly && accessor.DeclaringModule?.Assembly != caller.DeclaringModule?.Assembly

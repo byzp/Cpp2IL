@@ -1038,9 +1038,9 @@ public static class IlGenerator
                     LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType, allowZeroDefaultRefStruct: true);
                 }
 
-                if (constrainedType != null)
+                if (constrainedType != null && importedMethod.Signature!.HasThis)
                     instructions.Add(CilOpCodes.Constrained, constrainedType.ToTypeSignature().ToTypeDefOrRef());
-                instructions.Add(managedVirtualCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
+                instructions.Add(managedVirtualCall && importedMethod.Signature!.HasThis ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
                 // signature we later resolved, so go by the signature and balance the stack
