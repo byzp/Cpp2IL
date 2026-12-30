@@ -57,6 +57,7 @@ public static class ArrayRecovery
                     && memory.Index == null && memory.Scale == 0 && memory.Addend == LengthOffset(pointerSize))
                 {
                     instruction.SetOperand(i, new ArrayLength(baseSysArray));
+                    TypeLengthResult(instruction, i);
                     continue;
                 }
 
@@ -86,6 +87,7 @@ public static class ArrayRecovery
                 if (indexOp == null && scale == 0 && memory.Addend == LengthOffset(pointerSize))
                 {
                     instruction.SetOperand(i, new ArrayLength(array));
+                    TypeLengthResult(instruction, i);
                     continue;
                 }
 
@@ -97,6 +99,17 @@ public static class ArrayRecovery
         }
 
         return (hasStructArrayMem, hasNewArr);
+
+        void TypeLengthResult(Instruction instruction, int index)
+        {
+            // Array recovery also runs after SSA/type propagation. The emitted
+            // CLR length is Int32; leaving its local untyped would box it as
+            // Object and turn later unsigned conversions into invalid unboxes.
+            // Only a single-definition length local has this exact contract.
+            if (index == 1 && instruction.OpCode == OpCode.Move && instruction.Destination is LocalVariable { Type: null } destination
+                && definitions.TryGetValue(destination, out var producer) && ReferenceEquals(producer, instruction))
+                destination.Type = method.AppContext.SystemTypes.SystemInt32Type;
+        }
     }
 
     // Group initializers after an array allocation together so ILSpy decompiles them better

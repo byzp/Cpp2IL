@@ -20,6 +20,7 @@ internal static class NativeArrayDataRecovery
             .ToDictionary(group => group.Key, group => group.ToArray());
         var changed = false;
         DominatorInfo? dominators = null;
+        HashSet<LocalVariable>? aliases = null;
         foreach (var instruction in instructions)
         {
             if (instruction is not { OpCode: OpCode.Add, Operands: [LocalVariable destination, LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array, Immediate { Value: 32 }] }
@@ -38,7 +39,7 @@ internal static class NativeArrayDataRecovery
             instruction.OpCode = OpCode.Call;
             instruction.SetOperands(reference, destination, value);
             instruction.ManagedCallTarget = reference;
-            destination.Type = reference.ReturnType;
+            foreach (var alias in aliases!) alias.Type = reference.ReturnType;
             changed = true;
         }
         return changed;
@@ -57,6 +58,8 @@ internal static class NativeArrayDataRecovery
             while (pending.Count != 0)
             {
                 var current = pending.Dequeue();
+                if (!definitions.TryGetValue(current, out var producers) || producers.Length != 1
+                    || current.ParameterIndex != null || current.IsThis || current.IsMethodInfo) return false;
                 foreach (var consumer in instructions)
                 for (var index = 0; index < consumer.Operands.Count; index++)
                 {
@@ -64,8 +67,11 @@ internal static class NativeArrayDataRecovery
                     if (index == consumer.DestinationOperandIndex && operand is LocalVariable
                         || !Instruction.EnumerateOperandLocals(operand).Contains(current)) continue;
                     used = true;
+                    if (!After(producers[0], consumer)) return false;
                     if (consumer is { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable source] }
-                        && ReferenceEquals(source, current) && Compatible(copy.Type, element))
+                        && ReferenceEquals(source, current) && (Compatible(copy.Type, element)
+                            || copy.Type is PointerTypeAnalysisContext aliasPointer && NativeScalarValueLayout.Width(aliasPointer.ElementType) is { } width
+                            && width == NativeScalarValueLayout.Width(element)))
                     { if (seen.Add(copy)) pending.Enqueue(copy); continue; }
                     if (operand is MemoryOperand { Base: LocalVariable origin, Index: null } memory
                         && ReferenceEquals(origin, current) && !memory.IsLocalStorage && memory.WidthBits is 8 or 16 or 32 or 64) continue;
@@ -73,11 +79,15 @@ internal static class NativeArrayDataRecovery
                     if (ReferenceEquals(operand, current) && consumer.IsCall && consumer.Operands[0] is MethodAnalysisContext target)
                     {
                         var argument = index - (consumer.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1);
-                        if (argument >= 0 && argument < target.Parameters.Count && Compatible(target.Parameters[argument].ParameterType, element)) continue;
+                        if (argument >= 0 && argument < target.Parameters.Count
+                            && (Compatible(target.Parameters[argument].ParameterType, element)
+                                || target.Parameters[argument].ParameterType is PointerTypeAnalysisContext argumentPointer
+                                && NativeMethodInfoDispatchRecovery.SameType(argumentPointer.ElementType, element))) continue;
                     }
                     return false;
                 }
             }
+            aliases = seen;
             return used;
         }
     }
