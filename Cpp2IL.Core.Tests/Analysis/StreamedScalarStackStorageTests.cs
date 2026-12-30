@@ -82,9 +82,11 @@ public unsafe class StreamedScalarStackStorageTests
         var parameters = new List<IOperand> { new Immediate(123) }; var warnings = new List<string> { "existing warning" };
         var sizes = new Dictionary<string, int> { ["existing"] = 17 };
         var buffers = new Dictionary<string, TypeAnalysisContext> { ["existing"] = app.SystemTypes.SystemInt64Type };
+        var stackAccesses = new Dictionary<string, List<StackOffset>> { ["existing"] = [new StackOffset(8) { WidthBits = 64 }] };
         method.ConvertedIsil = converted; method.ControlFlowGraph = graph; method.DominatorInfo = dominators;
         method.ParameterOperands = parameters; method.AnalysisWarnings = warnings;
         method.PutExtraData(NativeScalarStackStorage.SizesKey, sizes); method.PutExtraData(NativeStackReturnBuffers.TypesKey, buffers);
+        method.PutExtraData(StackAnalyzer.StackSlotAccessesKey, stackAccesses);
         if (failure) Assert.That(() => NativeScalarStackStorage.CollectSizes(method), Throws.TypeOf<DecompilerException>().With.Message.Contains("indexed"));
         else Assert.That(NativeScalarStackStorage.CollectSizes(method), Is.EqualTo(new[] { 12 }));
         Assert.That(method.ConvertedIsil, Is.SameAs(converted)); Assert.That(method.ControlFlowGraph, Is.SameAs(graph));
@@ -92,6 +94,7 @@ public unsafe class StreamedScalarStackStorageTests
         Assert.That(method.AnalysisWarnings, Is.SameAs(warnings)); Assert.That(warnings, Is.EqualTo(new[] { "existing warning" }));
         Assert.That(method.GetExtraData<Dictionary<string, int>>(NativeScalarStackStorage.SizesKey), Is.SameAs(sizes));
         Assert.That(method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey), Is.SameAs(buffers));
+        Assert.That(method.GetExtraData<Dictionary<string, List<StackOffset>>>(StackAnalyzer.StackSlotAccessesKey), Is.SameAs(stackAccesses));
     }
 
     [Test]

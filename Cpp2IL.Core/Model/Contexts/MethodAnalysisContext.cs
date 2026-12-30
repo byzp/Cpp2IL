@@ -598,6 +598,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ParameterLocals = [];
         ParameterOperands = [];
         RemoveExtraData(NativeScalarStackStorage.SizesKey);
+        RemoveExtraData(StackAnalyzer.StackSlotAccessesKey);
         RemoveExtraData(NativeStackReturnBuffers.TypesKey);
         RemoveExtraData(NativeStackValueArguments.TypesKey);
         RemoveExtraData(NativeRegisteredExceptionRecovery.PlansKey);

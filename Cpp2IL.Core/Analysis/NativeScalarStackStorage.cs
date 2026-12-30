@@ -26,6 +26,7 @@ internal static class NativeScalarStackStorage
         var sizes = method.GetExtraData<Dictionary<string, int>>(SizesKey);
         var buffers = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey);
         var arguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
+        var stackAccesses = method.GetExtraData<Dictionary<string, List<StackOffset>>>(StackAnalyzer.StackSlotAccessesKey);
         try
         {
             method.AnalysisWarnings = [];
@@ -44,6 +45,7 @@ internal static class NativeScalarStackStorage
             if (sizes == null) method.RemoveExtraData(SizesKey); else method.PutExtraData(SizesKey, sizes);
             if (buffers == null) method.RemoveExtraData(NativeStackReturnBuffers.TypesKey); else method.PutExtraData(NativeStackReturnBuffers.TypesKey, buffers);
             if (arguments == null) method.RemoveExtraData(NativeStackValueArguments.TypesKey); else method.PutExtraData(NativeStackValueArguments.TypesKey, arguments);
+            if (stackAccesses == null) method.RemoveExtraData(StackAnalyzer.StackSlotAccessesKey); else method.PutExtraData(StackAnalyzer.StackSlotAccessesKey, stackAccesses);
         }
     }
     private sealed record Region(int Start, int Size, Register Storage, HashSet<(Instruction, int)>? BoundOperands = null)

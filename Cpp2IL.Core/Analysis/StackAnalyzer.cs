@@ -9,6 +9,7 @@ namespace Cpp2IL.Core.Analysis;
 
 public class StackAnalyzer
 {
+    internal const string StackSlotAccessesKey = "NativeStackSlotAccesses";
     [DebuggerDisplay("Size = {Size}")]
     private class StackState
     {
@@ -939,6 +940,19 @@ public class StackAnalyzer
 
     private static void ReplaceStackWithRegisters(MethodAnalysisContext method)
     {
+        // Keep the physical widths before stack operands become untyped locals.
+        // A later managed-reference storage proof must reject partial or
+        // overlapping accesses, even when a zero initializer inferred Int32.
+        var stackAccesses = new Dictionary<string, List<StackOffset>>();
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        foreach (var slot in instruction.Operands.OfType<StackOffset>())
+        {
+            var name = NameForSlot(slot);
+            if (!stackAccesses.TryGetValue(name, out var accesses)) stackAccesses[name] = accesses = [];
+            accesses.Add(slot);
+        }
+        method.PutExtraData(StackSlotAccessesKey, stackAccesses);
+
         // A local holds a scalar value, while a native stack load consumes only
         // its access-width bits. In particular MOVZX and dword loads must not
         // inherit the sign or high bits of the value saved in the slot.

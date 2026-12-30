@@ -1397,10 +1397,13 @@ public static class LocalVariables
         foreach (var ins in instructions)
         {
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable ptr, AddressOf { Target: LocalVariable target }] }
-                && target.Type == null && !target.IsThis && target.ParameterIndex == null
+                && (target.Type == null || IsIntegerOffsetType(target.Type) || target.Type.FullName == "System.Boolean")
+                && !target.IsThis && target.ParameterIndex == null
                 && !target.Register.IsNativeValueStorage && target.Register.LocalStorageSizeBytes == 0
                 && !target.Register.Name.StartsWith("native_stack_wide_", System.StringComparison.Ordinal)
-                && singleDefs.ContainsKey(ptr) && ptr.Type == null)
+                && singleDefs.ContainsKey(ptr) && (ptr.Type == null
+                    || ptr.Type is ByRefTypeAnalysisContext oldReference && target.Type != null
+                    && NativeMethodInfoDispatchRecovery.SameType(oldReference.ElementType, target.Type)))
             {
                 if (!ptrsByTarget.TryGetValue(target, out var list)) ptrsByTarget[target] = list = [];
                 list.Add(ptr);
@@ -1424,6 +1427,26 @@ public static class LocalVariables
             }
             if (!directDefsOk) continue;
 
+            // An earlier zero initializer can acquire an integer use-site
+            // type before a late recovered reference store is known. Retype
+            // only private storage whose value has no independent uses.
+            var refiningZeroStorage = target.Type != null;
+            if (refiningZeroStorage)
+            {
+                if (method.GetExtraData<Dictionary<string, List<StackOffset>>>(StackAnalyzer.StackSlotAccessesKey) is not { } stackAccesses
+                    || !stackAccesses.TryGetValue(target.Register.Name, out var accesses) || accesses.Count == 0
+                    || !instructions.Any(ins => ReferenceEquals(ins.Destination, target))
+                    || instructions.Any(ins => ins.Destination is LocalVariable other
+                        && other.Register.Name == target.Register.Name && !ReferenceEquals(other, target))) continue;
+                var start = (long)accesses[0].Offset;
+                if (stackAccesses.Values.SelectMany(list => list).Any(slot => slot.Offset < start + ptrSize
+                    && (long)slot.Offset + System.Math.Max(1, slot.WidthBits / 8) > start
+                    && (slot.Offset != start || slot.WidthBits != ptrSize * 8 || slot.IsFloatingPoint))) continue;
+            }
+            if (refiningZeroStorage && instructions.Any(ins => DeadCodeEliminator.UsedLocals(ins).Contains(target)
+                && !(ins is { OpCode: OpCode.Move, Operands: [LocalVariable captured, AddressOf { Target: LocalVariable addressed }] }
+                    && ReferenceEquals(addressed, target) && ptrs.Contains(captured)))) continue;
+
             // Verify EVERY use of every `ptr` in `ptrs` is a zero-offset MemoryOperand `[ptr + 0]`,
             // and collect all typed stored values from `Move [ptr + 0], src`.
             var allUsesOk = true;
@@ -1437,6 +1460,8 @@ public static class LocalVariables
                 if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable mb, Index: null, Scale: 0, Addend: 0, IsLocalStorage: false } stMem, var src] }
                     && ptrs.Contains(mb) && !KeyFunctionRecovery.ReadLocals(src).Any(ptrs.Contains))
                 {
+                    if (refiningZeroStorage && (stMem.WidthBits != ptrSize * 8 || stMem.IsFloatingPoint))
+                    { allUsesOk = false; break; }
                     if (src is Immediate { Value: 0 }) continue;
                     var srcType = src switch
                     {
@@ -1465,9 +1490,12 @@ public static class LocalVariables
                     storedTypes.Add(srcType);
                     continue;
                 }
-                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable lb, Index: null, Scale: 0, Addend: 0, IsLocalStorage: false }] }
+                if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable loaded, MemoryOperand { Base: LocalVariable lb, Index: null, Scale: 0, Addend: 0, IsLocalStorage: false } loadMemory] }
                     && ptrs.Contains(lb))
                 {
+                    if (refiningZeroStorage && (loadMemory.WidthBits != ptrSize * 8 || loadMemory.IsFloatingPoint
+                        || loaded.Type != null && !IsSpecificManagedReferenceType(loaded.Type) && loaded.Type.FullName != "System.Object"))
+                    { allUsesOk = false; break; }
                     continue;
                 }
                 allUsesOk = false;
@@ -1476,7 +1504,8 @@ public static class LocalVariables
             if (!allUsesOk || storedTypes.Count == 0) continue;
 
             TypeAnalysisContext? inferred = null;
-            if (storedTypes.All(IsSpecificManagedReferenceType))
+            if (storedTypes.All(type => IsSpecificManagedReferenceType(type)
+                || refiningZeroStorage && type.FullName == "System.Object"))
             {
                 inferred = storedTypes[0];
                 for (var i = 1; i < storedTypes.Count; i++)
@@ -1487,7 +1516,16 @@ public static class LocalVariables
                 inferred = storedTypes[0];
             }
             if (inferred != null)
-                changed |= SetTypeIfUnknown(target, inferred);
+            {
+                if (refiningZeroStorage)
+                {
+                    if (!IsSpecificManagedReferenceType(inferred) && inferred.FullName != "System.Object") continue;
+                    target.Type = inferred;
+                    foreach (var pointer in ptrs) pointer.Type = new ByRefTypeAnalysisContext(inferred);
+                    changed = true;
+                }
+                else changed |= SetTypeIfUnknown(target, inferred);
+            }
         }
         return changed;
     }

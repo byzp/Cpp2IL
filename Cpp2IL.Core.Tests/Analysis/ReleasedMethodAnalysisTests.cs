@@ -56,6 +56,7 @@ public class ReleasedMethodAnalysisTests
         method.PutExtraData("IlGenerationIssues", new[] { "retained diagnostic" });
         method.AddWarning("retained warning");
         method.ReleaseAnalysisData();
+        Assert.That(method.GetExtraData<Dictionary<string, List<StackOffset>>>(StackAnalyzer.StackSlotAccessesKey), Is.Null);
         return (locals, instructions, storage);
     }
 
@@ -81,6 +82,7 @@ public class ReleasedMethodAnalysisTests
         context.Locals.Add(new LocalVariable("temporary", new Register(null, "temporary")));
         context.ParameterLocals.Add(context.Locals[0]);
         context.ParameterOperands.Add(new Immediate(23));
+        context.PutExtraData(StackAnalyzer.StackSlotAccessesKey, new Dictionary<string, List<StackOffset>> { ["retained"] = [new StackOffset(8) { WidthBits = 64 }] });
         var output = new Output();
         if (exit == "fatal") Assert.Throws<OutOfMemoryException>(() => output.Fill(definition, context));
         else output.Fill(definition, context);
@@ -89,6 +91,7 @@ public class ReleasedMethodAnalysisTests
         Assert.That(context.ParameterOperands, Is.Empty);
         Assert.That(context.ControlFlowGraph, Is.Null);
         Assert.That(context.DominatorInfo, Is.Null);
+        Assert.That(context.GetExtraData<Dictionary<string, List<StackOffset>>>(StackAnalyzer.StackSlotAccessesKey), Is.Null);
         if (exit == "fatal") Assert.That(context.GetExtraData<string>("IlRecoveryStatus"), Is.Null, "resource exhaustion must propagate without producing a recovery stub");
         else Assert.That(context.GetExtraData<string>("IlRecoveryStatus"), Is.EqualTo(exit == "skipped" ? "FrameworkStub" : "ExternalOrAbstract"));
     }
