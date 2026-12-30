@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -96,12 +97,84 @@ public class NativeRegisteredExceptionRecoveryTests
         finally { f.Target.ImplAttributes = savedHelper; f.Constructor.ImplAttributes = savedCtor; }
     }
 
-    [Test]
-    public void AProvenCallHasNoNormalSuccessorAndPreservesExceptionStateInCilAndUnchangedCSharp()
+    [TestCase("factory call")]
+    [TestCase("base constructor")]
+    [TestCase("constructor base call")]
+    [TestCase("public base constructor")]
+    [TestCase("factory hresult")]
+    [TestCase("constructor hresult")]
+    [TestCase("base hresult")]
+    [TestCase("parameter storage")]
+    [TestCase("factory guard")]
+    [TestCase("message guard")]
+    [TestCase("message slot")]
+    [TestCase("missing message")]
+    [TestCase("missing metadata")]
+    [TestCase("wrong allocated type")]
+    [TestCase("unknown initializer")]
+    [TestCase("unknown allocator")]
+    [TestCase("unknown null raiser")]
+    [TestCase("unknown stack reset")]
+    [TestCase("unproven bypass slots")]
+    [TestCase("unproven write barrier")]
+    [TestCase("barrier flag")]
+    [TestCase("barrier bitmap")]
+    [TestCase("barrier edge")]
+    [TestCase("extra constructor effect")]
+    [TestCase("mutable code")]
+    [TestCase("synchronized helper")]
+    [TestCase("synchronized constructor")]
+    [TestCase("synchronized common constructor")]
+    public void AChangedParameterlessFactoryOrPublicConstructorClosureIsRejected(string reason)
+    {
+        var f = new Fixture(13, true); var savedHelper = f.Target.ImplAttributes;
+        var savedCtor = f.Constructor.ImplAttributes; var savedCommon = f.CommonConstructor.ImplAttributes;
+        try
+        {
+            Assert.That(f.Find(), Is.Not.Null, "the complete closure is proved before mutation");
+            if (reason == "factory call") f.Branch(f.Raiser, 3, f.Names.UnderlyingPointer);
+            if (reason == "base constructor") f.Branch(f.FactoryBody, 22, f.Constructor.UnderlyingPointer);
+            if (reason == "constructor base call") f.Branch(f.ConstructorBody, 7, f.Target.UnderlyingPointer);
+            if (reason == "public base constructor") f.Branch(f.BaseConstructorBody!, 6, f.Target.UnderlyingPointer);
+            if (reason == "factory hresult") f.Displacement(f.FactoryBody, 24, 4);
+            if (reason == "constructor hresult") f.Displacement(f.ConstructorBody, 8, 4);
+            if (reason == "base hresult") f.Displacement(f.BaseConstructorBody!, 26, 4);
+            if (reason == "parameter storage") f.Displacement(f.BaseConstructorBody!, 8, 4);
+            if (reason == "factory guard") f.Rip(f.FactoryBody, 7, f.NameFlag);
+            if (reason == "message guard") f.Rip(f.FactoryBody, 18, f.FactoryFlag);
+            if (reason == "message slot") f.Rip(f.FactoryBody, 19, f.TypeSlot);
+            if (reason == "missing message") f.Metadata.Remove(f.MessageSlot);
+            if (reason == "missing metadata") f.Metadata.Remove(f.ThrowSlot);
+            if (reason == "wrong allocated type") f.Metadata[f.TypeSlot] = f.App.SystemTypes.SystemObjectType;
+            if (reason == "unknown initializer") f.InitializerAvailable = false;
+            if (reason == "unknown allocator") f.AllocatorAvailable = false;
+            if (reason == "unknown null raiser") f.NullAvailable = false;
+            if (reason == "unknown stack reset") f.ResetAvailable = false;
+            if (reason == "unproven bypass slots") f.SlotsAvailable = false;
+            if (reason == "unproven write barrier") f.BarrierAvailable = false;
+            if (reason == "barrier flag") f.Rip(f.BaseConstructorBody!, 7, f.BarrierFlag + 4);
+            if (reason == "barrier bitmap") f.Rip(f.BaseConstructorBody!, 12, f.BarrierBitmap + 8);
+            if (reason == "barrier edge") f.Branch(f.BaseConstructorBody!, 24, f.BaseConstructorBody!.Address);
+            if (reason == "extra constructor effect") f.BaseConstructorBody!.Bytes[0] = 0x90;
+            if (reason == "mutable code") f.CodeAvailable = false;
+            if (reason == "synchronized helper") f.Target.ImplAttributes |= MethodImplAttributes.Synchronized;
+            if (reason == "synchronized constructor") f.Constructor.ImplAttributes |= MethodImplAttributes.Synchronized;
+            if (reason == "synchronized common constructor") f.CommonConstructor.ImplAttributes |= MethodImplAttributes.Synchronized;
+            Assert.That(f.Find(), Is.Null);
+        }
+        finally { f.Target.ImplAttributes = savedHelper; f.Constructor.ImplAttributes = savedCtor; f.CommonConstructor.ImplAttributes = savedCommon; }
+    }
+
+    [TestCase(false, "en-US")]
+    [TestCase(true, "en-US")]
+    [TestCase(true, "fr-FR")]
+    [TestCase(true, "zh-CN")]
+    public void AProvenCallHasNoNormalSuccessorAndPreservesExceptionStateInCilAndUnchangedCSharp(bool defaultFactory, string culture)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
             Assert.Ignore("Native comparison requires an x64 host.");
-        var f = new Fixture(13); var plan = f.Find(); Assert.That(plan, Is.Not.Null);
+        using var language = new Language(culture);
+        var f = new Fixture(13, defaultFactory); var plan = f.Find(); Assert.That(plan, Is.Not.Null);
         using var native = f.Native();
         var assembly = new AssemblyDefinition("RegisteredException" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
         var module = new ModuleDefinition("RegisteredException.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0))); assembly.Modules.Add(module);
@@ -160,14 +233,16 @@ public class NativeRegisteredExceptionRecoveryTests
         Assert.That(call.IsNonReturning, Is.False); Assert.That(context.ControlFlowGraph.Instructions, Does.Contain(ret));
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public void AnAllocatedTypeInitializerRequiresTheOriginalAllocatorProof(bool proven)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void AnAllocatedTypeInitializerRequiresTheOriginalAllocatorProof(bool proven, bool defaultFactory)
     {
-        var f = new Fixture(13);
-        var initializer = new InjectedMethodAnalysisContext(f.Factory.ReturnType, ".cctor", f.App.SystemTypes.SystemVoidType,
+        var f = new Fixture(13, defaultFactory); var type = f.Constructor.DeclaringType!;
+        var initializer = new InjectedMethodAnalysisContext(type, ".cctor", f.App.SystemTypes.SystemVoidType,
             MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, []);
-        f.Factory.ReturnType.Methods.Add(initializer);
+        type.Methods.Add(initializer);
         f.AllocatorInitializesClass = proven;
         var plan = f.Find(); Assert.That(plan != null, Is.EqualTo(proven));
         if (plan != null) Assert.That(plan.InitializesAllocatedClass, Is.True);
@@ -199,26 +274,61 @@ public class NativeRegisteredExceptionRecoveryTests
         internal readonly ApplicationAnalysisContext App;
         internal readonly MethodAnalysisContext Target, Factory, Names, Constructor;
         internal readonly Region Raiser, FactoryBody, ConstructorBody, NameBody;
+        internal readonly Region? DefaultConstructorBody, BaseConstructorBody;
+        internal readonly MethodAnalysisContext CommonConstructor;
+        internal readonly bool DefaultFactory;
+        internal readonly ulong BarrierFlag, BarrierBitmap;
         internal readonly Dictionary<ulong, IOperand> Metadata = new();
         internal readonly ulong FactoryFlag, NameFlag, MessageSlot, TypeSlot, ThrowSlot;
         internal readonly int TableOffset;
-        internal bool DataAvailable = true, CodeAvailable = true, InitializerAvailable = true, AllocatorAvailable = true, NullAvailable = true, ResetAvailable = true, AllocatorInitializesClass, SlotsAvailable = true;
+        internal bool DataAvailable = true, CodeAvailable = true, InitializerAvailable = true, AllocatorAvailable = true, NullAvailable = true, ResetAvailable = true, AllocatorInitializesClass, SlotsAvailable = true, BarrierAvailable = true;
         private readonly ulong initializer, allocator, nullRaiser, reset;
-        private readonly Region[] regions;
+        internal readonly Region[] Regions;
 
-        internal Fixture(int argument)
+        internal Fixture(int argument, bool defaultFactory = false)
         {
             App = TestGameLoader.LoadSimple2022Game();
             var helper = App.AssembliesByName["mscorlib"].GetTypeByFullName("System.ThrowHelper")!;
-            Target = helper.Methods.Single(method => method.Name == "ThrowArgumentOutOfRange_IndexException");
-            Factory = helper.Methods.Single(method => method.Name == "GetArgumentOutOfRangeException" && method.Parameters[1].ParameterType.FullName == "System.String");
+            DefaultFactory = defaultFactory;
+            Target = helper.Methods.Single(method => method.Name == (defaultFactory ? "ThrowArgumentOutOfRangeException" : "ThrowArgumentOutOfRange_IndexException") && method.Parameters.Count == 0);
+            Factory = helper.Methods.Single(method => defaultFactory ? method.Name == "CreateArgumentOutOfRangeException" && method.Parameters.Count == 0 : method.Name == "GetArgumentOutOfRangeException" && method.Parameters[1].ParameterType.FullName == "System.String");
             Names = helper.Methods.Single(method => method.Name == "GetArgumentName");
-            Constructor = Factory.ReturnType.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 2 && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.String"));
-            var baseCtor = Factory.ReturnType.BaseType!.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 2 && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.String"));
+            var exceptionType = App.AssembliesByName["mscorlib"].GetTypeByFullName("System.ArgumentOutOfRangeException")!;
+            Constructor = exceptionType.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 2 && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.String"));
+            var baseCtor = exceptionType.BaseType!.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 2 && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.String"));
+            CommonConstructor = defaultFactory ? exceptionType.BaseType.BaseType!.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 1 && method.Parameters[0].ParameterType.FullName == "System.String") : baseCtor;
             var start = Target.UnderlyingPointer + 0x100000;
             initializer = start; allocator = start + 0x100; nullRaiser = start + 0x200; reset = start + 0x300;
             FactoryFlag = start + 0x400; NameFlag = start + 0x408; MessageSlot = start + 0x410; TypeSlot = start + 0x418; ThrowSlot = start + 0x420;
+            BarrierFlag = start + 0x430; BarrierBitmap = start + 0x440;
             MetadataInitializationFlagRecovery.Install(App, [FactoryFlag, NameFlag]); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(App);
+            if (defaultFactory)
+            {
+                Raiser = new Region(Target.UnderlyingPointer, Hex("40534883ec2033c9e823000000488d0dcc55be02488bd8e854a234fb488bd0488bcbe849a434fb"));
+                FactoryBody = new Region(Factory.UnderlyingPointer, Hex("40534883ec20803df2aeef02007518488d0d3248b902e865c535fbf0830c2400c605d8aeef0201488b0d1a48b902e8ddba33fb488bd84885c07443803dcaa6ef02007518488d0dad11be02e830c535fbf0830c2400c605b0a6ef0201488b159511be024533c0488bcbe8621effff488bc3c74360021513804883c4205bc3e8fda334fb"));
+                var defaultCtor = exceptionType.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 0);
+                DefaultConstructorBody = new Region(defaultCtor.UnderlyingPointer, Hex("40534883ec20803def67ff0200488bd97518488d0dcfd2cd02e8528645fbf0830c2400c605d267ff0201488b15b7d2cd024533c0488bcbe884df0e00c74360021513804883c4205bc3"));
+                ConstructorBody = new Region(Constructor.UnderlyingPointer, (byte[])NativeRegisteredExceptionRecovery.ConstructorTemplate.Clone());
+                BaseConstructorBody = new Region(baseCtor.UnderlyingPointer, Hex("48895c2408574883ec20498bd8488bf94533c0e838e40e00833dd9b6fd02004c8d8790000000498918743649c1e80c488d0d5a1005034181e0ffff1f00418bc048c1e8064183e03f488d14c10f0d0a90488b02488bc84c0fabc1f0480fb10a75ef488b5c2430c74760570007804883c4205fc3"));
+                NameBody = new Region(Names.UnderlyingPointer, []);
+                Regions = [Raiser, FactoryBody, ConstructorBody, DefaultConstructorBody, BaseConstructorBody];
+                Branch(Raiser, 3, Factory.UnderlyingPointer); Rip(Raiser, 4, ThrowSlot); Branch(Raiser, 6, initializer); Branch(Raiser, 9, reset);
+                Rip(FactoryBody, 2, FactoryFlag); Rip(FactoryBody, 4, TypeSlot); Branch(FactoryBody, 5, initializer); Rip(FactoryBody, 7, FactoryFlag);
+                Rip(FactoryBody, 8, TypeSlot); Branch(FactoryBody, 9, allocator);
+                Rip(FactoryBody, 13, NameFlag); Rip(FactoryBody, 15, MessageSlot); Branch(FactoryBody, 16, initializer); Rip(FactoryBody, 18, NameFlag);
+                Rip(FactoryBody, 19, MessageSlot); Branch(FactoryBody, 22, CommonConstructor.UnderlyingPointer); Branch(FactoryBody, 28, nullRaiser);
+                Rip(DefaultConstructorBody, 2, NameFlag); Rip(DefaultConstructorBody, 5, MessageSlot); Branch(DefaultConstructorBody, 6, initializer); Rip(DefaultConstructorBody, 8, NameFlag);
+                Rip(DefaultConstructorBody, 9, MessageSlot); Branch(DefaultConstructorBody, 12, CommonConstructor.UnderlyingPointer);
+                Branch(ConstructorBody, 7, baseCtor.UnderlyingPointer); Branch(BaseConstructorBody, 6, CommonConstructor.UnderlyingPointer);
+                Rip(BaseConstructorBody, 7, BarrierFlag); Rip(BaseConstructorBody, 12, BarrierBitmap);
+                var result = App.SystemTypes.SystemExceptionType.Fields.Single(field => field.Name is "_HResult" or "m_HResult");
+                var param = exceptionType.BaseType.Fields.Single(field => field.Name is "_paramName" or "m_paramName");
+                Displacement(FactoryBody, 24, result.Offset - 0x60); Displacement(DefaultConstructorBody, 13, result.Offset - 0x60);
+                Displacement(ConstructorBody, 8, result.Offset - 0x60); Displacement(BaseConstructorBody, 26, result.Offset - 0x60);
+                Displacement(BaseConstructorBody, 8, param.Offset - 0x90);
+                Metadata[MessageSlot] = new StringLiteral("original message\0中文"); Metadata[TypeSlot] = exceptionType; Metadata[ThrowSlot] = Target;
+                return;
+            }
             Raiser = new Region(Target.UnderlyingPointer, (byte[])NativeRegisteredExceptionRecovery.RaiserTemplate.Clone());
             FactoryBody = new Region(Factory.UnderlyingPointer, (byte[])NativeRegisteredExceptionRecovery.FactoryTemplate.Clone());
             ConstructorBody = new Region(Constructor.UnderlyingPointer, (byte[])NativeRegisteredExceptionRecovery.ConstructorTemplate.Clone());
@@ -230,7 +340,7 @@ public class NativeRegisteredExceptionRecoveryTests
             TableOffset = leafOffset + leaf.Length * 24;
             NameBody = new Region(Names.UnderlyingPointer, namePrefix.Concat(Enumerable.Range(0, 25).SelectMany(_ => init)).Concat(dispatch)
                 .Concat(Enumerable.Range(0, 24).SelectMany(_ => leaf)).Concat(new byte[24 * 4]).ToArray());
-            regions = [Raiser, FactoryBody, ConstructorBody, NameBody];
+            Regions = [Raiser, FactoryBody, ConstructorBody, NameBody];
             Rip(Raiser, 2, MessageSlot); Branch(Raiser, 3, initializer); Displacement(Raiser, 6, argument - 13);
             Branch(Raiser, 7, Factory.UnderlyingPointer); Rip(Raiser, 8, ThrowSlot); Branch(Raiser, 10, initializer); Branch(Raiser, 13, reset);
             Rip(FactoryBody, 4, FactoryFlag); Rip(FactoryBody, 8, TypeSlot); Branch(FactoryBody, 9, initializer); Rip(FactoryBody, 11, FactoryFlag);
@@ -262,11 +372,12 @@ public class NativeRegisteredExceptionRecoveryTests
                 address => Metadata.TryGetValue(address, out var operand) ? operand : null,
                 address => MetadataInitializationFlagRecovery.GetField(App, address), address => InitializerAvailable && address == initializer,
                 address => AllocatorAvailable && address == allocator, address => NullAvailable && address == nullRaiser, address => ResetAvailable && address == reset,
-                _ => AllocatorInitializesClass, _ => SlotsAvailable ? Metadata.Keys.ToArray() : null));
+                _ => AllocatorInitializesClass, _ => SlotsAvailable ? Metadata.Keys.ToArray() : null,
+                (flag, bitmap) => BarrierAvailable && flag == BarrierFlag && bitmap == BarrierBitmap));
         private byte[]? Read(ulong address, int length)
         {
             if (!CodeAvailable) return null;
-            var region = regions.FirstOrDefault(region => address >= region.Address && address - region.Address <= (ulong)region.Bytes.Length && (ulong)length <= (ulong)region.Bytes.Length - (address - region.Address));
+            var region = Regions.FirstOrDefault(region => address >= region.Address && address - region.Address <= (ulong)region.Bytes.Length && (ulong)length <= (ulong)region.Bytes.Length - (address - region.Address));
             return region?.Bytes.AsSpan((int)(address - region.Address), length).ToArray();
         }
         internal void Rip(Region region, int index, ulong target) => Patch(region, index, target, true);
@@ -308,13 +419,15 @@ public class NativeRegisteredExceptionRecoveryTests
         private readonly byte[] initial = new byte[0x800];
         internal NativeClosure(Fixture f, ulong initializer, ulong allocator, ulong nullRaiser, ulong reset)
         {
-            var baseCtor = f.Factory.ReturnType.BaseType!.Methods.Single(method => method.Name == ".ctor" && method.Parameters.Count == 2
-                && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.String"));
+            var baseCtor = f.CommonConstructor;
             messageOffset = f.App.SystemTypes.SystemExceptionType.Fields.Single(field => field.Name is "_message" or "m_message").Offset;
-            paramOffset = f.Factory.ReturnType.BaseType.Fields.Single(field => field.Name is "_paramName" or "m_paramName").Offset;
+            paramOffset = f.Constructor.DeclaringType!.BaseType!.Fields.Single(field => field.Name is "_paramName" or "m_paramName").Offset;
             hresultOffset = f.App.SystemTypes.SystemExceptionType.Fields.Single(field => field.Name is "_HResult" or "m_HResult").Offset;
             mapping[f.Target.UnderlyingPointer] = 0; mapping[f.Factory.UnderlyingPointer] = 0x100;
             mapping[f.Names.UnderlyingPointer] = 0x300; mapping[f.Constructor.UnderlyingPointer] = 0x800;
+            if (f.DefaultConstructorBody is { } defaultCtor) mapping[defaultCtor.Address] = 0x300;
+            if (f.BaseConstructorBody is { } publicBase) mapping[publicBase.Address] = 0x600;
+            mapping[f.BarrierFlag] = DataOffset + 0x80; mapping[f.BarrierBitmap] = DataOffset + 0x100;
             mapping[baseCtor.UnderlyingPointer] = 0x880; mapping[initializer] = 0x900; mapping[allocator] = 0x910;
             mapping[reset] = 0x920; mapping[nullRaiser] = 0x930;
             mapping[f.FactoryFlag] = DataOffset; mapping[f.NameFlag] = DataOffset + 8;
@@ -322,7 +435,7 @@ public class NativeRegisteredExceptionRecoveryTests
             var slot = DataOffset + 48;
             foreach (var address in f.Metadata.Keys.Where(address => !mapping.ContainsKey(address))) { mapping[address] = slot; slot += 8; }
             var program = Enumerable.Repeat((byte)0xcc, 0xa00).ToArray();
-            foreach (var region in new[] { f.Raiser, f.FactoryBody, f.ConstructorBody, f.NameBody })
+            foreach (var region in f.Regions)
             {
                 var copied = (byte[])region.Bytes.Clone(); var limit = ReferenceEquals(region, f.NameBody) ? f.TableOffset : copied.Length;
                 var decoder = Decoder.Create(64, new ByteArrayCodeReader(copied)); decoder.IP = region.Address;
@@ -344,7 +457,8 @@ public class NativeRegisteredExceptionRecoveryTests
             // The native raiser has no return. The controlled Raise boundary
             // returns only to this test-only epilogue after the original call.
             Hex("4883c4205bc3").CopyTo(program, f.Raiser.Bytes.Length);
-            var ctor = Hex("488991000000004c898100000000c3"); BitConverter.GetBytes(messageOffset).CopyTo(ctor, 3); BitConverter.GetBytes(paramOffset).CopyTo(ctor, 10);
+            var ctor = Hex(f.DefaultFactory ? "48899100000000c3" : "488991000000004c898100000000c3");
+            BitConverter.GetBytes(messageOffset).CopyTo(ctor, 3); if (!f.DefaultFactory) BitConverter.GetBytes(paramOffset).CopyTo(ctor, 10);
             ctor.CopyTo(program, 0x880); Hex("488b01c3").CopyTo(program, 0x900);
             var allocate = Hex("488d0500000000c3"); BitConverter.GetBytes(ObjectOffset - 0x917).CopyTo(allocate, 3); allocate.CopyTo(program, 0x910);
             Hex("488bc1c3").CopyTo(program, 0x920); Hex("4831c0c3").CopyTo(program, 0x930);
@@ -361,17 +475,17 @@ public class NativeRegisteredExceptionRecoveryTests
                 if (mapping.TryGetValue(address, out var result)) return result;
                 if (address >= current.Address && address < current.Address + (ulong)current.Bytes.Length)
                     return mapping[current.Address] + (int)(address - current.Address);
-                var owner = new[] { f.Raiser, f.FactoryBody, f.ConstructorBody, f.NameBody }.Single(region => address >= region.Address && address < region.Address + (ulong)region.Bytes.Length);
+                var owner = f.Regions.Single(region => address >= region.Address && address < region.Address + (ulong)region.Bytes.Length);
                 return mapping[owner.Address] + (int)(address - owner.Address);
             }
         }
-        internal (string ParamName, string Message, int HResult, byte FactoryFlag, byte NameFlag) Run(byte factoryFlag, byte nameFlag, NativeRegisteredExceptionRecovery.Plan plan)
+        internal (string? ParamName, string Message, int HResult, byte FactoryFlag, byte NameFlag) Run(byte factoryFlag, byte nameFlag, NativeRegisteredExceptionRecovery.Plan plan)
         {
             var before = (byte[])initial.Clone(); before[0] = factoryFlag; before[8] = nameFlag;
             Marshal.Copy(before, 0, cpu.CodeAddress + DataOffset, before.Length);
             var result = run(); Assert.That(result, Is.EqualTo(cpu.CodeAddress + ObjectOffset));
             var name = Marshal.ReadIntPtr(result, paramOffset); var message = Marshal.ReadIntPtr(result, messageOffset);
-            Assert.That(name, Is.EqualTo(cpu.CodeAddress + NamesOffset + int.Parse(plan.ParamName.Substring(4)) * 16));
+            Assert.That(name, Is.EqualTo(plan.ParamName == null ? 0 : cpu.CodeAddress + NamesOffset + int.Parse(plan.ParamName.Substring(4)) * 16));
             Assert.That(message, Is.EqualTo(cpu.CodeAddress + MessageOffset));
             var after = new byte[before.Length]; Marshal.Copy(cpu.CodeAddress + DataOffset, after, 0, after.Length);
             var expected = (byte[])before.Clone(); expected[0] = factoryFlag == 0 ? (byte)1 : factoryFlag; expected[8] = nameFlag == 0 ? (byte)1 : nameFlag;
@@ -379,10 +493,16 @@ public class NativeRegisteredExceptionRecoveryTests
             BitConverter.GetBytes((long)name).CopyTo(expected, ObjectOffset - DataOffset + paramOffset);
             BitConverter.GetBytes(unchecked((int)0x80131502)).CopyTo(expected, ObjectOffset - DataOffset + hresultOffset);
             Assert.That(after, Is.EqualTo(expected), "all native storage outside the exact exception fields and two zero guards is unchanged");
-            return (Marshal.PtrToStringUni(name, plan.ParamName.Length)!, Marshal.PtrToStringUni(message, plan.Message.Length)!, Marshal.ReadInt32(result, hresultOffset), after[0], after[8]);
+            return (plan.ParamName == null ? null : Marshal.PtrToStringUni(name, plan.ParamName.Length), Marshal.PtrToStringUni(message, plan.Message.Length)!, Marshal.ReadInt32(result, hresultOffset), after[0], after[8]);
         }
         public void Dispose() => cpu.Dispose();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate nint NativeRun();
+    }
+    private sealed class Language : IDisposable
+    {
+        private readonly CultureInfo saved = CultureInfo.CurrentUICulture;
+        internal Language(string name) => CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(name);
+        public void Dispose() => CultureInfo.CurrentUICulture = saved;
     }
     private sealed record Region(ulong Address, byte[] Bytes);
     private static byte[] Hex(string text) => Convert.FromHexString(text);

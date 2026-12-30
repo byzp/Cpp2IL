@@ -31,13 +31,13 @@ namespace Cpp2IL.Core.Analysis;
 internal static class NativeRegisteredExceptionRecovery
 {
     internal const string PlansKey = "NativeRegisteredExceptionPlans";
-    internal sealed record Plan(MethodAnalysisContext Target, MethodAnalysisContext Constructor, string ParamName, string Message,
+    internal sealed record Plan(MethodAnalysisContext Target, MethodAnalysisContext Constructor, string? ParamName, string Message,
         FieldAnalysisContext FactoryGuard, FieldAnalysisContext NameGuard, int NameInitializationCount, bool InitializesAllocatedClass);
     internal sealed record Evidence(Func<ulong, int, byte[]?> Code, Func<ulong, int, byte[]?> Data,
         Func<ulong, IOperand?> Metadata, Func<ulong, FieldAnalysisContext?> Guard,
         Func<ulong, bool> Initializer, Func<ulong, bool> Allocator,
         Func<ulong, bool> NullRaiser, Func<ulong, bool> StackReset, Func<ulong, bool> AllocatorInitializesClass,
-        Func<ulong, IReadOnlyCollection<ulong>?> InitializedSlots);
+        Func<ulong, IReadOnlyCollection<ulong>?> InitializedSlots, Func<ulong, ulong, bool>? WriteBarrier = null);
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<MethodAnalysisContext, Plan?>> Cache = new();
 
     internal static void Run(MethodAnalysisContext context, Func<MethodAnalysisContext, Plan?>? find = null)
@@ -86,9 +86,8 @@ internal static class NativeRegisteredExceptionRecovery
             .CreateMemberReference("MemoryBarrier", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
         // Each dead metadata initialization retains its publication fence,
         // followed by the native explicit locked-zero fence when present.
-        il.Add(CilOpCodes.Call, barrier); // the helper's message metadata load
+        if (plan.ParamName != null) il.Add(CilOpCodes.Call, barrier); // the indexed helper's message metadata load
         Guard(plan.FactoryGuard, 1);
-        Guard(plan.NameGuard, plan.NameInitializationCount);
         if (plan.InitializesAllocatedClass)
         {
             il.Add(CilOpCodes.Ldtoken, plan.Constructor.DeclaringType!.ToTypeSignature().ToTypeDefOrRef());
@@ -97,7 +96,10 @@ internal static class NativeRegisteredExceptionRecovery
                     [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
             il.Add(CilOpCodes.Call, initializer);
         }
-        il.Add(CilOpCodes.Ldstr, plan.ParamName); il.Add(CilOpCodes.Ldstr, plan.Message);
+        Guard(plan.NameGuard, plan.NameInitializationCount);
+        if (plan.ParamName == null) il.Add(CilOpCodes.Ldnull);
+        else il.Add(CilOpCodes.Ldstr, plan.ParamName);
+        il.Add(CilOpCodes.Ldstr, plan.Message);
         il.Add(CilOpCodes.Newobj, plan.Constructor.ToMethodDescriptor());
         il.Add(CilOpCodes.Call, barrier); // the throw's hidden metadata load
         il.Add(CilOpCodes.Throw);
@@ -128,7 +130,9 @@ internal static class NativeRegisteredExceptionRecovery
                 && ThrowHelperRecovery.MatchesStackResetLayout(app.SystemTypes.SystemExceptionType, reset),
             address => X86ObjectAllocatorInitialization.Prove(app, address),
             address => MetadataInitializationFlagRecovery.GetField(app, address) is { } guard
-                ? MetadataInitializationFlagRecovery.GetProvenSlotsForFlag(app, guard) : null));
+                ? MetadataInitializationFlagRecovery.GetProvenSlotsForFlag(app, guard) : null,
+            (flag, bitmap) => WriteBarrierRecovery.GetBarrierInfo(app) is { FlagAddress: not 0, BitmapAddress: not 0 } barrier
+                && flag == barrier.FlagAddress && bitmap == barrier.BitmapAddress));
 
         byte[]? ReadCode(ulong address, int length)
         {
@@ -160,8 +164,9 @@ internal static class NativeRegisteredExceptionRecovery
         var app = target.AppContext;
         if (!ValidMethod(target) || !target.IsStatic || !target.IsVoid || target.Parameters.Count != 0
             || target.DeclaringType?.DeclaringAssembly.Name != "mscorlib"
-            || target.DeclaringType.Methods.Any(method => method.Name == ".cctor")
-            || Read(target.UnderlyingPointer, RaiserTemplate.Length) is not { } raiser
+            || target.DeclaringType.Methods.Any(method => method.Name == ".cctor")) return null;
+        if (FindDefault(target, evidence) is { } defaultPlan) return defaultPlan;
+        if (Read(target.UnderlyingPointer, RaiserTemplate.Length) is not { } raiser
             || !Match(raiser, Raiser, instruction => instruction.Code == Code.Lea_r32_m)
             || !evidence.Initializer(raiser[3].NearBranchTarget) || !evidence.Initializer(raiser[10].NearBranchTarget)
             || !evidence.StackReset(raiser[13].NearBranchTarget)
@@ -212,6 +217,69 @@ internal static class NativeRegisteredExceptionRecovery
             var matches = methods.Where(ValidMethod).ToArray(); return matches.Length == 1 ? matches[0] : null;
         }
         FieldAnalysisContext? ValidGuard(ulong address) => Guard(evidence.Guard(address));
+    }
+
+    private static Plan? FindDefault(MethodAnalysisContext target, Evidence evidence)
+    {
+        var app = target.AppContext;
+        // The parameterless factory embeds an image literal. Calling the host's
+        // parameterless constructor would instead choose a localized message.
+        // Prove that the public two-string constructor differs only by writing
+        // a null parameter name into the newly allocated, zeroed exception.
+        if (Read(target.UnderlyingPointer, DefaultRaiserTemplate.Length) is not { } raiser
+            || !Match(raiser, DefaultRaiser)
+            || !evidence.Initializer(raiser[6].NearBranchTarget) || !evidence.StackReset(raiser[9].NearBranchTarget)
+            || evidence.Metadata(raiser[4].IPRelativeMemoryAddress) is not MethodAnalysisContext
+            || MethodAt(raiser[3].NearBranchTarget) is not { IsStatic: true, ReturnType.FullName: "System.Exception", Parameters.Count: 0 } factory
+            || !ReferenceEquals(factory.DeclaringType, target.DeclaringType)
+            || Read(factory.UnderlyingPointer, DefaultFactoryTemplate.Length) is not { } body
+            || !Match(body, DefaultFactory, instruction => instruction.Code == Code.Mov_rm32_imm32)
+            || !evidence.Initializer(body[5].NearBranchTarget) || !evidence.Initializer(body[16].NearBranchTarget)
+            || !evidence.Allocator(body[9].NearBranchTarget) || !evidence.NullRaiser(body[28].NearBranchTarget)
+            || evidence.Metadata(body[4].IPRelativeMemoryAddress) is not TypeAnalysisContext { FullName: "System.ArgumentOutOfRangeException" } exceptionType
+            || !ReferenceEquals(evidence.Metadata(body[8].IPRelativeMemoryAddress), exceptionType)
+            || !CanInitializeHierarchy(exceptionType, evidence.AllocatorInitializesClass(body[9].NearBranchTarget))
+            || Guard(evidence.Guard(body[2].IPRelativeMemoryAddress)) is not { } factoryGuard
+            || body[7].IPRelativeMemoryAddress != body[2].IPRelativeMemoryAddress
+            || evidence.InitializedSlots(body[2].IPRelativeMemoryAddress)?.Contains(body[4].IPRelativeMemoryAddress) != true
+            || Guard(evidence.Guard(body[13].IPRelativeMemoryAddress)) is not { } messageGuard
+            || body[18].IPRelativeMemoryAddress != body[13].IPRelativeMemoryAddress
+            || body[19].IPRelativeMemoryAddress != body[15].IPRelativeMemoryAddress
+            || evidence.InitializedSlots(body[13].IPRelativeMemoryAddress)?.Contains(body[15].IPRelativeMemoryAddress) != true
+            || evidence.Metadata(body[15].IPRelativeMemoryAddress) is not StringLiteral message
+            || MethodAt(body[22].NearBranchTarget) is not { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters.Count: 1 } commonCtor
+            || !ReferenceEquals(commonCtor.DeclaringType, exceptionType.BaseType?.BaseType)
+            || commonCtor.Parameters[0].ParameterType.FullName != "System.String") return null;
+        var hresult = app.SystemTypes.SystemExceptionType.Fields.SingleOrDefault(field => field.Name is "_HResult" or "m_HResult");
+        var paramName = exceptionType.BaseType!.Fields.SingleOrDefault(field => field.Name is "_paramName" or "m_paramName");
+        var constructors = exceptionType.Methods.Where(method => method.Name == ".ctor" && !method.IsStatic && method.IsVoid
+            && method.Parameters.Select(parameter => parameter.ParameterType.FullName).SequenceEqual(new[] { "System.String", "System.String" })).ToArray();
+        if (hresult is not { IsStatic: false, FieldType.FullName: "System.Int32" }
+            || paramName is not { IsStatic: false, FieldType.FullName: "System.String" }
+            || body[24].MemoryDisplacement64 != (ulong)hresult.Offset
+            || constructors is not [{ Visibility: MethodAttributes.Public } constructor] || !ValidMethod(constructor)
+            || Read(constructor.UnderlyingPointer, ConstructorTemplate.Length) is not { } ctor
+            || !Match(ctor, Constructor, instruction => instruction.Code == Code.Mov_rm32_imm32)
+            || ctor[8].MemoryDisplacement64 != (ulong)hresult.Offset
+            || MethodAt(ctor[7].NearBranchTarget) is not { Name: ".ctor", IsStatic: false, IsVoid: true, Parameters.Count: 2 } baseCtor
+            || !ReferenceEquals(baseCtor.DeclaringType, exceptionType.BaseType)
+            || baseCtor.Parameters.Any(parameter => parameter.ParameterType.FullName != "System.String")
+            || Read(baseCtor.UnderlyingPointer, BaseConstructorTemplate.Length) is not { } baseBody
+            || !Match(baseBody, BaseConstructor, instruction => instruction.Code == Code.Mov_rm32_imm32
+                || instruction.Code == Code.Lea_r64_m && instruction.MemoryBase == Iced.Intel.Register.RDI)
+            || baseBody[6].NearBranchTarget != commonCtor.UnderlyingPointer
+            || baseBody[8].MemoryDisplacement64 != (ulong)paramName.Offset
+            || baseBody[26].MemoryDisplacement64 != (ulong)hresult.Offset
+            || evidence.WriteBarrier?.Invoke(baseBody[7].IPRelativeMemoryAddress, baseBody[12].IPRelativeMemoryAddress) != true) return null;
+        return new Plan(target, constructor, null, message.Value, factoryGuard, messageGuard, 1,
+            evidence.AllocatorInitializesClass(body[9].NearBranchTarget));
+
+        List<NativeInstruction>? Read(ulong address, int length) => evidence.Code(address, length) is { Length: var count } bytes && count == length ? Decode(bytes, address) : null;
+        MethodAnalysisContext? MethodAt(ulong address)
+        {
+            if (!app.MethodsByAddress.TryGetValue(address, out var methods)) return null;
+            var matches = methods.Where(ValidMethod).ToArray(); return matches.Length == 1 ? matches[0] : null;
+        }
     }
 
     private static (string Text, FieldAnalysisContext Guard, int Count)? ReadNames(ulong address, int argument, Evidence evidence,
@@ -305,6 +373,9 @@ internal static class NativeRegisteredExceptionRecovery
     internal static readonly byte[] RaiserTemplate = Hex("40534883ec20488d0db358ba02e89e9734fb4533c0488bd0418d480de84fffffff488d0d604dbe02488bd8e8809734fb488bd0488bcbe8759934fb");
     internal static readonly byte[] FactoryTemplate = Hex("48895c24084889742410574883ec20803deda4ef0200488bfa8bd97518488d0d243eb902e857bb35fbf0830c2400c605cea4ef020133d28bcbe8d2060000488b0d033eb902488bf0e8c3b033fb488bd84885c0742b4533c94c8bc6488bd7488bc8e81a30f0ff488b742438488bc3c7436002151380488b5c24304883c4205fc3e8fb9934fb");
     internal static readonly byte[] ConstructorTemplate = Hex("40534883ec20498bc04533c94c8bc2488bd9488bd0e8a6faffffc74360021513804883c4205bc3");
+    private static readonly byte[] DefaultRaiserTemplate = Hex("40534883ec2033c9e823000000488d0dcc55be02488bd8e854a234fb488bd0488bcbe849a434fb");
+    private static readonly byte[] DefaultFactoryTemplate = Hex("40534883ec20803df2aeef02007518488d0d3248b902e865c535fbf0830c2400c605d8aeef0201488b0d1a48b902e8ddba33fb488bd84885c07443803dcaa6ef02007518488d0dad11be02e830c535fbf0830c2400c605b0a6ef0201488b159511be024533c0488bcbe8621effff488bc3c74360021513804883c4205bc3e8fda334fb");
+    private static readonly byte[] BaseConstructorTemplate = Hex("48895c2408574883ec20498bd8488bf94533c0e838e40e00833dd9b6fd02004c8d8790000000498918743649c1e80c488d0d5a1005034181e0ffff1f00418bc048c1e8064183e03f488d14c10f0d0a90488b02488bc84c0fabc1f0480fb10a75ef488b5c2430c74760570007804883c4205fc3");
     private static readonly byte[] NamePrefixTemplate = Hex("40534883ec20803deb9def02004863d90f85b0010000");
     private static readonly byte[] NameInitializeTemplate = Hex("488d0da340b902e84eb435fbf0830c2400");
     private static readonly byte[] NameDispatchTemplate = Hex("c605329cef020183fb170f874b010000488d15ca87f1fa8b8c9a94790e054803caffe1");
@@ -312,6 +383,9 @@ internal static class NativeRegisteredExceptionRecovery
     private static readonly List<NativeInstruction> Raiser = Decode(RaiserTemplate);
     private static readonly List<NativeInstruction> Factory = Decode(FactoryTemplate);
     private static readonly List<NativeInstruction> Constructor = Decode(ConstructorTemplate);
+    private static readonly List<NativeInstruction> DefaultRaiser = Decode(DefaultRaiserTemplate);
+    private static readonly List<NativeInstruction> DefaultFactory = Decode(DefaultFactoryTemplate);
+    private static readonly List<NativeInstruction> BaseConstructor = Decode(BaseConstructorTemplate);
     private static readonly List<NativeInstruction> NamePrefix = Decode(NamePrefixTemplate);
     private static readonly List<NativeInstruction> NameInitialize = Decode(NameInitializeTemplate);
     private static readonly List<NativeInstruction> NameDispatch = Decode(NameDispatchTemplate);
