@@ -45,6 +45,8 @@ public static class CSharpMetadataRestorer
             CSharpArrayInitializerData.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         if (preserveMethodBodies)
             CSharpAutomaticPropertyStorage.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
+        if (preserveMethodBodies)
+            CSharpEventStorage.Restore(modules, report);
         var uniqueTypes = modules.SelectMany(m => m.GetAllTypes()).GroupBy(t => t.FullName)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var sourceNames = modules.Select(m => m.Assembly!.Name!.ToString())
