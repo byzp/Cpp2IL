@@ -7,8 +7,8 @@ using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
-// Preserve the null-fault timing of a direct call when C# will invoke an
-// instance accessor. Facts refer to the current value of a local, including
+// Preserve null-fault timing and prove zero reference bits on guarded paths.
+// Facts refer to the current value of a local, including
 // the parallel copies left by SSA destruction, rather than a global origin.
 internal static class NonNullReceiverProof
 {
@@ -17,24 +17,33 @@ internal static class NonNullReceiverProof
     private sealed class State
     {
         internal readonly HashSet<LocalVariable> NonNull = [];
+        internal readonly HashSet<LocalVariable> Null = [];
         internal readonly Dictionary<LocalVariable, Predicate> Predicates = [];
         internal State Copy()
         {
             var result = new State(); result.NonNull.UnionWith(NonNull);
+            result.Null.UnionWith(Null);
             foreach (var pair in Predicates) result.Predicates.Add(pair.Key, pair.Value);
             return result;
         }
-        internal bool Same(State other) => NonNull.SetEquals(other.NonNull) && Predicates.Count == other.Predicates.Count
+        internal bool Same(State other) => NonNull.SetEquals(other.NonNull) && Null.SetEquals(other.Null) && Predicates.Count == other.Predicates.Count
             && Predicates.All(pair => other.Predicates.TryGetValue(pair.Key, out var predicate) && pair.Value == predicate);
         internal void Intersect(State other)
         {
             NonNull.IntersectWith(other.NonNull);
+            Null.IntersectWith(other.Null);
             foreach (var pair in Predicates.ToArray())
                 if (!other.Predicates.TryGetValue(pair.Key, out var predicate) || pair.Value != predicate) Predicates.Remove(pair.Key);
         }
     }
 
     internal static bool Prove(MethodAnalysisContext context, Instruction call, LocalVariable receiver)
+        => ProveValue(context, call, receiver, false);
+
+    internal static bool ProveNull(MethodAnalysisContext context, Instruction instruction, LocalVariable value)
+        => ProveValue(context, instruction, value, true);
+
+    private static bool ProveValue(MethodAnalysisContext context, Instruction call, LocalVariable receiver, bool proveNull)
     {
         var graph = context.ControlFlowGraph!;
         if (!IsReference(receiver)) return false;
@@ -60,7 +69,7 @@ internal static class NonNullReceiverProof
         var before = Input(at);
         foreach (var instruction in at.Instructions)
         {
-            if (ReferenceEquals(instruction, call)) return before.NonNull.Contains(receiver);
+            if (ReferenceEquals(instruction, call)) return (proveNull ? before.Null : before.NonNull).Contains(receiver);
             Transfer(instruction, before);
         }
         return false;
@@ -80,8 +89,14 @@ internal static class NonNullReceiverProof
                     var target = destination is Block direct ? direct : destination is Instruction instruction ? graph.FindBlockByInstruction(instruction) : null;
                     if (target != null && predecessor.Successors.Contains(target))
                     {
-                        if ((target == block) != predicate.IsNull) edge.NonNull.Add(predicate.Value);
-                        else edge.NonNull.Remove(predicate.Value);
+                        if ((target == block) != predicate.IsNull)
+                        {
+                            edge.NonNull.Add(predicate.Value); edge.Null.Remove(predicate.Value);
+                        }
+                        else
+                        {
+                            edge.Null.Add(predicate.Value); edge.NonNull.Remove(predicate.Value);
+                        }
                     }
                 }
                 if (merged == null) merged = edge;
@@ -103,9 +118,16 @@ internal static class NonNullReceiverProof
                 _ => false,
             };
             var predicate = PredicateFor(instruction, state);
+            var isNull = instruction switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] } => true,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable source] } => state.Null.Contains(source),
+                { OpCode: OpCode.CastClass, Operands: [_, _, LocalVariable source] } => state.Null.Contains(source),
+                _ => false,
+            };
             if (destination != null)
             {
-                state.NonNull.Remove(destination); state.Predicates.Remove(destination);
+                state.NonNull.Remove(destination); state.Null.Remove(destination); state.Predicates.Remove(destination);
                 // A saved comparison describes the old receiver value. It
                 // cannot establish a fact after that local is overwritten.
                 foreach (var pair in state.Predicates.Where(pair => ReferenceEquals(pair.Value.Value, destination)).ToArray())
@@ -113,13 +135,20 @@ internal static class NonNullReceiverProof
                 if (!escaped.Contains(destination))
                 {
                     if (nonNull && IsReference(destination)) state.NonNull.Add(destination);
+                    if (isNull && IsReference(destination)) state.Null.Add(destination);
                     if (predicate != null && !ReferenceEquals(predicate.Value, destination)) state.Predicates[destination] = predicate;
                 }
             }
             if (instruction is { OpCode: OpCode.NullCheck, Operands: [LocalVariable checkedValue] }
-                && IsReference(checkedValue) && !escaped.Contains(checkedValue)) state.NonNull.Add(checkedValue);
+                && IsReference(checkedValue) && !escaped.Contains(checkedValue))
+            {
+                state.NonNull.Add(checkedValue); state.Null.Remove(checkedValue);
+            }
             if (instruction is { OpCode: OpCode.Move, Operands: [_, FieldReference { Field.IsStatic: false, Local: LocalVariable owner }] }
-                && !ReferenceEquals(destination, owner) && IsReference(owner) && !escaped.Contains(owner)) state.NonNull.Add(owner);
+                && !ReferenceEquals(destination, owner) && IsReference(owner) && !escaped.Contains(owner))
+            {
+                state.NonNull.Add(owner); state.Null.Remove(owner);
+            }
         }
 
         Predicate? PredicateFor(Instruction instruction, State state)
@@ -134,7 +163,15 @@ internal static class NonNullReceiverProof
             if (instruction is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate comparisonWidth, Immediate { Value: (int)IntegerFlag.Zero }] }
                 && comparisonWidth.Value == context.AppContext.Binary.PointerSizeBytes * 8) return ZeroComparison(a, b, true);
             if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var comparedLeft, var comparedRight] })
-                return ZeroComparison(comparedLeft, comparedRight, instruction.OpCode == OpCode.CheckEqual);
+            {
+                var equal = instruction.OpCode == OpCode.CheckEqual;
+                var compared = comparedLeft is Immediate ? comparedRight : comparedLeft;
+                var constant = comparedLeft is Immediate ? comparedLeft : comparedRight;
+                if (compared is LocalVariable { Type.FullName: "System.Boolean" } flag
+                    && constant is Immediate { Value: 0 or 1 } boolean && state.Predicates.TryGetValue(flag, out var saved))
+                    return (boolean.Value == 1) == equal ? saved : saved with { IsNull = !saved.IsNull };
+                return ZeroComparison(comparedLeft, comparedRight, equal);
+            }
             return null;
         }
 

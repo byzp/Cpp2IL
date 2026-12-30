@@ -519,7 +519,12 @@ public static class IlGenerator
                 {
                     if (NativeIntegerReferenceMemoryType(byRefMemory) != null)
                     {
-                        LoadScalarStackBits(instruction.Operands[1], byRefMemory.WidthBits / 8, method, locals, writeLine);
+                        // Only a reference proven null at this store has known
+                        // integer bits. Other managed references remain unsupported.
+                        var bits = instruction.Operands[1];
+                        if (bits is LocalVariable reference && NonNullReceiverProof.ProveNull(context, instruction, reference))
+                            bits = new Immediate(0);
+                        LoadScalarStackBits(bits, byRefMemory.WidthBits / 8, method, locals, writeLine);
                         StoreToOperand(byRefMemory, method, locals, writeLine);
                         break;
                     }
