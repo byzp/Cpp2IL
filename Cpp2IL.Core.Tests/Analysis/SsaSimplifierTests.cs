@@ -39,6 +39,21 @@ public class SsaSimplifierTests
         Assert.That(remainingMoves, Is.Empty, "both copies become dead once their value is forwarded");
     }
 
+    [TestCase("uniform", true)]
+    [TestCase("mixed", false)]
+    [TestCase("unseeded", false)]
+    public void CyclicPhisRequireUniformExternalSeeds(string kind, bool uniform)
+    {
+        var root = Local("root"); var first = Local("first"); var second = Local("second");
+        var firstPhi = kind == "unseeded" ? new Instruction(0, OpCode.Phi, first, second)
+            : new Instruction(0, OpCode.Phi, first, second, Imm(kind == "mixed" ? 1 : 0));
+        var live = Run([firstPhi, new Instruction(1, OpCode.Phi, second, first),
+            new Instruction(2, OpCode.Phi, root, first, Imm(0)), new Instruction(3, OpCode.Return, root)]);
+        var result = live.Single(instruction => instruction.OpCode == OpCode.Return).Operands.Single();
+        if (uniform) Assert.That(result, Is.EqualTo(Imm(0)));
+        else Assert.That(result, Is.SameAs(root));
+    }
+
     [Test]
     public void DoesNotForwardMemoryLoads()
     {

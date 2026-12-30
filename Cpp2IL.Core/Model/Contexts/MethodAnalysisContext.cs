@@ -541,6 +541,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ClassInitializationGuardRecovery.Run(this);
         StaticStorageReadRecovery.Run(this);
         DeadCodeEliminator.Run(this);
+        // Late recovery can expose uniform Phi inputs before SSA is lowered.
+        SsaSimplifier.Run(this);
         SsaForm.Remove(this);
 
         CopyCoalescer.Run(this);

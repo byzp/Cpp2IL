@@ -46,19 +46,27 @@ public static class SsaSimplifier
                 {
                     forwarded[dest] = instruction.Operands[1];
                 }
-                else if (instruction.OpCode == OpCode.Phi
+            }
+
+        var phis = new Dictionary<LocalVariable, Instruction>();
+        foreach (var block in cfg.Blocks)
+            foreach (var instruction in block.Instructions)
+                if (instruction.OpCode == OpCode.Phi
                     && instruction.Operands.Count >= 2
                     && instruction.Operands[0] is LocalVariable phiDest
                     && !phiDest.Register.IsStorage
                     && phiDest.Name != "returnBuffer"
                     && defCounts.TryGetValue(phiDest, out var pdc) && pdc == 1
                     && !addressed.Contains(phiDest)
-                    && !parameterLocals.Contains(phiDest)
-                    && TryGetTrivialPhiValue(instruction, phiDest, addressed) is { } phiVal)
-                {
-                    forwarded[phiDest] = phiVal;
-                }
-            }
+                    && !parameterLocals.Contains(phiDest))
+                    phis.Add(phiDest, instruction);
+
+        // A uniform group of loop Phis needs an external value on every
+        // cycle. Copied inputs can otherwise hide both constants and cycles.
+        foreach (var pair in phis)
+            if (!forwarded.ContainsKey(pair.Key)
+                && TryGetTrivialPhiValue(pair.Value, pair.Key, addressed, forwarded, phis, out var members) is { } value)
+                foreach (var member in members) forwarded[member] = value;
 
         if (forwarded.Count == 0)
             return;
@@ -87,17 +95,43 @@ public static class SsaSimplifier
                 }
     }
 
-    private static IOperand? TryGetTrivialPhiValue(Instruction phi, LocalVariable dest, HashSet<LocalVariable> addressed)
+    private static IOperand? TryGetTrivialPhiValue(Instruction phi, LocalVariable dest, HashSet<LocalVariable> addressed,
+        Dictionary<LocalVariable, IOperand> forwarded, Dictionary<LocalVariable, Instruction> phis,
+        out HashSet<LocalVariable> members)
     {
+        members = new HashSet<LocalVariable> { dest };
+        var pending = new Stack<(LocalVariable Owner, IOperand Value)>();
+        for (var i = 1; i < phi.Operands.Count; i++) pending.Push((dest, phi.Operands[i]));
+        var predecessors = new Dictionary<LocalVariable, HashSet<LocalVariable>>();
+        var seeded = new HashSet<LocalVariable>();
         IOperand? unique = null;
-        for (var i = 1; i < phi.Operands.Count; i++)
+        while (pending.Count != 0)
         {
-            var op = phi.Operands[i];
-            if (ReferenceEquals(op, dest)) continue;
+            var (owner, op) = pending.Pop();
             if (!IsForwardable(op, addressed)) return null;
+            if (op is LocalVariable copy && forwarded.ContainsKey(copy)) op = Resolve(copy, forwarded);
+            if (op is LocalVariable local && phis.TryGetValue(local, out var incoming))
+            {
+                if (!predecessors.TryGetValue(local, out var parents)) predecessors[local] = parents = [];
+                parents.Add(owner);
+                if (members.Add(local))
+                    for (var i = 1; i < incoming.Operands.Count; i++) pending.Push((local, incoming.Operands[i]));
+                continue;
+            }
+            // A cycle containing only copies cannot supply an initial value.
+            if (op is LocalVariable unresolved && forwarded.ContainsKey(unresolved)) return null;
             if (unique == null) unique = op;
             else if (!SamePhiOperand(unique, op)) return null;
+            seeded.Add(owner);
         }
+        if (unique == null) return null;
+        var roots = new Queue<LocalVariable>(seeded);
+        while (roots.Count != 0)
+            if (predecessors.TryGetValue(roots.Dequeue(), out var parents))
+                foreach (var parent in parents)
+                    if (seeded.Add(parent)) roots.Enqueue(parent);
+        foreach (var member in members)
+            if (!seeded.Contains(member)) return null;
         return unique;
     }
 

@@ -147,6 +147,117 @@ public unsafe class SimdScalarVectorLaneTests
         finally { Marshal.FreeHGlobal(memory); }
     }
 
+    [TestCase(32, false)]
+    [TestCase(32, true)]
+    [TestCase(64, false)]
+    [TestCase(64, true)]
+    [TestCase(32, false, false)]
+    [TestCase(64, true, false)]
+    public void ChainedZeroVectorBranchesKeepNativeFlags(int width, bool unordered, bool uniform = true)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires native Linux x64.");
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var values = width == 32 ? new ulong[] { 0, 0x80000000, 1, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC12345, 0x7F812345 }
+            : new ulong[] { 0, 0x8000000000000000, 1, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8123456789ABC, 0x7FF0123456789ABC };
+        var memory = Marshal.AllocHGlobal(48);
+        try
+        {
+            for (var condition = 0; condition < 16; condition++)
+            {
+                var program = new List<byte>(Convert.FromHexString("0F10010F57D2"));
+                for (var level = 0; level < 12; level++)
+                    program.AddRange(Convert.FromHexString("F642" + level.ToString("X2") + "0174050F28" + (uniform ? "CA" : "C8") + "EB030F57C90F28D1"));
+                program.AddRange(Convert.FromHexString((width == 64 ? "66" : "") + (unordered ? "0F2EC2" : "0F2FC2")
+                    + "0F" + (0x90 + condition).ToString("X2") + "C00FB6C0C3"));
+                var image = CompileProgram(app, program.ToArray(), integerResult: true);
+                using var cpu = new X86PointerMemoryTests.NativeProgram(program.ToArray());
+                var native = Marshal.GetDelegateForFunctionPointer<NativeCompare>(cpu.Address);
+                foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+                {
+                    var loaded = Assembly.Load(binary); var pointer = loaded.GetType("Tests.Value")!.MakePointerType();
+                    var run = loaded.GetType("Tests.Calls")!.GetMethod("Run")!;
+                    foreach (var value in values) foreach (var pattern in new[] { 0, 1, 2, 3 })
+                    {
+                        var before = Enumerable.Range(0, 48).Select(index => (byte)(index * 37 + condition)).ToArray();
+                        BitConverter.GetBytes(value).CopyTo(before, 0);
+                        for (var level = 0; level < 12; level++)
+                            before[16 + level] = (byte)(pattern < 2 ? pattern : (level + pattern) & 1);
+                        Marshal.Copy(before, 0, memory, before.Length);
+                        var expected = native(memory, memory + 16);
+                        Assert.That(run.Invoke(null, [Pointer.Box((void*)memory, pointer), Pointer.Box((void*)(memory + 16), pointer)]), Is.EqualTo(expected));
+                        var after = new byte[48]; Marshal.Copy(memory, after, 0, after.Length);
+                        Assert.That(after, Is.EqualTo(before));
+                    }
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(memory); }
+    }
+
+    [TestCase(32, true)]
+    [TestCase(64, true)]
+    [TestCase(32, false)]
+    [TestCase(64, false)]
+    public void CyclicVectorCopiesKeepTheirExternalSeedAndNativeFlags(int width, bool uniform)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires native Linux x64.");
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var values = width == 32 ? new ulong[] { 0, 0x80000000, 1, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC12345, 0x7F812345 }
+            : new ulong[] { 0, 0x8000000000000000, 1, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8123456789ABC, 0x7FF0123456789ABC };
+        var memory = Marshal.AllocHGlobal(48);
+        try
+        {
+            for (var condition = 0; condition < 16; condition++)
+            {
+                static byte[] MoveVector(int destination, int source)
+                {
+                    var bytes = new List<byte>(); var rex = 0x40 | (destination >= 8 ? 4 : 0) | (source >= 8 ? 1 : 0);
+                    if (rex != 0x40) bytes.Add((byte)rex);
+                    bytes.AddRange([0x0F, 0x28, (byte)(0xC0 | (destination & 7) << 3 | source & 7)]);
+                    return bytes.ToArray();
+                }
+                var bytes = new List<byte>(Convert.FromHexString("0F1001"));
+                for (var register = 1; register <= 13; register++)
+                {
+                    if (!uniform && register == 1) bytes.AddRange(MoveVector(1, 0));
+                    else
+                    {
+                        if (register >= 8) bytes.Add(0x45);
+                        bytes.AddRange([0x0F, 0x57, (byte)(0xC0 | (register & 7) << 3 | register & 7)]);
+                    }
+                }
+                var loop = new List<byte>(MoveVector(14, 1));
+                for (var register = 1; register < 13; register++) loop.AddRange(MoveVector(register, register + 1));
+                loop.AddRange(MoveVector(13, 14)); loop.AddRange(Convert.FromHexString("83E801"));
+                loop.AddRange([0x75, unchecked((byte)(-loop.Count - 2))]);
+                bytes.AddRange(Convert.FromHexString("8B420C85C07E")); bytes.Add((byte)loop.Count); bytes.AddRange(loop);
+                bytes.AddRange(Convert.FromHexString((width == 64 ? "66" : "") + "0F2EC10F"
+                    + (0x90 + condition).ToString("X2") + "C00FB6C0C3"));
+                var program = bytes.ToArray();
+                var image = CompileProgram(app, program, integerResult: true);
+                using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+                var native = Marshal.GetDelegateForFunctionPointer<NativeCompare>(cpu.Address);
+                foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+                {
+                    var loaded = Assembly.Load(binary); var pointer = loaded.GetType("Tests.Value")!.MakePointerType();
+                    var run = loaded.GetType("Tests.Calls")!.GetMethod("Run")!;
+                    foreach (var value in values) foreach (var iterations in new[] { 0, 1, 2, 7, 13, 26 })
+                    {
+                        var before = Enumerable.Range(0, 48).Select(index => (byte)(index * 37 + condition)).ToArray();
+                        BitConverter.GetBytes(value).CopyTo(before, 0); BitConverter.GetBytes(iterations).CopyTo(before, 28);
+                        Marshal.Copy(before, 0, memory, before.Length);
+                        var expected = native(memory, memory + 16);
+                        Assert.That(run.Invoke(null, [Pointer.Box((void*)memory, pointer), Pointer.Box((void*)(memory + 16), pointer)]), Is.EqualTo(expected));
+                        var after = new byte[48]; Marshal.Copy(memory, after, 0, after.Length); Assert.That(after, Is.EqualTo(before));
+                    }
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(memory); }
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void FloatingCallArgumentsConsumeRawLowBitsAndSingleReturnsReseedOnlyTheLowLane(bool doubleArgument)
