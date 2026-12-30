@@ -40,6 +40,7 @@ public static class IlGenerator
 
     public static void GenerateIl(MethodAnalysisContext context, MethodDefinition definition)
     {
+        if (NativeArraySpanGetterRecovery.TryFill(context, definition)) return;
         if (NativeStringDataRecovery.TryFill(context, definition)) return;
         NativeStringDataRecovery.Run(context);
         NativeFieldAddressForwarders.Run(context);

@@ -394,7 +394,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // A complete native accessor proof already supplies the managed body.
         // Bulk value getters need that proof before scalar field resolution.
         if (GetExtraData<AsmResolver.DotNet.MethodDefinition>("AsmResolverMethod") is { } accessor
-            && NativePropertyFieldReads.TryFill(this, accessor)) return;
+            && (NativeArraySpanGetterRecovery.TryFill(this, accessor) || NativePropertyFieldReads.TryFill(this, accessor))) return;
 
         // Indirect jumps/calls should probably be resolved here before stack analysis
 
