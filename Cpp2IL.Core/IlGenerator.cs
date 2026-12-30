@@ -941,9 +941,14 @@ public static class IlGenerator
                     !NativeReturnBufferMethods.UsesBuffer(targetMethod)
                     || (targetMethod is ConcreteGenericMethodAnalysisContext cgm && !NativeReturnBufferMethods.UsesBuffer(cgm.BaseMethodContext))
                     || targetMethod.GetExtraData<string>("NativeReturnBufferUnavailable") != null);
+                // A value-type owner identifies the exact implementation. Its
+                // receiver is a managed address even when the native call was
+                // indirect. Constrained callvirt to a nonvirtual struct member
+                // can box the receiver instead of preserving its storage.
+                var managedVirtualCall = instruction.IsVirtualCall && targetMethod.DeclaringType?.IsValueType != true;
                 var importedMethod = nativeBufferCall && !useDirectManagedStore
                     ? NativeReturnBufferMethods.GetDescriptor(targetMethod)
-                    : RecoveredMethodAccessors.GetDescriptor(targetMethod, method, instruction.IsVirtualCall, context, instruction);
+                    : RecoveredMethodAccessors.GetDescriptor(targetMethod, method, managedVirtualCall, context, instruction);
                 if (targetMethod.Name == ".ctor" && instruction.OpCode == OpCode.Call && instruction.Operands[1] is LocalVariable constructorResult
                     && context.ControlFlowGraph!.Instructions.Any(i => DeadCodeEliminator.UsedLocals(i).Contains(constructorResult)))
                     throw new DecompilerException("Cannot recover an observed void constructor result");
@@ -968,7 +973,7 @@ public static class IlGenerator
                     if ((instruction.Operands.Count - 1) >= thisParamIndex)
                     {
                         var receiver = instruction.Operands[thisParamIndex];
-                        if (instruction.IsVirtualCall)
+                        if (managedVirtualCall)
                             constrainedType = receiver switch
                             {
                                 AddressOf { Target: LocalVariable { Type: { } valueType } } => valueType,
@@ -981,10 +986,20 @@ public static class IlGenerator
                             };
                         if (constrainedType != null && receiver is LocalVariable { Type: { IsValueType: true } or GenericParameterTypeAnalysisContext } value)
                             LoadLocalAddress(value, method, locals);
-                        else if (receiver is AddressOf { Target: MemoryOperand { ValueViewType: { } receiverView } }
-                            && targetMethod.DeclaringType is { IsValueType: true } valueOwner
-                            && NativeMethodInfoDispatchRecovery.SameType(receiverView, valueOwner))
-                            LoadOperand(receiver, method, locals, writeLine, new ByRefTypeAnalysisContext(valueOwner));
+                        else if (targetMethod.DeclaringType is { IsValueType: true } valueOwner)
+                        {
+                            // A direct value-type call also consumes the address
+                            // of its receiver, including a by-value formal's storage.
+                            if (receiver is LocalVariable { Type: { } receiverType } receiverLocal
+                                && NativeMethodInfoDispatchRecovery.SameType(receiverType, valueOwner))
+                                LoadLocalAddress(receiverLocal, method, locals);
+                            else if (receiver is FieldReference or ArrayAccess
+                                && DestinationType(receiver) is { } receiverValue
+                                && NativeMethodInfoDispatchRecovery.SameType(receiverValue, valueOwner))
+                                LoadOperand(new AddressOf(receiver), method, locals, writeLine, new ByRefTypeAnalysisContext(valueOwner));
+                            else
+                                LoadOperand(receiver, method, locals, writeLine, new ByRefTypeAnalysisContext(valueOwner));
+                        }
                         else
                             LoadOperand(receiver, method, locals, writeLine, targetMethod.DeclaringType);
                     }
@@ -1012,7 +1027,7 @@ public static class IlGenerator
 
                 if (constrainedType != null)
                     instructions.Add(CilOpCodes.Constrained, constrainedType.ToTypeSignature().ToTypeDefOrRef());
-                instructions.Add(instruction.IsVirtualCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
+                instructions.Add(managedVirtualCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
 
                 // the lifter's guess at whether the callee returns anything can disagree with the
                 // signature we later resolved, so go by the signature and balance the stack
