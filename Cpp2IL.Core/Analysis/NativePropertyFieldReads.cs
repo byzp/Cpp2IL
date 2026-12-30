@@ -194,6 +194,36 @@ internal static class NativePropertyFieldReads
         return definition != null;
     }
 
+    internal static bool HasAccessibleStorageType(TypeAnalysisContext type, MethodDefinition caller)
+    {
+        if (type is GenericParameterTypeAnalysisContext) return true;
+        if (type is ByRefTypeAnalysisContext reference) return HasAccessibleStorageType(reference.ElementType, caller);
+        if (type is PointerTypeAnalysisContext pointer) return HasAccessibleStorageType(pointer.ElementType, caller);
+        if (type is SzArrayTypeAnalysisContext array) return HasAccessibleStorageType(array.ElementType, caller);
+        if (type is GenericInstanceTypeAnalysisContext generic)
+            return HasAccessibleStorageType(generic.GenericType, caller)
+                && generic.GenericArguments.All(argument => HasAccessibleStorageType(argument, caller));
+        var definition = type.GetExtraData<TypeDefinition>("AsmResolverType");
+        for (var current = definition; current != null; current = current.DeclaringType)
+        {
+            if (current.IsPublic || current.IsNestedPublic) continue;
+            if (ReferenceEquals(current.DeclaringModule?.Assembly, caller.DeclaringModule?.Assembly)
+                && (current.IsNotPublic || current.IsNestedAssembly || current.IsNestedFamilyOrAssembly)) continue;
+            // A private nested type is a member of its enclosing type. That
+            // enclosing scope can name the type, but cannot call its private
+            // methods without a forwarding method inside their exact owner.
+            if (current.IsNestedPrivate)
+            {
+                var accessible = false;
+                for (var scope = caller.DeclaringType; scope != null; scope = scope.DeclaringType)
+                    if (ReferenceEquals(scope, current.DeclaringType)) { accessible = true; break; }
+                if (accessible) continue;
+            }
+            return false;
+        }
+        return definition != null;
+    }
+
     internal static bool IsSingleReferenceStorage(FieldAnalysisContext field)
     {
         var owner = field.DeclaringType;

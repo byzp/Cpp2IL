@@ -62,7 +62,7 @@ internal static class RecoveredMethodAccessors
         var accessor = declaration.GetExtraData<MethodDefinition>(virtualCall ? VirtualKey : DirectKey);
         if (accessor == null || accessor.DeclaringType != original.DeclaringType
             || accessor.IsAssembly && accessor.DeclaringModule?.Assembly != caller.DeclaringModule?.Assembly
-            || !NativePropertyFieldReads.HasAssemblyStorageType(target.DeclaringType!, caller.DeclaringModule!.Assembly!))
+            || !NativePropertyFieldReads.HasAccessibleStorageType(target.DeclaringType!, caller))
             throw new DecompilerException($"Cannot recover inaccessible method {target.FullName} with a prepared owner-side accessor");
         if (target is not ConcreteGenericMethodAnalysisContext closed) return accessor;
         var reference = new MemberReference(closed.TypeGenericParameters.Count == 0 ? accessor.DeclaringType
@@ -75,8 +75,7 @@ internal static class RecoveredMethodAccessors
     {
         if (method.IsPublic || (method.IsAssembly || method.IsFamilyOrAssembly) && method.DeclaringModule?.Assembly == caller.DeclaringModule?.Assembly) return false;
         for (var current = caller.DeclaringType; current != null; current = current.DeclaringType)
-        for (var owner = method.DeclaringType; owner != null; owner = owner.DeclaringType)
-            if (ReferenceEquals(current, owner)) return false;
+            if (ReferenceEquals(current, method.DeclaringType)) return false;
         return true;
     }
 
