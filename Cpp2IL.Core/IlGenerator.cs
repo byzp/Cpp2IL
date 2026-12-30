@@ -3117,8 +3117,8 @@ public static class IlGenerator
             || field.Local.Type is not { IsValueType: false } receiver || receiver is WrappedTypeAnalysisContext or GenericParameterTypeAnalysisContext
             || !NativeMethodInfoDispatchRecovery.IsReferenceAssignableTo(receiver, owner)
             || !CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringAssembly.Name)
-            || !NativePropertyFieldReads.HasAssemblyStorageType(owner, method.DeclaringModule!.Assembly!)
-            || !NativePropertyFieldReads.HasAssemblyStorageType(field.Field.FieldType, method.DeclaringModule!.Assembly!)
+            || !NativePropertyFieldReads.HasAccessibleStorageType(owner, method)
+            || !NativePropertyFieldReads.HasAccessibleStorageType(field.Field.FieldType, method)
             || !BoxableConstructorArgument(field.Field.FieldType)) return null;
         return FrameworkReferenceFieldEmitter.GetPrepared(method.DeclaringModule!, write);
     }
