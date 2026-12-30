@@ -1637,6 +1637,17 @@ public static class IlGenerator
             else method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldc_R8, 0d);
             return;
         }
+        if (source is MemoryOperand { IsLocalStorage: true, IsFloatingPoint: true, WidthBits: 32 or 64 } memory)
+        {
+            // Private native stack copies can feed COMISS/COMISD directly
+            // after simplification. Their physical read width supplies the
+            // floating type; the backing scalar local can still contain bits.
+            if (offset != 0 || memory.WidthBits != widthBytes * 8)
+                throw new DecompilerException("Native floating memory lane exceeds its access width");
+            LoadOperand(memory, method, locals, writeLine, widthBytes == 4
+                ? context.AppContext.SystemTypes.SystemSingleType : context.AppContext.SystemTypes.SystemDoubleType);
+            return;
+        }
         RequireAvailableScalar(source,method);
         var type=DestinationType(source) ?? (source is FloatLiteral?context.AppContext.SystemTypes.SystemSingleType
             :source is DoubleLiteral?context.AppContext.SystemTypes.SystemDoubleType:source is Immediate?context.AppContext.SystemTypes.SystemInt64Type:null);

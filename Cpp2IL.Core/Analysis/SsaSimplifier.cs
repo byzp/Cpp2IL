@@ -105,6 +105,7 @@ public static class SsaSimplifier
     {
         (LocalVariable la, LocalVariable lb) => ReferenceEquals(la, lb),
         (Immediate ia, Immediate ib) => ia.Value == ib.Value,
+        (VectorZeroLiteral, VectorZeroLiteral) => true,
         (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
         _ => ReferenceEquals(a, b),
     };

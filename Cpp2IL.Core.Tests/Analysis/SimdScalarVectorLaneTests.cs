@@ -33,7 +33,11 @@ public unsafe class SimdScalarVectorLaneTests
     [TestCase(32, true, true)]
     [TestCase(64, false, true)]
     [TestCase(64, true, true)]
-    public void FloatingComparisonsConsumeOnlyTheLowLaneOfCompleteRegisterValues(int width, bool unordered, bool integerCarrier = false)
+    [TestCase(32, false, false, true)]
+    [TestCase(32, true, false, true)]
+    [TestCase(64, false, false, true)]
+    [TestCase(64, true, false, true)]
+    public void FloatingComparisonsConsumeOnlyTheLowLaneOfCompleteRegisterValues(int width, bool unordered, bool integerCarrier = false, bool stackOperand = false)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             Assert.Ignore("Requires native Linux x64.");
@@ -50,9 +54,11 @@ public unsafe class SimdScalarVectorLaneTests
             {
                 // Both full vector stores keep the complete register values
                 // live, as in a wide field copy followed by a scalar compare.
-                var prefix = integerCarrier ? "F30F7E01F30F7E0A660FD601660FD60A" : "0F10010F100A0F11010F110A";
+                var prefix = stackOperand ? "4883EC280F1001488B0248894424200F1101"
+                    : integerCarrier ? "F30F7E01F30F7E0A660FD601660FD60A" : "0F10010F100A0F11010F110A";
                 var program = Convert.FromHexString(prefix + (width == 64 ? "66" : "")
-                    + (unordered ? "0F2EC1" : "0F2FC1") + "0F" + (0x90 + condition).ToString("X2") + "C00FB6C0C3");
+                    + (unordered ? "0F2E" : "0F2F") + (stackOperand ? "442420" : "C1")
+                    + "0F" + (0x90 + condition).ToString("X2") + "C00FB6C0" + (stackOperand ? "4883C428" : "") + "C3");
                 var image = CompileProgram(app, program, integerResult: true);
                 using var cpu = new X86PointerMemoryTests.NativeProgram(program);
                 var native = Marshal.GetDelegateForFunctionPointer<NativeCompare>(cpu.Address);
@@ -98,6 +104,47 @@ public unsafe class SimdScalarVectorLaneTests
             Assert.That(() => CompileProgram(app, program, "System.Single"), Throws.TypeOf<DecompilerException>());
         }
         finally { app.MethodsByAddress.Remove(256); }
+    }
+
+    [TestCase(32, false)]
+    [TestCase(32, true)]
+    [TestCase(64, false)]
+    [TestCase(64, true)]
+    public void IndependentZeroVectorBranchesKeepEveryFloatingComparisonCondition(int width, bool unordered)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires native Linux x64.");
+        var app = TestGameLoader.LoadSimple2019Game(); new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var values = width == 32 ? new ulong[] { 0, 0x80000000, 1, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC12345, 0x7F812345 }
+            : new ulong[] { 0, 0x8000000000000000, 1, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8123456789ABC, 0x7FF0123456789ABC };
+        var memory = Marshal.AllocHGlobal(48);
+        try
+        {
+            for (var condition = 0; condition < 16; condition++)
+            {
+                var program = Convert.FromHexString("0F10010F1101837A0C0075050F57C9EB030F57C9" + (width == 64 ? "66" : "")
+                    + (unordered ? "0F2EC1" : "0F2FC1") + "0F" + (0x90 + condition).ToString("X2") + "C00FB6C0C3");
+                var image = CompileProgram(app, program, integerResult: true);
+                using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+                var native = Marshal.GetDelegateForFunctionPointer<NativeCompare>(cpu.Address);
+                foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+                {
+                    var assembly = Assembly.Load(binary); var pointer = assembly.GetType("Tests.Value")!.MakePointerType();
+                    var run = assembly.GetType("Tests.Calls")!.GetMethod("Run")!;
+                    foreach (var value in values) foreach (var branch in new[] { 0, 1 })
+                    {
+                        var before = Enumerable.Range(0, 48).Select(index => (byte)(index * 37 + condition)).ToArray();
+                        BitConverter.GetBytes(value).CopyTo(before, 0); BitConverter.GetBytes(branch).CopyTo(before, 28);
+                        Marshal.Copy(before, 0, memory, before.Length);
+                        var expected = native(memory, memory + 16);
+                        Assert.That(run.Invoke(null, [Pointer.Box((void*)memory, pointer), Pointer.Box((void*)(memory + 16), pointer)]), Is.EqualTo(expected));
+                        var after = new byte[48]; Marshal.Copy(memory, after, 0, after.Length);
+                        Assert.That(after, Is.EqualTo(before));
+                    }
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(memory); }
     }
 
     [TestCase(false)]
@@ -252,6 +299,8 @@ public unsafe class SimdScalarVectorLaneTests
         context.ParameterOperands=set.GetParameterOperandsFromMethod(context);StackAnalyzer.Analyze(context);context.DominatorInfo=new DominatorInfo(context.ControlFlowGraph);
         SsaForm.Build(context);LocalVariables.CreateAll(context);IntegerSliceRecovery.Run(context.ControlFlowGraph);FlagConditionRecovery.Run(context);
         DeadCodeEliminator.Run(context);MetadataResolver.ResolveAll(context);LocalVariables.ResolveTypesAndFields(context);SsaSimplifier.Run(context);IntegerStorageRecovery.Run(context);DeadCodeEliminator.Run(context);
+        // Production repeats simplification after typed storage recovery.
+        SsaSimplifier.Run(context);
         SsaForm.Remove(context);Simplifier.Simplify(context);DeadCodeEliminator.Run(context);
         var method=new MethodDefinition("Run",A.MethodAttributes.Public|A.MethodAttributes.Static,
             MethodSignature.CreateStatic(result.ToTypeSignature(),[pointer.ToTypeSignature(),pointer.ToTypeSignature()]));
