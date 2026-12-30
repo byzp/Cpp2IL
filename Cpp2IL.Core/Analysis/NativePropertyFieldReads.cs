@@ -33,8 +33,7 @@ internal static class NativePropertyFieldReads
             && emitted.DeclaringModule?.Assembly == caller.DeclaringModule?.Assembly) return false;
         var owner = emitted.DeclaringType;
         for (var current = caller.DeclaringType; current != null; current = current.DeclaringType)
-        for (var declaring = owner; declaring != null; declaring = declaring.DeclaringType)
-            if (ReferenceEquals(current, declaring)) return false;
+            if (ReferenceEquals(current, owner)) return false;
         return true;
     }
 
@@ -110,7 +109,7 @@ internal static class NativePropertyFieldReads
         var owner = value.GetExtraData<TypeDefinition>("AsmResolverType");
         var emitted = field.GetExtraData<FieldDefinition>("AsmResolverField");
         if (owner == null || emitted == null || emitted.DeclaringType != owner || emitted.IsPublic || emitted.IsLiteral
-            || field.Name.StartsWith("<", StringComparison.Ordinal)
+            || field.Name.StartsWith("<", StringComparison.Ordinal) && field.Name.EndsWith(">k__BackingField", StringComparison.Ordinal)
             || CsRecoveryOutputFormat.IsFrameworkAssembly(owner.DeclaringModule!.Assembly!.Name!)
             || address && emitted.IsInitOnly
             || !field.IsStatic && value.IsValueType && (value.Definition?.HasCctor == true || value.Methods.Any(method => method.Name == ".cctor"))) return null;

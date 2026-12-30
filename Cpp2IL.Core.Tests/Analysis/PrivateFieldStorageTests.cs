@@ -15,6 +15,7 @@ using Cpp2IL.Core.Tests.Isil;
 using Cpp2IL.Core.Utils;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
+using ICSharpCode.Decompiler.CSharp.Transforms;
 using ICSharpCode.Decompiler.Metadata;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -148,13 +149,17 @@ public class PrivateFieldStorageTests
         }
     }
 
-    internal static byte[] Recompile(string directory, string name, byte[][] dependencies)
+    internal static byte[] Recompile(string directory, string name, byte[][] dependencies, bool escapeIdentifiers = false)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var path = Path.Combine(directory, name + ".dll");
         var resolver = new UniversalAssemblyResolver(path, false, ".NETCoreApp,Version=v10.0"); resolver.AddSearchDirectory(directory); resolver.AddSearchDirectory(runtime);
         using var pe = new PEFile(path);
-        var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
+        var decompiler = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false });
+        // WholeProjectDecompiler applies this transform to compiler-generated
+        // capture names before writing the production source files.
+        if (escapeIdentifiers) decompiler.AstTransforms.Add(new EscapeInvalidIdentifiers());
+        var source = decompiler.DecompileWholeModuleAsString();
         var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(file => MetadataReference.CreateFromFile(Path.Combine(runtime, file)))
             .Concat(dependencies.Select(bytes => MetadataReference.CreateFromImage(bytes)));
         var compilation = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], references,
