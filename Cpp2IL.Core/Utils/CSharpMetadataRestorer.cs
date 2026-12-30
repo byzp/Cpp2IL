@@ -43,6 +43,8 @@ public static class CSharpMetadataRestorer
             CSharpExistingObjectConstructors.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         if (preserveMethodBodies)
             CSharpArrayInitializerData.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
+        if (preserveMethodBodies)
+            CSharpAutomaticPropertyStorage.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         var uniqueTypes = modules.SelectMany(m => m.GetAllTypes()).GroupBy(t => t.FullName)
             .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
         var sourceNames = modules.Select(m => m.Assembly!.Name!.ToString())
@@ -121,7 +123,10 @@ public static class CSharpMetadataRestorer
         var exposed = new HashSet<TypeDefinition>();
         foreach (var type in modules.SelectMany(m => m.GetAllTypes()).ToList())
         {
-            foreach (var method in type.Methods.Where(m => !m.IsPrivate))
+            // These source-only bridges must not make their original private
+            // owners or field types public merely by mentioning them.
+            foreach (var method in type.FullName == CSharpAutomaticPropertyStorage.HelperType
+                         ? Enumerable.Empty<MethodDefinition>() : type.Methods.Where(m => !m.IsPrivate))
             {
                 if (method.Signature is { } signature)
                 {

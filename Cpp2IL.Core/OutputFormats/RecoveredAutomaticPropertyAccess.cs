@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using Cpp2IL.Core.Utils;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Transforms;
@@ -7,15 +9,19 @@ using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Cpp2IL.Core.OutputFormats;
 
-// Inlined field accesses need not resemble compiler-generated property calls.
-// When ILSpy has proved and emitted an automatic property, its hidden backing
-// field must be accessed through that same, effect-free property in C#.
+// Pure inlined accesses can use a proved automatic property. Addresses,
+// mutable value receivers and direct virtual-property storage need the
+// original backing field, exposed by an exact reference-image bridge.
 internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
 {
+    private static readonly ConditionalWeakTable<ICompilation, HashSet<string>> PreparedBridges = new();
+
     public void Run(AstNode root, TransformContext context)
     {
         var visible = new HashSet<IField>(root.DescendantsAndSelf.OfType<VariableInitializer>().Select(variable => variable.GetSymbol()).OfType<IField>());
         var properties = new Dictionary<IField, PropertyDeclaration>();
+        var bridges = context == null ? new HashSet<string>() : PreparedBridges.GetValue(context.TypeSystem, compilation => new HashSet<string>(compilation
+            .FindType(new FullTypeName(CSharpAutomaticPropertyStorage.HelperType)).GetMethods().Select(method => method.Name)));
         foreach (var property in root.DescendantsAndSelf.OfType<PropertyDeclaration>())
         {
             if (property.Getter == null || property.Getter.Body != null || property.Setter?.Body != null
@@ -25,17 +31,49 @@ internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
             var fields = symbol.DeclaringTypeDefinition?.Fields.Where(field => field.Name == "<" + symbol.Name + ">k__BackingField").ToArray();
             if (fields is [var field] && !visible.Contains(field)) properties[field] = property;
         }
-        foreach (var expression in root.DescendantsAndSelf.OfType<Expression>())
+        foreach (var expression in root.DescendantsAndSelf.OfType<Expression>().Reverse().ToArray())
         {
-            if (expression.GetSymbol() is not IField field || !properties.TryGetValue(field, out var property)) continue;
+            if (expression.GetSymbol() is not IField field || visible.Contains(field)) continue;
+            properties.TryGetValue(field, out var property);
             AstNode receiverNode = expression;
             while (receiverNode.Parent is ParenthesizedExpression parentheses && ReferenceEquals(parentheses.Expression, receiverNode))
                 receiverNode = parentheses;
-            if (receiverNode.Parent is DirectionExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf }) continue;
+            var address = receiverNode.Parent is DirectionExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.AddressOf };
             // A value-type property returns a copy. Keep address-bearing member
             // receivers explicit rather than change mutation or aliasing.
-            if (field.Type.IsReferenceType != true && receiverNode.Parent is MemberReferenceExpression receiver
-                && ReferenceEquals(receiver.Target, receiverNode)) continue;
+            address |= field.Type.IsReferenceType != true && receiverNode.Parent is MemberReferenceExpression receiver
+                && ReferenceEquals(receiver.Target, receiverNode);
+            var assignment = receiverNode.Parent as AssignmentExpression;
+            var store = assignment is { Operator: AssignmentOperatorType.Assign } && ReferenceEquals(assignment.Left, receiverNode);
+            if (property == null || address)
+            {
+                if (expression is not (IdentifierExpression or MemberReferenceExpression)
+                    || !CSharpAutomaticPropertyStorage.IsBackingField(field.Name)
+                    || field.DeclaringTypeDefinition is not { } owner || field.ParentModule?.AssemblyName is not { } assembly) continue;
+                var name = CSharpAutomaticPropertyStorage.BridgeName(assembly, owner.ReflectionName, field.Name);
+                if (store) name = "Write_" + name["Address_".Length..];
+                if (!bridges.Contains(name)) continue;
+                AstType helper = new MemberType(new SimpleType("global"), "Cpp2ILInjected") { IsDoubleColon = true };
+                helper = new MemberType(helper, "AutomaticPropertyStorage");
+                var target = new MemberReferenceExpression(new TypeReferenceExpression(helper), name);
+                var typeArguments = field.DeclaringType.TypeArguments;
+                foreach (var argument in typeArguments.Count == 0 ? owner.TypeParameters.Cast<IType>() : typeArguments)
+                    target.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(argument));
+                var call = new InvocationExpression(target);
+                if (!field.IsStatic)
+                {
+                    var instance = expression is MemberReferenceExpression access ? access.Target.Clone() : new ThisReferenceExpression();
+                    if (instance is BaseReferenceExpression) instance = new ThisReferenceExpression();
+                    call.Arguments.Add(field.DeclaringType.IsReferenceType == true ? instance : new DirectionExpression(FieldDirection.In, instance));
+                }
+                if (store)
+                {
+                    call.Arguments.Add(assignment!.Right.Clone());
+                    assignment.ReplaceWith(call);
+                }
+                else expression.ReplaceWith(call);
+                continue;
+            }
             switch (expression)
             {
                 case IdentifierExpression identifier: identifier.Identifier = property.Name; break;
