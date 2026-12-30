@@ -150,6 +150,21 @@ public class X86IntegerFlagTests
         finally { foreach (var function in native) function.Dispose(); }
     }
 
+    [Test]
+    public void DoubleComparisonCannotInventTheHighHalfOfASingleParameter()
+    {
+        var program = Convert.FromHexString("660F2FC10F94C0480FB6C0C3");
+        var context = new InjectedMethodAnalysisContext(_app.SystemTypes.SystemObjectType, "Condition0", _app.SystemTypes.SystemInt64Type,
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static,
+            [_app.SystemTypes.SystemSingleType, _app.SystemTypes.SystemDoubleType]);
+        Prepare(context, program, [Reg("xmm0"), Reg("xmm1")]);
+        var (_, module, type) = Module();
+        var method = new MethodDefinition(context.Name, MethodAttributes.Public | MethodAttributes.Static,
+            MethodSignature.CreateStatic(module.CorLibTypeFactory.Int64, [module.CorLibTypeFactory.Single, module.CorLibTypeFactory.Double]));
+        type.Methods.Add(method);
+        Assert.That(() => IlGenerator.GenerateIl(context, method), Throws.TypeOf<DecompilerException>());
+    }
+
     [TestCaseSource(nameof(Cases))]
     public void AllConditionsMatchOriginalCpuAndRecompiledCSharp(int width, bool test, string family)
     {

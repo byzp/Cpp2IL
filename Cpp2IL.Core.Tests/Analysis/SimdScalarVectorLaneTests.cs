@@ -22,6 +22,67 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public unsafe class SimdScalarVectorLaneTests
 {
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NativeCompare(IntPtr left, IntPtr right);
+
+    [TestCase(32, false)]
+    [TestCase(32, true)]
+    [TestCase(64, false)]
+    [TestCase(64, true)]
+    [TestCase(32, false, true)]
+    [TestCase(32, true, true)]
+    [TestCase(64, false, true)]
+    [TestCase(64, true, true)]
+    public void FloatingComparisonsConsumeOnlyTheLowLaneOfCompleteRegisterValues(int width, bool unordered, bool integerCarrier = false)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            Assert.Ignore("Requires native Linux x64.");
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var values = width == 32
+            ? new ulong[] { 0, 0x80000000, 1, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC12345, 0x7F812345, uint.MaxValue }
+            : new ulong[] { 0, 0x8000000000000000, 1, 0x3FF0000000000000, 0xBFF0000000000000,
+                0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8123456789ABC, 0x7FF0123456789ABC, ulong.MaxValue };
+        var storage = Marshal.AllocHGlobal(48);
+        try
+        {
+            for (var condition = 0; condition < 16; condition++)
+            {
+                // Both full vector stores keep the complete register values
+                // live, as in a wide field copy followed by a scalar compare.
+                var prefix = integerCarrier ? "F30F7E01F30F7E0A660FD601660FD60A" : "0F10010F100A0F11010F110A";
+                var program = Convert.FromHexString(prefix + (width == 64 ? "66" : "")
+                    + (unordered ? "0F2EC1" : "0F2FC1") + "0F" + (0x90 + condition).ToString("X2") + "C00FB6C0C3");
+                var image = CompileProgram(app, program, integerResult: true);
+                using var cpu = new X86PointerMemoryTests.NativeProgram(program);
+                var native = Marshal.GetDelegateForFunctionPointer<NativeCompare>(cpu.Address);
+                foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+                {
+                    var loaded = Assembly.Load(binary); var pointer = loaded.GetType("Tests.Value")!.MakePointerType();
+                    var method = loaded.GetType("Tests.Calls")!.GetMethod("Run")!;
+                    foreach (var left in values)
+                    foreach (var right in values)
+                    {
+                        var before = Enumerable.Range(0, 48).Select(index => (byte)(index * 37 + condition)).ToArray();
+                        BitConverter.GetBytes(left).CopyTo(before, 0); BitConverter.GetBytes(right).CopyTo(before, 16);
+                        if (width == 32)
+                        {
+                            BitConverter.GetBytes(0x7F812345u).CopyTo(before, 4);
+                            BitConverter.GetBytes(0xFFC54321u).CopyTo(before, 20);
+                        }
+                        Marshal.Copy(before, 0, storage, before.Length);
+                        var expected = native(storage, storage + 16);
+                        var actual = method.Invoke(null, [Pointer.Box((void*)storage, pointer), Pointer.Box((void*)(storage + 16), pointer)]);
+                        Assert.That(actual, Is.EqualTo(expected), $"{width}, unordered={unordered}, cc={condition}, {left:X16}, {right:X16}");
+                        var after = new byte[48]; Marshal.Copy(storage, after, 0, after.Length);
+                        Assert.That(after, Is.EqualTo(before), "The comparison and identical wide copies must preserve every byte.");
+                    }
+                }
+            }
+        }
+        finally { Marshal.FreeHGlobal(storage); }
+    }
+
     [TestCase("0f1102")]
     [TestCase("f30f58c1")]
     [TestCase("0f10010fc6c0e40f11024883c428c3", true)]
@@ -142,7 +203,7 @@ public unsafe class SimdScalarVectorLaneTests
         finally{Marshal.FreeHGlobal(storage);}
     }
 
-    private static byte[] CompileProgram(ApplicationAnalysisContext app,byte[] program,string? floatingCall=null)
+    private static byte[] CompileProgram(ApplicationAnalysisContext app,byte[] program,string? floatingCall=null,bool integerResult=false)
     {
         var color=app.AssembliesByName["UnityEngine.CoreModule"].GetTypeByFullName("UnityEngine.Color")!;
         var assembly=new AssemblyDefinition("ScalarLanes"+Guid.NewGuid().ToString("N"),new Version(1,0,0,0));
@@ -155,7 +216,8 @@ public unsafe class SimdScalarVectorLaneTests
             value.Fields.Add(definition);field.PutExtraData("AsmResolverField",definition);
         }
         var pointer=new PointerTypeAnalysisContext(color);
-        var result = floatingCall == "System.Double" ? app.SystemTypes.SystemInt64Type : app.SystemTypes.SystemSingleType;
+        var result = integerResult ? app.SystemTypes.SystemInt32Type
+            : floatingCall == "System.Double" ? app.SystemTypes.SystemInt64Type : app.SystemTypes.SystemSingleType;
         var owner=new TypeDefinition("Tests","Calls",A.TypeAttributes.Public,module.CorLibTypeFactory.Object.Type);module.TopLevelTypes.Add(owner);
         if (floatingCall != null)
         {

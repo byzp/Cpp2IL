@@ -627,7 +627,7 @@ public static class IlGenerator
                 break;
 
             case OpCode.FloatCompareFlag:
-                EmitFloatFlag(instruction, method, locals, writeLine);
+                EmitFloatFlag(instruction, context, method, locals, writeLine);
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
 
@@ -1603,9 +1603,16 @@ public static class IlGenerator
     {
         if(instruction.Operands is not [_,var source,Immediate { Value: >=0 and <=12 } offset] || offset.Value%4!=0)
             throw new DecompilerException("Invalid native floating lane extraction");
+        LoadFloatingLane(source, (int)offset.Value, 4, context, method, locals, writeLine);
+    }
+
+    private static void LoadFloatingLane(IOperand source, int offset, int widthBytes, MethodAnalysisContext context, MethodDefinition method,
+        Dictionary<LocalVariable,CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
         if (source is VectorZeroLiteral)
         {
-            method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldc_R4, 0f);
+            if (widthBytes == 4) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldc_R4, 0f);
+            else method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldc_R8, 0d);
             return;
         }
         RequireAvailableScalar(source,method);
@@ -1619,14 +1626,14 @@ public static class IlGenerator
             {
                 NativeAggregateFieldAnalysisContext.Create(type).RequireManagedLayout();width=16;
             }
-            else width=NativeScalarValueLayout.RequireCopy(type,(int)offset.Value+4);
+            else width=NativeScalarValueLayout.RequireCopy(type,offset+widthBytes);
         }
-        if(offset.Value+4>width)throw new DecompilerException("Native floating lane exceeds defined storage");
+        if(offset+widthBytes>width)throw new DecompilerException("Native floating lane exceeds defined storage");
         var temporary=new CilLocalVariable(type.ToTypeSignature());method.CilMethodBody!.LocalVariables.Add(temporary);
         LoadOperand(source,method,locals,writeLine,type);
         var il=method.CilMethodBody.Instructions;il.Add(CilOpCodes.Stloc,temporary);il.Add(CilOpCodes.Ldloca,temporary);
-        if(offset.Value!=0){il.Add(CilOpCodes.Ldc_I4,(int)offset.Value);il.Add(CilOpCodes.Add);}
-        il.Add(CilOpCodes.Ldind_R4);
+        if(offset!=0){il.Add(CilOpCodes.Ldc_I4,offset);il.Add(CilOpCodes.Add);}
+        il.Add(widthBytes == 4 ? CilOpCodes.Ldind_R4 : CilOpCodes.Ldind_R8);
     }
 
     private static void EmitVectorCompose(Instruction instruction, MethodDefinition method,
@@ -1959,7 +1966,7 @@ public static class IlGenerator
             LoadOperand(operand, method, locals, writeLine);
     }
 
-    private static void EmitFloatFlag(Instruction instruction, MethodDefinition method,
+    private static void EmitFloatFlag(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
         var il = method.CilMethodBody!.Instructions;
@@ -1985,8 +1992,9 @@ public static class IlGenerator
         }
         void Load(int index)
         {
-            LoadOperand(instruction.Operands[index], method, locals, writeLine);
-            il.Add(width == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
+            // COMISS/COMISD compare the register's physical low lane. A
+            // managed aggregate or integer carrier is not a numeric cast.
+            LoadFloatingLane(instruction.Operands[index], 0, width / 8, context, method, locals, writeLine);
         }
         void Unordered()
         {
