@@ -25,10 +25,12 @@ public class NativeStructArrayAddressTests
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NativeCall(IntPtr array, int index, int value);
 
-    [Test]
-    public void CheckedNativeAddressCallsMutateTheArrayAndKeepItsReferenceFields()
+    [TestCase("")]
+    [TestCase("same")]
+    [TestCase("changed index")]
+    public void CheckedNativeAddressCallsMutateTheArrayAndKeepItsReferenceFields(string split)
     {
-        var fixture = Fixture();
+        var fixture = Fixture(split);
         ArrayRecovery.Run(fixture.Context);
         Assert.That(fixture.Context.ControlFlowGraph!.Instructions.Any(instruction => instruction.IsCall
             && instruction.Operands.Any(operand => operand is AddressOf { Target: ArrayAccess })), Is.True,
@@ -52,10 +54,12 @@ public class NativeStructArrayAddressTests
                 var value = Activator.CreateInstance(cell)!; valueField.SetValue(value, 10 + i);
                 referenceField.SetValue(value, identities[i]); array.SetValue(value, i);
             }
+            foreach (var change in new[] { 0, 7, -5 })
             for (var i = 0; i < 3; i++)
             {
-                Assert.That(method.Invoke(null, [array, i, 7]), Is.EqualTo(17 + i));
-                Assert.That(valueField.GetValue(array.GetValue(i)), Is.EqualTo(17 + i));
+                var before = (int)valueField.GetValue(array.GetValue(i))!;
+                Assert.That(method.Invoke(null, [array, i, change]), Is.EqualTo(before + change));
+                Assert.That(valueField.GetValue(array.GetValue(i)), Is.EqualTo(before + change));
                 GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
                 Assert.That(referenceField.GetValue(array.GetValue(i)), Is.SameAs(identities[i]));
             }
@@ -74,16 +78,40 @@ public class NativeStructArrayAddressTests
             for (var offset = 0; offset < 32 + 3 * 40; offset += 4) Marshal.WriteInt32(storage, offset, 0);
             Marshal.WriteInt64(storage, 24, 3);
             for (var i = 0; i < 3; i++) Marshal.WriteInt32(storage, 32 + i * 40, 10 + i);
+            foreach (var change in new[] { 0, 7, -5 })
             for (var i = 0; i < 3; i++)
             {
-                Assert.That(native(storage, i, 7), Is.EqualTo(17 + i));
-                Assert.That(Marshal.ReadInt32(storage, 32 + i * 40), Is.EqualTo(17 + i));
+                var before = Marshal.ReadInt32(storage, 32 + i * 40);
+                Assert.That(native(storage, i, change), Is.EqualTo(before + change));
+                Assert.That(Marshal.ReadInt32(storage, 32 + i * 40), Is.EqualTo(before + change));
             }
             Assert.That(native(storage, -1, 7), Is.EqualTo(-101));
             Assert.That(native(storage, 3, 7), Is.EqualTo(-101));
             Assert.That(native(IntPtr.Zero, 0, 7), Is.EqualTo(-102));
         }
         finally { Marshal.FreeHGlobal(storage); }
+    }
+
+    [TestCase("different")]
+    [TestCase("missing")]
+    [TestCase("changed root")]
+    [TestCase("changed array")]
+    public void DifferentOrUninitializedReachingOffsetsCannotSelectAManagedElement(string split)
+    {
+        var fixture = Fixture(split is "changed root" or "changed array" ? "same" : split);
+        var call = fixture.Context.ControlFlowGraph!.Instructions.Single(instruction => instruction.IsCall);
+        var original = call.Operands[2];
+        if (split is "changed root" or "changed array")
+        {
+            ArrayRecovery.Run(fixture.Context);
+            var access = (ArrayAccess)((AddressOf)call.Operands[2]).Target;
+            call.SetOperand(2, original);
+            var branch = fixture.Context.ControlFlowGraph.Blocks.First(block => block.Instructions.Any(instruction => instruction.OpCode == OpCode.ShiftLeft));
+            branch.Instructions.Insert(branch.Instructions.Count - 1, new Instruction(-1, OpCode.Move,
+                split == "changed root" ? access.Index : access.Array, new Immediate(0)));
+        }
+        ArrayRecovery.Run(fixture.Context);
+        Assert.That(call.Operands[2], Is.SameAs(original));
     }
 
     [TestCase("missing guard")]
@@ -128,7 +156,7 @@ public class NativeStructArrayAddressTests
         Assert.That(call.Operands[2], Is.SameAs(operand));
     }
 
-    private static (AssemblyDefinition Assembly, MethodAnalysisContext Context, MethodDefinition Method, byte[] Native) Fixture()
+    private static (AssemblyDefinition Assembly, MethodAnalysisContext Context, MethodDefinition Method, byte[] Native) Fixture(string split = "")
     {
         var app = TestGameLoader.LoadSimple2019Game();
         new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
@@ -170,14 +198,27 @@ public class NativeStructArrayAddressTests
         void Emit(string hex) => bytes.AddRange(Convert.FromHexString(hex));
         Emit("4883ec284885c97400"); var nullJump = bytes.Count - 1;
         Emit("3b51187300"); var boundsJump = bytes.Count - 1;
-        Emit("4863c24c8d48014e8d0c884a8d0cc94489c2e800000000"); var callOffset = bytes.Count - 4;
+        if (split.Length == 0) Emit("4863c24c8d48014e8d0c884a8d0cc9");
+        else
+        {
+            Emit("4863c24585c07400"); var choose = bytes.Count - 1;
+            Emit(split == "different" ? "4c8d0c4049c1e104" : "4c8d0c004e8d0c4849c1e103");
+            if (split == "changed index") Emit("ffc2");
+            Emit("eb00"); var join = bytes.Count - 1; var alternate = bytes.Count;
+            if (split != "missing") Emit("4c8d0c8049c1e103");
+            var merged = bytes.Count;
+            bytes[choose] = (byte)(alternate - choose - 1); bytes[join] = (byte)(merged - join - 1);
+            Emit("4a8d4c0920");
+        }
+        Emit("4489c2e800000000"); var callOffset = bytes.Count - 4;
         Emit("4883c428c3"); var bounds = bytes.Count;
         Emit("b89bffffff4883c428c3"); var nil = bytes.Count;
         Emit("b89affffff4883c428c3"); var helper = bytes.Count;
         Emit("8b0101d08901c3");
         bytes[nullJump] = (byte)(nil - nullJump - 1); bytes[boundsJump] = (byte)(bounds - boundsJump - 1);
         var native = bytes.ToArray(); BitConverter.GetBytes(helper - callOffset - 4).CopyTo(native, callOffset);
-        const ulong origin = 0x1000;
+        const ulong origin = 0;
+        context.RawBytes = new BinarySlice(native[..helper]);
         app.MethodsByAddress[origin + (ulong)helper] = [change];
         var decoder = Native.Decoder.Create(64, new Native.ByteArrayCodeReader(native[..helper])); decoder.IP = origin;
         var instructions = new List<Native.Instruction>(); while (decoder.IP < origin + (ulong)helper) instructions.Add(decoder.Decode());

@@ -20,9 +20,11 @@ internal static class NativeStructArrayAddresses
         if (!graph.Instructions.SelectMany(instruction => instruction.Operands.SelectMany(operand => Instruction.EnumerateOperandLocals(operand)))
             .Any(local => local.Type is SzArrayTypeAnalysisContext { ElementType.IsValueType: true })) return;
         if (graph.Instructions.Any(instruction => instruction.Destination is ArrayLength)) return;
-        var definitions = graph.Instructions.Where(instruction => instruction.Destination is LocalVariable)
-            .GroupBy(instruction => (LocalVariable)instruction.Destination!).Where(group => group.Count() == 1)
-            .ToDictionary(group => group.Key, group => group.Single());
+        var allDefinitions = graph.Instructions.Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var definitions = allDefinitions.Where(pair => pair.Value.Length == 1).ToDictionary(pair => pair.Key, pair => pair.Value[0]);
+        var reaching = new Dictionary<(LocalVariable Value, Instruction Use), Instruction[]?>();
         var addressed = new HashSet<LocalVariable>(graph.Instructions.SelectMany(instruction => instruction.Operands)
             .OfType<AddressOf>().Select(address => address.Target).OfType<LocalVariable>());
         ArrayIndexProof? proof = null;
@@ -58,14 +60,44 @@ internal static class NativeStructArrayAddresses
             if (local.Type is SzArrayTypeAnalysisContext)
             { reads.Add((use, local)); return new(local, null, 0, 0); }
             if (!definitions.TryGetValue(local, out var definition))
-            { reads.Add((use, local)); return new(null, local, 1, 0); }
+            {
+                // SSA destruction can merge equal byte-offset calculations
+                // from different predecessors into one storage local. Resolve
+                // every reaching write, not an arbitrary global definition.
+                if (allDefinitions.TryGetValue(local, out var writes)
+                    && writes.All(write => write.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.ShiftLeft
+                        || write is { OpCode: OpCode.IntegerInsert, Operands: [_, _, _, Immediate { Value: 64 }, Immediate { Value: 0 }] }
+                            or { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+                    && local.Type?.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr")
+                {
+                    var incoming = Reaching(local, use);
+                    if (incoming is not { Length: > 0 }) return null;
+                    Address? common = null;
+                    foreach (var write in incoming)
+                    {
+                        var branch = ResolveDefinition(local, write, use, reads, depth + 1);
+                        if (branch == null || common != null && (!ReferenceEquals(common.Array, branch.Array)
+                            || !ReferenceEquals(common.Index, branch.Index) || common.Scale != branch.Scale || common.Offset != branch.Offset)) return null;
+                        common = branch;
+                    }
+                    return common;
+                }
+                reads.Add((use, local)); return new(null, local, 1, 0);
+            }
             var from = graph.FindBlockByInstruction(definition); var to = graph.FindBlockByInstruction(use);
             if (from == null || to == null || !(dominators ??= new DominatorInfo(graph)).Dominates(from, to)
                 || from == to && from.Instructions.IndexOf(definition) >= from.Instructions.IndexOf(use)) return null;
+            return ResolveDefinition(local, definition, use, reads, depth);
+        }
+
+        Address? ResolveDefinition(LocalVariable local, Instruction definition, Instruction use, List<(Instruction, LocalVariable)> reads, int depth)
+        {
             if (definition is { OpCode: OpCode.Move, Operands: [_, var source] } && source is LocalVariable or Immediate)
                 return Resolve(source, definition, reads, depth + 1);
             if (definition is { OpCode: OpCode.IntegerInsert, Operands: [_, _, var source64, Immediate { Value: 64 }, Immediate { Value: 0 }] })
                 return Resolve(source64, definition, reads, depth + 1);
+            if (definition is { OpCode: OpCode.IntegerExtract, Operands: [_, var extracted64, Immediate { Value: 64 }, Immediate { Value: 0 }, Immediate { Value: 0 or 1 }] })
+                return Resolve(extracted64, definition, reads, depth + 1);
             if (definition is { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var left, var right] })
             {
                 var a = Resolve(left, definition, reads, depth + 1); var b = Resolve(right, definition, reads, depth + 1);
@@ -91,12 +123,41 @@ internal static class NativeStructArrayAddresses
             reads.Add((use, local)); return new(null, local, 1, 0);
         }
 
+        Instruction[]? Reaching(LocalVariable value, Instruction use)
+        {
+            if (reaching.TryGetValue((value, use), out var cached)) return cached;
+            if (graph.FindBlockByInstruction(use) is not { } start) return null;
+            var pending = new Stack<(Block Block, int Before)>();
+            pending.Push((start, start.Instructions.IndexOf(use)));
+            var seen = new HashSet<(Block Block, int Before)>(); var found = new HashSet<Instruction>(); var steps = 0;
+            while (pending.Count != 0)
+            {
+                var cursor = pending.Pop();
+                if (!seen.Add(cursor)) continue;
+                var assigned = false;
+                for (var index = cursor.Before - 1; index >= 0; index--)
+                {
+                    if (++steps > 10000) return reaching[(value, use)] = null;
+                    var instruction = cursor.Block.Instructions[index];
+                    if (!ReferenceEquals(instruction.Destination, value)) continue;
+                    found.Add(instruction); assigned = true; break;
+                }
+                if (assigned) continue;
+                if (cursor.Block == graph.EntryBlock || cursor.Block.Predecessors.Count == 0)
+                    return reaching[(value, use)] = null;
+                foreach (var predecessor in cursor.Block.Predecessors) pending.Push((predecessor, predecessor.Instructions.Count));
+            }
+            return reaching[(value, use)] = found.ToArray();
+        }
+
         bool Stable(Instruction read, Instruction call, LocalVariable value)
         {
             var start = graph.FindBlockByInstruction(read); var end = graph.FindBlockByInstruction(call);
             if (start == null || end == null) return false;
             if (start == end && start.Instructions.IndexOf(read) >= start.Instructions.IndexOf(call)) return false;
-            if (!(dominators ??= new DominatorInfo(graph)).Dominates(start, end)) return false;
+            // A reaching predecessor write need not dominate the merged call.
+            // Resolve proved that every path supplies the same expression;
+            // each of its captured roots must remain unchanged until the call.
             var pending = new Stack<(Block Block, int Start)>(); pending.Push((start, start.Instructions.IndexOf(read) + 1));
             var seen = new HashSet<Block>(); var steps = 0;
             while (pending.Count != 0)
