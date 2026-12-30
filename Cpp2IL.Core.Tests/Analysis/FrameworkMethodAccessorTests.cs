@@ -191,12 +191,12 @@ public class FrameworkMethodAccessorTests
         finally { Directory.Delete(directory, true); }
     }
 
-    private static byte[] Image(AssemblyDefinition assembly)
+    internal static byte[] Image(AssemblyDefinition assembly)
     {
         using var stream = new MemoryStream(); assembly.WriteManifest(stream); return stream.ToArray();
     }
 
-    private static byte[] Recompile(string directory, string name, byte[][] dependencies)
+    internal static byte[] Recompile(string directory, string name, byte[][] dependencies)
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var path = Path.Combine(directory, name + ".dll");

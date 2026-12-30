@@ -4047,7 +4047,8 @@ public static class IlGenerator
 
                 if (NativePropertyFieldReads.IsPrivateOutsideOwner(field, method))
                 {
-                    if (FrameworkFieldMethod(field, method, true) is { } reflected)
+                    if (NativePropertyFieldReads.StorageHelper(field.Field, true) == null
+                        && FrameworkFieldMethod(field, method, true) is { } reflected)
                     {
                         var storedType = field.Field.FieldType.ToTypeSignature();
                         var stored = new CilLocalVariable(storedType); method.CilMethodBody!.LocalVariables.Add(stored);

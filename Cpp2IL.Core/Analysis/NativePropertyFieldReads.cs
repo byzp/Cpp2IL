@@ -99,6 +99,7 @@ internal static class NativePropertyFieldReads
 
     internal static IMethodDescriptor? StorageHelper(FieldAnalysisContext field, bool address)
     {
+        if (FrameworkFieldAccessors.GetDescriptor(field, address) is { } framework) return framework;
         if (field is ConcreteGenericFieldAnalysisContext concrete)
         {
             var definition = StorageHelper(concrete.BaseFieldContext, address);

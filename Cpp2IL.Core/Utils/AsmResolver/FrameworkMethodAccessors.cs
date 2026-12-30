@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
@@ -136,15 +137,49 @@ internal static class FrameworkMethodAccessors
         return descriptor;
     }
 
-    private static void AllowAccess(ModuleDefinition module, string assemblyName)
+    internal static void PrepareCallerAccess(ApplicationAnalysisContext app)
+    {
+        if (!app.AssembliesByName.TryGetValue(AssemblyName, out var assembly)
+            || assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly") is not { ManifestModule: { } bridge }) return;
+        AllowAccess(bridge, "System.Private.CoreLib");
+        var targets = app.Assemblies.Where(candidate => candidate.Name != AssemblyName && CsRecoveryOutputFormat.IsFrameworkAssembly(candidate.Name))
+            .Select(candidate => candidate.Name).Concat(new[] { "System.Private.CoreLib" }).Distinct().ToArray();
+        foreach (var caller in app.Assemblies.Where(candidate => !CsRecoveryOutputFormat.IsFrameworkAssembly(candidate.Name)
+                     && candidate.Types.Any(type => type.Methods.Count != 0)))
+            if (caller.GetExtraData<AssemblyDefinition>("AsmResolverAssembly") is { ManifestModule: { } module })
+                AllowCallerAccess(module, bridge, targets);
+    }
+
+    internal static void AllowCallerAccess(ModuleDefinition caller, ModuleDefinition bridge, IEnumerable<string> targets)
+    {
+        // Public signatures can carry a private framework value type. Its
+        // caller may then use array/field instructions naming that type. Keep
+        // the original visibility and allow those same inlined accesses.
+        const string name = "System.Runtime.CompilerServices.IgnoresAccessChecksToAttribute";
+        var constructor = bridge.GetAllTypes().Single(type => type.FullName == name).Methods.Single(method => method.Name == ".ctor");
+        foreach (var target in targets)
+            if (!caller.Assembly!.CustomAttributes.Any(attribute => attribute.Constructor?.DeclaringType?.FullName == name
+                    && attribute.Signature?.FixedArguments is [var argument] && argument.Element?.ToString() == target))
+                caller.Assembly.CustomAttributes.Add(new CustomAttribute((ICustomAttributeType)caller.DefaultImporter.ImportMethod(constructor),
+                    new CustomAttributeSignature(new CustomAttributeArgument(caller.CorLibTypeFactory.String, target))));
+    }
+
+    internal static void AllowAccess(ModuleDefinition module, string assemblyName)
     {
         const string name = "System.Runtime.CompilerServices.IgnoresAccessChecksToAttribute";
         var attribute = module.GetAllTypes().SingleOrDefault(type => type.FullName == name);
         if (attribute == null)
         {
-            attribute = new TypeDefinition("System.Runtime.CompilerServices", "IgnoresAccessChecksToAttribute", TypeAttributes.NotPublic | TypeAttributes.Sealed,
+            attribute = new TypeDefinition("System.Runtime.CompilerServices", "IgnoresAccessChecksToAttribute", TypeAttributes.Public | TypeAttributes.Sealed,
                 module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Attribute"));
             module.TopLevelTypes.Add(attribute);
+            var usage = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "AttributeUsageAttribute");
+            var targets = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "AttributeTargets");
+            attribute.CustomAttributes.Add(new CustomAttribute(usage.CreateMemberReference(".ctor",
+                MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [targets.ToTypeSignature(true)])),
+                new CustomAttributeSignature([new CustomAttributeArgument(targets.ToTypeSignature(true), 1)],
+                    [new CustomAttributeNamedArgument(CustomAttributeArgumentMemberType.Property, "AllowMultiple", module.CorLibTypeFactory.Boolean,
+                        new CustomAttributeArgument(module.CorLibTypeFactory.Boolean, true))])));
             var constructor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RuntimeSpecialName,
                 MethodSignature.CreateInstance(module.CorLibTypeFactory.Void, [module.CorLibTypeFactory.String]));
             attribute.Methods.Add(constructor); constructor.CilMethodBody = new CilMethodBody();

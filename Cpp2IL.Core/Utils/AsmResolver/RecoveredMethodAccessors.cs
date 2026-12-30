@@ -25,6 +25,8 @@ internal static class RecoveredMethodAccessors
     internal static void Prepare(ApplicationAnalysisContext app)
     {
         FrameworkMethodAccessors.Prepare(app);
+        FrameworkFieldAccessors.Prepare(app);
+        FrameworkMethodAccessors.PrepareCallerAccess(app);
         foreach (var method in app.AllTypes.SelectMany(type => type.Methods))
         {
             var original = method.GetExtraData<MethodDefinition>("AsmResolverMethod");
