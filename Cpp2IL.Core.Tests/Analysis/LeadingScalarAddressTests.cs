@@ -128,6 +128,111 @@ public class LeadingScalarAddressTests
         }
     }
 
+    [TestCase("auto")]
+    [TestCase("tail")]
+    public void CompositeFieldAddressesPreserveMutationAndReferencesWithoutReadingOuterBytes(string layout)
+    {
+        using var fixture = new PrivateFixture(true, null, true);
+        fixture.ChangeCompositeLayout(layout);
+        fixture.Generate();
+        Assert.That(fixture.Caller.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        var consumer = fixture.InnerModel.Methods.Single(method => method.Name == "HashLeadingValue");
+        var first = fixture.InnerModel.Fields.Single(field => field.Name == "First");
+        var hash = (IMethodDescriptor)consumer.CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call).Operand!;
+        consumer.CilMethodBody = new CilMethodBody();
+        var il = consumer.CilMethodBody.Instructions;
+        il.Add(CilOpCodes.Ldarg_0);
+        il.Add(CilOpCodes.Call, fixture.Module.DefaultImporter.ImportMethod(typeof(GC).GetMethod(nameof(GC.Collect), Type.EmptyTypes)!));
+        il.Add(CilOpCodes.Ldflda, first); il.Add(CilOpCodes.Ldc_R4, -31.25f); il.Add(CilOpCodes.Stind_R4);
+        il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ldflda, first); il.Add(CilOpCodes.Call, hash); il.Add(CilOpCodes.Ret);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(fixture.Assembly);
+        foreach (var bytes in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+        {
+            var loaded = System.Reflection.Assembly.Load(bytes);
+            var innerType = loaded.GetType("Tests.Inner")!; var rootType = loaded.GetType("Tests.Root")!;
+            var marker = new object(); var inner = Activator.CreateInstance(innerType)!; var root = Activator.CreateInstance(rootType)!;
+            innerType.GetField("Marker")!.SetValue(inner, marker);
+            rootType.GetField("Payload")!.SetValue(root, inner); rootType.GetField("Neighbor")!.SetValue(root, 73f);
+            object[] arguments = [root];
+            Assert.That(loaded.GetType("Tests.Calls")!.GetMethod("Run")!.Invoke(null, arguments), Is.EqualTo((-31.25f).GetHashCode()));
+            var after = rootType.GetField("Payload")!.GetValue(arguments[0])!;
+            Assert.That(innerType.GetField("First", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(after), Is.EqualTo(-31.25f));
+            Assert.That(innerType.GetField("Marker")!.GetValue(after), Is.SameAs(marker));
+            Assert.That(rootType.GetField("Neighbor")!.GetValue(arguments[0]), Is.EqualTo(73f));
+        }
+    }
+
+    [TestCase("type")]
+    [TestCase("scope")]
+    [TestCase("order")]
+    [TestCase("readonly")]
+    [TestCase("offset")]
+    public void CompositeFieldAddressesRejectChangedOriginalStorage(string change)
+    {
+        using var fixture = new PrivateFixture(true, null, true);
+        fixture.ChangeCompositeLayout(change);
+        Assert.That(Assert.Throws<DecompilerException>(fixture.Generate)!.Message, Does.Contain("exact scalar field address"));
+    }
+
+    [Test]
+    public void GenericCompositeFieldAddressesKeepTheClosedReceiverAndLiveReferences()
+    {
+        using var fixture = new PrivateFixture(true, null, true);
+        var app = fixture.Caller.AppContext;
+        var generic = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.KeyValuePair`2")!;
+        var originalModel = generic.GetExtraData<TypeDefinition>("AsmResolverType")!;
+        var originalFields = generic.Fields.ToArray();
+        try
+        {
+            var model = new TypeDefinition("Tests", "GenericRoot`2", A.TypeAttributes.Public | A.TypeAttributes.Sealed | A.TypeAttributes.AutoLayout,
+                fixture.Module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+            model.GenericParameters.Add(new GenericParameter("T")); model.GenericParameters.Add(new GenericParameter("U"));
+            fixture.Module.TopLevelTypes.Add(model); generic.PutExtraData("AsmResolverType", model); generic.Fields.Clear();
+            var prefix = ((MethodAnalysisContext)fixture.Caller.ControlFlowGraph!.Instructions.Single(instruction => instruction.OpCode == OpCode.Call).Operands[0]).DeclaringType!;
+            Add("Payload", prefix, 0); Add("Neighbor", generic.GenericParameters[0], 16); Add("Marker", generic.GenericParameters[1], 24);
+            var closed = generic.MakeGenericInstanceType([app.SystemTypes.SystemInt32Type, app.SystemTypes.SystemObjectType]);
+            var reference = new ByRefTypeAnalysisContext(closed);
+            var caller = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Generic", app.SystemTypes.SystemInt32Type,
+                MethodAttributes.Public | MethodAttributes.Static, [reference]);
+            var input = new LocalVariable("receiver", new Register(null, "rcx"), reference) { ParameterIndex = 0 };
+            var result = new LocalVariable("result", new Register(null, "rax"), app.SystemTypes.SystemInt32Type);
+            var target = (MethodAnalysisContext)fixture.Caller.ControlFlowGraph.Instructions.Single(instruction => instruction.OpCode == OpCode.Call).Operands[0];
+            caller.ControlFlowGraph = new ISILControlFlowGraph([new Instruction(0, OpCode.Call, target, result, input), new Instruction(1, OpCode.Return, result)]);
+            var run = new MethodDefinition("Generic", A.MethodAttributes.Public | A.MethodAttributes.Static,
+                MethodSignature.CreateStatic(fixture.Module.CorLibTypeFactory.Int32, [reference.ToTypeSignature()])); fixture.Calls.Methods.Add(run);
+            IlGenerator.GenerateIl(caller, run);
+            Assert.That(caller.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+            var consumer = fixture.InnerModel.Methods.Single(method => method.Name == "HashLeadingValue");
+            consumer.CilMethodBody!.Instructions.Insert(0, new CilInstruction(CilOpCodes.Call,
+                fixture.Module.DefaultImporter.ImportMethod(typeof(GC).GetMethod(nameof(GC.Collect), Type.EmptyTypes)!)));
+            var image = MetadataInitializationFlagRecoveryTests.Serialize(fixture.Assembly);
+            foreach (var bytes in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+            {
+                var loaded = System.Reflection.Assembly.Load(bytes); var innerType = loaded.GetType("Tests.Inner")!;
+                var rootType = loaded.GetType("Tests.GenericRoot`2")!.MakeGenericType(typeof(int), typeof(object));
+                var marker = new object(); var inner = Activator.CreateInstance(innerType)!; var root = Activator.CreateInstance(rootType)!;
+                var first = innerType.GetField("First", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                first.SetValue(inner, -17.5f); innerType.GetField("Marker")!.SetValue(inner, marker);
+                rootType.GetField("Payload")!.SetValue(root, inner); rootType.GetField("Neighbor")!.SetValue(root, 73); rootType.GetField("Marker")!.SetValue(root, marker);
+                object[] arguments = [root];
+                Assert.That(loaded.GetType("Tests.Calls")!.GetMethod("Generic")!.Invoke(null, arguments), Is.EqualTo((-17.5f).GetHashCode()));
+                Assert.That(rootType.GetField("Marker")!.GetValue(arguments[0]), Is.SameAs(marker));
+                Assert.That(rootType.GetField("Neighbor")!.GetValue(arguments[0]), Is.EqualTo(73));
+                Assert.That(innerType.GetField("Marker")!.GetValue(rootType.GetField("Payload")!.GetValue(arguments[0])), Is.SameAs(marker));
+            }
+            void Add(string name, TypeAnalysisContext type, int offset)
+            {
+                var field = new InjectedFieldAnalysisContext(name, type, FieldAttributes.Public, generic, offset); generic.Fields.Add(field);
+                var emitted = new FieldDefinition(name, A.FieldAttributes.Public, type.ToTypeSignature()); model.Fields.Add(emitted);
+                field.PutExtraData("AsmResolverField", emitted);
+            }
+        }
+        finally
+        {
+            generic.Fields.Clear(); generic.Fields.AddRange(originalFields); generic.PutExtraData("AsmResolverType", originalModel);
+        }
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void ExplicitLeadingByteUsesTheProvenOriginalOffset(bool badOffset)
@@ -210,6 +315,8 @@ public class LeadingScalarAddressTests
         private readonly FieldAnalysisContext[] originalOuterFields;
         private readonly TypeDefinition originalInnerModel;
         private readonly TypeDefinition originalOuterModel;
+        private readonly TypeAttributes? originalInnerAttributes;
+        private readonly TypeAttributes? originalOuterAttributes;
         private readonly MethodAnalysisContext? initializer;
 
         public PrivateFixture(bool nested, string? rejected, bool compositeReceiver = false)
@@ -220,6 +327,7 @@ public class LeadingScalarAddressTests
             originalInnerFields = inner.Fields.ToArray(); originalOuterFields = outer.Fields.ToArray();
             originalInnerModel = inner.GetExtraData<TypeDefinition>("AsmResolverType")!;
             originalOuterModel = outer.GetExtraData<TypeDefinition>("AsmResolverType")!;
+            originalInnerAttributes = inner.OverrideAttributes; originalOuterAttributes = outer.OverrideAttributes;
             InnerModel = Model(inner, "Inner"); inner.Fields.Clear(); outer.Fields.Clear();
             Add(inner, InnerModel, rejected == "missing" ? "<First>k__BackingField" : "First", app.SystemTypes.SystemSingleType,
                 FieldAttributes.Private | (rejected == "readonly" ? FieldAttributes.InitOnly : 0), 0);
@@ -282,10 +390,39 @@ public class LeadingScalarAddressTests
         }
 
         public void Generate() => IlGenerator.GenerateIl(Caller, Run);
+
+        public void ChangeCompositeLayout(string change)
+        {
+            var model = outer.GetExtraData<TypeDefinition>("AsmResolverType")!;
+            var payload = model.Fields.Single(field => field.Name == "Payload");
+            switch (change)
+            {
+                case "auto":
+                    inner.OverrideAttributes = (inner.Attributes & ~TypeAttributes.LayoutMask) | TypeAttributes.AutoLayout;
+                    outer.OverrideAttributes = (outer.Attributes & ~TypeAttributes.LayoutMask) | TypeAttributes.AutoLayout;
+                    InnerModel.Attributes = (InnerModel.Attributes & ~A.TypeAttributes.LayoutMask) | A.TypeAttributes.AutoLayout;
+                    model.Attributes = (model.Attributes & ~A.TypeAttributes.LayoutMask) | A.TypeAttributes.AutoLayout;
+                    break;
+                case "tail": outer.Fields.Single(field => field.Name == "Padding").OverrideOffset = 24; break;
+                case "type": payload.Signature = new FieldSignature(Module.CorLibTypeFactory.Int64); break;
+                case "scope":
+                    var foreign = NewAssembly();
+                    var sameName = new TypeDefinition("Tests", "Inner", A.TypeAttributes.Public | A.TypeAttributes.SequentialLayout,
+                        foreign.ManifestModule!.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+                    foreign.ManifestModule.TopLevelTypes.Add(sameName);
+                    payload.Signature = new FieldSignature(sameName.ToTypeSignature(true));
+                    break;
+                case "order": model.Fields.Remove(payload); model.Fields.Add(payload); break;
+                case "readonly": payload.IsInitOnly = true; break;
+                case "offset": outer.Fields.Single(field => field.Name == "Payload").OverrideOffset = 4; break;
+            }
+        }
+
         public void Dispose()
         {
             inner.Fields.Clear(); inner.Fields.AddRange(originalInnerFields); inner.PutExtraData("AsmResolverType", originalInnerModel);
             outer.Fields.Clear(); outer.Fields.AddRange(originalOuterFields); outer.PutExtraData("AsmResolverType", originalOuterModel);
+            inner.OverrideAttributes = originalInnerAttributes; outer.OverrideAttributes = originalOuterAttributes;
             if (initializer != null) inner.Methods.Remove(initializer);
         }
     }

@@ -1381,7 +1381,7 @@ public static class IlGenerator
             || NativeMethodInfoDispatchRecovery.SameType(actual, expected)) return false;
         // The native receiver points at the first field of a complete value.
         // Preserve its managed alias rather than converting the value to a scalar.
-        if ((actual.Attributes & System.Reflection.TypeAttributes.LayoutMask) == System.Reflection.TypeAttributes.ExplicitLayout)
+        if (width != null && (actual.Attributes & System.Reflection.TypeAttributes.LayoutMask) == System.Reflection.TypeAttributes.ExplicitLayout)
         {
             // Small reference-free explicit values have their own complete
             // offset/packing/size proof, including overlapping scalar fields.
@@ -1389,7 +1389,7 @@ public static class IlGenerator
             if (NativeScalarValueLayout.MemoryWidth(actual) == null)
                 throw new DecompilerException("Cannot prove an exact scalar field address for a native value receiver");
         }
-        else NativeStackValueArguments.RequireStorageLayout(actual, emitted: true, allowReferences: true);
+        else if (width != null) NativeStackValueArguments.RequireStorageLayout(actual, emitted: true, allowReferences: true);
         List<FieldAnalysisContext> chain;
         var found = width is { } scalarWidth ? TryFindScalarFieldChain(actual, 0, scalarWidth, out chain)
             : TryFindLeadingValueFieldChain(actual, expected, out chain);
@@ -1414,26 +1414,46 @@ public static class IlGenerator
 
     private static bool TryFindLeadingValueFieldChain(TypeAnalysisContext owner, TypeAnalysisContext expected,
         out List<FieldAnalysisContext> chain)
+        => TryFindLeadingValueFieldChain(owner, expected, new HashSet<TypeAnalysisContext>(), out chain);
+
+    private static bool TryFindLeadingValueFieldChain(TypeAnalysisContext owner, TypeAnalysisContext expected,
+        HashSet<TypeAnalysisContext> active, out List<FieldAnalysisContext> chain)
     {
         chain = [];
-        NativeStackValueArguments.RequireStorageLayout(expected, emitted: true, allowReferences: true);
-        foreach (var field in owner.Fields.Where(field => !field.IsStatic
-                     && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && field.Offset == 0))
+        if (!owner.IsValueType || owner.IsEnumType || !active.Add(owner)) return false;
+        var generic = owner as GenericInstanceTypeAnalysisContext;
+        var definition = generic?.GenericType ?? owner;
+        var managed = definition.GetExtraData<TypeDefinition>("AsmResolverType");
+        // This operation exposes one original field, without reading or copying
+        // the containing value's bytes. Managed field addresses also retain
+        // AutoLayout and closed generic fields when the CLR places them elsewhere.
+        if (!MetadataValueProof.IsClosedClassToken(owner) || managed == null || !managed.IsValueType
+            || managed.IsExplicitLayout || managed.BaseType?.FullName != "System.ValueType") return false;
+        try
         {
+            var fields = definition.Fields.Where(field => !field.IsStatic
+                && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToArray();
+            var emitted = managed.Fields.Where(field => !field.IsStatic).ToArray();
+            if (fields.Length == 0 || fields.Length != emitted.Length) return false;
+            var original = fields[0];
+            var fieldDefinition = original.GetExtraData<FieldDefinition>("AsmResolverField");
+            if (fieldDefinition == null || !ReferenceEquals(emitted[0], fieldDefinition) || fieldDefinition.DeclaringType != managed
+                || fieldDefinition.IsInitOnly
+                || !SignatureComparer.Default.Equals(fieldDefinition.Signature?.FieldType, original.FieldType.ToTypeSignature())) return false;
+            var field = generic == null ? original : new ConcreteGenericFieldAnalysisContext(original, generic, 0);
+            if (generic == null && original.Offset != 0) return false;
             if (NativeMethodInfoDispatchRecovery.SameType(field.FieldType, expected))
             {
                 chain.Add(field);
                 return true;
             }
-            if (field.FieldType.IsValueType && !field.FieldType.IsEnumType && NativeScalarValueLayout.Width(field.FieldType) == null
-                && TryFindLeadingValueFieldChain(field.FieldType, expected, out var nested))
-            {
-                chain.Add(field);
-                chain.AddRange(nested);
-                return true;
-            }
+            if (!field.FieldType.IsValueType || field.FieldType.IsEnumType || NativeScalarValueLayout.Width(field.FieldType) != null
+                || !TryFindLeadingValueFieldChain(field.FieldType, expected, active, out var nested)) return false;
+            chain.Add(field);
+            chain.AddRange(nested);
+            return true;
         }
-        return false;
+        finally { active.Remove(owner); }
     }
 
     private static (CilOpCode? Left, CilOpCode? Right) FloatOperandConversions(Instruction instruction)
