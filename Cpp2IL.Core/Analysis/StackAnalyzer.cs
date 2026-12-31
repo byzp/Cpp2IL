@@ -63,6 +63,7 @@ public class StackAnalyzer
         analyzer.CorrectOffsets(graph);
         if (method.AppContext != null)
         {
+            NativePackedScalarStackCopies.Run(method);
             NativeFakeBoxRecovery.Bind(method);
             NativeZeroVectorStackWrites.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
             NativeSmallReferenceStackValues.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
