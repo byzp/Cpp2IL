@@ -101,6 +101,19 @@ internal sealed class ArrayIndexProof
         return false;
     }
 
+    internal bool IsNarrowAt(Instruction use, LocalVariable index)
+    {
+        if (!complete || !Numeric(index) || addressed.Contains(index)
+            || graph.FindBlockByInstruction(use) is not { } block || !outputs.ContainsKey(block)) return false;
+        var state = Input(block);
+        foreach (var instruction in block.Instructions)
+        {
+            if (ReferenceEquals(instruction, use)) return state.Narrow.Contains(index);
+            Transfer(instruction, state);
+        }
+        return false;
+    }
+
     private State Input(Block block)
     {
         if (block == graph.EntryBlock) return new State();

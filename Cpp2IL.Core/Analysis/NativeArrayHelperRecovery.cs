@@ -165,6 +165,7 @@ public static class NativeArrayHelperRecovery
     {
         if (index is Immediate { Value: >= int.MinValue and <= uint.MaxValue }
             or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" }) return true;
+        var originalIndex = index as LocalVariable;
         var definitions = method.ControlFlowGraph!.Instructions.Where(instruction => instruction.Destination is LocalVariable)
             .GroupBy(instruction => (LocalVariable)instruction.Destination!).Where(group => group.Count() == 1)
             .ToDictionary(group => group.Key, group => group.Single());
@@ -195,7 +196,9 @@ public static class NativeArrayHelperRecovery
             if (index is Immediate { Value: >= int.MinValue and <= uint.MaxValue }
                 or LocalVariable { Type.FullName: "System.Int32" or "System.UInt32" }) return true;
         }
-        return false;
+        // After SSA destruction a branch-selected index can have several
+        // reaching definitions. Every incoming path must retain a 32-bit value.
+        return originalIndex != null && new ArrayIndexProof(method).IsNarrowAt(call, originalIndex);
     }
 
     // Recognizes C#/C++ pointer-difference array indices `(ptrA - ptrB) / sizeof(T)` where both

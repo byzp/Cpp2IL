@@ -123,6 +123,47 @@ public class NativeArrayHelperTests
     }
 
     [Test]
+    public void BranchSelectedWideLocalsKeepTheirProvenArrayIndexes()
+    {
+        var (context, call) = Context(_app.SystemTypes.SystemUInt16Type, true, false);
+        var merged = new LocalVariable("merged", new Register(null, "merged"), _app.SystemTypes.SystemInt64Type);
+        var other = new Instruction(3, OpCode.Move, merged, Imm(3));
+        call.Index = 4; call.SetOperand(3, merged);
+        context.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.ConditionalJump, other, context.ParameterLocals[1]),
+            new Instruction(1, OpCode.Move, merged, Imm(0)), new Instruction(2, OpCode.Jump, call),
+            other, call, new Instruction(5, OpCode.Return, Imm(0))]);
+        context.Locals.Add(merged);
+        Assert.That(NativeArrayHelperRecovery.RecoverCall(context, call, NativeArrayHelperRecovery.MatchBody(Store16, 0)!), Is.True);
+        foreach (var method in Compile(context))
+        foreach (var branch in new[] { 0, 1 })
+        {
+            ushort[] array = [11, 23, 37, 41];
+            method.Invoke(null, [array, branch, 65539]);
+            Assert.That(array, Is.EqualTo(branch == 0 ? new ushort[] { 3, 23, 37, 41 } : new ushort[] { 11, 23, 37, 3 }));
+        }
+    }
+
+    [TestCase("wide")]
+    [TestCase("uninitialized")]
+    [TestCase("escaped")]
+    public void ABranchSelectedIndexMustBeNarrowOnEveryIncomingPath(string change)
+    {
+        var (context, call) = Context(_app.SystemTypes.SystemUInt16Type, true, false);
+        var merged = new LocalVariable("merged", new Register(null, "merged"), _app.SystemTypes.SystemInt64Type);
+        var other = change == "uninitialized" ? new Instruction(3, OpCode.Nop)
+            : new Instruction(3, OpCode.Move, merged, new Immediate(change == "wide" ? 1L << 32 : 3));
+        call.Index = 4; call.SetOperand(3, merged);
+        context.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(0, OpCode.ConditionalJump, other, context.ParameterLocals[1]),
+            new Instruction(1, OpCode.Move, merged, Imm(0)), new Instruction(2, OpCode.Jump, call),
+            other, call, new Instruction(5, OpCode.Return, change == "escaped" ? new AddressOf(merged) : Imm(0))]);
+        var operands = call.Operands.ToArray();
+        Assert.That(NativeArrayHelperRecovery.RecoverCall(context, call, NativeArrayHelperRecovery.MatchBody(Store16, 0)!), Is.False);
+        Assert.That(call.Operands, Is.EqualTo(operands));
+    }
+
+    [Test]
     public void ReferenceStoreRejectsUnprovenCovariantReceiver()
     {
         var (context, call) = Context(_app.SystemTypes.SystemObjectType, true, false);
