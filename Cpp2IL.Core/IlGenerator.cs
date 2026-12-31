@@ -1373,22 +1373,67 @@ public static class IlGenerator
     private static bool TryLoadScalarValueReceiverAddress(IOperand receiver, TypeAnalysisContext expected,
         MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
-        if (receiver is not LocalVariable { Type: { } receiverType } local || NativeScalarValueLayout.Width(expected) is not { } width)
+        var width = NativeScalarValueLayout.Width(expected);
+        if (receiver is not LocalVariable { Type: { } receiverType } local || width == null && !expected.IsValueType)
             return false;
         var actual = receiverType is ByRefTypeAnalysisContext reference ? reference.ElementType : receiverType;
         if (!actual.IsValueType || actual.IsEnumType || NativeScalarValueLayout.Width(actual) != null
             || NativeMethodInfoDispatchRecovery.SameType(actual, expected)) return false;
         // The native receiver points at the first field of a complete value.
         // Preserve its managed alias rather than converting the value to a scalar.
-        NativeStackValueArguments.RequireStorageLayout(actual, emitted: true, allowReferences: true);
-        if (!TryFindScalarFieldChain(actual, 0, width, out var chain) || chain.Count == 0
+        if ((actual.Attributes & System.Reflection.TypeAttributes.LayoutMask) == System.Reflection.TypeAttributes.ExplicitLayout)
+        {
+            // Small reference-free explicit values have their own complete
+            // offset/packing/size proof, including overlapping scalar fields.
+            // Their selected field still has the original managed identity.
+            if (NativeScalarValueLayout.MemoryWidth(actual) == null)
+                throw new DecompilerException("Cannot prove an exact scalar field address for a native value receiver");
+        }
+        else NativeStackValueArguments.RequireStorageLayout(actual, emitted: true, allowReferences: true);
+        List<FieldAnalysisContext> chain;
+        var found = width is { } scalarWidth ? TryFindScalarFieldChain(actual, 0, scalarWidth, out chain)
+            : TryFindLeadingValueFieldChain(actual, expected, out chain);
+        if (!found || chain.Count == 0
             || !NativeMethodInfoDispatchRecovery.SameType(chain[^1].FieldType, expected)
-            || chain.Any(field => field.Offset != 0 || NativePropertyFieldReads.IsPrivateOutsideOwner(field, method)))
+            || chain.Any(field => field.Offset != 0))
+            throw new DecompilerException("Cannot prove an exact scalar field address for a native value receiver");
+        // Resolve every inaccessible component before emitting the address.
+        // A getter or a value copy cannot supply the same mutable storage;
+        // unavailable, readonly and class-initializing bridges remain rejected.
+        var accessors = chain.Select(field => NativePropertyFieldReads.IsPrivateOutsideOwner(field, method)
+            ? NativePropertyFieldReads.StorageHelper(field, true) : null).ToArray();
+        if (chain.Where((field, index) => NativePropertyFieldReads.IsPrivateOutsideOwner(field, method) && accessors[index] == null).Any())
             throw new DecompilerException("Cannot prove an exact scalar field address for a native value receiver");
         if (receiverType is ByRefTypeAnalysisContext) LoadOperand(local, method, locals, writeLine, receiverType);
         else LoadLocalAddress(local, method, locals);
-        foreach (var field in chain) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, field.ToFieldDescriptor());
+        for (var index = 0; index < chain.Count; index++)
+            if (accessors[index] is { } accessor) method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, accessor);
+            else method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, chain[index].ToFieldDescriptor());
         return true;
+    }
+
+    private static bool TryFindLeadingValueFieldChain(TypeAnalysisContext owner, TypeAnalysisContext expected,
+        out List<FieldAnalysisContext> chain)
+    {
+        chain = [];
+        NativeStackValueArguments.RequireStorageLayout(expected, emitted: true, allowReferences: true);
+        foreach (var field in owner.Fields.Where(field => !field.IsStatic
+                     && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0 && field.Offset == 0))
+        {
+            if (NativeMethodInfoDispatchRecovery.SameType(field.FieldType, expected))
+            {
+                chain.Add(field);
+                return true;
+            }
+            if (field.FieldType.IsValueType && !field.FieldType.IsEnumType && NativeScalarValueLayout.Width(field.FieldType) == null
+                && TryFindLeadingValueFieldChain(field.FieldType, expected, out var nested))
+            {
+                chain.Add(field);
+                chain.AddRange(nested);
+                return true;
+            }
+        }
+        return false;
     }
 
     private static (CilOpCode? Left, CilOpCode? Right) FloatOperandConversions(Instruction instruction)
