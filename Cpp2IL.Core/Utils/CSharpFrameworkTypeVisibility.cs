@@ -27,6 +27,7 @@ internal static class CSharpFrameworkTypeVisibility
                         ReturnType: ByReferenceTypeSignature { BaseType: GenericParameterSignature { ParameterType: GenericParameterType.Method, Index: 1 } },
                         ParameterTypes: [ByReferenceTypeSignature { BaseType: GenericParameterSignature { ParameterType: GenericParameterType.Method, Index: 0 } }] }))
             {
+                CSharpFrameworkAccess.Record(intrinsic);
                 intrinsic.IsPublic = true;
                 report.Add($"{intrinsic.DeclaringModule!.Assembly!.Name}: {intrinsic.FullName}: exposed existing reference reinterpretation API only in the compiler reference graph");
             }
@@ -95,6 +96,7 @@ internal static class CSharpFrameworkTypeVisibility
                 && method.Signature is { HasThis: true, GenericParameterCount: 0 } definition
                 && SignatureComparer.Default.Equals(definition.InstantiateGenericTypes(context), signature.InstantiateGenericTypes(context))).ToArray();
             if (candidates is not [var constructor] || constructor.IsPublic) return;
+            CSharpFrameworkAccess.Record(constructor);
             constructor.IsPublic = true;
             report.Add($"{assembly}: {constructor.FullName}: exposed exact invoked constructor only in the compiler reference graph");
         }
@@ -124,6 +126,7 @@ internal static class CSharpFrameworkTypeVisibility
             for (var current = declaration; current != null; current = current.DeclaringType)
             {
                 if (current.IsPublic || current.IsNestedPublic) continue;
+                CSharpFrameworkAccess.Record(current);
                 if (current.DeclaringType == null) current.IsPublic = true;
                 else current.IsNestedPublic = true;
                 report.Add($"{assembly}: {current.FullName}: exposed original framework type name only in the compiler reference graph");

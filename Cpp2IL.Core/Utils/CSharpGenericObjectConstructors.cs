@@ -51,6 +51,8 @@ internal static class CSharpGenericObjectConstructors
                     && SignatureComparer.Default.Equals(definition.InstantiateGenericTypes(context), signature.InstantiateGenericTypes(context))).ToArray();
                 if (candidates.Length != 1) continue;
                 var constructor = candidates[0];
+                if (!CSharpFrameworkAccess.CanInvoke(module, constructor)) continue;
+                CSharpFrameworkAccess.PreservePermission(module, storage, constructor);
                 if (!bridges.TryGetValue(constructor, out var bridge))
                 {
                     bridge = Create(constructor, storage);
