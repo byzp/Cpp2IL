@@ -22,6 +22,69 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class FrameworkFieldAccessorTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void InternalValueStorageInSourceAssembliesUsesReferenceBridges(bool isStatic)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var framework = app.InjectAssembly("StorageFixture" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var payload = framework.InjectType("Tests", "Payload", app.SystemTypes.SystemValueTypeType,
+            TypeAttributes.NotPublic | TypeAttributes.Sealed | TypeAttributes.SequentialLayout);
+        var value = payload.InjectFieldContext("Value", app.SystemTypes.SystemInt32Type, FieldAttributes.Public);
+        var owner = framework.InjectType("Tests", "Owner", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var field = owner.InjectFieldContext("Storage", payload, FieldAttributes.Private | (isStatic ? FieldAttributes.Static : 0));
+        var callers = app.InjectAssembly("StorageCaller" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var calls = callers.InjectType("Tests", "Calls", app.SystemTypes.SystemObjectType, TypeAttributes.Public);
+        var run = calls.InjectMethodContext("Run", app.SystemTypes.SystemInt32Type, MethodAttributes.Public | MethodAttributes.Static, owner);
+        FrameworkMethodAccessors.PrepareAssembly(app);
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var originalFramework = FrameworkMethodAccessorTests.Image(framework.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        RecoveredMethodAccessors.Prepare(app);
+        var helper = NativePropertyFieldReads.StorageHelper(field, false)!;
+        Assert.That(helper, Is.Not.Null);
+        Assert.That(((MethodDefinition)helper).DeclaringModule!.Assembly!.Name!.ToString(), Is.EqualTo(FrameworkMethodAccessors.AssemblyName));
+        var receiver = new LocalVariable("receiver", new Register(null, "rcx"), owner) { ParameterIndex = 0 };
+        var stored = new LocalVariable("stored", new Register(null, "stored"), payload);
+        var result = new LocalVariable("result", new Register(null, "rax"), app.SystemTypes.SystemInt32Type);
+        run.ControlFlowGraph = new ISILControlFlowGraph([
+            new Instruction(1, OpCode.Move, stored, new FieldReference(field, receiver, field.Offset)),
+            new Instruction(2, OpCode.Move, result, new FieldReference(value, stored, value.Offset)), new Instruction(3, OpCode.Return, result)]);
+        IlGenerator.GenerateIl(run, run.GetExtraData<MethodDefinition>("AsmResolverMethod")!);
+        Assert.That(run.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(FrameworkMethodAccessorTests.Image(framework.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!), Is.EqualTo(originalFramework));
+        var bridge = FrameworkMethodAccessorTests.Image(app.AssembliesByName[FrameworkMethodAccessors.AssemblyName].GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        var caller = FrameworkMethodAccessorTests.Image(callers.GetExtraData<AssemblyDefinition>("AsmResolverAssembly")!);
+        var referenceModule = ModuleDefinition.FromBytes(originalFramework);
+        referenceModule.GetAllTypes().Single(type => type.FullName == "Tests.Payload").IsPublic = true;
+        var reference = FrameworkMethodAccessorTests.Image(referenceModule.Assembly!);
+        var directory = Path.Combine(Path.GetTempPath(), "InternalStorage" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(directory, framework.Name + ".dll"), reference);
+            File.WriteAllBytes(Path.Combine(directory, FrameworkMethodAccessors.AssemblyName + ".dll"), bridge);
+            File.WriteAllBytes(Path.Combine(directory, callers.Name + ".dll"), caller);
+            var rebuilt = FrameworkMethodAccessorTests.Recompile(directory, callers.Name!, [reference, bridge]);
+            foreach (var image in new[] { caller, rebuilt })
+            {
+                var loader = new AssemblyLoadContext("InternalStorage" + Guid.NewGuid().ToString("N"), true);
+                try
+                {
+                    var fa = loader.LoadFromStream(new MemoryStream(originalFramework)); var ba = loader.LoadFromStream(new MemoryStream(bridge));
+                    loader.Resolving += (_, name) => name.Name == framework.Name ? fa : name.Name == FrameworkMethodAccessors.AssemblyName ? ba : null;
+                    var ca = loader.LoadFromStream(new MemoryStream(image)); var type = fa.GetType("Tests.Payload")!;
+                    Assert.That(type.IsNotPublic, Is.True);
+                    var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(fa.GetType("Tests.Owner")!);
+                    var data = Activator.CreateInstance(type)!; type.GetField("Value")!.SetValue(data, 91);
+                    var storage = instance.GetType().GetField("Storage", BindingFlags.NonPublic | (isStatic ? BindingFlags.Static : BindingFlags.Instance))!;
+                    Assert.That(storage.IsPrivate, Is.True); storage.SetValue(isStatic ? null : instance, data);
+                    Assert.That(ca.GetType("Tests.Calls")!.GetMethod("Run")!.Invoke(null, [instance]), Is.EqualTo(91));
+                }
+                finally { loader.Unload(); }
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     [Test]
     public void PublicFieldsOfPrivateFrameworkValuesRemainAccessibleThroughSource()
     {

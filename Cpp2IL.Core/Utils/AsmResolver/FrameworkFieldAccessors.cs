@@ -5,6 +5,7 @@ using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AsmResolver.PE.DotNet.Metadata.Tables;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
 
@@ -23,12 +24,20 @@ internal static class FrameworkFieldAccessors
             || assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly") is not { ManifestModule: { } module }) return;
         var owner = module.GetAllTypes().Single(type => type.FullName == "Cpp2ILInjected.FrameworkMethods");
         var ordinal = owner.NestedTypes.Count;
-        foreach (var field in app.AllTypes.SelectMany(type => type.Fields))
+        // Preserve existing framework bridge identities as new storage owners
+        // are added to the reference image.
+        foreach (var field in app.AllTypes.SelectMany(type => type.Fields).OrderByDescending(field =>
+                     CsRecoveryOutputFormat.IsFrameworkAssembly(field.DeclaringType.DeclaringAssembly.Name)))
         {
             if (field.GetExtraData<FieldDefinition>("AsmResolverField") is not { Signature: { } signature, DeclaringType: { } declaration } original
                 || original.IsPublic || original.IsLiteral || original.DeclaringModule == module
-                || signature.FieldType is CustomModifierTypeSignature or ByReferenceTypeSignature
-                || !CsRecoveryOutputFormat.IsFrameworkAssembly(original.DeclaringModule!.Assembly!.Name!)) continue;
+                || signature.FieldType is CustomModifierTypeSignature or ByReferenceTypeSignature) continue;
+            // An owner-side method cannot publicly expose internal storage
+            // types to C# in another assembly. Keep those operations in the
+            // reference image, while retaining their original named types.
+            if (!CsRecoveryOutputFormat.IsFrameworkAssembly(original.DeclaringModule!.Assembly!.Name!)
+                && (NativePropertyFieldReads.HasPublicStorageType(field.FieldType)
+                    || !NativePropertyFieldReads.HasAssemblyStorageType(field.FieldType, original.DeclaringModule.Assembly))) continue;
             FrameworkMethodAccessors.AllowAccess(module, original.DeclaringModule.Assembly!.Name!);
             if (original.DeclaringModule.Assembly.Name == "mscorlib") FrameworkMethodAccessors.AllowAccess(module, "System.Private.CoreLib");
             if (field.GetExtraData<MethodDefinition>(ReadKey) is { DeclaringModule: var installed } && installed == module) continue;

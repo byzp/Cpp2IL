@@ -143,7 +143,8 @@ internal static class FrameworkMethodAccessors
             || assembly.GetExtraData<AssemblyDefinition>("AsmResolverAssembly") is not { ManifestModule: { } bridge }) return;
         AllowAccess(bridge, "System.Private.CoreLib");
         var targets = app.Assemblies.Where(candidate => candidate.Name != AssemblyName && CsRecoveryOutputFormat.IsFrameworkAssembly(candidate.Name))
-            .Select(candidate => candidate.Name).Concat(new[] { "System.Private.CoreLib" }).Distinct().ToArray();
+            .Select(candidate => candidate.Name).Concat(bridge.AssemblyReferences.Select(reference => reference.Name!.ToString()))
+            .Concat(new[] { "System.Private.CoreLib" }).Distinct().ToArray();
         foreach (var caller in app.Assemblies.Where(candidate => !CsRecoveryOutputFormat.IsFrameworkAssembly(candidate.Name)
                      && candidate.Types.Any(type => type.Methods.Count != 0)))
             if (caller.GetExtraData<AssemblyDefinition>("AsmResolverAssembly") is { ManifestModule: { } module })
