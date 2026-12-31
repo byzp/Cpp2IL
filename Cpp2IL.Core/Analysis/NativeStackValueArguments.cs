@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using AsmResolver.DotNet;
+using AsmResolver.DotNet.Signatures;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -972,7 +973,7 @@ internal static class NativeStackValueArguments
             {
                 var field = fields[index].GetExtraData<FieldDefinition>("AsmResolverField");
                 if (field == null || !ReferenceEquals(declared[index], field) || field.DeclaringType != managed
-                    || field.Signature?.FieldType.FullName != fields[index].FieldType.ToTypeSignature().FullName)
+                    || !SignatureComparer.Default.Equals(field.Signature?.FieldType, fields[index].FieldType.ToTypeSignature()))
                     throw new DecompilerException("Native value argument field types or order differ from emitted fields");
             }
             return ((int)size, alignment);

@@ -111,7 +111,7 @@ public static class MetadataResolver
     /// </summary>
     public static bool ResolveFieldOffsets(MethodAnalysisContext method, bool deferWideStructChunks = false)
     {
-        var changed = false;
+        var changed = NativeWideValueSpills.Run(method);
 
         // A static field at offset 0 of static_fields has no `Add` instruction when its address
         // is passed directly to a ByRef or value-type `this` parameter (e.g. `Int32.ToString(ref StaticInt)`).
@@ -431,15 +431,18 @@ public static class MetadataResolver
                         if (memory.Addend < 0 && offset == 0 && addressedField.Offset == storage.Offset
                             && TryResolveScalarHeader(addressedField.Local, memory) is { } header)
                         {
-                            instruction.SetOperand(i, ResolveFieldAccess(header, memory, i == 0 && instruction.OpCode == OpCode.Move));
+                            instruction.SetOperand(i, ResolveFieldAccess(header, memory, i == 0 && instruction.OpCode == OpCode.Move)!);
                             changed = true;
                             continue;
                         }
                         if (offset != storage.Offset && NativeScalarValueLayout.Width(storage.FieldType) != null)
                             throw new DecompilerException("Cannot recover an interior native address as a complete scalar field");
-                        instruction.SetOperand(i, ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
-                            memory, i == 0 && instruction.OpCode == OpCode.Move));
-                        changed = true;
+                        if (ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
+                            memory, i == 0 && instruction.OpCode == OpCode.Move) is { } addressedAccess)
+                        {
+                            instruction.SetOperand(i, addressedAccess);
+                            changed = true;
+                        }
                         continue;
                     }
 
@@ -447,8 +450,11 @@ public static class MetadataResolver
                     {
                         if (deferWideStructChunks && ShouldDeferWideStructChunk(local, memory, resolved, deferredSpans, method))
                             continue;
-                        instruction.SetOperand(i, ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move));
-                        changed = true;
+                        if (ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move) is { } access)
+                        {
+                            instruction.SetOperand(i, access);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -516,6 +522,8 @@ public static class MetadataResolver
 
         // Collect all narrow consumers of `vecLocal` in the same call-free segment after `loadIdx`.
         var narrowConsumers = new List<(Instruction Ins, int Kind, int RelByte, int WidthBits, bool IsFp, bool Signed)>();
+        var aliases = new HashSet<LocalVariable> { vecLocal };
+        var aliasCopies = new List<Instruction>();
         for (var k = loadIdx + 1; k < block.Instructions.Count; k++)
         {
             var cur = block.Instructions[k];
@@ -524,14 +532,25 @@ public static class MetadataResolver
                 break;
             if (ReferenceEquals(cur.Destination, vecLocal))
                 break;
+            // The byte-shift lifter snapshots the full vector before its
+            // narrow consumers. Ordinary MOVs may copy fewer register bits,
+            // so only this proven full-vector snapshot is an alias here.
+            if (cur is { OpCode: OpCode.Move, Operands: [LocalVariable alias, LocalVariable copied] }
+                && alias.Register.Name.StartsWith("TEMP_PSRLDQ_SRC_", System.StringComparison.Ordinal)
+                && aliases.Contains(copied))
+            {
+                aliases.Add(alias);
+                aliasCopies.Add(cur);
+                continue;
+            }
 
             if (cur is { OpCode: OpCode.Move, Operands: [MemoryOperand { WidthBits: 8 or 16 or 32 or 64 } dstMem, LocalVariable srcV] }
-                && ReferenceEquals(srcV, vecLocal))
+                && aliases.Contains(srcV))
             {
                 narrowConsumers.Add((cur, 0, 0, dstMem.WidthBits, dstMem.IsFloatingPoint, false));
             }
             else if (cur is { OpCode: OpCode.Move, Operands: [FieldReference dstFr, LocalVariable srcFv] }
-                && ReferenceEquals(srcFv, vecLocal))
+                && aliases.Contains(srcFv))
             {
                 var fWidth = dstFr.Field is NativeFieldSpanAnalysisContext ? 8
                     : NativeScalarValueLayout.Width(dstFr.Field.FieldType)
@@ -545,14 +564,14 @@ public static class MetadataResolver
                 }
             }
             else if (cur is { OpCode: OpCode.IntegerExtract, Operands: [LocalVariable, LocalVariable extSrc, Immediate wImm, Immediate offImm, Immediate signImm] }
-                && ReferenceEquals(extSrc, vecLocal)
+                && aliases.Contains(extSrc)
                 && wImm.Value is 8 or 16 or 32 or 64 && offImm.Value is >= 0 and <= 120 && offImm.Value % 8 == 0
                 && offImm.Value + wImm.Value <= 128)
             {
                 narrowConsumers.Add((cur, 1, (int)(offImm.Value / 8), (int)wImm.Value, false, signImm.Value != 0));
             }
             else if (cur is { OpCode: OpCode.FloatExtract, Operands: [LocalVariable, LocalVariable fSrc, Immediate fOff] }
-                && ReferenceEquals(fSrc, vecLocal)
+                && aliases.Contains(fSrc)
                 && fOff.Value is 0 or 4 or 8 or 12)
             {
                 narrowConsumers.Add((cur, 2, (int)fOff.Value, 32, true, false));
@@ -580,10 +599,13 @@ public static class MetadataResolver
         foreach (var nc in narrowConsumers)
             if (nc.RelByte < 0 || nc.RelByte + nc.WidthBits / 8 > structMaxEnd)
                 return false;
+        if (srcOwner.IsValueType && NativeReferenceValueCopies.ContainsReferences(srcOwner))
+            NativeReferenceValueCopies.RequireCompleteLayout(srcOwner);
 
         // Insert exact narrow snapshot loads AT `loadIdx` (before any intervening stores) and rewrite consumers!
         var inserted = 0;
         var cacheBySlice = new Dictionary<(int RelByte, int WidthBits, bool IsFp, bool Signed), LocalVariable>();
+        var referenceSlices = new Dictionary<LocalVariable, TypeAnalysisContext>();
         foreach (var (cIns, kind, relByte, widthBits, isFp, signed) in narrowConsumers)
         {
             var key = (relByte, widthBits, isFp, signed);
@@ -594,6 +616,10 @@ public static class MetadataResolver
                 snap = new LocalVariable($"vecSlice_{block.ID}_{loadIdx}_{relByte}_{widthBits}",
                     new Register(null, $"TEMP_VEC_SLICE_{block.ID}_{loadIdx}_{relByte}_{widthBits}", 0), null);
                 method.Locals.Add(snap);
+                var referenceField = widthBits == ptrSize * 8 && !isFp && !signed && !isArrayElem && srcOwner.IsValueType
+                    ? FindFieldReference(srcBase, srcMem.Addend + relByte, false) : null;
+                var wholeReference = referenceField != null && referenceField.Offset == referenceField.Field.Offset
+                    && NativeReferenceValueCopies.IsReference(referenceField.Field.FieldType);
                 var sliceMem = new MemoryOperand(srcBase, srcMem.Index, srcMem.Addend + relByte, srcMem.Scale)
                 {
                     IsLocalStorage = false,
@@ -602,7 +628,14 @@ public static class MetadataResolver
                     SignExtend = signed,
                     ClearUpper32 = !isFp && !signed && widthBits == 32,
                 };
-                block.Instructions.Insert(loadIdx + inserted, new Instruction(loadIns.Index, OpCode.Move, snap, sliceMem));
+                if (wholeReference)
+                {
+                    NativeReferenceValueCopies.RequireCompleteLayout(srcOwner);
+                    snap.Type = referenceField!.Field.FieldType;
+                    referenceSlices.Add(snap, snap.Type);
+                }
+                block.Instructions.Insert(loadIdx + inserted, new Instruction(loadIns.Index, OpCode.Move, snap,
+                    wholeReference ? referenceField! : sliceMem));
                 inserted++;
                 cacheBySlice[key] = snap;
             }
@@ -612,8 +645,17 @@ public static class MetadataResolver
             }
             else if (kind == 1)
             {
-                cIns.SetOperand(1, snap);
-                cIns.SetOperand(3, new Immediate(0));
+                if (referenceSlices.TryGetValue(snap, out var referenceType))
+                {
+                    cIns.OpCode = OpCode.Move;
+                    cIns.SetOperands(cIns.Operands[0], snap);
+                    if (cIns.Destination is LocalVariable destination) destination.Type = referenceType;
+                }
+                else
+                {
+                    cIns.SetOperand(1, snap);
+                    cIns.SetOperand(3, new Immediate(0));
+                }
             }
             else if (kind == 2)
             {
@@ -625,6 +667,13 @@ public static class MetadataResolver
 
         // If `vecLocal` has zero remaining uses across the entire CFG, drop the 128-bit over-read.
         var cfg = method.ControlFlowGraph!;
+        foreach (var copy in aliasCopies.AsEnumerable().Reverse())
+            if (copy.Destination is LocalVariable alias
+                && !cfg.Instructions.Any(other => !ReferenceEquals(other, copy) && DeadCodeEliminator.UsedLocals(other).Contains(alias)))
+            {
+                copy.OpCode = OpCode.Nop;
+                copy.SetOperands();
+            }
         if (!cfg.Instructions.Any(other => !ReferenceEquals(other, loadIns) && DeadCodeEliminator.UsedLocals(other).Contains(vecLocal)))
         {
             loadIns.OpCode = OpCode.Nop;
@@ -1936,7 +1985,7 @@ public static class MetadataResolver
         return widthBytes >= 8 ? raw : raw & ((1UL << (widthBytes * 8)) - 1UL);
     }
 
-    private static FieldReference ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)
+    private static FieldReference? ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)
     {
         if (field.Field is NativeScalarFieldAccessAnalysisContext previous)
             field = new FieldReference(previous.Storage, field.Local, field.Offset);
@@ -1968,6 +2017,11 @@ public static class MetadataResolver
             if (field.Offset == 0 && field.Field.Offset == 0)
             {
                 var dt = field.Field.DeclaringType;
+                // Keep a native vector chunk of a larger value as its exact
+                // memory access. Later copy/slice proofs can use that chunk;
+                // it is not a complete 16-byte value of the owner's type.
+                if (dt.IsValueType && TypeSizes.UnboxedSize(dt, ptrSize) > 16)
+                    return null;
                 // Keep non-generic ByRef/Pointer *parameters* (ParameterIndex != null) on strict dense Create(dt)
                 // so MixedAggregateLayoutTests invariants stay enforced; allow CreateWholeValue for value-type
                 // `this` receivers (e.g. ReadHandle&) and non-parameter locals when IsManagedWholeValueLayout holds.
@@ -2016,7 +2070,7 @@ public static class MetadataResolver
         return field;
     }
 
-    private static FieldReference? FindFieldReference(LocalVariable local, long offset, bool allowInterior = false)
+    internal static FieldReference? FindFieldReference(LocalVariable local, long offset, bool allowInterior = false)
     {
         if (local.Type == null)
             return null;
