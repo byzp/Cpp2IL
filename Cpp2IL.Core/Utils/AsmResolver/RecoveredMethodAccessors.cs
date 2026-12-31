@@ -39,6 +39,7 @@ internal static class RecoveredMethodAccessors
     internal static IMethodDescriptor GetDescriptor(MethodAnalysisContext target, MethodDefinition caller, bool virtualCall,
         MethodAnalysisContext? context = null, Instruction? instruction = null)
     {
+        if (NativeSingleRoundingRecovery.IsTarget(target)) return NativeSingleRoundingEmitter.GetPrepared(caller.DeclaringModule!);
         if (NativeSequenceEqualProof.TryProve(target)) return NativeSequenceEqualEmitter.GetPrepared(caller.DeclaringModule!);
         var declaration = target is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext : target;
         var original = declaration.GetExtraData<MethodDefinition>("AsmResolverMethod");

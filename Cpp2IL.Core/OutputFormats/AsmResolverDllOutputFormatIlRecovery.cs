@@ -58,6 +58,7 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             _ = IntegerDivisionEmitter.GetMethod(module, false);
             NativeMemoryFillEmitter.Prepare(module);
             NativeSequenceEqualEmitter.Prepare(module);
+            NativeSingleRoundingEmitter.Prepare(module);
             ExistingObjectConstructorEmitter.Prepare(module);
             FrameworkReferenceFieldEmitter.Prepare(module);
         }

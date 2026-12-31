@@ -1080,7 +1080,7 @@ internal static class NativeOutlinedHelperRecovery
         return null;
     }
 
-    private static bool MatchesTemplate(IReadOnlyList<NativeIns> body, IReadOnlyList<NativeIns> template,
+    internal static bool MatchesTemplate(IReadOnlyList<NativeIns> body, IReadOnlyList<NativeIns> template,
         Func<int, NativeIns, bool> externalOperand)
     {
         if (body.Count != template.Count) return false;
@@ -1416,67 +1416,10 @@ internal static class NativeOutlinedHelperRecovery
             && m.ReturnType.FullName == "System.Boolean");
     }
 
-    // Recognizer C4: IL2CPP `il2cpp_codegen_roundf(float)` -> `UnityEngine.Mathf::Round(float)` (banker's rounding).
-    private static MethodAnalysisContext? ProveIl2CppRoundf(ApplicationAnalysisContext app, ulong address)
-    {
-        if (app.Binary is not PE { is32Bit: false } pe) return null;
-        var cfg = DecodeBoundedFunction(pe, address, 64);
-        if (cfg == null || cfg.Instructions.Count < 25) return null;
-
-        var sawCvtS2D = false;
-        var sawZeroCmp = false;
-        var modfCalls = 0;
-        var sawPosHalfD = false;
-        var sawNegHalfD = false;
-        var sawAddOneF = false;
-        var sawSubOneF = false;
-        var sawAddHalfF = false;
-        var sawSubHalfF = false;
-        var sawParityTest = false;
-        var sawFloorOrCeil = false;
-
-        foreach (var ins in cfg.Instructions)
-        {
-            if (ins.Mnemonic == Mnemonic.Cvtss2sd) sawCvtS2D = true;
-            if (ins.Mnemonic is Mnemonic.Comiss or Mnemonic.Ucomiss) sawZeroCmp = true;
-            if (ins.Mnemonic == Mnemonic.Test && ins.Op1Kind.IsImmediate() && ins.GetImmediate(1) == 1) sawParityTest = true;
-
-            if (ins.Mnemonic is Mnemonic.Call or Mnemonic.Jmp && ins.Op0Kind == OpKind.NearBranch64)
-            {
-                var target = ins.NearBranchTarget;
-                if (app.MethodsByAddress.TryGetValue(target, out var targets))
-                {
-                    if (targets.Any(m => m.Name == "ModF" && m.DeclaringType?.FullName == "System.Math"))
-                        modfCalls++;
-                    if (targets.Any(m => m.Name is "Floor" or "Ceiling"))
-                        sawFloorOrCeil = true;
-                }
-            }
-
-            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 8
-                && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 8, out var raw8) && raw8.Length == 8)
-            {
-                var bits = BitConverter.ToUInt64(raw8, 0);
-                if (bits == 0x3FE0000000000000UL) sawPosHalfD = true;
-                else if (bits == 0xBFE0000000000000UL) sawNegHalfD = true;
-            }
-            if (ins.IsIPRelativeMemoryOperand && ins.MemorySize.GetSize() == 4
-                && pe.TryReadReadOnlyBytes(ins.IPRelativeMemoryAddress, 4, out var raw4) && raw4.Length == 4)
-            {
-                var bits = BitConverter.ToUInt32(raw4, 0);
-                if (ins.Mnemonic == Mnemonic.Addss && bits == 0x3F800000U) sawAddOneF = true;
-                else if (ins.Mnemonic == Mnemonic.Subss && bits == 0x3F800000U) sawSubOneF = true;
-                else if (ins.Mnemonic == Mnemonic.Addss && bits == 0x3F000000U) sawAddHalfF = true;
-                else if (ins.Mnemonic == Mnemonic.Subss && bits == 0x3F000000U) sawSubHalfF = true;
-            }
-        }
-
-        if (!sawCvtS2D || !sawZeroCmp || modfCalls < 2 || !sawPosHalfD || !sawNegHalfD
-            || !sawAddOneF || !sawSubOneF || !sawAddHalfF || !sawSubHalfF || !sawParityTest || !sawFloorOrCeil)
-            return null;
-
-        return FindSingleMathMethod(app, "Round", 1);
-    }
+    // Preserve the complete native midpoint algorithm, including its single-
+    // precision addition/subtraction. The framework Round method is different.
+    private static MethodAnalysisContext? ProveIl2CppRoundf(ApplicationAnalysisContext app, ulong address) =>
+        NativeSingleRoundingRecovery.Find(app, address);
 
     // Recognizer C: MSVC UCRT `powf(float, float)` -> `UnityEngine.Mathf::Pow(float, float)` (or `System.MathF::Pow`),
     // structurally proven by `punpckldq xmm1, xmm0` + IEEE-754 double kernel constants (1/3, ln(2), log(FLT_MAX)).
@@ -2575,6 +2518,47 @@ internal static class NativeOutlinedHelperRecovery
         return index;
     }
 
+    private static MethodAnalysisContext? ProvePackedByteConversion(ApplicationAnalysisContext app, PE pe, ulong address)
+    {
+        // A cheap entry filter is only candidate selection. Acceptance below
+        // requires both complete unwind-bounded bodies and the exact ABI.
+        if (!pe.TryReadReadOnlyExecutableBytes(address, 7, out var entry)
+            || entry[0] != 0x48 || entry[1] != 0x8B || entry[2] != 0xC4
+            || entry[3] != 0x48 || entry[4] != 0x89 || entry[5] != 0x50 || entry[6] != 0x10)
+            return null;
+        var packedType = app.Assemblies.Select(assembly => assembly.GetTypeByFullName("UnityEngine.Color32"))
+            .FirstOrDefault(type => type != null);
+        var candidates = packedType?.Methods.Where(method => method.IsStatic && !method.IsAbstract
+            && method.Name == "op_Implicit" && method.Parameters.Count == 1
+            && method.Parameters[0].ParameterType.FullName == "UnityEngine.Color"
+            && NativeMethodInfoDispatchRecovery.SameType(method.ReturnType, packedType)).ToArray();
+        if (candidates is not [var canonical] || app.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention
+            || convention.ReturnsViaHiddenBuffer(canonical) || TypeSizes.UnboxedSize(canonical.ReturnType, 8) != 4
+            || TypeSizes.UnboxedSize(canonical.Parameters[0].ParameterType, 8) != 16
+            || X86RegisterInputs.ForApplication(app)?.DoesNotRead(canonical.UnderlyingPointer, NativeReg.RDX) != true)
+            return null;
+        var outlinedBody = ReadWholeBody(address);
+        var canonicalBody = ReadWholeBody(canonical.UnderlyingPointer);
+        return outlinedBody != null && canonicalBody != null
+            && NativePackedByteConversionProof.AreEquivalent(outlinedBody, canonicalBody) ? canonical : null;
+
+        List<NativeIns>? ReadWholeBody(ulong va)
+        {
+            if (pe.GetRuntimeFunctionRange(va) is not { } range || range.Start != va || range.End <= va || range.End - va > 512
+                || !pe.IsExceptionHandlerFree(va) || !pe.TryReadReadOnlyExecutableBytes(va, checked((int)(range.End - va)), out var bytes))
+                return null;
+            var decoder = Decoder.Create(64, new ByteArrayCodeReader(bytes)); decoder.IP = va;
+            var body = new List<NativeIns>();
+            while (decoder.IP < range.End)
+            {
+                var instruction = decoder.Decode();
+                if (instruction.IsInvalid || !pe.IsExceptionHandlerFree(instruction.IP)) return null;
+                body.Add(instruction);
+            }
+            return decoder.IP == range.End ? body : null;
+        }
+    }
+
     private static MethodAnalysisContext? ProveExactLtcgClone(ApplicationAnalysisContext app, ulong targetVa, AppCache cache)
     {
         if (app.Binary is not PE { is32Bit: false } pe || targetVa == 0 || app.MethodsByAddress.ContainsKey(targetVa))
@@ -2590,6 +2574,8 @@ internal static class NativeOutlinedHelperRecovery
             || X86ClassInitHelpers.IsClassInitializer(app, targetVa)
             || X86InterfaceInvoker.ForApplication(app)?.Describe(targetVa) != null)
             return null;
+        if (ProvePackedByteConversion(app, pe, targetVa) is { } packedConversion)
+            return packedConversion;
         var buf = new byte[128];
         if (!TryComputeEntryPrefixFingerprint(pe, pe.GetRawBinaryContent(), targetVa, buf, out var fp) || fp.Count < 4)
             return null;
