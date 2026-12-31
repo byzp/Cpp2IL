@@ -176,6 +176,7 @@ internal sealed class X86RegisterInputs(Func<ulong, Instruction?> read, int maxi
     private static bool SemanticCallDoesNotReadCore(ApplicationAnalysisContext app, ulong address, Register register)
     {
         register = NormalizeRegister(register);
+        if (register == Register.RCX && NativeCachedPredicateInputs.DoesNotReadMethodInfo(app, address)) return true;
         var isXmm = IsXmm(register);
         if (register is Register.R8 or Register.R9 || isXmm)
         {

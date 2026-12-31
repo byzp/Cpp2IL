@@ -2335,6 +2335,26 @@ public static class MetadataResolver
                 }
             }
 
+            // A zero-argument static alias in this exact caller type does not
+            // introduce another type initializer. All aliases must share the
+            // same return signature and an independently unused MethodInfo.
+            if (!instruction.IsVirtualCall && !instruction.HasNativeReturnBuffer && !instruction.IsNonReturning
+                && BooleanResultUsedNarrowly(instruction)
+                && candidates.All(candidate => candidate.IsStatic && candidate.Parameters.Count == 0
+                    && candidate.GenericParameters.Count == 0 && candidate.DeclaringType?.GenericParameters.Count == 0
+                    && !candidate.IsAbstract && candidate.Name is not (".ctor" or ".cctor")
+                    && (candidate.Attributes & MethodAttributes.PinvokeImpl) == 0 && candidate.UnderlyingPointer == target.UnsignedValue
+                    && ReferenceEquals(candidate.ReturnType, method.AppContext.SystemTypes.SystemBooleanType))
+                && candidates.Where(candidate => ReferenceEquals(candidate.DeclaringType, method.DeclaringType)).ToArray() is [var ownAlias]
+                && ownAlias.DeclaringType!.Definition?.HasCctor != true && !ownAlias.DeclaringType.Methods.Any(candidate => candidate.Name == ".cctor")
+                && NativeSharedCallRecovery.MethodInfoNotRead(ownAlias, inputs)
+                && NativeSharedCallRecovery.HasAllManagedOperands(instruction, ownAlias))
+            {
+                NativeSharedCallRecovery.Bind(instruction, ownAlias);
+                changed = true;
+                continue;
+            }
+
             if (GetReceiver(instruction) is not { Type: { } receiverType } receiver)
                 continue;
 
@@ -2371,6 +2391,30 @@ public static class MetadataResolver
         }
 
         return changed;
+
+        bool BooleanResultUsedNarrowly(Instruction call)
+        {
+            if (call.OpCode == OpCode.CallVoid) return true;
+            if (call.Destination is not LocalVariable result) return false;
+            var seen = new HashSet<LocalVariable>();
+            return OnlyLowByte(result);
+            bool OnlyLowByte(LocalVariable value)
+            {
+                if (!seen.Add(value)) return false;
+                foreach (var use in method.ControlFlowGraph!.Instructions)
+                {
+                    if (ReferenceEquals(use, call) || !use.SourcesAndConstants.Any(operand => Instruction.EnumerateOperandLocals(operand).Contains(value))) continue;
+                    if (use is { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable source] } && ReferenceEquals(source, value))
+                    { if (!OnlyLowByte(copy)) return false; }
+                    else if (use is { OpCode: OpCode.IntegerExtract, Operands: [_, LocalVariable extractedSource, Immediate { Value: > 0 and <= 8 }, Immediate { Value: 0 }, Immediate] }
+                        && ReferenceEquals(extractedSource, value)) { }
+                    else if (use is { OpCode: OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag,
+                                 Operands: [_, _, _, Immediate { Value: 8 }, Immediate] }) { }
+                    else return false;
+                }
+                return true;
+            }
+        }
 
         static TypeAnalysisContext? NextBaseType(TypeAnalysisContext type, ApplicationAnalysisContext app)
         {
