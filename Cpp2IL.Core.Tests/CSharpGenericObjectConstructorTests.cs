@@ -20,18 +20,29 @@ namespace Cpp2IL.Core.Tests;
 
 public class CSharpGenericObjectConstructorTests
 {
-    [TestCase(false)]
-    [TestCase(true)]
-    public void GenericListConstructorRetainsReceiverCapacityArgumentsAndFailures(bool genericMethod)
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void GenericListConstructorRetainsReceiverCapacityArgumentsAndFailures(bool genericMethod, bool constructorCaller)
     {
-        var module = ModuleDefinition.FromBytes(Compile("public static class Calls { public static void Run"
-            + (genericMethod ? "<T>(System.Collections.Generic.List<T>" : "(System.Collections.Generic.List<object>")
-            + " receiver, int capacity) {} }"));
-        var method = module.GetAllTypes().Single(type => type.Name == "Calls").Methods.Single();
+        var sourceDeclaration = constructorCaller
+            ? "public class Calls" + (genericMethod ? "<T>" : "") + " { public Calls(System.Collections.Generic.List<"
+                + (genericMethod ? "T" : "object") + "> receiver, int capacity) {} }"
+            : "public static class Calls { public static void Run"
+                + (genericMethod ? "<T>(System.Collections.Generic.List<T>" : "(System.Collections.Generic.List<object>")
+                + " receiver, int capacity) {} }";
+        var module = ModuleDefinition.FromBytes(Compile(sourceDeclaration));
+        var method = module.GetAllTypes().Single(type => type.Name == (constructorCaller && genericMethod ? "Calls`1" : "Calls")).Methods.Single();
         var constructor = module.DefaultImporter.ImportMethod(typeof(List<object>).GetConstructor([typeof(int)])!);
         method.CilMethodBody = new CilMethodBody();
-        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
-        method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_1);
+        if (constructorCaller)
+        {
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+            method.CilMethodBody.Instructions.Add(CilOpCodes.Call, module.DefaultImporter.ImportMethod(typeof(object).GetConstructor(Type.EmptyTypes)!));
+        }
+        method.CilMethodBody.Instructions.Add(constructorCaller ? CilOpCodes.Ldarg_1 : CilOpCodes.Ldarg_0);
+        method.CilMethodBody.Instructions.Add(constructorCaller ? CilOpCodes.Ldarg_2 : CilOpCodes.Ldarg_1);
         method.CilMethodBody.Instructions.Add(CilOpCodes.Call, new MemberReference(method.Signature!.ParameterTypes[0].ToTypeDefOrRef(), constructor.Name, constructor.Signature));
         method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         foreach (var attribute in module.CustomAttributes.Where(attribute => attribute.Constructor?.DeclaringType?.FullName == "System.Runtime.CompilerServices.RefSafetyRulesAttribute").ToArray()) module.CustomAttributes.Remove(attribute);
@@ -74,12 +85,19 @@ public class CSharpGenericObjectConstructorTests
                     {
                         var loadedBridge = loader.LoadFromStream(new MemoryStream(bridgeImage));
                         loader.Resolving += (_, name) => name.Name == storage.Assembly!.Name ? loadedBridge : null;
-                        var run = loader.LoadFromStream(new MemoryStream(image)).GetType("Calls")!.GetMethod("Run")!;
-                        if (genericMethod) run = run.MakeGenericMethod(typeof(object));
+                        var api = loader.LoadFromStream(new MemoryStream(image)).GetType(constructorCaller && genericMethod ? "Calls`1" : "Calls")!;
+                        if (constructorCaller && genericMethod) api = api.MakeGenericType(typeof(object));
+                        MethodBase run = constructorCaller ? api.GetConstructors().Single() : api.GetMethod("Run")!;
+                        if (!constructorCaller && genericMethod) run = ((MethodInfo)run).MakeGenericMethod(typeof(object));
                         var receiver = state == "null" ? null : state == "initialized" ? new List<object> { value }
                             : (List<object>)RuntimeHelpers.GetUninitializedObject(typeof(List<object>));
                         Exception? failure = null;
-                        try { run.Invoke(null, [receiver, capacity]); } catch (TargetInvocationException error) { failure = error.InnerException; }
+                        try
+                        {
+                            if (run is ConstructorInfo invoked) invoked.Invoke([receiver, capacity]);
+                            else run.Invoke(null, [receiver, capacity]);
+                        }
+                        catch (TargetInvocationException error) { failure = error.InnerException; }
                         GC.Collect();
                         var count = receiver?.Count ?? -1;
                         var actualCapacity = receiver == null || state == "uninitialized" && failure != null ? -1 : receiver.Capacity;
@@ -93,6 +111,21 @@ public class CSharpGenericObjectConstructorTests
             }
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    [Test]
+    public void AGenericFrameworkBaseConstructorKeepsItsOriginalChain()
+    {
+        var module = ModuleDefinition.FromBytes(Compile("public class Derived<T> : System.Collections.Generic.List<T> { public Derived(int capacity) : base(capacity) { } }"));
+        var method = module.GetAllTypes().Single(type => type.Name == "Derived`1").Methods.Single();
+        var call = method.CilMethodBody!.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call);
+        var original = call.Operand;
+        var storageAssembly = new AssemblyDefinition("Cpp2IL.NativeReferences", new Version(1, 0, 0, 0));
+        var storage = new ModuleDefinition("Cpp2IL.NativeReferences.dll", (AsmResolver.DotNet.AssemblyReference)module.CorLibTypeFactory.CorLibScope);
+        storageAssembly.Modules.Add(storage);
+        CSharpGenericObjectConstructors.Restore([module, ModuleDefinition.FromFile(typeof(object).Assembly.Location), storage], storage, []);
+        Assert.That(call.Operand, Is.SameAs(original));
+        Assert.That(storage.GetAllTypes().Any(type => type.FullName == CSharpExistingObjectConstructors.HelperType), Is.False);
     }
 
     private static byte[] Image(ModuleDefinition module) { using var image = new MemoryStream(); module.Write(image); return image.ToArray(); }

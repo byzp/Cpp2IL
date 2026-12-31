@@ -19,12 +19,21 @@ internal static class CSharpGenericObjectConstructors
     {
         var framework = modules.Where(module => CsRecoveryOutputFormat.IsFrameworkAssembly(module.Assembly!.Name!))
             .ToDictionary(module => module.Assembly!.Name!.ToString());
+        var roots = framework.Where(pair => pair.Key is "mscorlib" or "System.Private.CoreLib")
+            .SelectMany(pair => pair.Value.GetAllTypes()).Where(type => type.FullName == "System.Object"
+                && type.BaseType == null && type.GenericParameters.Count == 0 && type.IsPublic && !type.IsInterface).ToArray();
         var bridges = new Dictionary<MethodDefinition, MethodDefinition>();
         foreach (var module in modules.Where(module => !ReferenceEquals(module, storage)
                      && !CsRecoveryOutputFormat.IsFrameworkAssembly(module.Assembly!.Name!)))
         foreach (var method in module.GetAllTypes().SelectMany(type => type.Methods))
         {
-            if (method.Name == ".ctor" || method.CilMethodBody == null) continue;
+            if (method.CilMethodBody == null) continue;
+            // A class directly inheriting the exact runtime Object cannot have
+            // a generic framework this/base constructor. Calls on its other
+            // receivers still need the existing-storage bridge. Keep derived
+            // constructor chains outside this transformation.
+            if (method.Name == ".ctor" && (method.DeclaringType?.BaseType is not { } parent
+                || !roots.Any(root => SignatureComparer.Default.Equals(parent, root)))) continue;
             foreach (var instruction in method.CilMethodBody.Instructions)
             {
                 if (instruction.OpCode != CilOpCodes.Call || instruction.Operand is not IMethodDescriptor { Name: var name, Signature: { } signature } target
