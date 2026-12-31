@@ -2246,6 +2246,12 @@ public static class MetadataResolver
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates) || candidates.Count < 2)
                 continue;
 
+            if (NativeOutlinedHelperRecovery.TryRecoverInternalCallWrapperAt(method, instruction, target.UnsignedValue))
+            {
+                changed = true;
+                continue;
+            }
+
             if (NativeGenericMethodCallRecovery.IsSupported(method.AppContext) && candidates.Any(candidate => candidate is ConcreteGenericMethodAnalysisContext))
             {
                 changed |= NativeOrdinarySharedCallRecovery.TryResolve(method, instruction, candidates, inputs);
