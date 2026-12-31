@@ -17,8 +17,10 @@ namespace Cpp2IL.Core.Utils;
 // data, without referring to the source compiler's hidden implementation type.
 internal static class CSharpArrayInitializerData
 {
-    internal static void Restore(IReadOnlyList<ModuleDefinition> modules, ModuleDefinition storageModule, List<string> report)
+    internal static void Restore(IReadOnlyList<ModuleDefinition> modules, ModuleDefinition storageModule, List<string> report,
+        IResolutionScope? originalCoreScope = null)
     {
+        var coreScope = originalCoreScope ?? storageModule.CorLibTypeFactory.CorLibScope;
         var candidates = modules.Where(module => module != storageModule).SelectMany(module => module.GetAllTypes())
             .Where(type => type.Name == "<PrivateImplementationDetails>" && type.DeclaringType == null
                 && type.IsSealed && type.GenericParameters.Count == 0 && !type.Methods.Any(method => method.Name == ".cctor"))
@@ -59,7 +61,7 @@ internal static class CSharpArrayInitializerData
                         continue;
                     }
                     if (instruction.OpCode != CilOpCodes.Ldtoken || index + 1 == instructions.Count
-                        || !IsInitializeArray(instructions[index + 1], module)) rejected.Add(field);
+                        || !IsInitializeArray(instructions[index + 1], coreScope)) rejected.Add(field);
                     else candidates[field].Add((module, instruction));
                 }
             }
@@ -71,15 +73,15 @@ internal static class CSharpArrayInitializerData
         foreach (var pair in candidates)
         {
             if (rejected.Contains(pair.Key) || pair.Value.Count == 0) continue;
-            if (!HasExactDataSize(pair.Key)) continue;
+            if (!HasExactDataSize(pair.Key, coreScope)) continue;
             var data = ((IReadableSegment)pair.Key.FieldRva!).ToArray();
             if (data.Length == 0) continue;
-            storage ??= GetStorage(storageModule);
+            storage ??= GetStorage(storageModule, coreScope);
             using var sha = SHA256.Create();
             var identity = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
             if (!handles.TryGetValue(identity, out var entry))
             {
-                entry = (AddData(storageModule, storage, identity, data), data);
+                entry = (AddData(storageModule, storage, identity, data, coreScope), data);
                 handles.Add(identity, entry);
             }
             else if (!data.SequenceEqual(entry.Data))
@@ -122,7 +124,7 @@ internal static class CSharpArrayInitializerData
         }
     }
 
-    private static bool HasExactDataSize(FieldDefinition field)
+    private static bool HasExactDataSize(FieldDefinition field, IResolutionScope scope)
     {
         var size = field.FieldRva!.GetPhysicalSize();
         if (field.Signature?.FieldType is CorLibTypeSignature primitive)
@@ -131,7 +133,7 @@ internal static class CSharpArrayInitializerData
             && type.IsExplicitLayout && type.Fields.Count == 0 && type.GenericParameters.Count == 0
             && type.ClassLayout?.ClassSize == size
             && SignatureComparer.Default.Equals(type.BaseType,
-                field.DeclaringModule!.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"));
+                scope.CreateTypeReference("System", "ValueType"));
     }
 
     private static uint PrimitiveSize(CorLibTypeSignature primitive) => primitive.ElementType switch
@@ -158,35 +160,37 @@ internal static class CSharpArrayInitializerData
         return reader;
     }
 
-    private static bool IsInitializeArray(CilInstruction instruction, ModuleDefinition module)
+    private static bool IsInitializeArray(CilInstruction instruction, IResolutionScope scope)
         => instruction.OpCode == CilOpCodes.Call
             && instruction.Operand is IMethodDescriptor { Name: { } name, Signature: { } signature, DeclaringType: { } owner }
             && name == "InitializeArray" && !signature.HasThis && signature.GenericParameterCount == 0
-            && signature.ReturnType.FullName == "System.Void"
-            && signature.ParameterTypes.Count == 2 && signature.ParameterTypes[0].FullName == "System.Array"
-            && signature.ParameterTypes[1].FullName == "System.RuntimeFieldHandle"
+            && signature.CallingConvention == CallingConventionAttributes.Default
+            && signature.ReturnType.ElementType == ElementType.Void
+            && signature.ParameterTypes.Count == 2
+            && SignatureComparer.Default.Equals(signature.ParameterTypes[0], scope.CreateTypeReference("System", "Array").ToTypeSignature(false))
+            && SignatureComparer.Default.Equals(signature.ParameterTypes[1], scope.CreateTypeReference("System", "RuntimeFieldHandle").ToTypeSignature(true))
             && SignatureComparer.Default.Equals(owner,
-                module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers"));
+                scope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers"));
 
-    private static TypeDefinition GetStorage(ModuleDefinition module)
+    private static TypeDefinition GetStorage(ModuleDefinition module, IResolutionScope scope)
     {
         if (module.GetAllTypes().Any(type => type.FullName == "Cpp2ILInjected.NativeArrayData"))
             throw new InvalidOperationException("Array initializer reference type already exists.");
         var storage = new TypeDefinition("Cpp2ILInjected", "NativeArrayData",
             TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
-            module.CorLibTypeFactory.Object.Type);
+            module.DefaultImporter.ImportType(scope.CreateTypeReference("System", "Object")));
         module.TopLevelTypes.Add(storage);
         return storage;
     }
 
-    private static MethodDefinition AddData(ModuleDefinition module, TypeDefinition storage, string identity, byte[] data)
+    private static MethodDefinition AddData(ModuleDefinition module, TypeDefinition storage, string identity, byte[] data, IResolutionScope scope)
     {
         var sizeName = "Bytes_" + data.Length;
         var sizeType = storage.NestedTypes.FirstOrDefault(type => type.Name == sizeName);
         if (sizeType == null)
         {
             sizeType = new TypeDefinition("", sizeName, TypeAttributes.NestedPrivate | TypeAttributes.Sealed | TypeAttributes.ExplicitLayout,
-                module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType"))
+                module.DefaultImporter.ImportType(scope.CreateTypeReference("System", "ValueType")))
             { ClassLayout = new ClassLayout(1, (uint)data.Length) };
             storage.NestedTypes.Add(sizeType);
         }
@@ -194,7 +198,7 @@ internal static class CSharpArrayInitializerData
             sizeType.ToTypeSignature(true)) { FieldRva = new DataSegment(data) };
         storage.Fields.Add(field);
         var handle = new MethodDefinition("Handle_" + identity, MethodAttributes.Public | MethodAttributes.Static,
-            MethodSignature.CreateStatic(module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeFieldHandle").ToTypeSignature(true)));
+            MethodSignature.CreateStatic(module.DefaultImporter.ImportType(scope.CreateTypeReference("System", "RuntimeFieldHandle")).ToTypeSignature(true)));
         storage.Methods.Add(handle);
         handle.CilMethodBody = new CilMethodBody();
         handle.CilMethodBody.Instructions.Add(CilOpCodes.Ldtoken, field);

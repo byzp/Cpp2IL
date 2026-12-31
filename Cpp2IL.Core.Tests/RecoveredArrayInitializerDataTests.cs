@@ -22,24 +22,42 @@ namespace Cpp2IL.Core.Tests;
 
 public class RecoveredArrayInitializerDataTests
 {
-    [TestCase("struct")]
-    [TestCase("scalar")]
-    [TestCase("scalar getter")]
-    [TestCase("scalar int32")]
-    [TestCase("scalar int32 getter")]
-    public void OriginalIlRecoveredIlAndUnmodifiedSourceInitializeTheSameObservedArrays(string kind)
+    [TestCase("struct", false)]
+    [TestCase("scalar", false)]
+    [TestCase("scalar getter", false)]
+    [TestCase("scalar int32", false)]
+    [TestCase("scalar int32 getter", false)]
+    [TestCase("struct", true)]
+    [TestCase("scalar getter", true)]
+    public void OriginalIlRecoveredIlAndUnmodifiedSourceInitializeTheSameObservedArrays(string kind, bool misleadingCore)
     {
         var (module, first, second) = Fixture(kind);
+        var originalScope = module.CorLibTypeFactory.CorLibScope;
+        var storage = Storage(module);
+        if (misleadingCore)
+        {
+            // Model a host import being selected by the inferred factory while
+            // the original field and call still name the actual runtime core.
+            // Set the inferred factory without rebuilding the original tokens.
+            var host = new AsmResolver.DotNet.AssemblyReference("System.Private.CoreLib", new Version(99, 0, 0, 0));
+            module.AssemblyReferences.Add(host);
+            var factory = typeof(ModuleDefinition).GetProperty(nameof(ModuleDefinition.CorLibTypeFactory))!;
+            factory.SetValue(module, new CorLibTypeFactory(host));
+            factory.SetValue(storage, new CorLibTypeFactory(host));
+            Assert.That(SignatureComparer.Default.Equals(module.CorLibTypeFactory.CorLibScope, originalScope), Is.False);
+        }
         var original = Load(Write(module)).GetType("Tests.Initializer")!;
         var before = module.GetAllTypes().SelectMany(type => type.Methods).Where(method => method.CilMethodBody != null)
             .Select(method => (method, instructions: method.CilMethodBody!.Instructions.ToArray())).ToArray();
-        var storage = Storage(module);
         var report = new List<string>();
-        CSharpArrayInitializerData.Restore([module, storage], storage, report);
+        CSharpArrayInitializerData.Restore([module, storage], storage, report, misleadingCore ? originalScope : null);
         Assert.That(report, Has.Count.EqualTo(2));
         Assert.That(storage.GetAllTypes().SelectMany(type => type.Fields).Count(), Is.EqualTo(kind == "struct" ? 2 : 3));
         Assert.That(storage.AssemblyReferences.Any(reference => reference.Name == module.Assembly!.Name), Is.False,
             "The data DLL must not bind to hidden types in the original assembly.");
+        foreach (var method in storage.GetAllTypes().SelectMany(type => type.Methods).Where(method => method.Name!.ToString().StartsWith("Handle_", StringComparison.Ordinal)))
+            Assert.That(SignatureComparer.Default.Equals(method.Signature!.ReturnType,
+                originalScope.CreateTypeReference("System", "RuntimeFieldHandle").ToTypeSignature(true)), Is.True);
         foreach (var (method, instructions) in before)
             Assert.That(method.CilMethodBody!.Instructions, Is.EqualTo(instructions), "Branch and exception labels keep their original instruction objects.");
         Assert.That(first.IsInitOnly && first.HasFieldRva, Is.True);
@@ -117,6 +135,8 @@ public class RecoveredArrayInitializerDataTests
     [TestCase("reference data")]
     [TestCase("wrong data size")]
     [TestCase("struct read")]
+    [TestCase("foreign helper")]
+    [TestCase("foreign handle")]
     public void UnsupportedOrObservableFieldStorageKeepsItsOriginalTokens(string reason)
     {
         var (module, first, _) = Fixture();
@@ -125,6 +145,18 @@ public class RecoveredArrayInitializerDataTests
         if (reason == "no rva") first.HasFieldRva = false;
         if (reason == "reference data") first.Signature!.FieldType = module.CorLibTypeFactory.Object;
         if (reason == "wrong data size") first.FieldRva = new DataSegment(new byte[15]);
+        if (reason is "foreign helper" or "foreign handle")
+            foreach (var instruction in module.GetAllTypes().SelectMany(type => type.Methods).Where(method => method.CilMethodBody != null)
+                         .SelectMany(method => method.CilMethodBody!.Instructions))
+                if (instruction.OpCode == CilOpCodes.Call && instruction.Operand is IMethodDescriptor { Name: var name, Signature: { } signature } target
+                    && name == "InitializeArray")
+                {
+                    var foreign = new AsmResolver.DotNet.AssemblyReference("OtherCore", new Version(1, 0, 0, 0));
+                    var copy = module.DefaultImporter.ImportMethodSignature(signature);
+                    if (reason == "foreign handle") copy.ParameterTypes[1] = foreign.CreateTypeReference("System", "RuntimeFieldHandle").ToTypeSignature(true);
+                    instruction.Operand = new MemberReference(reason == "foreign helper" ? foreign.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                        : (ITypeDefOrRef)target.DeclaringType!, target.Name, copy);
+                }
         if (reason == "static constructor")
         {
             var constructor = new MethodDefinition(".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RuntimeSpecialName,

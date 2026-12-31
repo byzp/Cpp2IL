@@ -46,7 +46,11 @@ public static class CSharpMetadataRestorer
         if (preserveMethodBodies)
             CSharpExistingObjectConstructors.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         if (preserveMethodBodies)
-            CSharpArrayInitializerData.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
+            // Host imports can make CorLibTypeFactory infer another core library.
+            // Array data and its RuntimeFieldHandle retain the input graph's
+            // original framework identity, including its full assembly scope.
+            CSharpArrayInitializerData.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report,
+                new AssemblyReference(modules.Single(module => module.Assembly!.Name == "mscorlib").Assembly!));
         if (preserveMethodBodies)
             CSharpAutomaticPropertyStorage.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         if (preserveMethodBodies)
