@@ -346,6 +346,7 @@ public static class LocalVariables
                 changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
                 changed |= MetadataResolver.ResolveAmbiguousCalls(method);
                 changed |= MetadataResolver.ResolveVirtualCalls(method);
+                changed |= NativeFramedCloneRecovery.Run(method);
                 changed |= NativeInterfaceCallRecovery.Run(method);
                 changed |= NativeReferenceValueCopies.Run(method);
                 changed |= StructArrayFieldRecovery.Run(method);
