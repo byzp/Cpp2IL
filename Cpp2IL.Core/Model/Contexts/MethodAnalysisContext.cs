@@ -532,7 +532,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
         NativeListClearRecovery.Run(this);
         NativeListEnumeratorRecovery.Run(this);
-        NativeEmptyStringInitializationRecovery.Run(this);
+        if (NativeEmptyStringInitializationRecovery.Run(this))
+            // A late slot read now names managed String storage. Resolve its
+            // native length and character addresses before lowering SSA.
+            LocalVariables.ResolveTypesAndFields(this);
         ExactTypeIdentityRecovery.Run(this);
         IntegerSliceRecovery.Run(this);
         IntegerStorageRecovery.Run(this);

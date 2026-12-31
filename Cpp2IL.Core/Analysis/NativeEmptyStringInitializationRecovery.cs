@@ -40,10 +40,11 @@ internal static class NativeEmptyStringInitializationRecovery
         return true;
     }
 
-    internal static void Run(MethodAnalysisContext method)
+    internal static bool Run(MethodAnalysisContext method)
     {
-        if (method.AppContext.GetExtraData<Dictionary<ulong, Storage>>(StateKey) is not { Count: > 0 } slots) return;
+        if (method.AppContext.GetExtraData<Dictionary<ulong, Storage>>(StateKey) is not { Count: > 0 } slots) return false;
         var cfg = method.ControlFlowGraph!;
+        var modified = false;
         foreach (var instruction in cfg.Instructions)
         {
             if (!instruction.IsCall || instruction.IsVirtualCall || instruction.IsNonReturning || instruction.HasNativeReturnBuffer
@@ -63,10 +64,11 @@ internal static class NativeEmptyStringInitializationRecovery
             }
             else instruction.SetOperands(storage.Initializer);
             instruction.NativeArgumentRegisters = null;
+            modified = true;
         }
 
         if (!cfg.Instructions.Any(instruction => instruction is { OpCode: OpCode.Move, Operands: [LocalVariable,
-                MemoryOperand { Base: null, Index: null, Scale: 0 } memory] } && slots.ContainsKey(unchecked((ulong)memory.Addend)))) return;
+                MemoryOperand { Base: null, Index: null, Scale: 0 } memory] } && slots.ContainsKey(unchecked((ulong)memory.Addend)))) return modified;
 
         // An uninitialized slot contains an encoded native token, not a null
         // string. Resolve a read only after initialization on every incoming
@@ -147,10 +149,12 @@ internal static class NativeEmptyStringInitializationRecovery
                     var owner = new LocalVariable("nativeImage", new Register(null, "nativeImage"), storage.Slot.DeclaringType);
                     instruction.SetOperand(1, new FieldReference(storage.Slot, owner, 0));
                     result.Type = method.AppContext.SystemTypes.SystemStringType;
+                    modified = true;
                 }
                 Transfer(instruction, state);
             }
         }
+        return modified;
 
         void Transfer(Instruction instruction, HashSet<ulong> state)
         {
