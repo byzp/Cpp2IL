@@ -52,8 +52,9 @@ internal static class CSharpFrameworkTypeVisibility
                 foreach (var local in body.LocalVariables) Expose(local.VariableType);
                 foreach (var instruction in body.Instructions)
                 {
-                    if (instruction.OpCode == CilOpCodes.Newobj && instruction.Operand is IMethodDescriptor constructor)
-                        ExposeConstructor(module, constructor);
+                    if ((instruction.OpCode == CilOpCodes.Newobj || instruction.OpCode == CilOpCodes.Call)
+                        && instruction.Operand is IMethodDescriptor constructor)
+                        ExposeConstructor(module, constructor, instruction.OpCode == CilOpCodes.Call);
                     if (instruction.Operand is MethodSpecification { Signature: { } arguments })
                         foreach (var argument in arguments.TypeArguments) Expose(argument);
                     switch (instruction.Operand)
@@ -71,7 +72,7 @@ internal static class CSharpFrameworkTypeVisibility
             }
         }
 
-        void ExposeConstructor(ModuleDefinition caller, IMethodDescriptor target)
+        void ExposeConstructor(ModuleDefinition caller, IMethodDescriptor target, bool existingValue)
         {
             if (target.Name != ".ctor" || target.Signature is not { HasThis: true, GenericParameterCount: 0 } signature
                 || signature.ReturnType.ElementType != ElementType.Void || signature.CallingConvention != CallingConventionAttributes.Default
@@ -81,6 +82,10 @@ internal static class CSharpFrameworkTypeVisibility
             var assembly = Scope(reference);
             if (assembly == null || !framework.TryGetValue(assembly, out var definitions)
                 || !definitions.TryGetValue(reference.FullName, out var owner) || owner.IsInterface || owner.IsAbstract || owner.IsImport
+                // ILSpy represents a value constructor call through ldloca as
+                // new T(...). Reference constructors on existing objects need
+                // a bridge that retains the original receiver instead.
+                || existingValue && owner.BaseType?.FullName != "System.ValueType"
                 || owner.GenericParameters.Count != (generic?.TypeArguments.Count ?? 0)
                 || !caller.Assembly!.CustomAttributes.Any(attribute => attribute.Constructor?.DeclaringType?.FullName ==
                     "System.Runtime.CompilerServices.IgnoresAccessChecksToAttribute"

@@ -70,7 +70,13 @@ internal static class NativeWideValueSpills
                 if (!valid) break;
             }
             if (!valid || readers.Count == 0) continue;
-            if (NativeReferenceValueCopies.ContainsReferences(owner))
+            if (owner is GenericInstanceTypeAnalysisContext || NativeStackValueArguments.HasNestedAutoOrGenericLayout(owner))
+            {
+                var layout = NativeSymbolicValueLayout.Require(owner);
+                if (readers.Any(reader => !NativeSymbolicValueLayout.Matches(layout, reader.Field)))
+                    throw new DecompilerException("Cannot prove an exact symbolic field for a native wide snapshot");
+            }
+            else if (NativeReferenceValueCopies.ContainsReferences(owner))
                 NativeReferenceValueCopies.RequireCompleteLayout(owner);
             else
                 NativeStackValueArguments.RequireStorageLayout(owner, emitted: true, allowReferences: false);

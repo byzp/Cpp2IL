@@ -19,6 +19,91 @@ namespace Cpp2IL.Core.Tests;
 
 public class CSharpFrameworkTypeVisibilityTests
 {
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ExactClosedValueConstructorRetainsReferenceIdentityAndSideEffects(bool newobj)
+    {
+        var frameworkName = "System.ValueVisibility" + Guid.NewGuid().ToString("N");
+        var frameworkImage = Compile(frameworkName, """
+            namespace Tests {
+                public static class Trace { public static int Count; public static int TypeCount; }
+                internal struct State<T> {
+                    public T Value;
+                    static State() { Trace.TypeCount++; }
+                    internal State(T value) { Value = value; Trace.Count++; }
+                    private State(T value, int unused) { Value = value; Trace.Count += 100; }
+                }
+            }
+            """);
+        var framework = ModuleDefinition.FromBytes(frameworkImage);
+        var state = framework.GetAllTypes().Single(type => type.FullName == "Tests.State`1");
+        var constructor = state.Methods.Single(method => method.Name == ".ctor" && method.Signature!.ParameterTypes.Count == 1);
+        var callerName = "ValueVisibilityCaller" + Guid.NewGuid().ToString("N");
+        var caller = ModuleDefinition.FromBytes(Compile(callerName, "public static class Calls { public static object Run(string value) { return null; } }"));
+        var shared = new ModuleDefinition("Access.dll", (AsmResolver.DotNet.AssemblyReference)caller.CorLibTypeFactory.CorLibScope);
+        new AssemblyDefinition("Access", new Version(1, 0, 0, 0)).Modules.Add(shared);
+        FrameworkMethodAccessors.AllowAccess(shared, frameworkName);
+        FrameworkMethodAccessors.AllowCallerAccess(caller, shared, [frameworkName]);
+        var run = caller.GetAllTypes().Single(type => type.Name == "Calls").Methods.Single(method => method.Name == "Run");
+        var closed = new GenericInstanceTypeSignature(caller.DefaultImporter.ImportType(state), true, [caller.CorLibTypeFactory.String]);
+        var target = new MemberReference(closed.ToTypeDefOrRef(), constructor.Name, caller.DefaultImporter.ImportMethodSignature(constructor.Signature!));
+        run.CilMethodBody = new CilMethodBody();
+        if (!newobj)
+        {
+            run.CilMethodBody.LocalVariables.Add(new CilLocalVariable(closed));
+            run.CilMethodBody.Instructions.Add(CilOpCodes.Ldloca, run.CilMethodBody.LocalVariables[0]);
+        }
+        run.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
+        run.CilMethodBody.Instructions.Add(newobj ? CilOpCodes.Newobj : CilOpCodes.Call, target);
+        if (!newobj) run.CilMethodBody.Instructions.Add(CilOpCodes.Ldloc_0);
+        run.CilMethodBody.Instructions.Add(CilOpCodes.Box, closed.ToTypeDefOrRef());
+        run.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+        var original = Image(caller);
+        CSharpFrameworkTypeVisibility.Restore([caller, framework], []);
+        Assert.That(constructor.IsPublic, Is.True);
+        Assert.That(state.Methods.Single(method => method.Name == ".ctor" && method != constructor).IsPrivate, Is.True);
+        Assert.That(Image(caller), Is.EqualTo(original));
+        var directory = Path.Combine(Path.GetTempPath(), "ValueVisibility" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(directory, framework.Name!), Image(framework));
+            File.WriteAllBytes(Path.Combine(directory, shared.Name!), Image(shared));
+            var resolver = new UniversalAssemblyResolver(caller.Name!, false, ".NETCoreApp,Version=v10.0");
+            resolver.AddSearchDirectory(directory); resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
+            using var pe = new PEFile(caller.Name!, new MemoryStream(original));
+            var decompiler = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings());
+            decompiler.AstTransforms.Add(new RecoveredAssemblyTypeAliases());
+            var tree = decompiler.DecompileWholeModuleAsSingleFile();
+            foreach (var attribute in tree.Children.OfType<AttributeSection>().Where(attribute => attribute.AttributeTarget == "module").ToArray()) attribute.Remove();
+            var rebuilt = Compile(callerName, tree.ToString(), [Image(framework), Image(shared)]);
+            foreach (var image in new[] { original, rebuilt })
+            {
+                var loader = new AssemblyLoadContext("ValueVisibility" + Guid.NewGuid().ToString("N"), true);
+                try
+                {
+                    var loadedShared = loader.LoadFromStream(new MemoryStream(Image(shared)));
+                    var loadedFramework = loader.LoadFromStream(new MemoryStream(frameworkImage));
+                    loader.Resolving += (_, assembly) => assembly.Name == frameworkName ? loadedFramework : assembly.Name == shared.Assembly!.Name ? loadedShared : null;
+                    var loadedCaller = loader.LoadFromStream(new MemoryStream(image));
+                    var record = loadedFramework.GetType("Tests.State`1")!.MakeGenericType(typeof(string));
+                    Assert.That(record.GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).Length, Is.EqualTo(2));
+                    var trace = loadedFramework.GetType("Tests.Trace")!;
+                    Assert.That(trace.GetField("TypeCount")!.GetValue(null), Is.EqualTo(0));
+                    foreach (var value in new[] { null, new string('x', 7), string.Empty })
+                    {
+                        var observed = loadedCaller.GetType("Calls")!.GetMethod("Run")!.Invoke(null, [value])!;
+                        Assert.That(observed.GetType(), Is.SameAs(record));
+                        Assert.That(record.GetField("Value")!.GetValue(observed), Is.SameAs(value));
+                    }
+                    Assert.That(trace.GetField("Count")!.GetValue(null), Is.EqualTo(3));
+                    Assert.That(trace.GetField("TypeCount")!.GetValue(null), Is.EqualTo(1));
+                }
+                finally { loader.Unload(); }
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     [Test]
     public void ReferenceVisibilityPreservesPrivateRuntimeIdentityAndInitializationTiming()
     {
