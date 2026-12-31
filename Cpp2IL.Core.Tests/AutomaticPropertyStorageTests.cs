@@ -209,6 +209,12 @@ public class AutomaticPropertyStorageTests
         var helperAssembly = new AssemblyDefinition("Cpp2IL.NativeReferences", new Version(1, 0, 0, 0));
         var helper = new ModuleDefinition("Cpp2IL.NativeReferences.dll", (AsmResolver.DotNet.AssemblyReference)module.CorLibTypeFactory.CorLibScope);
         helperAssembly.Modules.Add(helper); CSharpAutomaticPropertyStorage.Restore([module, helper], helper, []);
+        var referenceStorage = new TypeDefinition("Cpp2ILInjected", "NativeReferenceStorage",
+            AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Public
+            | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Abstract
+            | AsmResolver.PE.DotNet.Metadata.Tables.TypeAttributes.Sealed, helper.CorLibTypeFactory.Object.Type);
+        helper.TopLevelTypes.Add(referenceStorage);
+        CSharpMetadataRestorer.RestoreReferenceArithmeticApis(referenceStorage, []);
         var root = Path.Combine(Path.GetTempPath(), identity); Directory.CreateDirectory(root);
         try
         {
@@ -216,10 +222,13 @@ public class AutomaticPropertyStorageTests
             File.WriteAllBytes(Path.Combine(root, module.Name!), Write(module));
             var resolver = new UniversalAssemblyResolver(module.Name!, false, ".NETCoreApp,Version=v10.0");
             resolver.AddSearchDirectory(root); resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
-            using var pe = new PEFile(module.Name!, new MemoryStream(Write(module)));
+            using var pe = new PEFile(Path.Combine(root, module.Name!));
             var decompiler = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings());
             decompiler.AstTransforms.Add(new RecoveredAutomaticPropertyAccess());
+            decompiler.AstTransforms.Add(new RecoveredReferenceArithmetic());
+            decompiler.AstTransforms.Add(new RecoveredAssemblyTypeAliases());
             var source = decompiler.DecompileWholeModuleAsString();
+            Assert.That(source, Does.Contain("NativeReferenceStorage.Reinterpret"));
             var rebuilt = Compile(source, identity, helperPath);
             foreach (var image in new[] { original, rebuilt })
             {
@@ -405,7 +414,7 @@ public class AutomaticPropertyStorageTests
     {
         var runtime = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
         var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(name => MetadataReference.CreateFromFile(Path.Combine(runtime, name))).ToList();
-        if (helper != null) references.Add(MetadataReference.CreateFromFile(helper));
+        if (helper != null) references.Add(CSharpAssemblyAliases.Reference(helper));
         var compilation = CSharpCompilation.Create(identity, [CSharpSyntaxTree.ParseText(source)], references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
         using var output = new MemoryStream(); var result = compilation.Emit(output);

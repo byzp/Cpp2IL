@@ -2,6 +2,8 @@ using System.Collections.Generic;
 using System.Linq;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
+using AsmResolver.PE.DotNet.Cil;
+using AsmResolver.PE.DotNet.Metadata.Tables;
 using Cpp2IL.Core.OutputFormats;
 
 namespace Cpp2IL.Core.Utils;
@@ -15,6 +17,19 @@ internal static class CSharpFrameworkTypeVisibility
     {
         var framework = modules.Where(module => CsRecoveryOutputFormat.IsFrameworkAssembly(module.Assembly!.Name!))
             .ToDictionary(module => module.Assembly!.Name!.ToString(), module => module.GetAllTypes().ToDictionary(type => type.FullName));
+        // ILSpy can synthesize reference reinterpretation calls from ldind /
+        // ldflda. They have no original call token for the scan below to see.
+        foreach (var definitions in framework.Values)
+            if (definitions.TryGetValue("System.Runtime.CompilerServices.Unsafe", out var intrinsic)
+                && !intrinsic.IsPublic && intrinsic.IsAbstract && intrinsic.IsSealed && intrinsic.DeclaringType == null
+                && intrinsic.Methods.Any(method => method.Name == "As" && method.IsPublic && method.IsStatic
+                    && method.Signature is { GenericParameterCount: 2,
+                        ReturnType: ByReferenceTypeSignature { BaseType: GenericParameterSignature { ParameterType: GenericParameterType.Method, Index: 1 } },
+                        ParameterTypes: [ByReferenceTypeSignature { BaseType: GenericParameterSignature { ParameterType: GenericParameterType.Method, Index: 0 } }] }))
+            {
+                intrinsic.IsPublic = true;
+                report.Add($"{intrinsic.DeclaringModule!.Assembly!.Name}: {intrinsic.FullName}: exposed existing reference reinterpretation API only in the compiler reference graph");
+            }
         foreach (var module in modules.Where(module => !CsRecoveryOutputFormat.IsFrameworkAssembly(module.Assembly!.Name!)
                      && module.Assembly.Name != "Cpp2IL.NativeReferences"))
         foreach (var type in module.GetAllTypes())
@@ -37,6 +52,8 @@ internal static class CSharpFrameworkTypeVisibility
                 foreach (var local in body.LocalVariables) Expose(local.VariableType);
                 foreach (var instruction in body.Instructions)
                 {
+                    if (instruction.OpCode == CilOpCodes.Newobj && instruction.Operand is IMethodDescriptor constructor)
+                        ExposeConstructor(module, constructor);
                     if (instruction.Operand is MethodSpecification { Signature: { } arguments })
                         foreach (var argument in arguments.TypeArguments) Expose(argument);
                     switch (instruction.Operand)
@@ -52,6 +69,29 @@ internal static class CSharpFrameworkTypeVisibility
                     }
                 }
             }
+        }
+
+        void ExposeConstructor(ModuleDefinition caller, IMethodDescriptor target)
+        {
+            if (target.Name != ".ctor" || target.Signature is not { HasThis: true, GenericParameterCount: 0 } signature
+                || signature.ReturnType.ElementType != ElementType.Void || signature.CallingConvention != CallingConventionAttributes.Default
+                || target.DeclaringType == null) return;
+            var generic = (target.DeclaringType as TypeSpecification)?.Signature as GenericInstanceTypeSignature;
+            if ((generic?.GenericType ?? target.DeclaringType) is not ITypeDefOrRef reference) return;
+            var assembly = Scope(reference);
+            if (assembly == null || !framework.TryGetValue(assembly, out var definitions)
+                || !definitions.TryGetValue(reference.FullName, out var owner) || owner.IsInterface || owner.IsAbstract || owner.IsImport
+                || owner.GenericParameters.Count != (generic?.TypeArguments.Count ?? 0)
+                || !caller.Assembly!.CustomAttributes.Any(attribute => attribute.Constructor?.DeclaringType?.FullName ==
+                    "System.Runtime.CompilerServices.IgnoresAccessChecksToAttribute"
+                    && attribute.Signature?.FixedArguments is [var value] && value.Element?.ToString() == assembly)) return;
+            var context = new GenericContext(generic, null);
+            var candidates = owner.Methods.Where(method => method.Name == ".ctor" && !method.IsStatic && !method.IsVirtual && !method.IsAbstract
+                && method.Signature is { HasThis: true, GenericParameterCount: 0 } definition
+                && SignatureComparer.Default.Equals(definition.InstantiateGenericTypes(context), signature.InstantiateGenericTypes(context))).ToArray();
+            if (candidates is not [var constructor] || constructor.IsPublic) return;
+            constructor.IsPublic = true;
+            report.Add($"{assembly}: {constructor.FullName}: exposed exact invoked constructor only in the compiler reference graph");
         }
 
         void Expose(ITypeDescriptor type)
@@ -73,14 +113,7 @@ internal static class CSharpFrameworkTypeVisibility
                 case not ITypeDefOrRef: return;
             }
             var referenced = (ITypeDefOrRef)type;
-            var scope = referenced.Scope;
-            while (scope is TypeReference parent) scope = parent.Scope;
-            var assembly = scope switch
-            {
-                AssemblyReference reference => reference.Name!.ToString(),
-                ModuleDefinition definition => definition.Assembly!.Name!.ToString(),
-                _ => null,
-            };
+            var assembly = Scope(referenced);
             if (assembly == null || !framework.TryGetValue(assembly, out var definitions)
                 || !definitions.TryGetValue(referenced.FullName, out var declaration)) return;
             for (var current = declaration; current != null; current = current.DeclaringType)
@@ -91,5 +124,17 @@ internal static class CSharpFrameworkTypeVisibility
                 report.Add($"{assembly}: {current.FullName}: exposed original framework type name only in the compiler reference graph");
             }
         }
+    }
+
+    private static string? Scope(ITypeDefOrRef type)
+    {
+        var scope = type.Scope;
+        while (scope is TypeReference parent) scope = parent.Scope;
+        return scope switch
+        {
+            AssemblyReference reference => reference.Name!.ToString(),
+            ModuleDefinition definition => definition.Assembly!.Name!.ToString(),
+            _ => null,
+        };
     }
 }

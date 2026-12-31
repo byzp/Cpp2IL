@@ -15,7 +15,7 @@ public static class CSharpSourceRestorer
     {
         var name = Path.GetFileName(projectRoot);
         var references = Directory.GetFiles(referencesRoot, "*.dll").Where(p => Path.GetFileNameWithoutExtension(p) != name)
-            .Select(p => MetadataReference.CreateFromFile(p));
+            .Select(CSharpAssemblyAliases.Reference);
         var trees = Directory.GetFiles(projectRoot, "*.cs", SearchOption.AllDirectories)
             .Where(p => !p.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar)
                 && !p.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))

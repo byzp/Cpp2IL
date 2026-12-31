@@ -332,6 +332,7 @@ public static class CSharpMetadataRestorer
             storageModule.TopLevelTypes.Add(storage);
         }
         RestoreNullReferenceApi(storage, report);
+        RestoreReferenceArithmeticApis(storage, report);
         var writableSignature = MethodSignature.CreateStatic(argument, 1, [argument]);
         if (storage.Methods.Any(method => method.Name == "WritableReference" && SignatureComparer.Default.Equals(method.Signature, writableSignature))) return;
         var writable = new MethodDefinition("WritableReference", MethodAttributes.Public | MethodAttributes.Static, writableSignature);
@@ -347,6 +348,44 @@ public static class CSharpMetadataRestorer
         writable.CilMethodBody.Instructions.Add(CilOpCodes.Ldarg_0);
         writable.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         report.Add($"{storageModule.Name}: {writable.FullName}: restored writable managed reference API");
+    }
+
+    internal static void RestoreReferenceArithmeticApis(TypeDefinition storage, List<string> report)
+    {
+        var factory = storage.DeclaringModule!.CorLibTypeFactory;
+        var input = new GenericParameterSignature(GenericParameterType.Method, 0);
+        var output = new GenericParameterSignature(GenericParameterType.Method, 1);
+        Add("Reinterpret", MethodSignature.CreateStatic(output.MakeByReferenceType(), 2, [input.MakeByReferenceType()]),
+            [CilOpCodes.Ldarg_0, CilOpCodes.Ret]);
+        foreach (var name in new[] { "Add", "Subtract", "AddByteOffset" })
+        {
+            var signature = MethodSignature.CreateStatic(input.MakeByReferenceType(), 1, [input.MakeByReferenceType(), factory.IntPtr]);
+            var method = Add(name, signature, []);
+            if (method == null) continue;
+            var il = method.CilMethodBody!.Instructions;
+            il.Add(CilOpCodes.Ldarg_0);
+            il.Add(CilOpCodes.Ldarg_1);
+            if (name != "AddByteOffset")
+            {
+                il.Add(CilOpCodes.Sizeof, input.ToTypeDefOrRef());
+                il.Add(CilOpCodes.Conv_I);
+                il.Add(CilOpCodes.Mul);
+            }
+            il.Add(name == "Subtract" ? CilOpCodes.Sub : CilOpCodes.Add);
+            il.Add(CilOpCodes.Ret);
+        }
+
+        MethodDefinition? Add(string name, MethodSignature signature, CilOpCode[] instructions)
+        {
+            if (storage.Methods.Any(method => method.Name == name && SignatureComparer.Default.Equals(method.Signature, signature))) return null;
+            var method = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static, signature);
+            for (var i = 0; i < signature.GenericParameterCount; i++) method.GenericParameters.Add(new GenericParameter(i == 0 ? "TFrom" : "TTo"));
+            storage.Methods.Add(method);
+            method.CilMethodBody = new CilMethodBody();
+            foreach (var instruction in instructions) method.CilMethodBody.Instructions.Add(instruction);
+            report.Add($"{storage.DeclaringModule.Name}: {method.FullName}: restored managed reference arithmetic API");
+            return method;
+        }
     }
 
     internal static MethodDefinition RestoreNullReferenceApi(TypeDefinition storage, List<string> report)

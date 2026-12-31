@@ -108,7 +108,9 @@ internal sealed class RecoveredAutomaticPropertyAccess : IAstTransform
         var target = new MemberReferenceExpression(new TypeReferenceExpression(helper), "As");
         target.TypeArguments.Add(new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(type));
         target.TypeArguments.Add(scalar.Clone());
-        load.ReplaceWith(new InvocationExpression(target, new DirectionExpression(FieldDirection.Ref, storage.Clone())));
+        var read = new InvocationExpression(target, new DirectionExpression(FieldDirection.Ref, storage.Clone()));
+        read.AddAnnotation(new RecoveredReferenceArithmetic.Reinterpretation());
+        load.ReplaceWith(read);
     }
 
     private static AstNode Parenthesized(AstNode node)

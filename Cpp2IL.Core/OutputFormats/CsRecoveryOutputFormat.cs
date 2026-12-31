@@ -175,6 +175,8 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             decompiler.AstTransforms.Add(new RecoveredExistingObjectConstructors());
             decompiler.AstTransforms.Add(new RecoveredExplicitInterfaceCalls());
             decompiler.AstTransforms.Add(new RecoveredNestedPrimitiveTypes());
+            decompiler.AstTransforms.Add(new RecoveredReferenceArithmetic());
+            decompiler.AstTransforms.Add(new RecoveredAssemblyTypeAliases());
             return decompiler;
         }
     }
@@ -266,6 +268,7 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             .OrderBy(p => p, StringComparer.Ordinal)
             .Select(p => new XElement("Reference", new XAttribute("Include", Path.GetFileNameWithoutExtension(p)),
                 new XElement("HintPath", "../../References/" + Path.GetFileName(p)),
+                new XElement("Aliases", "global," + CSharpAssemblyAliases.Name(Path.GetFileNameWithoutExtension(p))),
                 new XElement("Private", "false")));
         new XDocument(new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
             new XElement("PropertyGroup",
