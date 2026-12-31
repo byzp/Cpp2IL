@@ -79,6 +79,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         var stackBarriers = X86StackBarrierRecovery.FindWithCalls(native, flagInputs ?? X86FlagInputs.ForBinary(context.AppContext.Binary),
             nonReturning, dispatches.Values.ToDictionary(dispatch => dispatch.Lookup + 2, dispatch => dispatch.Targets), context.AppContext.Binary is LibCpp2IL.PE.PE);
         var icallSites = X86NativeIcallSites.Find(native, context);
+        foreach (var entry in X86NativeMethodInfoSites.Find(native, context))
+            if (!icallSites.TryGetValue(entry.Key, out var previous) || NativeMethodInfoDispatchRecovery.SameMethod(previous, entry.Value))
+                icallSites[entry.Key] = entry.Value;
+            else
+                icallSites.Remove(entry.Key);
         var packedSinglePairs = X86PackedSinglePairs.Find(native, context, icallSites);
         var localFloat4Packs = X86LocalFloat4Pack.Find(native, context, (instruction, operand) => ConvertOperand(instruction, operand),
             (instruction, operand) => ConvertScalarFloatOperand(instruction, operand, true, context), out var localFloat4Lane0Starts, dispatches, nonReturning);

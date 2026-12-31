@@ -638,9 +638,9 @@ internal static class NativeStackValueArguments
         var result = new Dictionary<ISIL.Instruction, MethodAnalysisContext>();
         var app = method.AppContext;
         var ptrSize = app.Binary.PointerSizeBytes;
-        var klassOffset = ptrSize == 8 ? 0x20 : 0x10;
-        var methodRgctxOffset = ptrSize == 8 ? 0x38 : 0x1C;
-        var rgctxOffset = ptrSize == 8 ? 0xC0 : 0x60;
+        var klassOffset = Il2CppRuntimeOffsets.MethodInfoKlass(app);
+        var methodRgctxOffset = Il2CppRuntimeOffsets.MethodInfoRgctx(app);
+        var rgctxOffset = Il2CppRuntimeOffsets.ClassRgctx(app);
 
         // Track register -> object (MethodAnalysisContext | TypeAnalysisContext | RgctxTable | FuncPtr(MethodAnalysisContext))
         // Use optimistic lattice-top for unvisited blocks so loop-invariant MethodInfo*/Il2CppClass* survive back-edges.
@@ -666,6 +666,7 @@ internal static class NativeStackValueArguments
             foreach (var succ in block.Successors) if (queued.Add(succ)) queue.Enqueue(succ);
         }
 
+        if (queue.Count != 0) return result;
         foreach (var block in graph.Blocks)
         {
             if (!TryEntryState(block, out var state)) continue;
@@ -680,7 +681,7 @@ internal static class NativeStackValueArguments
                     }
                     else if (ins.Operands[0] is MemoryOperand { Base: Register baseReg, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false, Addend: 0 or 8 }
                         && state.TryGetValue(baseReg.Number, out var mVal) && mVal is MethodAnalysisContext mi
-                        && IsAllowedIndirectTarget(method, mi))
+                        && IsAllowedIndirectTarget(method, mi) && IsAllowedEntry(mi, ((MemoryOperand)ins.Operands[0]).Addend))
                     {
                         result[ins] = mi;
                     }
@@ -760,6 +761,11 @@ internal static class NativeStackValueArguments
             return true;
         }
 
+        bool IsAllowedEntry(MethodAnalysisContext target, long offset) => offset == 0
+            || offset == 8 && app.MetadataVersion is >= 29 and <= 31.1f
+                && target.DeclaringType is { IsValueType: false }
+                && target is not ConcreteGenericMethodAnalysisContext { NativeEntryRegistration.AdjustorThunkPtr: not 0 };
+
         void Step(ISIL.Instruction ins, Dictionary<int, object> state)
         {
             const int stackKeyBias = 0x40000000;
@@ -768,6 +774,15 @@ internal static class NativeStackValueArguments
                 var sk = stackKeyBias + dstSlot.Offset;
                 if (state.TryGetValue(srcRegForSpill.Number, out var sv)) state[sk] = sv;
                 else state.Remove(sk);
+                return;
+            }
+            // A native store through a known metadata pointer can change an
+            // entry pointer or its context. Its aliases cannot keep a call
+            // signature derived before that store.
+            if (ins.Destination is MemoryOperand { Base: Register writtenBase }
+                && state.ContainsKey(writtenBase.Number))
+            {
+                state.Clear();
                 return;
             }
             object? produced = null;
@@ -796,7 +811,7 @@ internal static class NativeStackValueArguments
                 {
                     if (baseVal is MethodAnalysisContext mi && mem.Addend is 0 or 8)
                     {
-                        if (IsAllowedIndirectTarget(method, mi))
+                        if (IsAllowedIndirectTarget(method, mi) && IsAllowedEntry(mi, mem.Addend))
                             produced = new FuncPtr(mi);
                     }
                     else if (baseVal is MethodAnalysisContext mi2 && mem.Addend == klassOffset && mi2.DeclaringType != null)

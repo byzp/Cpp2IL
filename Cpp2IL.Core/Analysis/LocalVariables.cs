@@ -292,14 +292,25 @@ public static class LocalVariables
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatBitwise, Operands: [LocalVariable bits, _, _, _, Immediate precision] })
                 bits.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
+        var conversionDefinitions = method.ControlFlowGraph!.Instructions.Any(instruction => instruction.OpCode == OpCode.FloatToInteger)
+            ? MetadataValueProof.Definitions(method.ControlFlowGraph.Instructions) : new Dictionary<LocalVariable, Instruction>();
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
             if (instruction is { OpCode: OpCode.FloatToInteger, Operands: [LocalVariable converted, var input, Immediate precision, _] })
             {
                 converted.Type = method.AppContext.SystemTypes.SystemInt64Type;
-                if (input is LocalVariable { Type: null } scalar)
+                if (input is LocalVariable { Type: null } scalar && !HasWideProducer(scalar, new HashSet<LocalVariable>()))
                     scalar.Type = precision.Value == 32 ? method.AppContext.SystemTypes.SystemSingleType : method.AppContext.SystemTypes.SystemDoubleType;
             }
         SeedFloatLiterals(method);
+
+        bool HasWideProducer(LocalVariable local, HashSet<LocalVariable> visited)
+        {
+            if (!visited.Add(local) || !conversionDefinitions.TryGetValue(local, out var definition)) return false;
+            return definition is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { WidthBits: 128 }] }
+                || definition is { OpCode: OpCode.Move, Operands: [_, FieldReference field] }
+                    && field.Field.FieldType.IsValueType && Utils.TypeSizes.UnboxedSize(field.Field.FieldType, method.AppContext.Binary.PointerSizeBytes) == 16
+                || definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } && HasWideProducer(copied, visited);
+        }
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.
         MetadataResolver.ResolveConstructorCalls(method);

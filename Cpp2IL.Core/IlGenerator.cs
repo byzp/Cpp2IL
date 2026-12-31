@@ -400,6 +400,7 @@ public static class IlGenerator
                 }
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
+                    if (TryInitializeReadonlyReference(instruction, field, context, method, locals, writeLine)) break;
                     if (field.Field is NativeScalarFieldAccessAnalysisContext scalar)
                     {
                         if (scalar.IsManagedReferenceLeaf)
@@ -1604,14 +1605,20 @@ public static class IlGenerator
             input = precision.Value == 32 ? new FloatLiteral(System.BitConverter.ToSingle(System.BitConverter.GetBytes((uint)bits.UnsignedValue), 0))
                 : new DoubleLiteral(System.BitConverter.ToDouble(System.BitConverter.GetBytes(bits.UnsignedValue), 0));
         var knownType = DestinationType(input);
-        if (knownType != null && knownType.FullName != inputType.FullName
+        var vectorInput = knownType is { IsValueType: true, IsEnumType: false }
+            && NativeScalarValueLayout.Width(knownType) == null
+            && Utils.TypeSizes.UnboxedSize(knownType, context.AppContext.Binary.PointerSizeBytes) == 16;
+        if (knownType != null && knownType.FullName != inputType.FullName && !vectorInput
             || input is FloatLiteral && precision.Value != 32 || input is DoubleLiteral && precision.Value != 64)
             throw new DecompilerException("Scalar float-to-integer source has an incompatible type");
         var body = method.CilMethodBody!;
         var il = body.Instructions;
         var scalar = new CilLocalVariable(precision.Value == 32 ? method.DeclaringModule!.CorLibTypeFactory.Single : method.DeclaringModule!.CorLibTypeFactory.Double);
         body.LocalVariables.Add(scalar);
-        LoadOperand(input, method, locals, writeLine, inputType);
+        if (vectorInput)
+            LoadFloatingLane(input, 0, (int)precision.Value / 8, context, method, locals, writeLine);
+        else
+            LoadOperand(input, method, locals, writeLine, inputType);
         il.Add(precision.Value == 32 ? CilOpCodes.Conv_R4 : CilOpCodes.Conv_R8);
         il.Add(CilOpCodes.Stloc, scalar);
         var invalid = new CilInstruction(CilOpCodes.Nop);
@@ -1695,6 +1702,10 @@ public static class IlGenerator
         var temporary=new CilLocalVariable(type.ToTypeSignature());method.CilMethodBody!.LocalVariables.Add(temporary);
         LoadOperand(source,method,locals,writeLine,type);
         var il=method.CilMethodBody.Instructions;il.Add(CilOpCodes.Stloc,temporary);il.Add(CilOpCodes.Ldloca,temporary);
+        // A complete reference-free vector is reinterpreted through its
+        // stack address. An unmanaged pointer keeps that operation explicit
+        // in C#, instead of decompiling ldind as a numeric struct cast.
+        if (width == 16) il.Add(CilOpCodes.Conv_U);
         if(offset!=0){il.Add(CilOpCodes.Ldc_I4,offset);il.Add(CilOpCodes.Add);}
         il.Add(widthBytes == 4 ? CilOpCodes.Ldind_R4 : CilOpCodes.Ldind_R8);
     }
@@ -3124,6 +3135,36 @@ public static class IlGenerator
             throw new DecompilerException($"Cannot recover inaccessible field storage {field.Field.DeclaringType.FullName}.{field.Field.Name} with an exact owner-side accessor");
         if (!field.Field.IsStatic) LoadFieldOwner(field.Local, method, locals);
         method.CilMethodBody!.Instructions.Add(CilOpCodes.Call, getter?.ToMethodDescriptor() ?? helper!);
+    }
+
+    private static bool TryInitializeReadonlyReference(Instruction instruction, FieldReference field, MethodAnalysisContext context,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (field.Field is NativeScalarFieldAccessAnalysisContext or NativeAggregateFieldAnalysisContext or NativeFieldSpanAnalysisContext
+            || field.Field.IsStatic || field.Offset != field.Field.Offset || !NativeReferenceValueCopies.IsReference(field.Field.FieldType))
+            return false;
+        var declaration = field.Field.GetFieldDefinition();
+        var owner = field.Field.DeclaringType;
+        var template = owner is GenericInstanceTypeAnalysisContext generic ? generic.GenericType : owner;
+        if (!declaration.IsInitOnly || declaration.IsStatic || declaration.IsLiteral
+            || declaration.Name != field.Field.Name || declaration.Signature!.FieldType is CustomModifierTypeSignature
+            || template.GetExtraData<TypeDefinition>("AsmResolverType") != declaration.DeclaringType
+            || declaration.DeclaringType!.Fields.Count(candidate => candidate.Name == declaration.Name) != 1
+            || !NativePropertyFieldReads.HasAccessibleStorageType(owner, method)
+            || !NativePropertyFieldReads.HasAccessibleStorageType(field.Field.FieldType, method)
+            || !BoxableConstructorArgument(field.Field.FieldType)
+            || instruction.Operands[1] is not (LocalVariable or Immediate { Value: 0 })
+            || FrameworkReferenceFieldEmitter.GetPrepared(method.DeclaringModule!, true) is not { } helper
+            || !NativeFreshObjectInitialization.IsUnescaped(context, instruction, field)) return false;
+        var stored = new CilLocalVariable(field.Field.FieldType.ToTypeSignature());
+        method.CilMethodBody!.LocalVariables.Add(stored);
+        LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
+        var il = method.CilMethodBody.Instructions;
+        il.Add(CilOpCodes.Stloc, stored);
+        LoadFrameworkFieldIdentity(field, method, locals);
+        il.Add(CilOpCodes.Ldloc, stored);
+        il.Add(CilOpCodes.Call, helper);
+        return true;
     }
 
     private static MethodDefinition? FrameworkFieldMethod(FieldReference field, MethodDefinition method, bool write)
