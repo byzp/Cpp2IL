@@ -2278,6 +2278,11 @@ public static class MetadataResolver
             if (GetReceiver(instruction) is not { Type: { } receiverType } receiver)
                 continue;
 
+            // Windows value-type this is a managed address. Its element type
+            // selects the exact owner among otherwise identical native bodies.
+            var addressedValue = receiverType is ByRefTypeAnalysisContext { ElementType.IsValueType: true };
+            if (addressedValue) receiverType = ((ByRefTypeAnalysisContext)receiverType).ElementType;
+
             // Prefer picking base ctor if we are a ctor
             var callerIsCtor = method.Name == ".ctor" && receiver.IsThis;
 
@@ -2297,7 +2302,7 @@ public static class MetadataResolver
                 match = matches.SingleOrDefault();
             }
 
-            if (match == null)
+            if (match == null || addressedValue && !NativeSharedCallRecovery.MethodInfoNotRead(match, inputs))
                 continue;
 
             instruction.SetOperand(0, match);

@@ -1003,7 +1003,11 @@ public static class IlGenerator
                         {
                             // A direct value-type call also consumes the address
                             // of its receiver, including a by-value formal's storage.
-                            if (receiver is LocalVariable { Type: { } receiverType } receiverLocal
+                            if (TryLoadScalarValueReceiverAddress(receiver, valueOwner, method, locals, writeLine))
+                            {
+                                // The native pointer names an exact leading field.
+                            }
+                            else if (receiver is LocalVariable { Type: { } receiverType } receiverLocal
                                 && NativeMethodInfoDispatchRecovery.SameType(receiverType, valueOwner))
                                 LoadLocalAddress(receiverLocal, method, locals);
                             else if (receiver is FieldReference or ArrayAccess
@@ -1364,6 +1368,27 @@ public static class IlGenerator
     };
 
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
+
+    private static bool TryLoadScalarValueReceiverAddress(IOperand receiver, TypeAnalysisContext expected,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (receiver is not LocalVariable { Type: { } receiverType } local || NativeScalarValueLayout.Width(expected) is not { } width)
+            return false;
+        var actual = receiverType is ByRefTypeAnalysisContext reference ? reference.ElementType : receiverType;
+        if (!actual.IsValueType || actual.IsEnumType || NativeScalarValueLayout.Width(actual) != null
+            || NativeMethodInfoDispatchRecovery.SameType(actual, expected)) return false;
+        // The native receiver points at the first field of a complete value.
+        // Preserve its managed alias rather than converting the value to a scalar.
+        NativeStackValueArguments.RequireStorageLayout(actual, emitted: true, allowReferences: true);
+        if (!TryFindScalarFieldChain(actual, 0, width, out var chain) || chain.Count == 0
+            || !NativeMethodInfoDispatchRecovery.SameType(chain[^1].FieldType, expected)
+            || chain.Any(field => field.Offset != 0 || NativePropertyFieldReads.IsPrivateOutsideOwner(field, method)))
+            throw new DecompilerException("Cannot prove an exact scalar field address for a native value receiver");
+        if (receiverType is ByRefTypeAnalysisContext) LoadOperand(local, method, locals, writeLine, receiverType);
+        else LoadLocalAddress(local, method, locals);
+        foreach (var field in chain) method.CilMethodBody!.Instructions.Add(CilOpCodes.Ldflda, field.ToFieldDescriptor());
+        return true;
+    }
 
     private static (CilOpCode? Left, CilOpCode? Right) FloatOperandConversions(Instruction instruction)
     {
