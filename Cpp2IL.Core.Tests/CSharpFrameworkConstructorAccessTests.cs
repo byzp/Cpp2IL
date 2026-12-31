@@ -21,29 +21,33 @@ namespace Cpp2IL.Core.Tests;
 
 public class CSharpFrameworkConstructorAccessTests
 {
-    [TestCase(false, false)]
-    [TestCase(false, true)]
-    [TestCase(true, false)]
-    [TestCase(true, true)]
-    public void CompilerVisibilityRetainsTheOriginalCallersRuntimeAccess(bool hiddenOwner, bool hiddenConstructor)
+    [TestCase(false, false, true)]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, true)]
+    [TestCase(true, true, true)]
+    [TestCase(false, false, false)]
+    [TestCase(false, true, false)]
+    [TestCase(true, false, false)]
+    [TestCase(true, true, false)]
+    public void CompilerVisibilityRetainsTheOriginalCallersRuntimeAccess(bool hiddenOwner, bool hiddenConstructor, bool genericType)
     {
         var frameworkName = "System.ConstructorAccess" + Guid.NewGuid().ToString("N");
         var runtimeImage = Compile(frameworkName, $$"""
             namespace Tests {
                 public static class Trace { public static int Types; public static int Calls; }
-                {{(hiddenOwner ? "internal" : "public")}} class State<T> {
-                    public T Value; public int Tag;
+                {{(hiddenOwner ? "internal" : "public")}} class State{{(genericType ? "<T>" : "")}} {
+                    public {{(genericType ? "T" : "object")}} Value; public int Tag;
                     static State() { Trace.Types++; }
-                    {{(hiddenConstructor ? "private" : "public")}} State(T value, int tag) {
+                    {{(hiddenConstructor ? "private" : "public")}} State({{(genericType ? "T" : "object")}} value, int tag) {
                         if (tag < 0) throw new System.ArgumentOutOfRangeException("tag");
                         Value = value; Tag = tag; Trace.Calls++;
                     }
-                    public static State<T> Create(T value) => new State<T>(value, 99);
+                    public static State{{(genericType ? "<T>" : "")}} Create({{(genericType ? "T" : "object")}} value) => new State{{(genericType ? "<T>" : "")}}(value, 99);
                 }
             }
             """);
         var framework = ModuleDefinition.FromBytes(runtimeImage);
-        var state = framework.GetAllTypes().Single(type => type.FullName == "Tests.State`1");
+        var state = framework.GetAllTypes().Single(type => type.FullName == (genericType ? "Tests.State`1" : "Tests.State"));
         var constructor = state.Methods.Single(method => method.Name == ".ctor");
         var callerName = "ConstructorAccessCaller" + Guid.NewGuid().ToString("N");
         var caller = ModuleDefinition.FromBytes(Compile(callerName, "public class Calls { public Calls(object receiver, object value, int tag) { } public static object New(object value, int tag) { return null; } }"));
@@ -55,7 +59,8 @@ public class CSharpFrameworkConstructorAccessTests
         new AssemblyDefinition("Cpp2IL.NativeReferences", new Version(1, 0, 0, 0)).Modules.Add(storage);
         var calls = caller.GetAllTypes().Single(type => type.Name == "Calls");
         var run = calls.Methods.Single(method => method.Name == ".ctor");
-        var closed = new GenericInstanceTypeSignature(caller.DefaultImporter.ImportType(state), false, [caller.CorLibTypeFactory.Object]);
+        TypeSignature closed = genericType ? new GenericInstanceTypeSignature(caller.DefaultImporter.ImportType(state), false, [caller.CorLibTypeFactory.Object])
+            : caller.DefaultImporter.ImportType(state).ToTypeSignature(false);
         run.Signature!.ParameterTypes[0] = closed;
         var target = new MemberReference(closed.ToTypeDefOrRef(), constructor.Name, caller.DefaultImporter.ImportMethodSignature(constructor.Signature!));
         run.CilMethodBody = new CilMethodBody();
@@ -78,10 +83,11 @@ public class CSharpFrameworkConstructorAccessTests
         CSharpFrameworkTypeVisibility.Restore([caller, framework, shared, core], []);
         Assert.That(state.IsPublic && constructor.IsPublic, Is.True);
         CSharpGenericObjectConstructors.Restore([caller, framework, core, storage], storage, []);
+        CSharpExistingObjectConstructors.Restore([caller, framework, core, storage], storage, []);
         CSharpAccessAttributeIdentity.Restore([caller, framework, core, storage, shared], []);
         var bridge = run.CilMethodBody.Instructions.Last(instruction => instruction.OpCode == CilOpCodes.Call).Operand as IMethodDescriptor;
         Assert.That(bridge, Is.Not.Null);
-        Assert.That(bridge!.Name!.ToString(), Does.StartWith("Generic_"));
+        Assert.That(bridge!.Name!.ToString(), Does.StartWith(genericType ? "Generic_" : "Initialize_"));
         var directory = Path.Combine(Path.GetTempPath(), "ConstructorAccess" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
         try
         {
@@ -111,7 +117,8 @@ public class CSharpFrameworkConstructorAccessTests
                         loader.Resolving += (_, name) => name.Name == frameworkName ? loadedFramework : name.Name == shared.Assembly!.Name ? loadedShared
                             : name.Name == storage.Assembly!.Name ? loadedStorage : null;
                         var api = loader.LoadFromStream(new MemoryStream(bytes)).GetType("Calls")!;
-                        var record = loadedFramework.GetType(state.FullName)!.MakeGenericType(typeof(object));
+                        var definition = loadedFramework.GetType(state.FullName)!;
+                        var record = genericType ? definition.MakeGenericType(typeof(object)) : definition;
                         Assert.That(record.IsNotPublic, Is.EqualTo(hiddenOwner));
                         Assert.That(record.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).Single().IsPrivate, Is.EqualTo(hiddenConstructor));
                         var trace = loadedFramework.GetType("Tests.Trace")!;
@@ -139,6 +146,7 @@ public class CSharpFrameworkConstructorAccessTests
                 var body = denied.GetAllTypes().Single(type => type.Name == "Calls").Methods.Single(method => method.Name == ".ctor").CilMethodBody!;
                 var invocation = body.Instructions.Last(instruction => instruction.OpCode == CilOpCodes.Call); var operand = invocation.Operand;
                 CSharpGenericObjectConstructors.Restore([denied, framework, core, storage], storage, []);
+                CSharpExistingObjectConstructors.Restore([denied, framework, core, storage], storage, []);
                 Assert.That(invocation.Operand, Is.SameAs(operand), "Another caller's compiler visibility must not authorize this caller.");
             }
         }

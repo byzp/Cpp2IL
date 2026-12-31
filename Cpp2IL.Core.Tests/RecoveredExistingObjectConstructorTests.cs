@@ -18,11 +18,35 @@ using ICSharpCode.Decompiler.TypeSystem;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using A = AsmResolver.PE.DotNet.Metadata.Tables;
+using SignatureComparer = AsmResolver.DotNet.Signatures.SignatureComparer;
 
 namespace Cpp2IL.Core.Tests;
 
 public class RecoveredExistingObjectConstructorTests
 {
+    [Test]
+    public void NamedBaseTypesKeepTheirOriginalCoreScopeDuringConstructorAnalysis()
+    {
+        var module = ModuleDefinition.FromBytes(Compile("public class Base { } public class Calls : Base { public Calls() { } }"));
+        var originalCore = new ModuleDefinition("mscorlib.dll");
+        new AssemblyDefinition("mscorlib", new Version(4, 0, 0, 0)).Modules.Add(originalCore);
+        var root = new TypeDefinition("System", "Object", A.TypeAttributes.Public, null);
+        originalCore.TopLevelTypes.Add(root);
+        var parent = module.GetAllTypes().Single(type => type.Name == "Base");
+        parent.BaseType = module.DefaultImporter.ImportType(root);
+        var child = module.GetAllTypes().Single(type => type.Name == "Calls");
+        child.BaseType = parent;
+        var method = child.Methods.Single();
+        var runtime = ModuleDefinition.FromFile(typeof(object).Assembly.Location);
+        var target = runtime.GetAllTypes().Single(type => type.FullName == "System.InvalidOperationException");
+        var definitions = new[] { module, originalCore, runtime }.ToDictionary(assembly => assembly.Assembly!.Name!.ToString(),
+            assembly => assembly.GetAllTypes().ToDictionary(type => type.FullName));
+        Assert.That(SignatureComparer.Default.Equals(parent.BaseType, root), Is.True);
+        Assert.That(CSharpExistingObjectConstructors.IsConstructorChain(method, target, definitions), Is.False);
+        Assert.That(parent.BaseType.Scope, Is.TypeOf<AsmResolver.DotNet.AssemblyReference>());
+        Assert.That(((AsmResolver.DotNet.AssemblyReference)parent.BaseType.Scope!).Name!.ToString(), Is.EqualTo("mscorlib"));
+    }
+
     [TestCase("Exception")]
     [TestCase("Inner")]
     [TestCase("ArgumentNull")]
@@ -53,7 +77,6 @@ public class RecoveredExistingObjectConstructorTests
             resolver.AddSearchDirectory(root); resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
             using var pe = new PEFile(module.Name!, new MemoryStream(Write(module)));
             var decompiler = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings());
-            decompiler.AstTransforms.Add(new RecoveredExistingObjectConstructors());
             var source = decompiler.DecompileWholeModuleAsString();
             Assert.That(source, Does.Contain("NativeConstructorCalls.Initialize_"));
             Assert.That(source, Does.Not.Contain("_002Ector"));
@@ -137,7 +160,6 @@ public class RecoveredExistingObjectConstructorTests
             resolver.AddSearchDirectory(root); resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
             using var pe = new PEFile(module.Name!, new MemoryStream(Write(module)));
             var decompiler = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings());
-            decompiler.AstTransforms.Add(new RecoveredExistingObjectConstructors());
             var source = decompiler.DecompileWholeModuleAsString();
             var rebuilt = Compile(source, helper);
             foreach (var nullReceiver in new[] { false, true })
@@ -197,6 +219,10 @@ public class RecoveredExistingObjectConstructorTests
             method.CilMethodBody.Instructions.Add(CilOpCodes.Call, module.DefaultImporter.ImportMethod(constructor)); method.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
         }
         var resolver = new UniversalAssemblyResolver(module.Name!, false, ".NETCoreApp,Version=v10.0"); resolver.AddSearchDirectory(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
+        var beforeImage = Write(module);
+        var storage = Storage(module);
+        CSharpExistingObjectConstructors.Restore([module, ModuleDefinition.FromFile(typeof(object).Assembly.Location), storage], storage, []);
+        Assert.That(Write(module), Is.EqualTo(beforeImage));
         using var pe = new PEFile(module.Name!, new MemoryStream(Write(module)));
         var tree = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings()).DecompileWholeModuleAsSingleFile();
         var calls = tree.Descendants.OfType<InvocationExpression>().Where(call => call.GetSymbol() is IMethod { IsConstructor: true }).ToArray();
@@ -205,7 +231,6 @@ public class RecoveredExistingObjectConstructorTests
         var initializers = tree.Descendants.OfType<ConstructorInitializer>().ToArray();
         var beforeInitializers = initializers.Select(initializer => initializer.ToString()).ToArray();
         Assert.That(initializers, Is.Not.Empty);
-        new RecoveredExistingObjectConstructors().Run(tree, null!);
         Assert.That(calls.Select(call => call.ToString()), Is.EqualTo(before));
         Assert.That(initializers.Select(initializer => initializer.ToString()), Is.EqualTo(beforeInitializers));
     }
