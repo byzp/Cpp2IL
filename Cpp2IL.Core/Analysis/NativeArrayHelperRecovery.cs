@@ -122,10 +122,7 @@ public static class NativeArrayHelperRecovery
             // null value, a sealed reference element type (arrays of sealed types
             // cannot be covariant), or a proven exact allocation cannot introduce
             // an ArrayTypeMismatchException.
-            if (helper.References && value is not Immediate { Value: 0 }
-                && !((IsSealedReferenceElement(arrayType.ElementType) || IsExactAllocation(method, array))
-                    && AssignableValue(method, arrayType.ElementType, value))
-                && !ArrayStoreTypeGuard.IsProven(method, instruction, array, value))
+            if (helper.References && !ReferenceStoreIsProven(method, instruction, array, value))
                 return false;
             instruction.OpCode = OpCode.Move;
             instruction.SetOperands(access, value);
@@ -143,6 +140,12 @@ public static class NativeArrayHelperRecovery
 
         return true;
     }
+
+    internal static bool ReferenceStoreIsProven(MethodAnalysisContext method, Instruction instruction, LocalVariable array, IOperand value, bool exactAllocation = false) =>
+        array.Type is SzArrayTypeAnalysisContext arrayType && (value is Immediate { Value: 0 }
+            || (exactAllocation || IsSealedReferenceElement(arrayType.ElementType) || IsExactAllocation(method, array))
+                && AssignableValue(method, arrayType.ElementType, value)
+            || ArrayStoreTypeGuard.IsProven(method, instruction, array, value));
 
     private static bool CompatibleElement(TypeAnalysisContext element, Helper helper)
     {

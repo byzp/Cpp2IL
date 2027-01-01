@@ -19,6 +19,7 @@ internal sealed class ArrayIndexProof
         internal readonly Dictionary<LocalVariable, uint> Constants = [];
         internal readonly Dictionary<LocalVariable, LocalVariable> Lengths = [];
         internal readonly Dictionary<LocalVariable, Predicate> Predicates = [];
+        internal readonly Dictionary<LocalVariable, uint> MinimumLengths = [];
 
         internal State Copy()
         {
@@ -26,16 +27,21 @@ internal sealed class ArrayIndexProof
             foreach (var pair in Constants) copy.Constants.Add(pair.Key, pair.Value);
             foreach (var pair in Lengths) copy.Lengths.Add(pair.Key, pair.Value);
             foreach (var pair in Predicates) copy.Predicates.Add(pair.Key, pair.Value);
+            foreach (var pair in MinimumLengths) copy.MinimumLengths.Add(pair.Key, pair.Value);
             return copy;
         }
         internal bool Same(State other) => Bounds.SetEquals(other.Bounds) && Equal.SetEquals(other.Equal) && Narrow.SetEquals(other.Narrow)
-            && SameMap(Constants, other.Constants) && SameMap(Lengths, other.Lengths) && SameMap(Predicates, other.Predicates);
+            && SameMap(Constants, other.Constants) && SameMap(Lengths, other.Lengths) && SameMap(Predicates, other.Predicates)
+            && SameMap(MinimumLengths, other.MinimumLengths);
         private static bool SameMap<T>(Dictionary<LocalVariable, T> first, Dictionary<LocalVariable, T> second) =>
             first.Count == second.Count && first.All(pair => second.TryGetValue(pair.Key, out var value) && EqualityComparer<T>.Default.Equals(pair.Value, value));
         internal void Intersect(State other)
         {
             Bounds.IntersectWith(other.Bounds); Equal.IntersectWith(other.Equal); Narrow.IntersectWith(other.Narrow);
             IntersectMap(Constants, other.Constants); IntersectMap(Lengths, other.Lengths); IntersectMap(Predicates, other.Predicates);
+            foreach (var pair in MinimumLengths.ToArray())
+                if (other.MinimumLengths.TryGetValue(pair.Key, out var length)) MinimumLengths[pair.Key] = System.Math.Min(pair.Value, length);
+                else MinimumLengths.Remove(pair.Key);
         }
         private static void IntersectMap<T>(Dictionary<LocalVariable, T> first, Dictionary<LocalVariable, T> second)
         {
@@ -51,7 +57,7 @@ internal sealed class ArrayIndexProof
         {
             Bounds.RemoveWhere(pair => ReferenceEquals(pair.Array, destination) || ReferenceEquals(pair.Index, destination));
             Equal.RemoveWhere(pair => ReferenceEquals(pair.Left, destination) || ReferenceEquals(pair.Right, destination));
-            Narrow.Remove(destination); Constants.Remove(destination); Lengths.Remove(destination); Predicates.Remove(destination);
+            Narrow.Remove(destination); Constants.Remove(destination); Lengths.Remove(destination); Predicates.Remove(destination); MinimumLengths.Remove(destination);
             foreach (var pair in Lengths.Where(pair => ReferenceEquals(pair.Value, destination)).ToArray()) Lengths.Remove(pair.Key);
             foreach (var pair in Predicates.Where(pair => ReferenceEquals(pair.Value.Array, destination) || ReferenceEquals(pair.Value.Index, destination)).ToArray()) Predicates.Remove(pair.Key);
         }
@@ -93,7 +99,8 @@ internal sealed class ArrayIndexProof
             {
                 if (index is LocalVariable local) return Numeric(local) && !addressed.Contains(local) && state.Narrow.Contains(local) && state.Bounds.Contains((array, local));
                 if (index is Immediate { Value: >= 0 and <= int.MaxValue } constant)
-                    return state.Constants.Any(pair => pair.Value == constant.Value && state.Bounds.Contains((array, pair.Key)));
+                    return state.MinimumLengths.TryGetValue(array, out var length) && length > constant.Value
+                        || state.Constants.Any(pair => pair.Value == constant.Value && state.Bounds.Contains((array, pair.Key)));
                 return false;
             }
             Transfer(instruction, state);
@@ -109,6 +116,21 @@ internal sealed class ArrayIndexProof
         foreach (var instruction in block.Instructions)
         {
             if (ReferenceEquals(instruction, use)) return state.Narrow.Contains(index);
+            Transfer(instruction, state);
+        }
+        return false;
+    }
+
+    // MinimumLengths is introduced only by an allocation of this exact vector
+    // type and copied only through matching vector types. Its presence also
+    // proves that a reference store cannot encounter a covariant array.
+    internal bool IsExactAllocationAt(Instruction use, LocalVariable array, uint? index = null)
+    {
+        if (!complete || addressed.Contains(array) || graph.FindBlockByInstruction(use) is not { } block || !outputs.ContainsKey(block)) return false;
+        var state = Input(block);
+        foreach (var instruction in block.Instructions)
+        {
+            if (ReferenceEquals(instruction, use)) return state.MinimumLengths.TryGetValue(array, out var length) && (index == null || length > index.Value);
             Transfer(instruction, state);
         }
         return false;
@@ -165,7 +187,14 @@ internal sealed class ArrayIndexProof
             || copy != null && state.Narrow.Contains(copy) && instruction.OpCode != OpCode.And;
         uint? constant = source is Immediate immediate ? unchecked((uint)immediate.Value)
             : copy != null && state.Constants.TryGetValue(copy, out var copiedConstant) ? copiedConstant : null;
+        uint? minimumLength = instruction is { OpCode: OpCode.NewArr, Operands: [_, SzArrayTypeAnalysisContext allocatedType, Immediate { Value: >= 0 and <= int.MaxValue } size, ..] }
+            && !addressed.Contains(destination) && destination.Type is SzArrayTypeAnalysisContext && NativeMethodInfoDispatchRecovery.SameType(destination.Type, allocatedType)
+            ? (uint)size.Value : arrayCopy && copy?.Type is SzArrayTypeAnalysisContext && destination.Type is SzArrayTypeAnalysisContext
+                && !addressed.Contains(copy) && !addressed.Contains(destination)
+                && NativeMethodInfoDispatchRecovery.SameType(copy.Type, destination.Type)
+                && state.MinimumLengths.TryGetValue(copy, out var copiedSize) ? copiedSize : null;
         state.Forget(destination);
+        if (minimumLength != null && destination.Type is SzArrayTypeAnalysisContext) state.MinimumLengths[destination] = minimumLength.Value;
         if (narrow && Numeric(destination)) state.Narrow.Add(destination);
         if (constant != null && Numeric(destination))
         {
