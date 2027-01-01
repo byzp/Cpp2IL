@@ -282,7 +282,9 @@ internal static class InlinedIsInstRecovery
             var targetType = MetadataValueProof.ExactType(arg0, definitions, method);
             var arrayTarget = targetType == null ? ArrayElementClass(method, assignBlock, assignCall, arg0, definitions) : null;
             if (targetType == null ? arrayTarget == null
-                : !MetadataValueProof.IsClosedClassToken(targetType) || !KeyFunctionRecovery.IsInstTarget(targetType))
+                : !(MetadataValueProof.IsClosedClassToken(targetType)
+                    || method is OpenGenericSharedMethodAnalysisContext && MetadataValueProof.IsValidClassTokenInMethod(targetType, method))
+                    || !KeyFunctionRecovery.IsInstTarget(targetType))
                 continue;
             var targetLocal = arrayTarget?.Element;
 
@@ -314,20 +316,20 @@ internal static class InlinedIsInstRecovery
             // 2. Match comFlagBlock: `(byte)[objKlass + ImportFlagsOffset] & ImportFlagsMask == 0`.
             if (comFlagBlock.Predecessors is not [var cfp] || cfp != assignTestBlock || comFlagBlock.Successors.Count != 2)
                 continue;
-            if (!MatchByteMaskBranch(cfg, comFlagBlock, objKlassLocal, null, sig.ImportFlagsOffset, sig.ImportFlagsMask,
+            if (!MatchByteMaskBranch(method, cfg, comFlagBlock, objKlassLocal, null, sig.ImportFlagsOffset, sig.ImportFlagsMask,
                     definitions, out var comFailBranch, out var typeFlagsBlock))
                 continue;
 
             // 3. Match typeFlagsBlock -> varTypeBlock -> mvarTypeBlock.
             if (typeFlagsBlock.Predecessors is not [var tfp] || tfp != comFlagBlock || typeFlagsBlock.Successors.Count != 2)
                 continue;
-            if (!MatchByteMaskBranch(cfg, typeFlagsBlock, targetLocal, targetType, sig.TypeFlagsOffset, sig.InterfaceFlagMask,
+            if (!MatchByteMaskBranch(method, cfg, typeFlagsBlock, targetLocal, targetType, sig.TypeFlagsOffset, sig.InterfaceFlagMask,
                     definitions, out var varTypeBlock, out var interopBlock))
                 continue;
 
             if (varTypeBlock.Predecessors is not [var vtp] || vtp != typeFlagsBlock || varTypeBlock.Successors.Count != 2)
                 continue;
-            if (!MatchByteEqBranch(cfg, varTypeBlock, targetLocal, targetType, sig.ByvalTypeOffset, sig.VarTypeCode,
+            if (!MatchByteEqBranch(method, cfg, varTypeBlock, targetLocal, targetType, sig.ByvalTypeOffset, sig.VarTypeCode,
                     definitions, out var kindLocal, out var varEqTarget, out var mvarTypeBlock)
                 || varEqTarget != interopBlock)
                 continue;
@@ -344,14 +346,14 @@ internal static class InlinedIsInstRecovery
             if (interopBlock.Predecessors.Count != 3 || !expectedInteropPreds.SetEquals(interopBlock.Predecessors)
                 || interopBlock.Successors.Count != 2 || interopBlock.Instructions.Any(i => i.OpCode == OpCode.Phi))
                 continue;
-            if (!MatchQwordNullLoadBranch(cfg, interopBlock, targetLocal, targetType, sig.InteropDataOffset,
+            if (!MatchQwordNullLoadBranch(method, cfg, interopBlock, targetLocal, targetType, sig.InteropDataOffset,
                     definitions, out var interopLocal, out var interopNullTarget, out var guidBlock)
                 || interopNullTarget != objClassBlock)
                 continue;
 
             if (guidBlock.Predecessors is not [var gp] || gp != interopBlock || guidBlock.Successors.Count != 2)
                 continue;
-            if (!MatchQwordNullLoadBranch(cfg, guidBlock, interopLocal, null, sig.GuidOffset,
+            if (!MatchQwordNullLoadBranch(method, cfg, guidBlock, interopLocal, null, sig.GuidOffset,
                     definitions, out var guidLocal, out var guidNullTarget, out var qiBlock)
                 || guidNullTarget != objClassBlock)
                 continue;
@@ -394,7 +396,7 @@ internal static class InlinedIsInstRecovery
             if (objClassBlock.Predecessors.Count != 4 || !expectedObjPreds.SetEquals(objClassBlock.Predecessors)
                 || objClassBlock.Successors.Count != 2 || objClassBlock.Instructions.Any(i => i.OpCode == OpCode.Phi))
                 continue;
-            if (!MatchObjectClassEqBranch(cfg, objClassBlock, targetLocal, targetType, sig.ObjectClassSlotVa,
+            if (!MatchObjectClassEqBranch(method, cfg, objClassBlock, targetLocal, targetType, sig.ObjectClassSlotVa,
                     definitions, out var cmoveTrueBranch, out var cmoveFalseBranch))
                 continue;
 
@@ -867,7 +869,7 @@ internal static class InlinedIsInstRecovery
         return null;
     }
 
-    private static bool MatchByteMaskBranch(ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType,
+    private static bool MatchByteMaskBranch(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType,
         long offset, byte mask, Dictionary<LocalVariable, Instruction> defs, out Block zeroBranch, out Block nonZeroBranch)
     {
         zeroBranch = null!; nonZeroBranch = null!;
@@ -875,30 +877,30 @@ internal static class InlinedIsInstRecovery
         var target = JumpTarget(cfg, jump);
         if (target == null || !block.Successors.Contains(target)) return false;
         var other = block.Successors.Single(s => s != target);
-        if (!BlockIsPureExceptLoadsFrom(block, baseLocal, baseType, offset, 8, defs)) return false;
+        if (!BlockIsPureExceptLoadsFrom(method, block, baseLocal, baseType, offset, 8, defs)) return false;
 
-        if (ByteMaskPredicate(jump.Operands[1], baseLocal, baseType, offset, mask, defs, new HashSet<LocalVariable>()) is not { } isZero)
+        if (ByteMaskPredicate(method, jump.Operands[1], baseLocal, baseType, offset, mask, defs, new HashSet<LocalVariable>()) is not { } isZero)
             return false;
         zeroBranch = isZero ? target : other;
         nonZeroBranch = isZero ? other : target;
         return true;
     }
 
-    private static bool? ByteMaskPredicate(IOperand op, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, byte mask,
+    private static bool? ByteMaskPredicate(MethodAnalysisContext method, IOperand op, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, byte mask,
         Dictionary<LocalVariable, Instruction> defs, HashSet<LocalVariable> seen)
     {
         if (op is not LocalVariable l || !seen.Add(l) || !defs.TryGetValue(l, out var def)) return null;
-        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ByteMaskPredicate(src, baseLocal, baseType, offset, mask, defs, seen);
-        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ByteMaskPredicate(inner, baseLocal, baseType, offset, mask, defs, seen) is { } inv) return !inv;
+        if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ByteMaskPredicate(method, src, baseLocal, baseType, offset, mask, defs, seen);
+        if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ByteMaskPredicate(method, inner, baseLocal, baseType, offset, mask, defs, seen) is { } inv) return !inv;
         if (def is { OpCode: OpCode.IntegerTestFlag, Operands: [_, var a, var b, Immediate { Value: 8 }, Immediate { Value: (int)IntegerFlag.Zero }] })
         {
-            if (IsMatchingLoad(a, baseLocal, baseType, offset, 8, defs) && b is Immediate mb && (mb.Value & 0xFF) == mask) return true;
-            if (IsMatchingLoad(b, baseLocal, baseType, offset, 8, defs) && a is Immediate ma && (ma.Value & 0xFF) == mask) return true;
+            if (IsMatchingLoad(method, a, baseLocal, baseType, offset, 8, defs) && b is Immediate mb && (mb.Value & 0xFF) == mask) return true;
+            if (IsMatchingLoad(method, b, baseLocal, baseType, offset, 8, defs) && a is Immediate ma && (ma.Value & 0xFF) == mask) return true;
         }
         return null;
     }
 
-    private static bool MatchByteEqBranch(ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, byte expected,
+    private static bool MatchByteEqBranch(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, byte expected,
         Dictionary<LocalVariable, Instruction> defs, out LocalVariable loadedLocal, out Block eqBranch, out Block neqBranch)
     {
         loadedLocal = null!; eqBranch = null!; neqBranch = null!;
@@ -906,14 +908,14 @@ internal static class InlinedIsInstRecovery
         var target = JumpTarget(cfg, jump);
         if (target == null || !block.Successors.Contains(target)) return false;
         var other = block.Successors.Single(s => s != target);
-        if (!BlockIsPureExceptLoadsFrom(block, baseLocal, baseType, offset, 8, defs)) return false;
+        if (!BlockIsPureExceptLoadsFrom(method, block, baseLocal, baseType, offset, 8, defs)) return false;
 
         foreach (var ins in block.Instructions)
         {
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && IsMatchingLoad(src, baseLocal, baseType, offset, 8, defs))
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && IsMatchingLoad(method, src, baseLocal, baseType, offset, 8, defs))
             { loadedLocal = dst; break; }
             if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable dst2, _, var src2, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }
-                && IsMatchingLoad(src2, baseLocal, baseType, offset, 8, defs))
+                && IsMatchingLoad(method, src2, baseLocal, baseType, offset, 8, defs))
             { loadedLocal = dst2; break; }
         }
         if (loadedLocal == null) return false;
@@ -964,22 +966,22 @@ internal static class InlinedIsInstRecovery
         return false;
     }
 
-    private static bool MatchQwordNullLoadBranch(ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType,
+    private static bool MatchQwordNullLoadBranch(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType,
         long offset, Dictionary<LocalVariable, Instruction> defs, out LocalVariable loadedLocal, out Block nullBranch, out Block nonNullBranch)
     {
         loadedLocal = null!; nullBranch = null!; nonNullBranch = null!;
         if (block.Instructions.LastOrDefault() is not { OpCode: OpCode.ConditionalJump } jump) return false;
-        if (!BlockIsPureExceptLoadsFrom(block, baseLocal, baseType, offset, 64, defs)) return false;
+        if (!BlockIsPureExceptLoadsFrom(method, block, baseLocal, baseType, offset, 64, defs)) return false;
         foreach (var ins in block.Instructions)
         {
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && IsMatchingLoad(src, baseLocal, baseType, offset, 64, defs))
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && IsMatchingLoad(method, src, baseLocal, baseType, offset, 64, defs))
             { loadedLocal = dst; break; }
         }
         if (loadedLocal == null) return false;
         return MatchZeroBranch(cfg, block, loadedLocal, defs, 64, out nullBranch, out nonNullBranch);
     }
 
-    private static bool MatchObjectClassEqBranch(ISILControlFlowGraph cfg, Block block, LocalVariable? targetLocal, TypeAnalysisContext? targetType, ulong objectClassSlotVa,
+    private static bool MatchObjectClassEqBranch(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block block, LocalVariable? targetLocal, TypeAnalysisContext? targetType, ulong objectClassSlotVa,
         Dictionary<LocalVariable, Instruction> defs, out Block eqBranch, out Block neqBranch)
     {
         eqBranch = null!; neqBranch = null!;
@@ -997,34 +999,34 @@ internal static class InlinedIsInstRecovery
                 && unchecked((ulong)m.Addend) == objectClassSlotVa) continue;
             return false;
         }
-        if (ObjClassEqPred(jump.Operands[1], targetLocal, targetType, objectClassSlotVa, defs, new HashSet<LocalVariable>()) is not { } isEq)
+        if (ObjClassEqPred(method, jump.Operands[1], targetLocal, targetType, objectClassSlotVa, defs, new HashSet<LocalVariable>()) is not { } isEq)
             return false;
         eqBranch = isEq ? target : other;
         neqBranch = isEq ? other : target;
         return true;
 
-        static bool? ObjClassEqPred(IOperand op, LocalVariable? local, TypeAnalysisContext? t, ulong slotVa, Dictionary<LocalVariable, Instruction> d, HashSet<LocalVariable> s)
+        static bool? ObjClassEqPred(MethodAnalysisContext method, IOperand op, LocalVariable? local, TypeAnalysisContext? t, ulong slotVa, Dictionary<LocalVariable, Instruction> d, HashSet<LocalVariable> s)
         {
             if (op is not LocalVariable l || !s.Add(l) || !d.TryGetValue(l, out var def)) return null;
-            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ObjClassEqPred(src, local, t, slotVa, d, s);
-            if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ObjClassEqPred(inner, local, t, slotVa, d, s) is { } inv) return !inv;
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ObjClassEqPred(method, src, local, t, slotVa, d, s);
+            if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ObjClassEqPred(method, inner, local, t, slotVa, d, s) is { } inv) return !inv;
             if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate { Value: 64 }, Immediate { Value: (int)IntegerFlag.Zero }] })
             {
-                if (IsTargetClass(a, local, t, d) && IsSlotLoad(b, slotVa, d)) return true;
-                if (IsTargetClass(b, local, t, d) && IsSlotLoad(a, slotVa, d)) return true;
+                if (IsTargetClass(method, a, local, t, d) && IsSlotLoad(b, slotVa, d)) return true;
+                if (IsTargetClass(method, b, local, t, d) && IsSlotLoad(a, slotVa, d)) return true;
             }
             if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a2, var b2] })
             {
                 var eq = def.OpCode == OpCode.CheckEqual;
-                if (IsTargetClass(a2, local, t, d) && IsSlotLoad(b2, slotVa, d)) return eq;
-                if (IsTargetClass(b2, local, t, d) && IsSlotLoad(a2, slotVa, d)) return eq;
+                if (IsTargetClass(method, a2, local, t, d) && IsSlotLoad(b2, slotVa, d)) return eq;
+                if (IsTargetClass(method, b2, local, t, d) && IsSlotLoad(a2, slotVa, d)) return eq;
             }
             return null;
         }
 
-        static bool IsTargetClass(IOperand op, LocalVariable? local, TypeAnalysisContext? t, Dictionary<LocalVariable, Instruction> d) =>
+        static bool IsTargetClass(MethodAnalysisContext method, IOperand op, LocalVariable? local, TypeAnalysisContext? t, Dictionary<LocalVariable, Instruction> d) =>
             local != null ? MetadataValueProof.SameValue(op, local, d)
-                : t != null && MetadataValueProof.ExactType(op, d) is { } et && NativeMethodInfoDispatchRecovery.SameType(et, t);
+                : t != null && MetadataValueProof.ExactType(op, d, method) is { } et && NativeMethodInfoDispatchRecovery.SameType(et, t);
 
         static bool IsSlotLoad(IOperand op, ulong slotVa, Dictionary<LocalVariable, Instruction> d)
         {
@@ -1058,7 +1060,7 @@ internal static class InlinedIsInstRecovery
         return MetadataValueProof.SameValue(arg0, obj, defs) && MetadataValueProof.SameValue(arg1, guid, defs);
     }
 
-    private static bool IsMatchingLoad(IOperand op, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, int widthBits,
+    private static bool IsMatchingLoad(MethodAnalysisContext method, IOperand op, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, int widthBits,
         Dictionary<LocalVariable, Instruction> defs)
     {
         var seen = new HashSet<LocalVariable>();
@@ -1072,11 +1074,11 @@ internal static class InlinedIsInstRecovery
             || m.Addend != offset || m.WidthBits != widthBits)
             return false;
         if (baseLocal != null) return MetadataValueProof.SameValue(b, baseLocal, defs);
-        if (baseType != null) return MetadataValueProof.ExactType(b, defs) is { } et && NativeMethodInfoDispatchRecovery.SameType(et, baseType);
+        if (baseType != null) return MetadataValueProof.ExactType(b, defs, method) is { } et && NativeMethodInfoDispatchRecovery.SameType(et, baseType);
         return false;
     }
 
-    private static bool BlockIsPureExceptLoadsFrom(Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType,
+    private static bool BlockIsPureExceptLoadsFrom(MethodAnalysisContext method, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType,
         long offset, int widthBits, Dictionary<LocalVariable, Instruction> defs)
     {
         foreach (var ins in block.Instructions)
@@ -1085,9 +1087,9 @@ internal static class InlinedIsInstRecovery
                 or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, var src] }
-                && IsMatchingLoad(src, baseLocal, baseType, offset, widthBits, defs)) continue;
+                && IsMatchingLoad(method, src, baseLocal, baseType, offset, widthBits, defs)) continue;
             if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, var src2, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }
-                && IsMatchingLoad(src2, baseLocal, baseType, offset, widthBits, defs)) continue;
+                && IsMatchingLoad(method, src2, baseLocal, baseType, offset, widthBits, defs)) continue;
             return false;
         }
         return true;

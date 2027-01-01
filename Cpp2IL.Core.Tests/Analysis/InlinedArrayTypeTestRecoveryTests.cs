@@ -217,6 +217,99 @@ public class InlinedArrayTypeTestRecoveryTests
         Assert.That(graph.Blocks, Is.EqualTo(blocks)); Assert.That(graph.Instructions.Select(instruction => instruction.ToString()), Is.EqualTo(instructions));
     }
 
+    [TestCase(false, false, false)]
+    [TestCase(false, false, true)]
+    [TestCase(false, true, false)]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, false)]
+    [TestCase(true, false, true)]
+    [TestCase(true, true, false)]
+    [TestCase(true, true, true)]
+    public void OwnedOpenTypeDiamondsPreserveBoxedIdentityAndCompleteFailurePaths(bool checkedCast, bool copies, bool constructed)
+    {
+        var fixture = OpenFixture(checkedCast, copies, constructed);
+        Assert.That(InlinedIsInstRecovery.Run(fixture.Context, Signature), Is.True);
+        Assert.That(fixture.Context.ControlFlowGraph!.Instructions.Any(instruction => instruction.IsCall), Is.False);
+        Assert.That(fixture.Context.ControlFlowGraph.Instructions.Count(instruction => instruction.OpCode == OpCode.IsInst), Is.EqualTo(1));
+        Finish(fixture.Context);
+        foreach (var definition in ObjectTypeTestRecoveryTests.Compile(fixture.Context))
+        foreach (var argument in new[] { typeof(string), typeof(int), typeof(int?), typeof(IEnumerable<string>), typeof(object) })
+        foreach (var value in Values().Concat(new object?[] { new List<int>(), new List<object>(), new List<string>(), new List<int?>() }))
+        {
+            var method = definition.MakeGenericMethod(argument);
+            var target = constructed ? typeof(List<>).MakeGenericType(argument) : argument;
+            if (checkedCast && value != null && !target.IsInstanceOfType(value)) Fault<ArrayTypeMismatchException>(method, null, value);
+            else Assert.That(method.Invoke(null, [null, value]), Is.SameAs(target.IsInstanceOfType(value) ? value : null),
+                target.FullName + "/" + value?.GetType());
+        }
+    }
+
+    [TestCase("ordinary context")]
+    [TestCase("foreign target")]
+    [TestCase("foreign flags")]
+    [TestCase("different index")]
+    [TestCase("different kind offset")]
+    public void OpenTypeProofsRefuseUnownedOrInconsistentMetadata(string reason)
+    {
+        var fixture = OpenFixture(true, true, false);
+        if (reason == "ordinary context") fixture = fixture with { Context = ((OpenGenericSharedMethodAnalysisContext)fixture.Context).OpenDefinition };
+        if (reason is "foreign target" or "foreign flags" or "different index")
+        {
+            var owner = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Foreign", app.SystemTypes.SystemObjectType,
+                MethodAttributes.Public | MethodAttributes.Static, []);
+            var gp = new GenericParameterTypeAnalysisContext("T", reason == "different index" ? 1 : 0,
+                LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_MVAR, GenericParameterAttributes.None,
+                reason == "different index" ? ((OpenGenericSharedMethodAnalysisContext)fixture.Context).OpenDefinition : owner);
+            if (reason == "different index") ((OpenGenericSharedMethodAnalysisContext)fixture.Context).OpenDefinition.GenericParameters.Add(gp);
+            var metadata = new RuntimeClassTypeAnalysisContext(gp, gp.DeclaringAssembly);
+            if (reason == "foreign target") fixture.Call.SetOperand(2, metadata);
+            else
+            {
+                var instruction = fixture.TypeFlags.Instructions.First();
+                var memory = (MemoryOperand)instruction.Operands[1]; memory.Base = metadata; instruction.SetOperand(1, memory);
+            }
+        }
+        if (reason == "different kind offset")
+        {
+            var load = fixture.Context.ControlFlowGraph!.Instructions.Single(instruction => instruction is { OpCode: OpCode.Move,
+                Operands: [_, MemoryOperand { Addend: 0x2A }] });
+            var memory = (MemoryOperand)load.Operands[1]; memory.Addend++; load.SetOperand(1, memory);
+        }
+        var graph = fixture.Context.ControlFlowGraph!;
+        var before = graph.Instructions.Select(instruction => instruction.ToString()).ToArray();
+        Assert.That(InlinedIsInstRecovery.Run(fixture.Context, Signature), Is.False);
+        Assert.That(graph.Instructions.Select(instruction => instruction.ToString()), Is.EqualTo(before));
+    }
+
+    private Data OpenFixture(bool checkedCast, bool copies, bool constructed)
+    {
+        var fixture = Fixture(checkedCast, false, true, fixedTarget: true);
+        var gp = new GenericParameterTypeAnalysisContext("T", 0, LibCpp2IL.BinaryStructures.Il2CppTypeEnum.IL2CPP_TYPE_MVAR,
+            GenericParameterAttributes.None, fixture.Context);
+        fixture.Context.GenericParameters.Add(gp);
+        TypeAnalysisContext target = constructed
+            ? new GenericInstanceTypeAnalysisContext(app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.List`1")!, [gp]) : gp;
+        IOperand token = new RuntimeClassTypeAnalysisContext(target, target.DeclaringAssembly);
+        if (copies)
+        {
+            var copy = new LocalVariable("targetCopy", new Register(null, "targetCopy")); fixture.Context.Locals.Add(copy);
+            fixture.Assign.Instructions.Insert(0, new Instruction(-1, OpCode.Move, copy, token)); token = copy;
+        }
+        foreach (var instruction in fixture.Context.ControlFlowGraph!.Instructions)
+        for (var index = 0; index < instruction.Operands.Count; index++)
+        {
+            var operand = instruction.Operands[index];
+            if (ReferenceEquals(operand, app.SystemTypes.SystemStringType)) instruction.SetOperand(index, token);
+            else if (operand is MemoryOperand memory && ReferenceEquals(memory.Base, app.SystemTypes.SystemStringType))
+            { memory.Base = token; instruction.SetOperand(index, memory); }
+        }
+        var shared = new OpenGenericSharedMethodAnalysisContext(fixture.Context, 1) { Locals = fixture.Context.Locals,
+            ParameterLocals = fixture.Context.ParameterLocals, ControlFlowGraph = fixture.Context.ControlFlowGraph,
+            Attributes = fixture.Context.Attributes, ImplAttributes = fixture.Context.ImplAttributes, Name = fixture.Context.Name,
+            ReturnType = fixture.Context.ReturnType };
+        return fixture with { Context = shared };
+    }
+
     private sealed record Data(MethodAnalysisContext Context, Instruction Header, Instruction Element, Instruction Call, Instruction Query,
         Block Assign, Block TypeFlags, Block ObjectClass, Block Match);
 
