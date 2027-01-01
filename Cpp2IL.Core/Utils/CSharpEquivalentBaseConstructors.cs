@@ -128,7 +128,7 @@ internal static class CSharpEquivalentBaseConstructors
         => type.FullName is "System.Object" or "System.Exception"
             && type.Scope?.GetAssembly()?.Name?.ToString() is "System.Private.CoreLib" or "mscorlib" or "System.Runtime";
 
-    private static bool ContextIndependent(MethodDefinition method, ILookup<string, TypeDefinition> declarations, HashSet<MethodDefinition> visited)
+    internal static bool ContextIndependent(MethodDefinition method, ILookup<string, TypeDefinition> declarations, HashSet<MethodDefinition> visited)
     {
         if (!visited.Add(method)) return true;
         if (method.CilMethodBody is not { } body || method.IsSynchronized) return false;
