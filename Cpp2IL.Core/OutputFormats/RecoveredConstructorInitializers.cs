@@ -26,16 +26,17 @@ internal sealed class RecoveredConstructorInitializers : IAstTransform
                 || HasInstanceInitializers(owner)) continue;
             var statements = constructor.Body.Statements.ToArray();
             var matches = statements.Select((statement, index) => (statement, index)).Where(pair =>
-                pair.statement is ExpressionStatement { Expression: InvocationExpression { Target: MemberReferenceExpression { Target: BaseReferenceExpression or ThisReferenceExpression } } call }
-                && call.GetSymbol() is IMethod { IsConstructor: true, IsStatic: false }).ToArray();
+                pair.statement is ExpressionStatement { Expression: InvocationExpression call }
+                && call.GetSymbol() is IMethod { IsConstructor: true, IsStatic: false } candidateCtor
+                && Receiver(call, candidateCtor, ownMethod, out _)).ToArray();
             if (matches is not [var match] || match.statement is not ExpressionStatement { Expression: InvocationExpression invocation }
                 || invocation.GetSymbol() is not IMethod called || invocation.Target is not MemberReferenceExpression member
                 || called.Parameters.Count != invocation.Arguments.Count) continue;
-            var isThis = member.Target is ThisReferenceExpression;
+            if (!Receiver(invocation, called, ownMethod, out var isThis)) continue;
             if (isThis ? !SameType(called.DeclaringType, ownMethod.DeclaringType) || WouldCycle(owner, ownMethod, called)
                 : !ownMethod.DeclaringType.DirectBaseTypes.Any(type => SameType(type, called.DeclaringType))) continue;
-            if (constructor.Body.Descendants.OfType<InvocationExpression>().Count(call => call.Target is MemberReferenceExpression
-                { Target: BaseReferenceExpression or ThisReferenceExpression } && call.GetSymbol() is IMethod { IsConstructor: true }) != 1) continue;
+            if (constructor.Body.Descendants.OfType<InvocationExpression>().Count(call => call.GetSymbol() is IMethod { IsConstructor: true } candidateCtor
+                && Receiver(call, candidateCtor, ownMethod, out _)) != 1) continue;
             var parameters = new HashSet<string>(constructor.Parameters.Select(parameter => parameter.Name!));
             var locals = new HashSet<string>();
             var prefix = statements.Take(match.index).ToArray();
@@ -109,6 +110,27 @@ internal sealed class RecoveredConstructorInitializers : IAstTransform
 
     private static Expression ParameterValue(ParameterDeclaration parameter) => parameter.ParameterModifier is ReferenceKind.Ref or ReferenceKind.In
         ? new DirectionExpression(parameter.ParameterModifier == ReferenceKind.In ? FieldDirection.In : FieldDirection.Ref, new IdentifierExpression(parameter.Name!)) : new IdentifierExpression(parameter.Name!);
+
+    private static bool Receiver(InvocationExpression invocation, IMethod called, IMethod own, out bool isThis)
+    {
+        isThis = false;
+        if (invocation.Target is not MemberReferenceExpression member) return false;
+        var target = Strip(member.Target);
+        if (target is ThisReferenceExpression) { isThis = true; return true; }
+        if (target is BaseReferenceExpression) return true;
+        // A native call can retain an explicit, non-faulting upcast of this.
+        // Bind only the exact direct base, including its original type arguments.
+        return target is CastExpression cast && Strip(cast.Expression) is ThisReferenceExpression
+            && !UserDefined(cast) && cast.GetResolveResult() is { Type: var type }
+            && SameType(type, called.DeclaringType)
+            && own.DeclaringType.DirectBaseTypes.Any(parent => SameType(parent, type));
+
+        static Expression Strip(Expression expression)
+        {
+            while (expression is ParenthesizedExpression parentheses) expression = parentheses.Expression;
+            return expression;
+        }
+    }
 
     private static bool HasInstanceInitializers(TypeDeclaration owner) => owner.Members.Any(member => member switch
     {

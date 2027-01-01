@@ -42,6 +42,9 @@ public static class CSharpMetadataRestorer
         if (preserveMethodBodies)
             CSharpValueTypeMethodAccessors.Restore(modules, report);
         if (preserveMethodBodies)
+            // Prove the original bodies before other passes bridge constructor calls.
+            CSharpEquivalentBaseConstructors.Restore(modules, report);
+        if (preserveMethodBodies)
             CSharpGenericObjectConstructors.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
         if (preserveMethodBodies)
             CSharpExistingObjectConstructors.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);

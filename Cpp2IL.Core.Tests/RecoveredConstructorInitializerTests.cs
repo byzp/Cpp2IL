@@ -19,21 +19,26 @@ namespace Cpp2IL.Core.Tests;
 
 public class RecoveredConstructorInitializerTests
 {
-    [TestCase(0, "success")]
-    [TestCase(0, "base failure")]
-    [TestCase(0, "class failure")]
-    [TestCase(1, "success")]
-    [TestCase(1, "base failure")]
-    [TestCase(1, "class failure")]
-    [TestCase(2, "success")]
-    [TestCase(2, "base failure")]
-    [TestCase(2, "class failure")]
-    [TestCase(1, "this")]
-    [TestCase(1, "ref parameter")]
-    [TestCase(2, "null overload")]
-    public void PreludeInitializerPreservesClassInitializationPublicationWritesAndFailures(int arguments, string mode)
+    [TestCase(0, "success", false)]
+    [TestCase(0, "base failure", false)]
+    [TestCase(0, "class failure", false)]
+    [TestCase(1, "success", false)]
+    [TestCase(1, "base failure", false)]
+    [TestCase(1, "class failure", false)]
+    [TestCase(2, "success", false)]
+    [TestCase(2, "base failure", false)]
+    [TestCase(2, "class failure", false)]
+    [TestCase(1, "this", false)]
+    [TestCase(1, "ref parameter", false)]
+    [TestCase(2, "null overload", false)]
+    [TestCase(0, "success", true)]
+    [TestCase(1, "success", true)]
+    [TestCase(1, "base failure", true)]
+    [TestCase(1, "class failure", true)]
+    [TestCase(2, "success", true)]
+    public void PreludeInitializerPreservesClassInitializationPublicationWritesAndFailures(int arguments, string mode, bool castBase)
     {
-        var fixture = new Fixture(arguments, mode);
+        var fixture = new Fixture(arguments, mode, castBase: castBase);
         var directory = Path.Combine(Path.GetTempPath(), "ConstructorPrelude" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
         try
         {
@@ -59,9 +64,11 @@ public class RecoveredConstructorInitializerTests
     [TestCase("instance")]
     [TestCase("live local")]
     [TestCase("cycle")]
+    [TestCase("foreign receiver")]
+    [TestCase("foreign base")]
     public void AnUnprovenPreludeRemainsAnExplicitConstructorCall(string kind)
     {
-        var fixture = new Fixture(1, "success", kind);
+        var fixture = new Fixture(1, "success", kind, castBase: kind is "foreign receiver" or "foreign base");
         var directory = Path.Combine(Path.GetTempPath(), "ConstructorRefusal" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
         try
         {
@@ -129,7 +136,7 @@ public class RecoveredConstructorInitializerTests
     {
         public byte[] Image { get; }
         public byte[] StateImage { get; }
-        public Fixture(int arguments, string mode, string? refusal = null)
+        public Fixture(int arguments, string mode, string? refusal = null, bool castBase = false)
         {
             var state = Assembly("Cpp2IL.NativeState"); var stateModule = state.ManifestModule!;
             var flags = new TypeDefinition("Cpp2ILInjected", "MetadataInitializationFlags", A.TypeAttributes.Public | A.TypeAttributes.Abstract | A.TypeAttributes.Sealed, stateModule.CorLibTypeFactory.Object.Type); stateModule.TopLevelTypes.Add(flags);
@@ -151,6 +158,15 @@ public class RecoveredConstructorInitializerTests
             var valueField = new FieldDefinition("Value", A.FieldAttributes.Public, module.CorLibTypeFactory.Int32); baseType.Fields.Add(valueField);
             var baseArguments = mode == "this" ? 2 : arguments;
             var baseCtor = Constructor(baseType, baseArguments, module);
+            MethodDefinition? foreignCtor = null;
+            if (refusal == "foreign base")
+            {
+                var other = new TypeDefinition("Tests", "Other", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+                module.TopLevelTypes.Add(other); foreignCtor = Constructor(other, baseArguments, module);
+                foreignCtor.CilMethodBody!.Instructions.Add(CilOpCodes.Ldarg_0);
+                foreignCtor.CilMethodBody.Instructions.Add(CilOpCodes.Call, module.CorLibTypeFactory.Object.Type.CreateMemberReference(".ctor", MethodSignature.CreateInstance(module.CorLibTypeFactory.Void)));
+                foreignCtor.CilMethodBody.Instructions.Add(CilOpCodes.Ret);
+            }
             if (mode == "null overload")
             {
                 baseCtor.Signature!.ParameterTypes[1] = module.CorLibTypeFactory.String;
@@ -185,7 +201,8 @@ public class RecoveredConstructorInitializerTests
             }
             if (refusal == "instance") { il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ldc_I4_5); il.Add(CilOpCodes.Stfld, after); }
             if (refusal == "live local") { local = new CilLocalVariable(module.CorLibTypeFactory.Int32); ctor.CilMethodBody!.LocalVariables.Add(local); il.Add(CilOpCodes.Ldsfld, importedFlag); il.Add(CilOpCodes.Stloc, local); }
-            il.Add(CilOpCodes.Ldarg_0);
+            il.Add(refusal == "foreign receiver" ? CilOpCodes.Ldnull : CilOpCodes.Ldarg_0);
+            if (castBase) il.Add(CilOpCodes.Castclass, foreignCtor?.DeclaringType ?? baseType);
             for (var i = 1; i <= arguments; i++)
             {
                 if (mode == "null overload" && i == 2) il.Add(CilOpCodes.Ldnull);
@@ -201,7 +218,7 @@ public class RecoveredConstructorInitializerTests
             }
             else
             {
-                il.Add(CilOpCodes.Call, refusal == "cycle" ? ctor : baseCtor); Record(il, 4); il.Add(CilOpCodes.Ldarg_0);
+                il.Add(CilOpCodes.Call, refusal == "cycle" ? ctor : foreignCtor ?? baseCtor); Record(il, 4); il.Add(CilOpCodes.Ldarg_0);
                 if (local != null) il.Add(CilOpCodes.Ldloc, local); else il.Add(CilOpCodes.Ldsfld, trace);
                 il.Add(CilOpCodes.Stfld, after);
             }
