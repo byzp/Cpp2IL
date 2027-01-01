@@ -14,13 +14,16 @@ namespace Cpp2IL.Core.Analysis;
 // resolves managed fields (including GC references) cleanly.
 internal static class NativeStackWideSpills
 {
+    internal const string SizesKey = "NativeStackWideSpillSizes";
+
     private readonly record struct Access(Instruction Instruction, int OperandIndex, StackOffset Slot)
     {
         internal long End => (long)Slot.Offset + Math.Max(1, Slot.WidthBits / 8);
     }
 
-    internal static void Bind(MethodAnalysisContext method)
+    internal static void Bind(MethodAnalysisContext method, IReadOnlyDictionary<Instruction, int>? stackDepths = null)
     {
+        method.RemoveExtraData(SizesKey);
         if (method.AppContext.Binary is not PE { is32Bit: false }) return;
         var graph = method.ControlFlowGraph!;
 
@@ -156,6 +159,16 @@ internal static class NativeStackWideSpills
             if (aliasedOffsets.Any(ao => ao >= start && ao < end)) continue;
 
             var storage = new Register(null, "native_stack_wide_" + (-(long)start).ToString("X")) { IsStorage = true };
+            // Only record bounds for accesses inside the allocated frame.
+            // The late unused-read proof must not suppress native stack faults.
+            if (stackDepths != null && escapedOffsets.Count == 0 && aliasedOffsets.Count == 0
+                && group.All(access => stackDepths.TryGetValue(access.Instruction, out var depth)
+                    && access.Slot.Offset >= depth))
+            {
+                var sizes = method.GetExtraData<Dictionary<string, int>>(SizesKey);
+                if (sizes == null) method.PutExtraData(SizesKey, sizes = new Dictionary<string, int>());
+                sizes.Add(storage.Name, checked((int)totalBytes));
+            }
             foreach (var access in group)
             {
                 var slot = access.Slot;

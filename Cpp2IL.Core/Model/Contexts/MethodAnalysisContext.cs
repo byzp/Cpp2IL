@@ -604,6 +604,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             DeadCodeEliminator.Run(this);
         MetadataResolver.RemoveUnusedVirtualDispatchLookups(this);
         DeadCodeEliminator.RunPostSsa(this);
+        if (NativeUnobservedWideStorage.Run(this))
+            DeadCodeEliminator.RunPostSsa(this);
         NativeStackReturnBuffers.RemoveUnobservedReads(this);
 
         NativeArrayDataRecovery.Run(this);
@@ -627,6 +629,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ParameterLocals = [];
         ParameterOperands = [];
         RemoveExtraData(NativeScalarStackStorage.SizesKey);
+        RemoveExtraData(NativeStackWideSpills.SizesKey);
         RemoveExtraData(StackAnalyzer.StackSlotAccessesKey);
         RemoveExtraData(NativeStackReturnBuffers.TypesKey);
         RemoveExtraData(NativeStackValueArguments.TypesKey);

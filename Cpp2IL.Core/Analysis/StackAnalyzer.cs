@@ -72,7 +72,7 @@ public class StackAnalyzer
             NativeStackReturnBuffers.Bind(method);
             NativeStackByRefLocals.Bind(method);
             ForwardPrivatePackedStackCopies(method);
-            NativeStackWideSpills.Bind(method);
+            NativeStackWideSpills.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
             NativeScalarStackStorage.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         }
         ReplaceStackWithRegisters(method);

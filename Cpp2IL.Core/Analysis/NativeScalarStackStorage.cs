@@ -24,6 +24,7 @@ internal static class NativeScalarStackStorage
         var parameters = method.ParameterOperands;
         var warnings = method.AnalysisWarnings;
         var sizes = method.GetExtraData<Dictionary<string, int>>(SizesKey);
+        var wideSizes = method.GetExtraData<Dictionary<string, int>>(NativeStackWideSpills.SizesKey);
         var buffers = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackReturnBuffers.TypesKey);
         var arguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
         var stackAccesses = method.GetExtraData<Dictionary<string, List<StackOffset>>>(StackAnalyzer.StackSlotAccessesKey);
@@ -43,6 +44,7 @@ internal static class NativeScalarStackStorage
             method.ParameterOperands = parameters;
             method.AnalysisWarnings = warnings;
             if (sizes == null) method.RemoveExtraData(SizesKey); else method.PutExtraData(SizesKey, sizes);
+            if (wideSizes == null) method.RemoveExtraData(NativeStackWideSpills.SizesKey); else method.PutExtraData(NativeStackWideSpills.SizesKey, wideSizes);
             if (buffers == null) method.RemoveExtraData(NativeStackReturnBuffers.TypesKey); else method.PutExtraData(NativeStackReturnBuffers.TypesKey, buffers);
             if (arguments == null) method.RemoveExtraData(NativeStackValueArguments.TypesKey); else method.PutExtraData(NativeStackValueArguments.TypesKey, arguments);
             if (stackAccesses == null) method.RemoveExtraData(StackAnalyzer.StackSlotAccessesKey); else method.PutExtraData(StackAnalyzer.StackSlotAccessesKey, stackAccesses);
