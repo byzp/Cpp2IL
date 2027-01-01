@@ -351,6 +351,7 @@ public static class LocalVariables
                 changed |= NativeReferenceValueCopies.Run(method);
                 changed |= StructArrayFieldRecovery.Run(method);
                 changed |= NativeCollectionEnumeratorInitialization.Run(method);
+                if (deferWide) EliminateDeadPrivateStorageStores(method, onlyProvenReturnBuffers: true);
                 changed |= MetadataResolver.ResolveFieldOffsets(method, deferWideStructChunks: deferWide);
                 changed |= NativeSpanDataRecovery.Run(method);
                 changed |= NativeListEnumeratorRecovery.Run(method);
@@ -372,20 +373,26 @@ public static class LocalVariables
     // Eliminates dead byte-overwritten MemoryOperand stores to private IsStorage stack locals
     // (e.g. partial 44B RaycastHit writes unconditionally overwritten across all bytes before any
     // read or AddressOf escape) so dead wide chunks do not survive into strict field resolution.
-    private static void EliminateDeadPrivateStorageStores(MethodAnalysisContext method)
+    private static void EliminateDeadPrivateStorageStores(MethodAnalysisContext method, bool onlyProvenReturnBuffers = false)
     {
         var cfg = method.ControlFlowGraph;
         if (cfg == null) return;
         var ptrSize = method.AppContext.Binary.PointerSizeBytes;
 
         var candidates = new Dictionary<LocalVariable, int>();
+        var privateBuffers = new Dictionary<LocalVariable, bool>();
         foreach (var ins in cfg.Instructions)
         {
-            if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable dst, Index: null, Scale: 0, WidthBits: 128 } mem, _] }
+            if (ins is { OpCode: OpCode.Move, Operands: [MemoryOperand { Base: LocalVariable dst, Index: null, Scale: 0,
+                    WidthBits: 8 or 16 or 32 or 64 or 128 } mem, _] }
                 && dst.Register.IsStorage && !mem.IsLocalStorage && dst.Type is { IsValueType: true, IsEnumType: false } vt)
             {
-                var sz = TypeSizes.UnboxedSize(vt, ptrSize);
-                if (sz is > 16 and <= 256) candidates[dst] = checked((int)sz);
+                if (!privateBuffers.TryGetValue(dst, out var privateBuffer))
+                    privateBuffers[dst] = privateBuffer = NativeStackReturnBuffers.IsUnescapedPrivateBuffer(method, dst);
+                if (onlyProvenReturnBuffers && !privateBuffer) continue;
+                if (mem.WidthBits != 128 && !privateBuffer) continue;
+                var sz = privateBuffer ? TypeSizes.UnboxedSizeInCaller(vt, ptrSize, method) : TypeSizes.UnboxedSize(vt, ptrSize);
+                if (sz is > 8 and <= 256 && (privateBuffer || sz > 16)) candidates[dst] = checked((int)sz);
             }
         }
         if (candidates.Count == 0) return;

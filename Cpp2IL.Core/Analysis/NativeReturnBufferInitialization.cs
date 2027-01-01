@@ -17,14 +17,16 @@ internal static class NativeReturnBufferInitialization
     private sealed record Summary(HashSet<int> Required, HashSet<int> Written);
     private const string Key = "NativeReturnBufferInitializationSummary";
 
-    internal static void Verify(MethodAnalysisContext method, IReadOnlyDictionary<string, TypeAnalysisContext> storageTypes)
+    internal static void Verify(MethodAnalysisContext method, IReadOnlyDictionary<string, TypeAnalysisContext> storageTypes,
+        IReadOnlyDictionary<Instruction, MethodAnalysisContext>? indirectTargets = null)
     {
         var graph = method.ControlFlowGraph!;
-        var sizes = storageTypes.ToDictionary(pair => pair.Key, pair => checked((int)TypeSizes.UnboxedSize(pair.Value, method.AppContext.Binary.PointerSizeBytes)));
+        var sizes = storageTypes.ToDictionary(pair => pair.Key, pair => checked((int)TypeSizes.UnboxedSizeInCaller(pair.Value,
+            method.AppContext.Binary.PointerSizeBytes, method)));
         var valueArguments = method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(NativeStackValueArguments.TypesKey);
         var escapedAt = FindEscapedBuffersAtInstructions(graph, sizes.Keys,
             trackVolatileKills: method.AppContext.InstructionSet is X86InstructionSet,
-            windows: method.AppContext.Binary is LibCpp2IL.PE.PE);
+            windows: method.AppContext.Binary is LibCpp2IL.PE.PE, indirectTargets);
         var universe = new HashSet<(string, int)>(sizes.SelectMany(pair => Enumerable.Range(0, pair.Value).Select(offset => (pair.Key, offset))));
         var outputs = graph.Blocks.ToDictionary(block => block, block => block == graph.EntryBlock ? new HashSet<(string, int)>() : new HashSet<(string, int)>(universe));
         var inputs = new Dictionary<Block, HashSet<(string, int)>>();
@@ -111,15 +113,17 @@ internal static class NativeReturnBufferInitialization
                     foreach (var offset in Enumerable.Range(0, sizes[argument.Name])) initialized.Remove((argument.Name, offset));
                 }
             }
-            if (instruction.NativeReturnBuffer is not AddressOf { Target: Register { IsStorage: true } buffer }
+            var bufferIndex = ReturnBufferIndex(instruction, indirectTargets);
+            if (bufferIndex < 0 || instruction.Operands[bufferIndex] is not AddressOf { Target: Register { IsStorage: true } buffer }
                 || !sizes.TryGetValue(buffer.Name, out var size)) return;
-            var target = instruction.Operands[0] as MethodAnalysisContext;
+            var target = instruction.OpCode == OpCode.IndirectCall && indirectTargets != null
+                && indirectTargets.TryGetValue(instruction, out var indirectTarget) ? indirectTarget : instruction.Operands[0] as MethodAnalysisContext;
             if (target == null && instruction.Operands[0] is Immediate address
                 && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var candidates)
                 && candidates.Count == 1) target = candidates[0];
             var summary = target != null && !instruction.IsVirtualCall
-                ? GetSummary(target, size, allowEntryOverwrite: !(escapedAt.TryGetValue(instruction, out var esc) && esc.Contains(buffer.Name))
-                    && !BufferAliasesOtherCallOperand(instruction, buffer))
+                ? GetSummaryInCaller(target, method, size, allowEntryOverwrite: !(escapedAt.TryGetValue(instruction, out var esc) && esc.Contains(buffer.Name))
+                    && !BufferAliasesOtherCallOperand(instruction, buffer, bufferIndex))
                 : Unknown(size);
             if (validate && summary.Required.Any(offset => !initialized.Contains((buffer.Name, offset))))
                 throw new DecompilerException("Native callee may read an uninitialized return-buffer byte");
@@ -128,7 +132,8 @@ internal static class NativeReturnBufferInitialization
     }
 
     private static Dictionary<Instruction, HashSet<string>> FindEscapedBuffersAtInstructions(
-        ISILControlFlowGraph graph, IEnumerable<string> bufferNames, bool trackVolatileKills, bool windows)
+        ISILControlFlowGraph graph, IEnumerable<string> bufferNames, bool trackVolatileKills, bool windows,
+        IReadOnlyDictionary<Instruction, MethodAnalysisContext>? indirectTargets)
     {
         var known = new HashSet<string>(bufferNames);
         var escapedAt = new Dictionary<Instruction, HashSet<string>>();
@@ -190,7 +195,7 @@ internal static class NativeReturnBufferInitialization
             }
 
             foreach (var instruction in block.Instructions)
-                StepEscape(instruction, regs, esc, known, savedNumbers, trackVolatileKills, record: null);
+                StepEscape(instruction, regs, esc, known, savedNumbers, trackVolatileKills, indirectTargets, record: null);
 
             if (SameEscapeState(blockOutRegs[block], blockOutEsc[block], regs, esc)) continue;
             blockOutRegs[block] = regs;
@@ -217,7 +222,7 @@ internal static class NativeReturnBufferInitialization
                 }
             }
             foreach (var instruction in block.Instructions)
-                StepEscape(instruction, regs, esc, known, savedNumbers, trackVolatileKills, record: escapedAt);
+                StepEscape(instruction, regs, esc, known, savedNumbers, trackVolatileKills, indirectTargets, record: escapedAt);
         }
 
         return escapedAt;
@@ -225,8 +230,10 @@ internal static class NativeReturnBufferInitialization
 
     private static void StepEscape(Instruction instruction, Dictionary<int, HashSet<string>> regs, HashSet<string> esc,
         HashSet<string> known, HashSet<int> savedNumbers, bool trackVolatileKills,
+        IReadOnlyDictionary<Instruction, MethodAnalysisContext>? indirectTargets,
         Dictionary<Instruction, HashSet<string>>? record)
     {
+        var bufferIndex = ReturnBufferIndex(instruction, indirectTargets);
         if (instruction.OpCode is OpCode.Invalid or OpCode.NotImplemented)
         {
             foreach (var set in regs.Values) esc.UnionWith(set);
@@ -242,7 +249,7 @@ internal static class NativeReturnBufferInitialization
                 var operand = instruction.Operands[index];
                 if (operand is AddressOf { Target: Register { IsStorage: true } reg } && known.Contains(reg.Name))
                 {
-                    if (!(instruction.HasNativeReturnBuffer && index == instruction.Operands.Count - 1)
+                    if (index != bufferIndex
                         && !(instruction.OpCode == OpCode.Move && index == 1 && hasRegDest))
                         esc.Add(reg.Name);
                     continue;
@@ -259,7 +266,7 @@ internal static class NativeReturnBufferInitialization
                 {
                     if (hasRegDest && index == destSlot) continue;
                     if (instruction.OpCode == OpCode.Move && index == 1 && hasRegDest) continue;
-                    if (instruction.HasNativeReturnBuffer && index == instruction.Operands.Count - 1) continue;
+                    if (index == bufferIndex) continue;
                     if (isFullWidthInsert && index == 1) continue;
                     esc.UnionWith(names);
                 }
@@ -283,7 +290,7 @@ internal static class NativeReturnBufferInitialization
             nextDst = new HashSet<string>(copied);
 
         HashSet<string>? callReturnAlias = null;
-        if (instruction.HasNativeReturnBuffer && instruction.NativeReturnBuffer is AddressOf { Target: Register { IsStorage: true } retBuf }
+        if (bufferIndex >= 0 && instruction.Operands[bufferIndex] is AddressOf { Target: Register { IsStorage: true } retBuf }
             && known.Contains(retBuf.Name))
             callReturnAlias = [retBuf.Name];
 
@@ -297,7 +304,7 @@ internal static class NativeReturnBufferInitialization
         {
             regs.Remove(dstReg.Number);
             if (nextDst != null) regs[dstReg.Number] = nextDst;
-            else if (callReturnAlias != null && instruction.OpCode == OpCode.Call) regs[dstReg.Number] = callReturnAlias;
+            else if (callReturnAlias != null && instruction.OpCode is OpCode.Call or OpCode.IndirectCall) regs[dstReg.Number] = callReturnAlias;
         }
         if (instruction.ImplicitDefinition is { } imp)
         {
@@ -316,11 +323,16 @@ internal static class NativeReturnBufferInitialization
         return true;
     }
 
-    private static bool BufferAliasesOtherCallOperand(Instruction call, Register buffer)
+    private static int ReturnBufferIndex(Instruction instruction, IReadOnlyDictionary<Instruction, MethodAnalysisContext>? indirectTargets) =>
+        instruction.HasNativeReturnBuffer ? instruction.Operands.Count - 1
+            : instruction.OpCode == OpCode.IndirectCall && instruction.Operands.Count > 2
+                && indirectTargets?.ContainsKey(instruction) == true ? 2 : -1;
+
+    private static bool BufferAliasesOtherCallOperand(Instruction call, Register buffer, int bufferIndex)
     {
-        var last = call.Operands.Count - 1;
-        for (var i = 0; i < last; i++)
+        for (var i = 0; i < call.Operands.Count; i++)
         {
+            if (i == bufferIndex) continue;
             if (call.Operands[i] is AddressOf { Target: Register r } && r.Name == buffer.Name)
                 return true;
             if (call.Operands[i] is AddressOf { Target: MemoryOperand { IsLocalStorage: true, Base: Register storage } }
@@ -333,6 +345,44 @@ internal static class NativeReturnBufferInitialization
     }
 
     private static Summary Unknown(int size) => new(new HashSet<int>(Enumerable.Range(0, size)), []);
+
+    private static Summary GetSummaryInCaller(MethodAnalysisContext target, MethodAnalysisContext caller, int size, bool allowEntryOverwrite)
+    {
+        if (target is not ConcreteGenericMethodAnalysisContext { UnderlyingPointer: 0 } generic
+            || caller is not OpenGenericSharedMethodAnalysisContext)
+            return GetSummary(target, size, allowEntryOverwrite);
+        var types = generic.TypeGenericParameters;
+        var arguments = generic.MethodGenericParameters;
+        var all = types.Concat(arguments).ToArray();
+        if (!all.Any(type => type is GenericParameterTypeAnalysisContext)
+            || all.Any(type => type is not GenericParameterTypeAnalysisContext && !MetadataValueProof.IsClosedClassToken(type)
+                || !MetadataValueProof.IsValidClassTokenInMethod(type, caller))) return Unknown(size);
+        var app = caller.AppContext;
+        var objectType = app.SystemTypes.SystemObjectType;
+        var native = RuntimeGenericMethodResolution.Resolve(generic.BaseMethodContext,
+            types.Select(type => TypeSizes.SubstituteOpenParamsWithObject(type, objectType)).ToArray(),
+            arguments.Select(type => TypeSizes.SubstituteOpenParamsWithObject(type, objectType)).ToArray(), true)
+            as ConcreteGenericMethodAnalysisContext;
+        if (native?.NativeEntryRegistration is not { GenericVariantPtr: not 0 } entry
+            || TypeSizes.UnboxedSize(native.ReturnType, app.Binary.PointerSizeBytes) != size
+            || !app.Binary.ConcreteGenericMethods.TryGetValue(generic.BaseMethodContext.Definition!, out var registrations)) return Unknown(size);
+        // A caller's reference ABI does not establish which specialization a
+        // callee uses. Every matching reference registration must share this
+        // exact native entry before its initialization proof can be reused.
+        foreach (var registration in registrations)
+        {
+            if (!app.ConcreteGenericMethodsByRef.TryGetValue(registration, out var candidate)) return Unknown(size);
+            if (!Matches(types, candidate.TypeGenericParameters) || !Matches(arguments, candidate.MethodGenericParameters)) continue;
+            if (candidate.NativeEntryRegistration is not { } actual || actual.GenericVariantPtr != entry.GenericVariantPtr
+                || actual.AdjustorThunkPtr != entry.AdjustorThunkPtr) return Unknown(size);
+        }
+        return GetSummary(native, size, allowEntryOverwrite);
+
+        static bool Matches(IReadOnlyList<TypeAnalysisContext> open, IReadOnlyList<TypeAnalysisContext> closed) =>
+            open.Count == closed.Count && open.Zip(closed, (source, candidate) => source is GenericParameterTypeAnalysisContext
+                ? !candidate.IsValueType && MetadataValueProof.IsClosedClassToken(candidate)
+                : NativeMethodInfoDispatchRecovery.SameType(source, candidate)).All(match => match);
+    }
 
     internal static bool HasCompleteValueOutput(MethodAnalysisContext method)
     {

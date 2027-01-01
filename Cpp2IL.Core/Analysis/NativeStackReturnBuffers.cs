@@ -13,6 +13,7 @@ namespace Cpp2IL.Core.Analysis;
 internal static class NativeStackReturnBuffers
 {
     internal const string TypesKey = "NativeStackReturnBufferTypes";
+    private const string ProducersKey = "NativeStackReturnBufferProducers";
     private sealed record Region(int Start, long Size, TypeAnalysisContext Type, Register Storage)
     {
         internal long End => Start + Size;
@@ -36,7 +37,8 @@ internal static class NativeStackReturnBuffers
             }
         }
         if (!graph.Instructions.Any(instruction => instruction.HasNativeReturnBuffer) && indirectBufferCalls.Count == 0) return;
-        var states = StackAddresses(graph, method.AppContext.Binary is PE);
+        var indirectReturnBuffers = indirectBufferCalls.ToDictionary(pair => pair.Key, pair => pair.Key.Operands[2]);
+        var states = StackAddresses(graph, method.AppContext.Binary is PE, indirectReturnBuffers);
         var possibleStackPointers = new HashSet<int>();
         for (var changed = true; changed;)
         {
@@ -47,6 +49,7 @@ internal static class NativeStackReturnBuffers
                     changed |= possibleStackPointers.Add(destination.Number);
         }
         var regions = new List<Region>();
+        var producers = new Dictionary<Instruction, string>(method.GetExtraData<Dictionary<Instruction, string>>(ProducersKey) ?? []);
         foreach (var instruction in graph.Instructions)
         {
             MethodAnalysisContext? indirectTarget = null;
@@ -72,7 +75,8 @@ internal static class NativeStackReturnBuffers
                 throw new DecompilerException("Cannot prove a private native stack return-buffer region");
             }
             var existing = regions.FirstOrDefault(region => region.Start < (long)offset.Value + size && offset.Value < region.End);
-            if (existing != null && (existing.Start != offset.Value || existing.Size != size || existing.Type.FullName != target.ReturnType.FullName))
+            if (existing != null && (existing.Start != offset.Value || existing.Size != size
+                || !NativeMethodInfoDispatchRecovery.SameType(existing.Type, target.ReturnType)))
             {
                 if (isIndirectBuf) continue;
                 throw new DecompilerException("Cannot recover overlapping native stack return buffers with different layouts");
@@ -80,6 +84,7 @@ internal static class NativeStackReturnBuffers
             if (existing == null)
                 regions.Add(new Region(offset.Value, size, target.ReturnType,
                     new Register(null, "native_stack_buffer_" + (-offset.Value).ToString("X")) { IsStorage = true }));
+            producers[instruction] = (existing ?? regions.Last()).Storage.Name;
             if (isIndirectBuf)
                 instruction.SetOperand(2, new AddressOf(new StackOffset(offset.Value)));
             else
@@ -87,6 +92,7 @@ internal static class NativeStackReturnBuffers
         }
 
         if (regions.Count == 0) return;
+        method.PutExtraData(ProducersKey, producers);
         var storageTypes = new Dictionary<string, TypeAnalysisContext>(method.GetExtraData<Dictionary<string, TypeAnalysisContext>>(TypesKey) ?? []);
         foreach (var region in regions) storageTypes[region.Storage.Name] = region.Type;
         method.PutExtraData(TypesKey, storageTypes);
@@ -154,9 +160,52 @@ internal static class NativeStackReturnBuffers
                 }
             }
         }
-        NativeReturnBufferInitialization.Verify(method, storageTypes);
+        NativeReturnBufferInitialization.Verify(method, storageTypes, indirectBufferCalls);
         BindLocalStructCopies(method, graph, storageTypes);
         BindDisjointStructSpills(method, graph, storageTypes);
+    }
+
+    internal static bool IsUnescapedPrivateBuffer(MethodAnalysisContext method, LocalVariable storage)
+    {
+        if (!storage.Register.IsStorage || storage.ParameterIndex != null || storage.Type is not { IsValueType: true } type
+            || !storage.Register.Name.StartsWith("native_stack_buffer_", System.StringComparison.Ordinal)
+            || method.GetExtraData<Dictionary<Instruction, string>>(ProducersKey) is not { } recorded)
+            return false;
+        var body = method.ControlFlowGraph!.Instructions;
+        var producers = new HashSet<Instruction>(recorded.Where(pair => pair.Value == storage.Register.Name && body.Contains(pair.Key))
+            .Select(pair => pair.Key));
+        if (producers.Count == 0) return false;
+        foreach (var producer in producers)
+        {
+            var index = producer.HasNativeReturnBuffer ? producer.Operands.Count - 1
+                : producer.OpCode == OpCode.IndirectCall && producer.Operands.Count > 2 ? 2 : -1;
+            if (index < 0 || producer.Operands[index] is not AddressOf { Target: LocalVariable buffer }
+                || !ReferenceEquals(buffer, storage))
+                return false;
+            if (producer.Destination is not LocalVariable alias) return false;
+            if (producer.IsCall && producer.Operands[0] is MethodAnalysisContext target
+                && !NativeMethodInfoDispatchRecovery.SameType(type, target.ReturnType)) return false;
+            if (body.Any(instruction => instruction != producer && DeadCodeEliminator.UsedLocals(instruction).Contains(alias))) return false;
+        }
+        // All surviving address uses must be the recorded output arguments.
+        // A copied pointer, field address or call argument would require alias
+        // liveness; never delete storage writes while one can observe them.
+        foreach (var instruction in body)
+        for (var index = 0; index < instruction.Operands.Count; index++)
+        {
+            var operand = instruction.Operands[index];
+            if (!Instruction.EnumerateOperandLocals(operand).Contains(storage)) continue;
+            if (operand is AddressOf { Target: LocalVariable address } && ReferenceEquals(address, storage)
+                && producers.Contains(instruction) && index == (instruction.HasNativeReturnBuffer ? instruction.Operands.Count - 1 : 2)) continue;
+            if (operand is MemoryOperand { Base: LocalVariable receiver, Index: null, Scale: 0, RequiredAlignment: 0,
+                    WidthBits: 8 or 16 or 32 or 64 or 128 } && ReferenceEquals(receiver, storage)) continue;
+            if (operand is FieldReference { Local: var owner, Field.IsStatic: false } && ReferenceEquals(owner, storage)) continue;
+            if (ReferenceEquals(operand, storage) && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                && destination.Type is { IsValueType: true } destinationType && source.Type is { IsValueType: true } sourceType
+                && NativeMethodInfoDispatchRecovery.SameType(destinationType, type) && NativeMethodInfoDispatchRecovery.SameType(sourceType, type)) continue;
+            return false;
+        }
+        return true;
     }
 
     // Returns true iff NO forward CFG path after `(startBlock, storeIdx)` ever reads, dereferences,
@@ -257,7 +306,7 @@ internal static class NativeStackReturnBuffers
         var storageSizes = new Dictionary<string, (TypeAnalysisContext Type, int Size)>();
         foreach (var pair in storageTypes)
         {
-            var sz = TypeSizes.UnboxedSize(pair.Value, ptrSize);
+            var sz = TypeSizes.UnboxedSizeInCaller(pair.Value, ptrSize, method);
             if (sz is > 8 and <= 4096)
                 storageSizes[pair.Key] = (pair.Value, (int)sz);
         }
@@ -283,9 +332,12 @@ internal static class NativeStackReturnBuffers
                 if (destBase >= 0 || (long)destBase + size > 0) continue;
 
                 // Validate layout (allow references & closed generic/AutoLayout whole-value structs).
-                if (!NativeStackValueArguments.IsManagedWholeValueLayout(type))
+                var layoutType = TypeSizes.UnboxedSize(type, ptrSize) == 0 && method is OpenGenericSharedMethodAnalysisContext
+                    && MetadataValueProof.IsValidClassTokenInMethod(type, method)
+                    ? TypeSizes.SubstituteOpenParamsWithObject(type, method.AppContext.SystemTypes.SystemObjectType) : type;
+                if (!NativeStackValueArguments.IsManagedWholeValueLayout(layoutType))
                 {
-                    try { NativeStackValueArguments.RequireStorageLayout(type, emitted: false, allowReferences: true); }
+                    try { NativeStackValueArguments.RequireStorageLayout(layoutType, emitted: false, allowReferences: true); }
                     catch (DecompilerException) { continue; }
                 }
 
@@ -353,7 +405,8 @@ internal static class NativeStackReturnBuffers
 
                 // Ensure no existing copyRegion overlaps with incompatible layout.
                 var existing = copyRegions.FirstOrDefault(r => r.Start < (long)destBase + size && destBase < r.End);
-                if (existing != null && (existing.Start != destBase || existing.Size != size || existing.Type.FullName != type.FullName))
+                if (existing != null && (existing.Start != destBase || existing.Size != size
+                    || !NativeMethodInfoDispatchRecovery.SameType(existing.Type, type)))
                     continue;
 
                 var destStorage = existing?.Storage ?? new Register(null, "native_stack_copy_" + (-destBase).ToString("X") + "_" + ++copyCount) { IsStorage = true };
@@ -431,7 +484,7 @@ internal static class NativeStackReturnBuffers
         var storageSizes = new Dictionary<string, (TypeAnalysisContext Type, int Size)>();
         foreach (var pair in storageTypes)
         {
-            var sz = TypeSizes.UnboxedSize(pair.Value, ptrSize);
+            var sz = TypeSizes.UnboxedSizeInCaller(pair.Value, ptrSize, method);
             if (sz is > 8 and <= 4096)
                 storageSizes[pair.Key] = (pair.Value, (int)sz);
         }
@@ -670,7 +723,8 @@ internal static class NativeStackReturnBuffers
         _ => null,
     };
 
-    internal static Dictionary<Instruction, Dictionary<int, int>> StackAddresses(ISILControlFlowGraph graph, bool windows)
+    internal static Dictionary<Instruction, Dictionary<int, int>> StackAddresses(ISILControlFlowGraph graph, bool windows,
+        IReadOnlyDictionary<Instruction, IOperand>? indirectReturnBuffers = null)
     {
         var savedRegisters = new HashSet<int>(graph.Instructions.SelectMany(instruction => instruction.Operands).OfType<Register>()
             .Where(register => register.Name is "rbx" or "rbp" or "r12" or "r13" or "r14" or "r15"
@@ -686,7 +740,7 @@ internal static class NativeStackReturnBuffers
             var block = queue.Dequeue(); queued.Remove(block);
             var state = EntryState(graph, block, outputs, initialized);
             foreach (var instruction in block.Instructions)
-                Step(instruction, state, savedRegisters, windows);
+                Step(instruction, state, savedRegisters, windows, indirectReturnBuffers);
             var firstVisit = initialized.Add(block);
             if (!firstVisit && state.Count == outputs[block].Count && state.All(pair => outputs[block].TryGetValue(pair.Key, out var value) && value == pair.Value)) continue;
             outputs[block] = state;
@@ -700,7 +754,7 @@ internal static class NativeStackReturnBuffers
             foreach (var instruction in block.Instructions)
             {
                 inputs[instruction] = state.Count == 0 ? empty : new Dictionary<int, int>(state);
-                Step(instruction, state, savedRegisters, windows);
+                Step(instruction, state, savedRegisters, windows, indirectReturnBuffers);
             }
         }
         return inputs;
@@ -725,8 +779,16 @@ internal static class NativeStackReturnBuffers
             return s;
         }
 
-        static void Step(Instruction instruction, Dictionary<int, int> state, HashSet<int> saved, bool isWin)
+        static void Step(Instruction instruction, Dictionary<int, int> state, HashSet<int> saved, bool isWin,
+            IReadOnlyDictionary<Instruction, IOperand>? indirectBuffers)
         {
+            var returnedBuffer = instruction.HasNativeReturnBuffer ? instruction.NativeReturnBuffer
+                : instruction.OpCode == OpCode.IndirectCall && indirectBuffers != null
+                    && indirectBuffers.TryGetValue(instruction, out var buffer) ? buffer : null;
+            // Capture the input before killing the call's destination. An
+            // indirect call has a proven hidden buffer even while its target
+            // remains unresolved in ISIL; its result is the same Win64 alias.
+            var returnedBufferOffset = returnedBuffer == null ? null : Address(returnedBuffer, state);
             int? address = null;
             if (instruction is { OpCode: OpCode.Move, Operands: [_, var source] }) address = Address(source, state);
             if (instruction.Destination is Register destination)
@@ -743,9 +805,6 @@ internal static class NativeStackReturnBuffers
             }
             if (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall)
             {
-                int? returnedBufferOffset = instruction.HasNativeReturnBuffer && instruction.NativeReturnBuffer != null
-                    ? Address(instruction.NativeReturnBuffer, state)
-                    : null;
                 if (state.Count > 0)
                     foreach (var pair in state.ToArray())
                         if (!saved.Contains(pair.Key)) state.Remove(pair.Key);
