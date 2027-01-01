@@ -16,7 +16,7 @@ internal static class MetadataValueProof
         var visited = new HashSet<LocalVariable>();
         while (operand is LocalVariable local && visited.Add(local) && definitions.TryGetValue(local, out var definition))
         {
-            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable or Immediate or TypeAnalysisContext] })
+            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable or Immediate or StringLiteral or TypeAnalysisContext] })
             {
                 operand = definition.Operands[1];
                 continue;
@@ -31,10 +31,11 @@ internal static class MetadataValueProof
                     var inc = definition.Operands[i];
                     if (ReferenceEquals(inc, local)) continue;
                     if (unique == null) unique = inc;
-                    else if (!ReferenceEquals(unique, inc) && !(unique is Immediate ia && inc is Immediate ib && ia.Value == ib.Value))
+                    else if (!ReferenceEquals(unique, inc) && !(unique is Immediate ia && inc is Immediate ib && ia.Value == ib.Value)
+                        && !(unique is StringLiteral sa && inc is StringLiteral sb && sa.Value == sb.Value))
                     { uniform = false; break; }
                 }
-                if (uniform && unique is LocalVariable or Immediate or TypeAnalysisContext)
+                if (uniform && unique is LocalVariable or Immediate or StringLiteral or TypeAnalysisContext)
                 {
                     operand = unique;
                     continue;
@@ -109,6 +110,7 @@ internal static class MetadataValueProof
     {
         left = Origin(left, definitions); right = Origin(right, definitions);
         return ReferenceEquals(left, right) || left is Immediate a && right is Immediate b && a.Value == b.Value
+            || left is StringLiteral x && right is StringLiteral y && x.Value == y.Value
             || ExactType(left, definitions) is { } type && ExactType(right, definitions) is { } otherType
                 && NativeMethodInfoDispatchRecovery.SameType(type, otherType);
     }

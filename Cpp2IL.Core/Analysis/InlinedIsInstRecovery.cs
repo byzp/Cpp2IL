@@ -26,7 +26,7 @@ namespace Cpp2IL.Core.Analysis;
 // `il2cpp_vm_object_is_inst` helper.
 internal static class InlinedIsInstRecovery
 {
-    private sealed record InlinedIsInstSignature(
+    internal sealed record InlinedIsInstSignature(
         ulong IsAssignableFromVa,
         ulong ComQueryInterfaceVa,
         ulong ObjectClassSlotVa,
@@ -52,6 +52,12 @@ internal static class InlinedIsInstRecovery
         var sig = SignatureCache.GetValue(method.AppContext,
             app => new CachedSignature(ExtractSignature(app))).Value;
         if (sig == null) return false;
+
+        return Run(method, sig);
+    }
+
+    internal static bool Run(MethodAnalysisContext method, InlinedIsInstSignature sig)
+    {
 
         var cfg = method.ControlFlowGraph;
         if (cfg == null || !cfg.Instructions.Any(i => IsAssignableFromCall(i, sig)))
@@ -274,8 +280,11 @@ internal static class InlinedIsInstRecovery
             else continue;
 
             var targetType = MetadataValueProof.ExactType(arg0, definitions, method);
-            if (targetType == null || !MetadataValueProof.IsClosedClassToken(targetType) || !KeyFunctionRecovery.IsInstTarget(targetType))
+            var arrayTarget = targetType == null ? ArrayElementClass(method, assignBlock, assignCall, arg0, definitions) : null;
+            if (targetType == null ? arrayTarget == null
+                : !MetadataValueProof.IsClosedClassToken(targetType) || !KeyFunctionRecovery.IsInstTarget(targetType))
                 continue;
+            var targetLocal = arrayTarget?.Element;
 
             if (MetadataValueProof.Origin(arg1, definitions) is not LocalVariable objKlassLocal
                 || !definitions.TryGetValue(objKlassLocal, out var objKlassLoad)
@@ -312,13 +321,13 @@ internal static class InlinedIsInstRecovery
             // 3. Match typeFlagsBlock -> varTypeBlock -> mvarTypeBlock.
             if (typeFlagsBlock.Predecessors is not [var tfp] || tfp != comFlagBlock || typeFlagsBlock.Successors.Count != 2)
                 continue;
-            if (!MatchByteMaskBranch(cfg, typeFlagsBlock, null, targetType, sig.TypeFlagsOffset, sig.InterfaceFlagMask,
+            if (!MatchByteMaskBranch(cfg, typeFlagsBlock, targetLocal, targetType, sig.TypeFlagsOffset, sig.InterfaceFlagMask,
                     definitions, out var varTypeBlock, out var interopBlock))
                 continue;
 
             if (varTypeBlock.Predecessors is not [var vtp] || vtp != typeFlagsBlock || varTypeBlock.Successors.Count != 2)
                 continue;
-            if (!MatchByteEqBranch(cfg, varTypeBlock, targetType, sig.ByvalTypeOffset, sig.VarTypeCode,
+            if (!MatchByteEqBranch(cfg, varTypeBlock, targetLocal, targetType, sig.ByvalTypeOffset, sig.VarTypeCode,
                     definitions, out var kindLocal, out var varEqTarget, out var mvarTypeBlock)
                 || varEqTarget != interopBlock)
                 continue;
@@ -335,7 +344,7 @@ internal static class InlinedIsInstRecovery
             if (interopBlock.Predecessors.Count != 3 || !expectedInteropPreds.SetEquals(interopBlock.Predecessors)
                 || interopBlock.Successors.Count != 2 || interopBlock.Instructions.Any(i => i.OpCode == OpCode.Phi))
                 continue;
-            if (!MatchQwordNullLoadBranch(cfg, interopBlock, null, targetType, sig.InteropDataOffset,
+            if (!MatchQwordNullLoadBranch(cfg, interopBlock, targetLocal, targetType, sig.InteropDataOffset,
                     definitions, out var interopLocal, out var interopNullTarget, out var guidBlock)
                 || interopNullTarget != objClassBlock)
                 continue;
@@ -385,7 +394,7 @@ internal static class InlinedIsInstRecovery
             if (objClassBlock.Predecessors.Count != 4 || !expectedObjPreds.SetEquals(objClassBlock.Predecessors)
                 || objClassBlock.Successors.Count != 2 || objClassBlock.Instructions.Any(i => i.OpCode == OpCode.Phi))
                 continue;
-            if (!MatchObjectClassEqBranch(cfg, objClassBlock, targetType, sig.ObjectClassSlotVa,
+            if (!MatchObjectClassEqBranch(cfg, objClassBlock, targetLocal, targetType, sig.ObjectClassSlotVa,
                     definitions, out var cmoveTrueBranch, out var cmoveFalseBranch))
                 continue;
 
@@ -509,6 +518,9 @@ internal static class InlinedIsInstRecovery
             }
             if (escaped) continue;
 
+            if (arrayTarget != null && !ArrayClassUsesAreContained(cfg, arrayTarget, assignBlock, assignCall, objKlassLoad, region))
+                continue;
+
             // 7. Rewrite CFG cleanly!
             var objProvenNonNull = CastClassRecovery.IsDominatedByNonNullCheck(cfg, definitions, obj, assignBlock)
                 || assignBlock.Instructions.Take(assignIdx).Any(i => i.OpCode == OpCode.NullCheck
@@ -516,14 +528,27 @@ internal static class InlinedIsInstRecovery
 
             var isInstResult = new LocalVariable("isinst",
                 new Register(null, "inlined_isinst_" + assignCall.Index),
-                KeyFunctionRecovery.IsInstResultType(targetType, method.AppContext));
+                targetType == null ? method.AppContext.SystemTypes.SystemObjectType : KeyFunctionRecovery.IsInstResultType(targetType, method.AppContext));
             method.Locals.Add(isInstResult);
 
             // Truncate assignBlock from assignIdx onwards.
             assignBlock.Instructions.RemoveRange(assignIdx, assignBlock.Instructions.Count - assignIdx);
             if (!objProvenNonNull)
                 assignBlock.Instructions.Add(new Instruction(assignCall.Index, OpCode.NullCheck, obj));
-            assignBlock.Instructions.Add(new Instruction(assignCall.Index, OpCode.IsInst, isInstResult, targetType, obj));
+            if (arrayTarget == null)
+                assignBlock.Instructions.Add(new Instruction(assignCall.Index, OpCode.IsInst, isInstResult, targetType!, obj));
+            else
+            {
+                // The native target is this array's actual element class. A
+                // covariant array can have a narrower runtime element type.
+                arrayTarget.HeaderRead.OpCode = OpCode.GetType;
+                arrayTarget.HeaderRead.SetOperands(arrayTarget.HeaderRead.Destination!, arrayTarget.Array);
+                arrayTarget.ElementRead.OpCode = OpCode.GetElementType;
+                arrayTarget.ElementRead.SetOperands(arrayTarget.ElementRead.Destination!, arrayTarget.HeaderRead.Destination!);
+                foreach (var instruction in arrayTarget.Chain)
+                    ((LocalVariable)instruction.Destination!).Type = method.AppContext.SystemTypes.SystemTypeType;
+                assignBlock.Instructions.Add(new Instruction(assignCall.Index, OpCode.DynamicIsInst, isInstResult, arrayTarget.Element, obj));
+            }
 
             if (isCaseA)
             {
@@ -572,6 +597,69 @@ internal static class InlinedIsInstRecovery
             return true;
         }
         return false;
+    }
+
+    private sealed record ArrayClassTarget(LocalVariable Array, LocalVariable Element, Instruction HeaderRead,
+        Instruction ElementRead, List<Instruction> Chain);
+
+    private static ArrayClassTarget? ArrayElementClass(MethodAnalysisContext method, Block block, Instruction call, IOperand target,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var app = method.AppContext;
+        if (app.MetadataVersion is < 24 or > 31 || app.UnityVersion.Major is < 2019 or > 2022) return null;
+        var chain = new List<Instruction>(); var seen = new HashSet<LocalVariable>();
+        Instruction? Follow(IOperand operand, Instruction use)
+        {
+            var before = block.Instructions.IndexOf(use);
+            while (operand is LocalVariable local && seen.Add(local) && definitions.TryGetValue(local, out var definition))
+            {
+                var index = block.Instructions.IndexOf(definition);
+                if (index < 0 || index >= before) return null;
+                before = index; chain.Add(definition);
+                if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }) operand = source;
+                else return definition;
+            }
+            return null;
+        }
+        var element = Follow(target, call);
+        if (element is not { OpCode: OpCode.Move, Operands: [LocalVariable elementLocal,
+                MemoryOperand { Base: LocalVariable klass, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false, IsLocalStorage: false } memory] }
+            || memory.Addend != 8L * app.Binary.PointerSizeBytes) return null;
+        var header = Follow(klass, element);
+        if (header is not { OpCode: OpCode.Move, Operands: [LocalVariable,
+                MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType.IsValueType: false } } array,
+                    Index: null, Scale: 0, Addend: 0, WidthBits: 64, IsFloatingPoint: false, IsLocalStorage: false }] }
+            || block.Instructions.IndexOf(header) >= block.Instructions.IndexOf(element)) return null;
+        // Changing a native pointer local into Type cannot expose addressed or
+        // externally observed pointer storage.
+        if (method.ControlFlowGraph!.Instructions.SelectMany(instruction => instruction.Operands).OfType<AddressOf>()
+            .Any(address => address.Target is LocalVariable local && seen.Contains(local))) return null;
+        return new(array, elementLocal, header, element, chain);
+    }
+
+    private static bool ArrayClassUsesAreContained(ISILControlFlowGraph cfg, ArrayClassTarget target, Block assignBlock,
+        Instruction call, Instruction objectHeader, HashSet<Block> region)
+    {
+        var chain = new HashSet<Instruction>(target.Chain);
+        var pointers = new HashSet<LocalVariable>(target.Chain.Select(instruction => (LocalVariable)instruction.Destination!));
+        foreach (var block in cfg.Blocks)
+        foreach (var instruction in block.Instructions)
+            if (!chain.Contains(instruction) && !ReferenceEquals(instruction, call) && !region.Contains(block)
+                && DeadCodeEliminator.UsedLocals(instruction).Any(pointers.Contains)) return false;
+        // Keep the original null-array/null-object fault order. A side effect
+        // between the native header reads and the call would prevent moving
+        // the object's null check to the replacement query.
+        var from = System.Math.Min(assignBlock.Instructions.IndexOf(target.HeaderRead), assignBlock.Instructions.IndexOf(objectHeader));
+        var until = assignBlock.Instructions.IndexOf(call);
+        if (from < 0) return false;
+        for (var index = from; index < until; index++)
+        {
+            var instruction = assignBlock.Instructions[index];
+            if (chain.Contains(instruction) || ReferenceEquals(instruction, objectHeader) || instruction.OpCode == OpCode.Nop
+                || instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral] }) continue;
+            return false;
+        }
+        return true;
     }
 
     private static void CollapseExitPreds(Block exit, HashSet<Block> region, Block newPred,
@@ -733,7 +821,7 @@ internal static class InlinedIsInstRecovery
             }
             else if (ins.OpCode is not (OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual
                 or OpCode.CheckNotEqual or OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag)
-                && ins is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] })
+                && ins is not { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral] })
                 return false;
         }
         if (foundPhi == null) return false;
@@ -810,7 +898,7 @@ internal static class InlinedIsInstRecovery
         return null;
     }
 
-    private static bool MatchByteEqBranch(ISILControlFlowGraph cfg, Block block, TypeAnalysisContext baseType, long offset, byte expected,
+    private static bool MatchByteEqBranch(ISILControlFlowGraph cfg, Block block, LocalVariable? baseLocal, TypeAnalysisContext? baseType, long offset, byte expected,
         Dictionary<LocalVariable, Instruction> defs, out LocalVariable loadedLocal, out Block eqBranch, out Block neqBranch)
     {
         loadedLocal = null!; eqBranch = null!; neqBranch = null!;
@@ -818,14 +906,14 @@ internal static class InlinedIsInstRecovery
         var target = JumpTarget(cfg, jump);
         if (target == null || !block.Successors.Contains(target)) return false;
         var other = block.Successors.Single(s => s != target);
-        if (!BlockIsPureExceptLoadsFrom(block, null, baseType, offset, 8, defs)) return false;
+        if (!BlockIsPureExceptLoadsFrom(block, baseLocal, baseType, offset, 8, defs)) return false;
 
         foreach (var ins in block.Instructions)
         {
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && IsMatchingLoad(src, null, baseType, offset, 8, defs))
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable dst, var src] } && IsMatchingLoad(src, baseLocal, baseType, offset, 8, defs))
             { loadedLocal = dst; break; }
             if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable dst2, _, var src2, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }
-                && IsMatchingLoad(src2, null, baseType, offset, 8, defs))
+                && IsMatchingLoad(src2, baseLocal, baseType, offset, 8, defs))
             { loadedLocal = dst2; break; }
         }
         if (loadedLocal == null) return false;
@@ -891,7 +979,7 @@ internal static class InlinedIsInstRecovery
         return MatchZeroBranch(cfg, block, loadedLocal, defs, 64, out nullBranch, out nonNullBranch);
     }
 
-    private static bool MatchObjectClassEqBranch(ISILControlFlowGraph cfg, Block block, TypeAnalysisContext targetType, ulong objectClassSlotVa,
+    private static bool MatchObjectClassEqBranch(ISILControlFlowGraph cfg, Block block, LocalVariable? targetLocal, TypeAnalysisContext? targetType, ulong objectClassSlotVa,
         Dictionary<LocalVariable, Instruction> defs, out Block eqBranch, out Block neqBranch)
     {
         eqBranch = null!; neqBranch = null!;
@@ -904,38 +992,39 @@ internal static class InlinedIsInstRecovery
         {
             if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
                 or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: null, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } m] }
                 && unchecked((ulong)m.Addend) == objectClassSlotVa) continue;
             return false;
         }
-        if (ObjClassEqPred(jump.Operands[1], targetType, objectClassSlotVa, defs, new HashSet<LocalVariable>()) is not { } isEq)
+        if (ObjClassEqPred(jump.Operands[1], targetLocal, targetType, objectClassSlotVa, defs, new HashSet<LocalVariable>()) is not { } isEq)
             return false;
         eqBranch = isEq ? target : other;
         neqBranch = isEq ? other : target;
         return true;
 
-        static bool? ObjClassEqPred(IOperand op, TypeAnalysisContext t, ulong slotVa, Dictionary<LocalVariable, Instruction> d, HashSet<LocalVariable> s)
+        static bool? ObjClassEqPred(IOperand op, LocalVariable? local, TypeAnalysisContext? t, ulong slotVa, Dictionary<LocalVariable, Instruction> d, HashSet<LocalVariable> s)
         {
             if (op is not LocalVariable l || !s.Add(l) || !d.TryGetValue(l, out var def)) return null;
-            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ObjClassEqPred(src, t, slotVa, d, s);
-            if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ObjClassEqPred(inner, t, slotVa, d, s) is { } inv) return !inv;
+            if (def is { OpCode: OpCode.Move, Operands: [_, var src] }) return ObjClassEqPred(src, local, t, slotVa, d, s);
+            if (def is { OpCode: OpCode.Not, Operands: [_, var inner] } && ObjClassEqPred(inner, local, t, slotVa, d, s) is { } inv) return !inv;
             if (def is { OpCode: OpCode.IntegerCompareFlag, Operands: [_, var a, var b, Immediate { Value: 64 }, Immediate { Value: (int)IntegerFlag.Zero }] })
             {
-                if (IsTargetClass(a, t, d) && IsSlotLoad(b, slotVa, d)) return true;
-                if (IsTargetClass(b, t, d) && IsSlotLoad(a, slotVa, d)) return true;
+                if (IsTargetClass(a, local, t, d) && IsSlotLoad(b, slotVa, d)) return true;
+                if (IsTargetClass(b, local, t, d) && IsSlotLoad(a, slotVa, d)) return true;
             }
             if (def is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var a2, var b2] })
             {
                 var eq = def.OpCode == OpCode.CheckEqual;
-                if (IsTargetClass(a2, t, d) && IsSlotLoad(b2, slotVa, d)) return eq;
-                if (IsTargetClass(b2, t, d) && IsSlotLoad(a2, slotVa, d)) return eq;
+                if (IsTargetClass(a2, local, t, d) && IsSlotLoad(b2, slotVa, d)) return eq;
+                if (IsTargetClass(b2, local, t, d) && IsSlotLoad(a2, slotVa, d)) return eq;
             }
             return null;
         }
 
-        static bool IsTargetClass(IOperand op, TypeAnalysisContext t, Dictionary<LocalVariable, Instruction> d) =>
-            MetadataValueProof.ExactType(op, d) is { } et && NativeMethodInfoDispatchRecovery.SameType(et, t);
+        static bool IsTargetClass(IOperand op, LocalVariable? local, TypeAnalysisContext? t, Dictionary<LocalVariable, Instruction> d) =>
+            local != null ? MetadataValueProof.SameValue(op, local, d)
+                : t != null && MetadataValueProof.ExactType(op, d) is { } et && NativeMethodInfoDispatchRecovery.SameType(et, t);
 
         static bool IsSlotLoad(IOperand op, ulong slotVa, Dictionary<LocalVariable, Instruction> d)
         {
@@ -994,7 +1083,7 @@ internal static class InlinedIsInstRecovery
         {
             if (ins.OpCode is OpCode.Nop or OpCode.ConditionalJump or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
                 or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
             if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, var src] }
                 && IsMatchingLoad(src, baseLocal, baseType, offset, widthBits, defs)) continue;
             if (ins is { OpCode: OpCode.IntegerInsert, Operands: [LocalVariable, _, var src2, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] }
@@ -1011,7 +1100,7 @@ internal static class InlinedIsInstRecovery
             var ins = block.Instructions[i];
             if (ins.OpCode is OpCode.Nop or OpCode.Not or OpCode.CheckEqual or OpCode.CheckNotEqual
                 or OpCode.IntegerCompareFlag or OpCode.IntegerTestFlag) continue;
-            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
+            if (ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral or TypeAnalysisContext or RuntimeClassTypeAnalysisContext] }) continue;
             return false;
         }
         return true;
@@ -1019,7 +1108,7 @@ internal static class InlinedIsInstRecovery
 
     private static bool IsPurePassThrough(Block block) => block.Instructions.All(ins =>
         ins.OpCode is OpCode.Nop or OpCode.Jump
-        || ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] });
+        || ins is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate or StringLiteral] });
 
     private static bool IsZeroOperand(IOperand op, Dictionary<LocalVariable, Instruction> defs)
     {
