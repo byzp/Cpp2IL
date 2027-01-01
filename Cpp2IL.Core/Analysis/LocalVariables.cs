@@ -351,6 +351,7 @@ public static class LocalVariables
                 changed |= NativeReferenceValueCopies.Run(method);
                 changed |= StructArrayFieldRecovery.Run(method);
                 changed |= NativeCollectionEnumeratorInitialization.Run(method);
+                changed |= NativeGenericCurrentReads.Run(method);
                 if (deferWide) EliminateDeadPrivateStorageStores(method, onlyProvenReturnBuffers: true);
                 changed |= MetadataResolver.ResolveFieldOffsets(method, deferWideStructChunks: deferWide);
                 changed |= NativeSpanDataRecovery.Run(method);

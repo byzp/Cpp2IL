@@ -90,6 +90,23 @@ internal static class NativePropertyFieldReads
         return proven.Length == 1 ? proven[0] : null;
     }
 
+    internal static MethodAnalysisContext? FindGetterInCaller(FieldAnalysisContext field, MethodDefinition caller, MethodAnalysisContext context)
+    {
+        if (MetadataValueProof.IsClosedClassToken(field.DeclaringType)) return FindGetter(field, caller);
+        if (context is not OpenGenericSharedMethodAnalysisContext
+            || field is not ConcreteGenericFieldAnalysisContext concrete
+            || field.DeclaringType is not GenericInstanceTypeAnalysisContext owner
+            || !MetadataValueProof.IsValidClassTokenInMethod(owner, context)) return null;
+        var canonicalOwner = (GenericInstanceTypeAnalysisContext)TypeSizes.SubstituteOpenParamsWithObject(owner,
+            context.AppContext.SystemTypes.SystemObjectType);
+        if (GenericInstanceFieldLayout.FindFieldAtOffset(canonicalOwner, field.Offset) is not ConcreteGenericFieldAnalysisContext canonicalField
+            || !ReferenceEquals(canonicalField.BaseFieldContext, concrete.BaseFieldContext)
+            || FindGetter(canonicalField, caller) is not ConcreteGenericMethodAnalysisContext canonicalGetter) return null;
+        var getter = RuntimeGenericMethodResolution.ResolveInCaller(canonicalGetter.BaseMethodContext, owner.GenericArguments.ToArray(), [], context, true);
+        return getter != null && NativeMethodInfoDispatchRecovery.SameType(getter.DeclaringType!, owner)
+            && NativeMethodInfoDispatchRecovery.SameType(getter.ReturnType, field.FieldType) ? getter : null;
+    }
+
     internal static MethodAnalysisContext? FindSetter(FieldAnalysisContext field, MethodDefinition caller)
     {
         var candidates = field.DeclaringType.Properties.Where(property => field.Name == "<" + property.Name + ">k__BackingField"

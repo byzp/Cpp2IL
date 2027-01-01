@@ -560,6 +560,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeNullCheckRecovery.Run(this);
         ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
 
+        // Copy coalescing can finally expose a private generic enumerator and
+        // its complete current snapshot. Revisit the exact storage proof before
+        // resolving calls that consume those newly typed reference values.
+        for (var currentPass = 0; currentPass < 4; currentPass++)
+        {
+            if (!NativeGenericCurrentReads.Run(this)) break;
+            NativeMethodInfoDispatchRecovery.Run(this);
+        }
+
         // Every call that was going to resolve now has. Any argument registers it ended up
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);

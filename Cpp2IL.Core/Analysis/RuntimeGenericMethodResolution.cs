@@ -3,6 +3,7 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 using LibCpp2IL.Metadata;
 using LibCpp2IL.PE;
 
@@ -25,6 +26,37 @@ internal static class RuntimeGenericMethodResolution
             || typeArguments.Concat(methodArguments).Any(type => !ReferenceEquals(type.AppContext, app) || !Closed(type))) return null;
         var index = Indices.GetValue(app, context => new Index(context));
         return index.Resolve(definition, typeArguments, methodArguments, allowValueTypeReceiver);
+    }
+
+    internal static MethodAnalysisContext? ResolveInCaller(MethodAnalysisContext definition, TypeAnalysisContext[] typeArguments,
+        TypeAnalysisContext[] methodArguments, MethodAnalysisContext caller, bool allowValueTypeReceiver = false)
+    {
+        var all = typeArguments.Concat(methodArguments).ToArray();
+        if (all.All(Closed)) return Resolve(definition, typeArguments, methodArguments, allowValueTypeReceiver);
+        if (caller is not OpenGenericSharedMethodAnalysisContext || !ReferenceEquals(definition.AppContext, caller.AppContext)
+            || !all.Any(type => type is GenericParameterTypeAnalysisContext)
+            || all.Any(type => type is not GenericParameterTypeAnalysisContext && !Closed(type)
+                || !MetadataValueProof.IsValidClassTokenInMethod(type, caller))) return null;
+        var app = caller.AppContext;
+        var objectType = app.SystemTypes.SystemObjectType;
+        var canonical = Resolve(definition,
+            typeArguments.Select(type => TypeSizes.SubstituteOpenParamsWithObject(type, objectType)).ToArray(),
+            methodArguments.Select(type => TypeSizes.SubstituteOpenParamsWithObject(type, objectType)).ToArray(), allowValueTypeReceiver)
+            as ConcreteGenericMethodAnalysisContext;
+        if (canonical?.NativeEntryRegistration is not { GenericVariantPtr: not 0 } entry || definition.Definition == null
+            || !app.Binary.ConcreteGenericMethods.TryGetValue(definition.Definition, out var registrations)) return null;
+        foreach (var registration in registrations)
+        {
+            if (!app.ConcreteGenericMethodsByRef.TryGetValue(registration, out var candidate)) return null;
+            if (!Matches(typeArguments, candidate.TypeGenericParameters) || !Matches(methodArguments, candidate.MethodGenericParameters)) continue;
+            if (candidate.NativeEntryRegistration is not { } actual || actual.GenericVariantPtr != entry.GenericVariantPtr
+                || actual.AdjustorThunkPtr != entry.AdjustorThunkPtr) return null;
+        }
+        return ConcreteGenericMethodAnalysisContext.WithNativeBody(definition, typeArguments.ToArray(), methodArguments.ToArray(), entry);
+
+        static bool Matches(IReadOnlyList<TypeAnalysisContext> open, IReadOnlyList<TypeAnalysisContext> closed) =>
+            open.Count == closed.Count && open.Zip(closed, (source, candidate) => source is GenericParameterTypeAnalysisContext
+                ? !candidate.IsValueType && Closed(candidate) : SameType(source, candidate)).All(match => match);
     }
 
     private sealed class Index
