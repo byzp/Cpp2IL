@@ -39,6 +39,7 @@ internal sealed class RecoveredReferenceArithmetic : IAstTransform
                 && member.TypeArguments.Count == 2 && call.Arguments.Count == 1)
                 name = "Reinterpret";
             else if (target.Type.GetResolveResult() is not TypeResolveResult { Type.FullName: "System.Runtime.CompilerServices.Unsafe" }) continue;
+            else if (IsSynthesizedCallArgument(call, member)) name = "Reinterpret";
             else if (call.GetResolveResult() is InvocationResolveResult invoked)
             {
                 // Older generated IL imported the host CLR's intrinsic. It
@@ -75,6 +76,27 @@ internal sealed class RecoveredReferenceArithmetic : IAstTransform
             member.Target = new TypeReferenceExpression(storage);
             member.MemberName = name;
         }
+    }
+
+    // ILSpy adds an unbound Unsafe.As for a CIL call that consumes a differently
+    // typed managed reference. The original call and both reference types prove
+    // the conversion; a real Unsafe.As invocation must retain its own target.
+    private static bool IsSynthesizedCallArgument(InvocationExpression call, MemberReferenceExpression member)
+    {
+        if (member.MemberName != "As" || member.TypeArguments.Count != 2 || call.Arguments.Count != 1
+            || call.Annotation<ILInstruction>() != null || call.GetResolveResult() is InvocationResolveResult
+            || call.Arguments.First() is not DirectionExpression { FieldDirection: FieldDirection.Ref } input
+            || input.GetResolveResult()?.Type is not ByReferenceType source
+            || !source.ElementType.Equals(member.TypeArguments.First().GetResolveResult()?.Type)
+            || call.Parent is not DirectionExpression { FieldDirection: FieldDirection.Ref, Parent: InvocationExpression parent } direction
+            || parent.Annotation<CallInstruction>() is not { } instruction
+            || instruction.Method.Parameters.Count != parent.Arguments.Count) return false;
+        var index = parent.Arguments.ToArray().ToList().IndexOf(direction);
+        var nativeIndex = index + (instruction.Method.IsStatic ? 0 : 1);
+        return index >= 0 && nativeIndex < instruction.Arguments.Count
+            && instruction.Arguments[nativeIndex] is not CallInstruction { Method.Name: "As", Method.DeclaringType.FullName: "System.Runtime.CompilerServices.Unsafe" }
+            && instruction.Method.Parameters[index].Type is ByReferenceType target
+            && target.ElementType.Equals(member.TypeArguments.Last().GetResolveResult()?.Type);
     }
 
     private static HashSet<string> GetPreparedApis(ICompilation compilation)

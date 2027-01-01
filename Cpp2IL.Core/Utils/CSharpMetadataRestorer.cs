@@ -37,6 +37,8 @@ public static class CSharpMetadataRestorer
         var renamed = new Dictionary<(string Type, string Name), List<(MethodSignature Signature, string Name)>>();
         RestoreCompilerAttributes(modules.Single(m => m.Assembly!.Name == "mscorlib"), report);
         RestoreNativeReferenceApis(modules, report);
+        if (preserveMethodBodies && modules.FirstOrDefault(module => module.Assembly!.Name == "System.Cpp2IL.FrameworkMethods") is { } numericStorage)
+            CSharpNumericFrameworkCalls.Restore(modules, numericStorage, report);
         if (preserveMethodBodies)
             CSharpFrameworkTypeVisibility.Restore(modules, report);
         if (preserveMethodBodies)

@@ -99,6 +99,26 @@ public class RecoveredReferenceArithmeticTests
             il = write.CilMethodBody!.Instructions; il.Add(CilOpCodes.Ldarg_0);
             il.Add(CilOpCodes.Call, ((IMethodDefOrRef)module.DefaultImporter.ImportMethod(host)).MakeGenericInstanceMethod([module.CorLibTypeFactory.Int64, module.CorLibTypeFactory.Int32]));
             il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Stind_I4); il.Add(CilOpCodes.Ret);
+            var readByte = Method("ReadByte", module.CorLibTypeFactory.Int32, [module.CorLibTypeFactory.Byte.MakeByReferenceType()]);
+            il = readByte.CilMethodBody!.Instructions; il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ldind_U1); il.Add(CilOpCodes.Ret);
+            var nextChar = Method("NextChar", module.CorLibTypeFactory.Char.MakeByReferenceType(), [module.CorLibTypeFactory.Char.MakeByReferenceType()]);
+            il = nextChar.CilMethodBody!.Instructions; il.Add(CilOpCodes.Ldsfld, count); il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Add);
+            il.Add(CilOpCodes.Stsfld, count); il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Ret);
+            var callRead = Method("CallRead", module.CorLibTypeFactory.Int32, [module.CorLibTypeFactory.Char.MakeByReferenceType()]);
+            il = callRead.CilMethodBody!.Instructions; il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Call, nextChar); il.Add(CilOpCodes.Call, readByte); il.Add(CilOpCodes.Ret);
+            var nextIndex = Method("NextIndex", module.CorLibTypeFactory.Int32, []);
+            il = nextIndex.CilMethodBody!.Instructions; il.Add(CilOpCodes.Ldsfld, count); il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Add);
+            il.Add(CilOpCodes.Stsfld, count); il.Add(CilOpCodes.Ldsfld, count); il.Add(CilOpCodes.Ret);
+            var instanceWrite = new MethodDefinition("InstanceWrite", A.MethodAttributes.Public,
+                MethodSignature.CreateInstance(module.CorLibTypeFactory.Int32,
+                    [module.CorLibTypeFactory.Int32, module.CorLibTypeFactory.Byte.MakeByReferenceType(), module.CorLibTypeFactory.Int32]));
+            owner.Methods.Add(instanceWrite); instanceWrite.CilMethodBody = new CilMethodBody();
+            il = instanceWrite.CilMethodBody.Instructions; il.Add(CilOpCodes.Ldarg_2); il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Stind_I1);
+            il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Ldc_I4, 100); il.Add(CilOpCodes.Mul); il.Add(CilOpCodes.Ldarg_3); il.Add(CilOpCodes.Add); il.Add(CilOpCodes.Ret);
+            var callWrite = Method("CallWrite", module.CorLibTypeFactory.Int32, [owner.ToTypeSignature(false), module.CorLibTypeFactory.Char.MakeByReferenceType()]);
+            il = callWrite.CilMethodBody!.Instructions; il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Call, nextIndex);
+            il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Call, nextChar); il.Add(CilOpCodes.Call, nextIndex);
+            il.Add(CilOpCodes.Callvirt, instanceWrite); il.Add(CilOpCodes.Ret);
             var original = Image(assembly);
             File.WriteAllBytes(Path.Combine(root, module.Name!), original);
             File.WriteAllBytes(Path.Combine(root, apiModule.Name!), Image(apiAssembly));
@@ -143,6 +163,21 @@ public class RecoveredReferenceArithmeticTests
                         Assert.That(writeArgs[0], Is.EqualTo((value & unchecked((long)0xffffffff00000000)) | unchecked((uint)-17)));
                     }
                     Assert.That(loadedDecoy.GetType(unsafeType.FullName)!.GetField("Count")!.GetValue(null), Is.EqualTo(5));
+                    var read = calls.GetMethod("CallRead")!.CreateDelegate<ReadChar>();
+                    foreach (var value in new[] { '\0', 'A', '\u1234', '\uffff' })
+                    {
+                        var copied = value; var before = (int)calls.GetField("Count")!.GetValue(null)!;
+                        Assert.That(read(ref copied), Is.EqualTo((byte)value)); Assert.That(copied, Is.EqualTo(value));
+                        Assert.That(calls.GetField("Count")!.GetValue(null), Is.EqualTo(before + 1), "argument evaluated once");
+                    }
+                    foreach (var value in new[] { '\0', 'A', '\u1234', '\uffff' })
+                    {
+                        var before = (int)calls.GetField("Count")!.GetValue(null)!;
+                        object[] args = [RuntimeHelpers.GetUninitializedObject(calls), value];
+                        Assert.That(calls.GetMethod("CallWrite")!.Invoke(null, args), Is.EqualTo((before + 1) * 100 + before + 3));
+                        Assert.That(args[1], Is.EqualTo((char)((value & 0xff00) | ((before + 1) & 0xff))), "write uses the same reference");
+                        Assert.That(calls.GetField("Count")!.GetValue(null), Is.EqualTo(before + 3), "instance arguments evaluated once in order");
+                    }
                 }
                 finally { loader.Unload(); }
             }
@@ -185,4 +220,5 @@ public class RecoveredReferenceArithmeticTests
 
     private delegate nint Address<T>(ref T value, nint offset);
     private delegate nint NextAddress<T>(ref T value);
+    private delegate int ReadChar(ref char value);
 }

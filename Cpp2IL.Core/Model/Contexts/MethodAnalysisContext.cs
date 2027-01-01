@@ -574,6 +574,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         CallArgumentTrimmer.Run(this);
         DeadCodeEliminator.Run(this);
         NativeKeyEnumeratorRecovery.Run(this);
+        NativeReferenceResizeCloneRecovery.Run(this);
         NativeReferenceValueCopies.Run(this);
         NativeNullCheckRecovery.Run(this);
         ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
