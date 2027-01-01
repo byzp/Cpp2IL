@@ -573,6 +573,19 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
         DeadCodeEliminator.Run(this);
+        // Proven managed calls no longer retain guessed ABI inputs. An unused
+        // return slot and exact edge-selected MethodInfo can now be exposed.
+        if (NativeMethodInfoBranchRecovery.Run(this))
+        {
+            for (var branchPass = 0; branchPass < 4; branchPass++)
+            {
+                var branchRecovered = NativeGenericCurrentReads.Run(this);
+                branchRecovered |= NativeMethodInfoDispatchRecovery.Run(this);
+                if (!branchRecovered) break;
+            }
+            CallArgumentTrimmer.Run(this);
+            DeadCodeEliminator.Run(this);
+        }
         NativeKeyEnumeratorRecovery.Run(this);
         NativeReferenceResizeCloneRecovery.Run(this);
         NativeReferenceValueCopies.Run(this);
