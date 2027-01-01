@@ -4,6 +4,8 @@ using System.Linq;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Transforms;
+using ICSharpCode.Decompiler.IL;
+using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Cpp2IL.Core.OutputFormats;
@@ -68,16 +70,17 @@ internal sealed class RecoveredConstructorFieldInitializers : IAstTransform
         if (constructor.Initializer != null || constructor.Body == null || constructor.GetSymbol() is not IMethod method
             || constructor.Body.Descendants.OfType<InvocationExpression>().Count(call => call.GetSymbol() is IMethod { IsConstructor: true }) != 1) return null;
         var statements = constructor.Body.Statements.ToArray();
-        if (statements.LastOrDefault() is not ThrowStatement failure || !NullFailure(failure)) return null;
+        var failure = statements.LastOrDefault() as ThrowStatement;
+        if (failure != null && !NullFailure(failure)) return null;
         var plans = new List<FieldPlan>(); var preparation = new List<Statement>();
         var reserved = new HashSet<string>(constructor.Ancestors.OfType<TypeDeclaration>()
             .SelectMany(type => type.TypeParameters.Select(parameter => parameter.Name).Append(type.Name)));
         var preparedLocals = new HashSet<string>();
         InvocationExpression? baseCall = null; Statement[]? tail = null;
-        if (!Collect(statements.Take(statements.Length - 1).ToArray(), preparation) || baseCall == null || tail == null) return null;
+        if (!Collect(statements, preparation, false) || baseCall == null || tail == null) return null;
         return new(constructor, baseCall, tail, plans);
 
-        bool Collect(Statement[] body, List<Statement> prefix)
+        bool Collect(Statement[] body, List<Statement> prefix, bool guarded)
         {
             for (var index = 0; index < body.Length; index++)
             {
@@ -85,9 +88,9 @@ internal sealed class RecoveredConstructorFieldInitializers : IAstTransform
                 if (statement is IfElseStatement branch && NonNullVariable(branch.Condition) is { } local)
                 {
                     var success = branch.TrueStatement is BlockStatement block ? block.Statements.ToArray() : [branch.TrueStatement];
-                    if (branch.FalseStatement != null || success.Length == 0 || !Assignment(success[0], method, out var field, out var value)
+                    if (failure == null || branch.FalseStatement != null || success.Length == 0 || !Assignment(success[0], method, out var field, out var value)
                         || value is not IdentifierExpression identifier || identifier.Identifier != local
-                        || body.Skip(index + 1).Any(statement => statement is not EmptyStatement)
+                        || body.Skip(index + 1).Any(statement => statement is not EmptyStatement && !ReferenceEquals(statement, failure))
                         || !Prepare(prefix, local)) return false;
                     var helper = new BlockStatement(prefix.Select(statement => statement.Clone()));
                     foreach (var variable in helper.Descendants.OfType<VariableInitializer>()) preparedLocals.Add(variable.Name);
@@ -95,15 +98,29 @@ internal sealed class RecoveredConstructorFieldInitializers : IAstTransform
                         new NullReferenceExpression()), failure.Clone()));
                     helper.Statements.Add(new ReturnStatement(value.Clone()));
                     plans.Add(new(field!, Normalize(helper, reserved)));
-                    return Collect(success.Skip(1).ToArray(), []);
+                    return Collect(success.Skip(1).ToArray(), [], true);
                 }
                 if (Assignment(statement, method, out var assigned, out var expression))
                 {
-                    if (expression is not PrimitiveExpression and not NullReferenceExpression and not DefaultValueExpression
+                    if (!IndependentValue(expression)
                         || !Prepare(prefix, null)) return false;
                     var helper = new BlockStatement(prefix.Select(statement => statement.Clone())); helper.Statements.Add(new ReturnStatement(expression.Clone()));
                     foreach (var variable in helper.Descendants.OfType<VariableInitializer>()) preparedLocals.Add(variable.Name);
                     plans.Add(new(assigned!, Normalize(helper, reserved))); prefix = []; continue;
+                }
+                if (BitAssignment(statement, method, out var bitField, out var bitStore))
+                {
+                    if (!Prepare(prefix, null)) return false;
+                    var helper = new BlockStatement(prefix.Select(item => item.Clone()));
+                    var bitLocal = "__cpp2ilScalarField";
+                    while (reserved.Contains(bitLocal) || helper.Descendants.OfType<VariableInitializer>().Any(variable => variable.Name == bitLocal)) bitLocal += "_";
+                    var type = new TypeSystemAstBuilder { AlwaysUseGlobal = true }.ConvertType(bitField!.Type);
+                    helper.Statements.Add(new VariableDeclarationStatement(type.Clone(), bitLocal, new DefaultValueExpression(type.Clone())));
+                    var store = (AssignmentExpression)bitStore!.Clone();
+                    ((DirectionExpression)((InvocationExpression)store.Left).Arguments.Single()).Expression = new IdentifierExpression(bitLocal);
+                    helper.Statements.Add(new ExpressionStatement(store)); helper.Statements.Add(new ReturnStatement(new IdentifierExpression(bitLocal)));
+                    foreach (var variable in helper.Descendants.OfType<VariableInitializer>()) preparedLocals.Add(variable.Name);
+                    plans.Add(new(bitField, Normalize(helper, reserved))); prefix = []; continue;
                 }
                 if (statement is ExpressionStatement { Expression: InvocationExpression call } && call.GetSymbol() is IMethod { IsConstructor: true } target)
                 {
@@ -114,6 +131,10 @@ internal sealed class RecoveredConstructorFieldInitializers : IAstTransform
                             || node is IdentifierExpression identifier && preparedLocals.Contains(identifier.Identifier)
                             || node is IdentifierExpression member && member.GetSymbol() is IMember { IsStatic: false })) return false;
                     baseCall = call; tail = body.Skip(index + 1).ToArray();
+                    // Falling out of the successful allocation branch still
+                    // reaches the original outer failure unless it terminates.
+                    if (guarded && tail.LastOrDefault() is not ReturnStatement and not ThrowStatement)
+                        tail = tail.Append(failure!).ToArray();
                     return !tail.SelectMany(statement => statement.DescendantsAndSelf).OfType<IdentifierExpression>()
                         .Any(identifier => preparedLocals.Contains(identifier.Identifier));
                 }
@@ -164,6 +185,61 @@ internal sealed class RecoveredConstructorFieldInitializers : IAstTransform
             || !SameType(found.DeclaringType, constructor.DeclaringType)) return false;
         field = found; value = assignment.Right; return true;
     }
+
+    private static bool IndependentValue(Expression expression)
+    {
+        if (expression.GetSymbol() is IMethod || expression.GetResolveResult() is ConversionResolveResult { Conversion.IsUserDefined: true }) return false;
+        return expression switch
+        {
+            PrimitiveExpression or NullReferenceExpression or DefaultValueExpression => true,
+            IdentifierExpression or MemberReferenceExpression { Target: TypeReferenceExpression } => expression.GetSymbol() is IField { IsConst: true },
+            ParenthesizedExpression parentheses => IndependentValue(parentheses.Expression),
+            UncheckedExpression uncheckedExpression => IndependentValue(uncheckedExpression.Expression),
+            CastExpression cast => (ScalarWidth(cast.Type.GetResolveResult().Type) != 0 || cast.Type.GetResolveResult().Type.Kind == TypeKind.Enum)
+                && IndependentValue(cast.Expression),
+            UnaryOperatorExpression { Operator: UnaryOperatorType.Not or UnaryOperatorType.BitNot or UnaryOperatorType.Minus or UnaryOperatorType.Plus } unary
+                => IndependentValue(unary.Expression),
+            _ => false,
+        };
+    }
+
+    private static bool BitAssignment(Statement statement, IMethod constructor, out IField? field, out AssignmentExpression? store)
+    {
+        field = null; store = null;
+        if (statement is not ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign } assignment }
+            || assignment.Left is not InvocationExpression { Target: MemberReferenceExpression { MemberName: "As", TypeArguments.Count: 2 } member, Arguments.Count: 1 } call
+            || call.Arguments.Single() is not DirectionExpression { FieldDirection: FieldDirection.Ref } input
+            || input.Expression is not IdentifierExpression and not MemberReferenceExpression { Target: ThisReferenceExpression }
+            || input.Expression.GetSymbol() is not IField { IsStatic: false, IsVolatile: false } found
+            || !SameType(found.DeclaringType, constructor.DeclaringType) || !IndependentValue(assignment.Right)) return false;
+        var source = member.TypeArguments.First().GetResolveResult().Type;
+        var destination = member.TypeArguments.Last().GetResolveResult().Type;
+        if (!SameType(source, found.Type) || ScalarWidth(source) == 0 || ScalarWidth(source) != ScalarWidth(destination)) return false;
+        if (call.GetResolveResult() is InvocationResolveResult invoked)
+        {
+            if (invoked.Member is not IMethod { IsStatic: true, Name: "As", DeclaringType.FullName: "System.Runtime.CompilerServices.Unsafe" } method
+                || method.ParentModule?.AssemblyName is not ("mscorlib" or "System.Private.CoreLib" or "System.Runtime" or "System.Runtime.CompilerServices.Unsafe")
+                || method.MemberDefinition is not IMethod { TypeParameters.Count: 2,
+                    ReturnType: ByReferenceType { ElementType: ITypeParameter { Index: 1 } },
+                    Parameters: [ { Type: ByReferenceType { ElementType: ITypeParameter { Index: 0 } } } ] }) return false;
+        }
+        else if (call.Annotation<CallInstruction>() != null || assignment.Annotation<StObj>() is not { Target: LdFlda address } native
+            || !Equals(address.Field.MemberDefinition, found.MemberDefinition) || !SameType(native.Type, destination)) return false;
+        field = found; store = assignment; return true;
+    }
+
+    // A full-width primitive store can be returned by value without preserving
+    // any bytes from the existing object. Partial stores require that object.
+    private static int ScalarWidth(IType type) => type.IsReferenceType == false
+        && type.GetDefinition()?.ParentModule?.AssemblyName is "mscorlib" or "System.Private.CoreLib" or "System.Runtime"
+        ? type.GetDefinition()?.KnownTypeCode switch
+    {
+        KnownTypeCode.SByte or KnownTypeCode.Byte => 1,
+        KnownTypeCode.Int16 or KnownTypeCode.UInt16 or KnownTypeCode.Char => 2,
+        KnownTypeCode.Int32 or KnownTypeCode.UInt32 or KnownTypeCode.Single => 4,
+        KnownTypeCode.Int64 or KnownTypeCode.UInt64 or KnownTypeCode.Double => 8,
+        _ => 0,
+    } : 0;
 
     private static BlockStatement Normalize(BlockStatement body, HashSet<string> reserved)
     {

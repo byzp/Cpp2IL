@@ -23,6 +23,8 @@ public class RecoveredConstructorFieldInitializerTests
     [TestCase(true, "matching")]
     [TestCase(false, "constant")]
     [TestCase(true, "constant")]
+    [TestCase(false, "fallthrough failure")]
+    [TestCase(true, "fallthrough failure")]
     [TestCase(true, "type parameter collision")]
     [TestCase(false, "helper name collision")]
     [TestCase(true, "helper name collision")]
@@ -124,7 +126,8 @@ public class RecoveredConstructorFieldInitializerTests
             il.Add(CilOpCodes.Call, target);
             if (scenario == "escaping local")
             { il.Add(CilOpCodes.Ldloc, firstLocal!); il.Add(CilOpCodes.Stsfld, module.GetAllTypes().Single(type => type.Name == "Records").Fields.Single(field => field.Name == "Last")); }
-            il.Add(CilOpCodes.Ret); il.Add(failure); il.Add(CilOpCodes.Throw);
+            if (scenario != "fallthrough failure") il.Add(CilOpCodes.Ret);
+            il.Add(failure); il.Add(CilOpCodes.Throw);
         }
         var original = Write(module);
         var root = Path.Combine(Path.GetTempPath(), "ConstructorFields" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(root);
@@ -138,7 +141,7 @@ public class RecoveredConstructorFieldInitializerTests
             decompiler.AstTransforms.Add(new RecoveredConstructorFieldInitializers());
             decompiler.AstTransforms.Add(new RecoveredConstructorInitializers());
             var source = decompiler.DecompileWholeModuleAsString();
-            if (scenario is not ("matching" or "constant" or "type parameter collision" or "helper name collision"))
+            if (scenario is not ("matching" or "constant" or "type parameter collision" or "helper name collision" or "fallthrough failure"))
             {
                 Assert.That(source, Does.Not.Contain("Cpp2ILConstructorFields_"));
                 Assert.That(source, Does.Contain("base..ctor"));
@@ -168,6 +171,11 @@ public class RecoveredConstructorFieldInitializerTests
                         {
                             var error = Assert.Throws<TargetInvocationException>(() => ctor.Invoke(instance, BindingFlags.Default, null, arguments, null));
                             Assert.That(error!.InnerException, Is.SameAs(marker));
+                        }
+                        else if (scenario == "fallthrough failure")
+                        {
+                            var error = Assert.Throws<TargetInvocationException>(() => ctor.Invoke(instance, BindingFlags.Default, null, arguments, null));
+                            Assert.That(error!.InnerException, Is.TypeOf<NullReferenceException>());
                         }
                         else ctor.Invoke(instance, BindingFlags.Default, null, arguments, null);
                         Assert.That(type.GetField(firstName)!.GetValue(instance), Is.Not.Null.And.Not.SameAs(first));
