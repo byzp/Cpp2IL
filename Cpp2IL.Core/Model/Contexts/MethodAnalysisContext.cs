@@ -609,6 +609,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         NativeArrayDataRecovery.Run(this);
         NativeRegisteredExceptionRecovery.Run(this);
 
+        LocalVariables.ResolveLateCallResultTypes(this);
         LocalVariables.RemoveUnused(this);
     }
 

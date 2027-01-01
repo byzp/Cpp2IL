@@ -1662,6 +1662,32 @@ public static class LocalVariables
         return changed;
     }
 
+    // Late metadata binding can resolve a call after the type fixpoint. Its
+    // single result still has the exact declared managed type; leaving it as
+    // object would introduce boxing and incompatible scalar unboxing in C#.
+    internal static bool ResolveLateCallResultTypes(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph) return false;
+        var body = graph.Instructions;
+        var singleDefinitions = new HashSet<LocalVariable>(body.Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .Where(group => group.Count() == 1).Select(group => group.Key));
+        var changed = false;
+        foreach (var instruction in body)
+        {
+            if (instruction is not { OpCode: OpCode.Call, HasNativeReturnBuffer: false,
+                    Operands: [MethodAnalysisContext { IsVoid: false } target, LocalVariable result, ..] }
+                || target.Name is ".ctor" or ".cctor" || result.IsThis || result.IsMethodInfo
+                || result.ParameterIndex != null || result.Register.IsStorage
+                || !singleDefinitions.Contains(result)
+                || result.Type != null && !ReferenceEquals(result.Type, method.AppContext.SystemTypes.SystemObjectType)
+                || body.Any(other => other.Operands.Any(operand => operand is AddressOf { Target: LocalVariable addressed }
+                    && ReferenceEquals(addressed, result)))) continue;
+            changed |= SetExactReturnType(result, target.ReturnType);
+        }
+        return changed;
+    }
+
     private static bool SetExactReturnType(LocalVariable destination, TypeAnalysisContext type)
     {
         // A resolved signature is stronger evidence than a broad object argument
