@@ -23,6 +23,7 @@ public class NativeInternalCallRecoveryTests
 
     [TestCase(false, "", true)]
     [TestCase(true, "", true)]
+    [TestCase(false, "converted result", true)]
     [TestCase(false, "unknown predecessor", false)]
     [TestCase(false, "store effect", false)]
     [TestCase(false, "pre-call effect", false)]
@@ -58,10 +59,16 @@ public class NativeInternalCallRecoveryTests
         if (mismatch is "pointer alias" or "pointer round trip") instructions.Add(pointerCopy);
         if (mismatch == "pointer round trip") instructions.Add(new(98, OpCode.Move, rax, rcx));
         instructions.Add(dispatch);
-        if (!tail) instructions.Add(new(101, OpCode.Return, new Register(null, "xmm0")));
+        if (mismatch == "converted result")
+        {
+            instructions.Add(new Instruction(101, OpCode.UnknownValue, new Register(null, "xmm0"), new StringLiteral("floating return register of an indirect call")) { NativeValueProducer = dispatch });
+            instructions.Add(new(102, OpCode.FloatToInteger, rax, new Register(null, "xmm0"), new Immediate(32), new Immediate(32)));
+            instructions.Add(new(103, OpCode.Return, rax));
+        }
+        else if (!tail) instructions.Add(new(101, OpCode.Return, new Register(null, "xmm0")));
         instructions.AddRange(second);
         var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run",
-            mismatch == "return layout" ? app.SystemTypes.SystemDoubleType : app.SystemTypes.SystemSingleType, MethodAttributes.Static, [])
+            mismatch == "converted result" ? app.SystemTypes.SystemInt32Type : mismatch == "return layout" ? app.SystemTypes.SystemDoubleType : app.SystemTypes.SystemSingleType, MethodAttributes.Static, [])
         {
             ControlFlowGraph = new ISILControlFlowGraph(instructions),
         };
@@ -73,6 +80,8 @@ public class NativeInternalCallRecoveryTests
         {
             Assert.That(calls.All(i => i.Operands.Count == 2 && i.Operands[1] is Register { Name: "xmm0" }), Is.True);
             Assert.That(context.ControlFlowGraph.Instructions.Contains(dispatch), Is.False);
+            if (mismatch == "converted result")
+                Assert.That(context.ControlFlowGraph.Instructions.Any(instruction => instruction.OpCode == OpCode.UnknownValue), Is.False);
             foreach (var block in context.ControlFlowGraph.Blocks)
             foreach (var successor in block.Successors)
                 Assert.That(successor.Predecessors.Contains(block), Is.True, "both sides of every rewritten edge agree");

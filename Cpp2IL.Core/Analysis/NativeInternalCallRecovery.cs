@@ -1267,15 +1267,13 @@ internal static class NativeInternalCallRecovery
         if (ins is { OpCode: OpCode.IntegerInsert, Operands: [Register, _, var insertVal, Immediate { Value: 32 or 64 }, Immediate { Value: 0 }] })
             return ReferencesRegister(insertVal, target);
 
-        var start = ins.Destination is Register && ins.OpCode is OpCode.Move or OpCode.Call or OpCode.IntegerExtract
-            or OpCode.Not or OpCode.Negate or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide
-            or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
-            or OpCode.IntegerTestFlag or OpCode.IntegerCompareFlag or OpCode.FloatCompareFlag
-            ? 1 : 0;
-        if (ins.OpCode == OpCode.Call) start = 2;
-        if (ins.OpCode == OpCode.CallVoid) start = 1;
-        for (var i = start; i < ins.Operands.Count; i++)
-            if (ReferencesRegister(ins.Operands[i], target))
+        // Use the instruction's actual write position, including scalar
+        // conversions and call results. A memory destination still reads its
+        // address; an indirect call still reads its target before writing its
+        // result. Partial inserts retain their explicit old-value source.
+        var written = ins.Destination is Register ? ins.DestinationOperandIndex : -1;
+        for (var i = 0; i < ins.Operands.Count; i++)
+            if (i != written && ReferencesRegister(ins.Operands[i], target))
                 return true;
         return false;
     }
