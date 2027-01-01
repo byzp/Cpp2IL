@@ -208,6 +208,53 @@ internal static class NativeStackReturnBuffers
         return true;
     }
 
+    // A bound native result has already become a complete managed value. A
+    // spare ABI register can leave an in-bounds read of its private buffer
+    // behind even after the register's last guessed call argument is trimmed.
+    // Keep the producer and the value copy; remove only the unobserved read.
+    internal static bool RemoveUnobservedReads(MethodAnalysisContext method)
+    {
+        if (method.ControlFlowGraph is not { } graph || method.AppContext.Binary is not PE { is32Bit: false }
+            || method.GetExtraData<Dictionary<Instruction, string>>(ProducersKey) is not { } recorded) return false;
+        var body = graph.Instructions;
+        var candidates = body.Where(instruction => instruction is { OpCode: OpCode.Move, Operands: [LocalVariable,
+            MemoryOperand { Base: LocalVariable buffer, Index: null, Scale: 0, RequiredAlignment: 0,
+                WidthBits: 8 or 16 or 32 or 64 or 128, IsFloatingPoint: false, IsLocalStorage: false,
+                IsWholeValue: false, ValueViewType: null }] } && buffer.Register.IsStorage).ToArray();
+        if (candidates.Length == 0) return false;
+        var homes = graph.Blocks.SelectMany(block => block.Instructions.Select(instruction => (instruction, block)))
+            .ToDictionary(pair => pair.instruction, pair => pair.block);
+        var dominators = new DominatorInfo(graph);
+        bool Before(Instruction first, Instruction second) => homes[first] == homes[second]
+            ? homes[first].Instructions.IndexOf(first) < homes[second].Instructions.IndexOf(second)
+            : dominators.Dominates(homes[first], homes[second]);
+        var changed = false;
+        foreach (var instruction in candidates)
+        {
+            var result = (LocalVariable)instruction.Operands[0];
+            var memory = (MemoryOperand)instruction.Operands[1];
+            var buffer = (LocalVariable)memory.Base!;
+            if (result.ParameterIndex != null || result.Register.IsStorage || instruction.IsNonReturning
+                || instruction.NativeValueProducer != null || instruction.ImplicitDefinition != null
+                || body.Count(other => ReferenceEquals(other.Destination, result)) != 1
+                || body.Any(other => !ReferenceEquals(other, instruction) && DeadCodeEliminator.UsedLocals(other).Contains(result))
+                || !IsUnescapedPrivateBuffer(method, buffer)) continue;
+            var size = TypeSizes.UnboxedSizeInCaller(buffer.Type!, method.AppContext.Binary.PointerSizeBytes, method);
+            if (size is <= 0 or > 4096 || memory.Addend < 0 || memory.Addend > size - memory.WidthBits / 8) continue;
+            var producers = recorded.Where(pair => pair.Value == buffer.Register.Name && body.Contains(pair.Key))
+                .Select(pair => pair.Key).ToArray();
+            if (producers.Length != 1 || !Before(producers[0], instruction)
+                || !body.Any(copy => copy is { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable source] }
+                    && ReferenceEquals(source, buffer) && !ReferenceEquals(destination, buffer)
+                    && destination.Register.IsStorage && destination.ParameterIndex == null && destination.Type != null
+                    && NativeMethodInfoDispatchRecovery.SameType(destination.Type, buffer.Type!) && Before(producers[0], copy))) continue;
+            instruction.OpCode = OpCode.Nop;
+            instruction.SetOperands();
+            changed = true;
+        }
+        return changed;
+    }
+
     // Returns true iff NO forward CFG path after `(startBlock, storeIdx)` ever reads, dereferences,
     // or takes the address of any byte overlapping `[region.Start..region.End)`.
     private static bool IsDeadAfterStore(Block startBlock, int storeIdx, Region region, Dictionary<Instruction, Dictionary<int, int>> states)
