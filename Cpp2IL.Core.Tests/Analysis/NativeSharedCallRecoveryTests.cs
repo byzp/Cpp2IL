@@ -22,6 +22,70 @@ namespace Cpp2IL.Core.Tests.Analysis;
 
 public class NativeSharedCallRecoveryTests
 {
+    [TestCase("valid", true)]
+    [TestCase("type initializer", false)]
+    [TestCase("instance alias", false)]
+    [TestCase("different parameter", false)]
+    [TestCase("different return", false)]
+    [TestCase("different entry", false)]
+    [TestCase("reads metadata", false)]
+    [TestCase("missing argument", false)]
+    [TestCase("same array", true)]
+    [TestCase("same ranked array", true)]
+    [TestCase("same generic", true)]
+    [TestCase("different array rank", false)]
+    [TestCase("different array element", false)]
+    public void StaticAliasesAcrossTypesRequireTheCompleteSameSignatureAndNoInitializers(string mutation, bool expected)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        var owner = Owner(app);
+        var alternateOwner = app.AssembliesByName["Assembly-CSharp"].InjectType("Tests", "InternalAlias",
+            app.SystemTypes.SystemObjectType, Reflection.TypeAttributes.NotPublic);
+        var first = new NativeMethod(owner, 0x1000, "Echo", app.SystemTypes.SystemObjectType, [app.SystemTypes.SystemObjectType]);
+        var second = new NativeMethod(alternateOwner, 0x1000, "EchoAlias", first.ReturnType, [app.SystemTypes.SystemObjectType]);
+        first.OverrideAttributes = second.OverrideAttributes = Reflection.MethodAttributes.Public | Reflection.MethodAttributes.Static;
+        var result = new LocalVariable("result", new Register(null, "rax"), first.ReturnType);
+        var argument = new LocalVariable("argument", new Register(null, "rcx"), app.SystemTypes.SystemObjectType);
+        var call = new Instruction(0, OpCode.Call, new Immediate(0x1000), result, argument, new Immediate(0));
+        var caller = new InjectedMethodAnalysisContext(owner, "Call", first.ReturnType, Reflection.MethodAttributes.Static, [])
+        { ControlFlowGraph = new ISILControlFlowGraph([call, new Instruction(1, OpCode.Return, result)]) };
+        var program = Convert.FromHexString("4889c8c3"); // mov rax, rcx; ret: RDX MethodInfo is unused
+        switch (mutation)
+        {
+            case "same array":
+            case "same ranked array":
+            case "same generic":
+            case "different array rank":
+            case "different array element":
+                TypeAnalysisContext Type(bool alternate) => mutation == "same generic"
+                    ? new GenericInstanceTypeAnalysisContext(app.AssembliesByName["mscorlib"].GetTypeByFullName("System.Collections.Generic.List`1")!, [app.SystemTypes.SystemObjectType])
+                    : mutation == "same ranked array" || mutation == "different array rank" && alternate
+                        ? new ArrayTypeAnalysisContext(app.SystemTypes.SystemObjectType, 2)
+                        : new SzArrayTypeAnalysisContext(mutation == "different array element" && alternate ? app.SystemTypes.SystemStringType : app.SystemTypes.SystemObjectType);
+                first = new NativeMethod(owner, 0x1000, "EchoArray", first.ReturnType, [Type(false)]) { OverrideAttributes = first.OverrideAttributes };
+                second = new NativeMethod(alternateOwner, 0x1000, "OtherArray", first.ReturnType, [Type(true)]) { OverrideAttributes = first.OverrideAttributes };
+                argument.Type = first.Parameters[0].ParameterType;
+                break;
+            case "type initializer": alternateOwner.Methods.Add(new InjectedMethodAnalysisContext(alternateOwner, ".cctor", app.SystemTypes.SystemVoidType, Reflection.MethodAttributes.Static, [])); break;
+            case "instance alias": second.OverrideAttributes = Reflection.MethodAttributes.Public; break;
+            case "different parameter": second = new NativeMethod(alternateOwner, 0x1000, "Other", first.ReturnType, [app.SystemTypes.SystemStringType]) { OverrideAttributes = first.OverrideAttributes }; break;
+            case "different return": second = new NativeMethod(alternateOwner, 0x1000, "Other", app.SystemTypes.SystemStringType, [app.SystemTypes.SystemObjectType]) { OverrideAttributes = first.OverrideAttributes }; break;
+            case "different entry": second = new NativeMethod(alternateOwner, 0x2000, "Other", first.ReturnType, [app.SystemTypes.SystemObjectType]) { OverrideAttributes = first.OverrideAttributes }; break;
+            case "reads metadata": program = Convert.FromHexString("4889d0c3"); break;
+            case "missing argument": call.SetOperand(2, new LocalVariable("unknown", new Register(null, "rcx"))); break;
+        }
+        var before = call.ToString();
+        var found = NativeSharedCallRecovery.Find(caller, call, [second, first], Inputs(program, 0x1000));
+        Assert.That(found != null, Is.EqualTo(expected));
+        Assert.That(call.ToString(), Is.EqualTo(before));
+        if (expected)
+        {
+            Assert.That(found, Is.SameAs(first), "prefer the accessible declaration of the identical native body");
+            NativeSharedCallRecovery.Bind(call, found!);
+            Assert.That(call.Operands[2], Is.SameAs(argument));
+        }
+    }
+
     [TestCase(false, "string")]
     [TestCase(true, "string")]
     [TestCase(false, "array")]

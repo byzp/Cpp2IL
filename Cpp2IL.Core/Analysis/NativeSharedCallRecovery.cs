@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
@@ -29,7 +30,7 @@ internal static class NativeSharedCallRecovery
             return null;
 
         var first = candidates[0];
-        var sameReturn = candidates.All(method => ReferenceEquals(method.ReturnType, first.ReturnType));
+        var sameReturn = candidates.All(method => NativeMethodInfoDispatchRecovery.SameType(method.ReturnType, first.ReturnType));
         var dwordReturns = !sameReturn && candidates.All(method => Dword(method.ReturnType))
             && candidates.Any(method => method.ReturnType.FullName == "System.Int32");
         var qwordReturns = !sameReturn && !dwordReturns && candidates.All(method => QwordInt(method.ReturnType))
@@ -37,10 +38,23 @@ internal static class NativeSharedCallRecovery
         if (!sameReturn && !dwordReturns && !qwordReturns) return null;
 
         var mixedDwordReturns = dwordReturns;
+        var differentOwners = candidates.Any(method => !ReferenceEquals(method.DeclaringType, first.DeclaringType));
+        // Static aliases can share code across declaring types. A managed call
+        // must not add a type initializer that the native caller did not run.
+        // Require the exact same signature and initializer-free owners before
+        // using the existing complete ABI and unused-MethodInfo proofs.
+        var staticAliases = differentOwners && first.IsStatic && candidates.All(method => method.IsStatic
+            && method.DeclaringType is { IsValueType: false, GenericParameters.Count: 0 } type
+            && type.Definition?.HasCctor != true && !type.Methods.Any(member => member.Name == ".cctor")
+            && NativeMethodInfoDispatchRecovery.SameType(method.ReturnType, first.ReturnType)
+            && method.Parameters.Count == first.Parameters.Count
+            && method.Parameters.Select(parameter => parameter.ParameterType)
+                .Zip(first.Parameters.Select(parameter => parameter.ParameterType), NativeMethodInfoDispatchRecovery.SameType).All(same => same));
         if (first.DeclaringType is not { IsValueType: false, GenericParameters.Count: 0 } owner
             || candidates.Any(method => method.GenericParameters.Count != 0 || method is ConcreteGenericMethodAnalysisContext
+                || method.IsAbstract || (method.Attributes & MethodAttributes.PinvokeImpl) != 0
                 || method.Name is ".ctor" or ".cctor" || method.UnderlyingPointer != target.UnsignedValue
-                || method.IsStatic != first.IsStatic || !ReferenceEquals(method.DeclaringType, owner)
+                || method.IsStatic != first.IsStatic || !ReferenceEquals(method.DeclaringType, owner) && !staticAliases
                 || method.Parameters.Count != first.Parameters.Count
                 || convention.ReturnsViaHiddenBuffer(method))
             || !AllSameAbiSlots(candidates))
@@ -96,6 +110,10 @@ internal static class NativeSharedCallRecovery
             : qwordReturns
                 ? candidates.Where(method => method.ReturnType.FullName == "System.Int64")
                 : candidates;
+        if (staticAliases)
+            canonicalCandidates = canonicalCandidates.OrderByDescending(method =>
+                (method.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public
+                && (method.DeclaringType!.Attributes & TypeAttributes.VisibilityMask) == TypeAttributes.Public);
 
         foreach (var canonical in canonicalCandidates)
         {
@@ -107,7 +125,7 @@ internal static class NativeSharedCallRecovery
                 { valid = false; break; }
 
                 var type = canonical.Parameters[index].ParameterType;
-                var allSame = candidates.All(method => ReferenceEquals(method.Parameters[index].ParameterType, type));
+                var allSame = candidates.All(method => NativeMethodInfoDispatchRecovery.SameType(method.Parameters[index].ParameterType, type));
                 valid = ValidateParameter(caller, call, candidates, index, type, allSame, argument);
             }
             if (valid) return canonical;

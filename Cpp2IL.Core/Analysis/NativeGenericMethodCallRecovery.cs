@@ -79,7 +79,7 @@ internal static class NativeGenericMethodCallRecovery
                     allowValueTypeReceiver: isValueTypeInstance);
                 var matchesDirect = resolvedForNative is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { } regEntry }
                     && (isValueTypeInstance || regEntry.AdjustorThunkPtr == 0)
-                    && resolvedForNative.UnderlyingPointer == address.UnsignedValue;
+                    && NativeDirectMethodThunks.Matches(method.AppContext, address.UnsignedValue, resolvedForNative.UnderlyingPointer);
                 var matchesComdat = !matchesDirect && resolvedForNative is ConcreteGenericMethodAnalysisContext
                     && method.AppContext.MethodsByAddress.TryGetValue(address.UnsignedValue, out var atAddress)
                     && atAddress.Count > 0

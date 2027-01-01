@@ -122,7 +122,8 @@ internal static class RuntimeMetadataInitializationRecovery
                     continue;
                 }
 
-                if (!latePass && AllConsumersAreManagedMetadataUses(resultLocal!, usage.Type, usersByLocal, method.AppContext))
+                if (!latePass && AllConsumersAreManagedMetadataUses(resultLocal!, usage.Type, usersByLocal, method.AppContext,
+                        resolvedOperand as RuntimeMethodInfoAnalysisContext))
                 {
                     block.Instructions.Insert(i, new Instruction(call.Index, OpCode.MemoryBarrier));
                     i++;
@@ -226,7 +227,8 @@ internal static class RuntimeMetadataInitializationRecovery
     }
 
     private static bool AllConsumersAreManagedMetadataUses(LocalVariable root, MetadataUsageType kind,
-        Dictionary<LocalVariable, List<Instruction>> usersByLocal, ApplicationAnalysisContext app)
+        Dictionary<LocalVariable, List<Instruction>> usersByLocal, ApplicationAnalysisContext app,
+        RuntimeMethodInfoAnalysisContext? methodInfo)
     {
         var pending = new Queue<LocalVariable>();
         var visited = new HashSet<LocalVariable>();
@@ -243,10 +245,39 @@ internal static class RuntimeMetadataInitializationRecovery
                     pending.Enqueue(dest);
                     continue;
                 }
-                if (!IsRecognizedConsumer(use, local, kind, app)) return false;
+                if (!IsRecognizedConsumer(use, local, kind, app)
+                    && !(kind is MetadataUsageType.MethodDef or MetadataUsageType.MethodRef && methodInfo != null
+                        && IsStaticMethodInfoConsumer(use, local, methodInfo.RepresentedMethod))) return false;
             }
         }
         return true;
+    }
+
+    // Bootstrap a closed, argument-free generic call from its actual MethodInfo.
+    // Its only input must occupy the exact hidden ABI slot and its direct entry
+    // must be registered code or a single proven jump to that code. This does
+    // not materialize metadata for unknown native observers or argument slots.
+    internal static bool IsStaticMethodInfoConsumer(Instruction call, LocalVariable local, MethodAnalysisContext target,
+        Func<ulong, ulong, bool>? matches = null)
+    {
+        var app = target.AppContext;
+        if (target is not ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: false } generic
+            || !target.IsStatic || target.IsAbstract || target.DeclaringType == null || target.Parameters.Count != 0
+            || !MetadataValueProof.IsClosedClassToken(target.DeclaringType)
+            || generic.TypeGenericParameters.Concat(generic.MethodGenericParameters).Any(type => !MetadataValueProof.IsClosedClassToken(type))
+            || call.OpCode != OpCode.Call || call.IsVirtualCall || call.IsNonReturning || call.HasNativeReturnBuffer
+            || call.Operands is not [Immediate { UnsignedValue: not 0 } address, LocalVariable result, ..]
+            || app.InstructionSet.CallingConventionResolver is not X64CallingConventionResolver convention
+            || convention.ReturnsViaHiddenBuffer(target) || target.IsVoid || result.Register.Name != convention.ReturnRegister(target).Name
+            || call.NativeArgumentRegisters is not { } registers || registers.IndexOf("rcx") is not (>= 0 and var index)
+            || registers.Distinct(StringComparer.Ordinal).Count() != registers.Count
+            || index + 2 >= call.Operands.Count || !ReferenceEquals(call.Operands[index + 2], local)
+            || call.Operands.Where((operand, position) => position != index + 2).Any(operand => Instruction.EnumerateOperandLocals(operand).Contains(local)))
+            return false;
+        var native = RuntimeGenericMethodResolution.Resolve(generic.BaseMethodContext,
+            generic.TypeGenericParameters.ToArray(), generic.MethodGenericParameters.ToArray());
+        return native is ConcreteGenericMethodAnalysisContext { NativeEntryRegistration: { GenericVariantPtr: not 0, AdjustorThunkPtr: 0 } }
+            && (matches ?? ((entry, destination) => NativeDirectMethodThunks.Matches(app, entry, destination)))(address.UnsignedValue, native.UnderlyingPointer);
     }
 
     private static bool IsRecognizedConsumer(Instruction ins, LocalVariable local, MetadataUsageType kind, ApplicationAnalysisContext app)
