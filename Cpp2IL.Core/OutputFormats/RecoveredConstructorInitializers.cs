@@ -140,7 +140,7 @@ internal sealed class RecoveredConstructorInitializers : IAstTransform
         _ => false,
     });
 
-    private static bool Prelude(Statement statement, HashSet<string> parameters, HashSet<string> locals, HashSet<string> labels)
+    internal static bool Prelude(Statement statement, HashSet<string> parameters, HashSet<string> locals, HashSet<string> labels)
     {
         switch (statement)
         {
