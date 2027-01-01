@@ -28,7 +28,7 @@ internal static class NativeCollectionEnumeratorInitialization
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<TypeAnalysisContext, Initialization?>> Cache = new();
     private static readonly ConditionalWeakTable<ApplicationAnalysisContext, ConcurrentDictionary<TypeAnalysisContext, bool>> NativeProof = new();
 
-    internal static bool Run(MethodAnalysisContext method) => Run(method, type => Find(method.AppContext, type));
+    internal static bool Run(MethodAnalysisContext method) => Run(method, type => Find(method.AppContext, type, method));
 
     internal static bool Run(MethodAnalysisContext method, Func<GenericInstanceTypeAnalysisContext, Initialization?> find)
     {
@@ -41,7 +41,8 @@ internal static class NativeCollectionEnumeratorInitialization
         {
             var first = block.Instructions[start];
             if (first is not { OpCode: OpCode.Move, Operands.Count: 2 } || Receiver(first.Operands[0]) is not { Type: GenericInstanceTypeAnalysisContext type } local
-                || find(type) is not { } plan) continue;
+                || find(type) is not { } plan
+                || !MetadataValueProof.IsClosedClassToken(type) && (!local.Register.IsStorage || local.ParameterIndex != null)) continue;
             var path = Path(block, start).ToArray();
             var stores = new List<Instruction>();
             var region = new HashSet<Instruction>();
@@ -67,7 +68,29 @@ internal static class NativeCollectionEnumeratorInitialization
                         if (stores.Count != 1 || !Zero(value, definitions)) { valid = false; break; }
                         continue;
                     }
-                    if (Field(destination, local, plan.Owner))
+                    if (destination is MemoryOperand { Base: LocalVariable buffer, Index: null, Scale: 0,
+                            IsLocalStorage: false, WidthBits: 64, IsFloatingPoint: false, RequiredAlignment: 0 } word
+                        && ReferenceEquals(buffer, local) && local.Register.IsStorage && Zero(value, definitions)
+                        && word.Addend == System.Math.Min(plan.Index.Offset, plan.Version.Offset)
+                        && System.Math.Abs(plan.Index.Offset - plan.Version.Offset) == 4)
+                    {
+                        // These stores initialize private state before its version
+                        // read. Recover the entire GetEnumerator operation; generic
+                        // managed fields need not occupy adjacent native offsets.
+                        indexZero = true;
+                        versionRead = null;
+                    }
+                    else if (destination is MemoryOperand { Base: LocalVariable buffer2, Index: null, Scale: 0,
+                            IsLocalStorage: false, WidthBits: 64, IsFloatingPoint: false, RequiredAlignment: 0 } tail
+                        && ReferenceEquals(buffer2, local) && local.Register.IsStorage && Zero(value, definitions)
+                        && plan.ReturnKind is { } returnField && tail.Addend == returnField.Offset
+                        && TypeSizes.UnboxedSizeInCaller(type, 8, method) == tail.Addend + 8)
+                    {
+                        // The last native word clears the return-kind field and
+                        // its tail padding. The later exact kind store is required.
+                        returnKind = false;
+                    }
+                    else if (Field(destination, local, plan.Owner))
                     {
                         if (value is not LocalVariable { Type: { } ownerType } owner
                             || !NativeMethodInfoDispatchRecovery.SameType(ownerType, plan.Collection)
@@ -219,21 +242,30 @@ internal static class NativeCollectionEnumeratorInitialization
         return null;
     }
 
-    internal static Initialization? Layout(GenericInstanceTypeAnalysisContext type)
+    internal static Initialization? Layout(GenericInstanceTypeAnalysisContext type, MethodAnalysisContext? caller = null)
     {
         var app = type.AppContext;
         var core = app.AssembliesByName["mscorlib"];
         var list = ReferenceEquals(type.GenericType, core.GetTypeByFullName("System.Collections.Generic.List`1+Enumerator"));
         var dictionary = ReferenceEquals(type.GenericType, core.GetTypeByFullName("System.Collections.Generic.Dictionary`2+Enumerator"));
         if (!(list && type.GenericArguments.Count == 1 || dictionary && type.GenericArguments.Count == 2)
-            || type.GenericArguments.Any(argument => !MetadataValueProof.IsClosedClassToken(argument)
+            || type.GenericArguments.Any(argument => !(MetadataValueProof.IsClosedClassToken(argument)
+                    || caller is OpenGenericSharedMethodAnalysisContext && MetadataValueProof.IsValidClassTokenInMethod(argument, caller))
                 || argument.IsValueType && (list || NativeScalarValueLayout.Width(argument) == null))) return null;
         var collection = new GenericInstanceTypeAnalysisContext(core.GetTypeByFullName(list
             ? "System.Collections.Generic.List`1" : "System.Collections.Generic.Dictionary`2")!, type.GenericArguments);
         var fields = type.GenericType.Fields.Where(field => !field.IsStatic).ToArray();
         if (fields.Length != (list ? 4 : 5)) return null;
-        FieldAnalysisContext? At(int offset, string name) => GenericInstanceFieldLayout.FindFieldAtOffset(type, offset) is { } field
-            && field.Name.TrimStart('_') == name.TrimStart('_') ? field : null;
+        var layoutType = MetadataValueProof.IsClosedClassToken(type) ? type
+            : caller is OpenGenericSharedMethodAnalysisContext && MetadataValueProof.IsValidClassTokenInMethod(type, caller)
+                ? (GenericInstanceTypeAnalysisContext)TypeSizes.SubstituteOpenParamsWithObject(type, app.SystemTypes.SystemObjectType) : null;
+        if (layoutType == null) return null;
+        FieldAnalysisContext? At(int offset, string name)
+        {
+            if (GenericInstanceFieldLayout.FindFieldAtOffset(layoutType, offset) is not ConcreteGenericFieldAnalysisContext field
+                || field.Name.TrimStart('_') != name.TrimStart('_')) return null;
+            return ReferenceEquals(layoutType, type) ? field : new ConcreteGenericFieldAnalysisContext(field.BaseFieldContext, type, offset);
+        }
         var currentSize = list ? 8 : 16;
         var owner = At(0, list ? "_list" : "_dictionary");
         var index = At(list ? 8 : 12, "_index"); var version = At(list ? 12 : 8, "_version");
@@ -253,17 +285,22 @@ internal static class NativeCollectionEnumeratorInitialization
                 | MethodImplAttributes.InternalCall | MethodImplAttributes.Synchronized)) != 0) return null;
         var method = new ConcreteGenericMethodAnalysisContext(getEnumerator, type.GenericArguments, []);
         if (!NativeMethodInfoDispatchRecovery.SameType(method.ReturnType, type)
-            || !list && TypeSizes.UnboxedSize(current.FieldType, 8) != currentSize
+            || !list && (caller == null ? TypeSizes.UnboxedSize(current.FieldType, 8)
+                : TypeSizes.UnboxedSizeInCaller(current.FieldType, 8, caller)) != currentSize
             || list && !NativeMethodInfoDispatchRecovery.SameType(current.FieldType, type.GenericArguments[0])) return null;
         return new(method, collection, type, owner, index, version, current, kind, collectionVersion, currentSize);
     }
 
-    private static Initialization? Find(ApplicationAnalysisContext app, GenericInstanceTypeAnalysisContext type)
+    private static Initialization? Find(ApplicationAnalysisContext app, GenericInstanceTypeAnalysisContext type, MethodAnalysisContext caller)
     {
         if (app.Binary is not PE { is32Bit: false } pe || app.InstructionSet is not X86InstructionSet) return null;
+        // Keep the proof caller-scoped even when a layout was cached by another
+        // method. Foreign open parameters never acquire a reference ABI here.
+        var layout = Layout(type, caller);
+        if (layout == null) return null;
         return Cache.GetValue(app, _ => new()).GetOrAdd(type, _ =>
         {
-            var plan = Layout(type);
+            var plan = layout;
             if (plan == null || plan.Method is not ConcreteGenericMethodAnalysisContext { BaseMethodContext.Definition: { } definition }
                 || !app.Binary.ConcreteGenericMethods.TryGetValue(definition, out var references)) return null;
             return NativeProof.GetValue(app, _ => new()).GetOrAdd(type.GenericType, _ => Prove()) ? plan : null;

@@ -18,6 +18,7 @@ using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using LibCpp2IL.BinaryStructures;
 using A = AsmResolver.PE.DotNet.Metadata.Tables;
 using NativeDecoder = Iced.Intel.Decoder;
 using NativeReader = Iced.Intel.ByteArrayCodeReader;
@@ -43,11 +44,14 @@ public class NativeCollectionEnumeratorInitializationTests
     [TestCase(true, true, true, false)]
     [TestCase(true, false, true, true)]
     [TestCase(true, true, true, true)]
-    public void CompleteInitializationPreservesNativeStateAndUnchangedCSharp(bool dictionary, bool resolved, bool split, bool scalarKey)
+    [TestCase(true, false, true, false, true)]
+    [TestCase(true, false, true, true, true)]
+    public void CompleteInitializationPreservesNativeStateAndUnchangedCSharp(bool dictionary, bool resolved, bool split, bool scalarKey, bool wordZeros = false)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !(OperatingSystem.IsLinux() || OperatingSystem.IsWindows()))
             Assert.Ignore("Native comparison requires an x64 host.");
         var fixture = Fixture(dictionary, resolved, split, scalarKey);
+        if (wordZeros) AddWordZeros(fixture);
         Assert.That(NativeCollectionEnumeratorInitialization.Run(fixture.Context, _ => fixture.Plan), Is.True);
         Assert.That(fixture.Read.OpCode, Is.EqualTo(OpCode.Call));
         Assert.That(fixture.Context.ControlFlowGraph!.Instructions.Count(instruction => instruction.IsCall), Is.EqualTo(1));
@@ -216,6 +220,99 @@ public class NativeCollectionEnumeratorInitializationTests
 
     private sealed record Input(InjectedMethodAnalysisContext Context, NativeCollectionEnumeratorInitialization.Initialization Plan,
         LocalVariable Local, Instruction Owner, Instruction Index, Instruction Version, Instruction Current, Instruction Read, Instruction Copy);
+
+    private static void AddWordZeros(Input fixture)
+    {
+        fixture.Index.SetOperand(0, new MemoryOperand(fixture.Local, addend: 8) { WidthBits = 64 });
+        var block = fixture.Context.ControlFlowGraph!.FindBlockByInstruction(fixture.Read)!;
+        block.Instructions.Insert(block.Instructions.IndexOf(fixture.Read), new Instruction(-1, OpCode.Move,
+            new MemoryOperand(fixture.Local, addend: 32) { WidthBits = 64 }, new Immediate(0)));
+    }
+
+    [Test]
+    public void OpenGenericInitializationPreservesIdentityMutationAndCollectionThroughCSharp()
+    {
+        var fixture = Fixture(true, false, true);
+        AddWordZeros(fixture);
+        var key = new GenericParameterTypeAnalysisContext("TKey", 0, Il2CppTypeEnum.IL2CPP_TYPE_MVAR, 0, fixture.Context);
+        var value = new GenericParameterTypeAnalysisContext("TValue", 1, Il2CppTypeEnum.IL2CPP_TYPE_MVAR, 0, fixture.Context);
+        fixture.Context.GenericParameters.AddRange([key, value]);
+        var type = new GenericInstanceTypeAnalysisContext(fixture.Plan.Enumerator.GenericType, [key, value]);
+        var collection = new GenericInstanceTypeAnalysisContext(fixture.Plan.Collection.GenericType, [key, value]);
+        fixture.Local.Type = type;
+        ((LocalVariable)fixture.Copy.Operands[0]).Type = type;
+        ((LocalVariable)fixture.Owner.Operands[1]).Type = collection;
+        fixture.Context.Parameters[0].ParameterType = collection;
+        fixture.Context.ReturnType = type;
+        var context = new OpenGenericSharedMethodAnalysisContext(fixture.Context, 1)
+        {
+            ControlFlowGraph = fixture.Context.ControlFlowGraph,
+            Locals = fixture.Context.Locals,
+            ParameterLocals = fixture.Context.ParameterLocals,
+        };
+        var plan = NativeCollectionEnumeratorInitialization.Layout(type, context);
+        Assert.That(plan, Is.Not.Null);
+        Assert.That(NativeCollectionEnumeratorInitialization.Run(context, _ => plan), Is.True);
+        var assembly = new AssemblyDefinition("OpenEnumerator" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("OpenEnumerator.dll", new AsmResolver.DotNet.AssemblyReference("mscorlib", new Version(4, 0, 0, 0)));
+        assembly.Modules.Add(module);
+        var owner = new TypeDefinition("Tests", "Calls", A.TypeAttributes.Public, module.CorLibTypeFactory.Object.Type);
+        module.TopLevelTypes.Add(owner);
+        var emitted = new MethodDefinition("Run", A.MethodAttributes.Public | A.MethodAttributes.Static,
+            MethodSignature.CreateStatic(type.ToTypeSignature(), [collection.ToTypeSignature()]));
+        emitted.GenericParameters.Add(new GenericParameter("TKey"));
+        emitted.GenericParameters.Add(new GenericParameter("TValue"));
+        emitted.Signature!.GenericParameterCount = 2;
+        emitted.Signature.Attributes |= CallingConventionAttributes.Generic;
+        owner.Methods.Add(emitted);
+        IlGenerator.GenerateIlDirect(context, emitted);
+        Assert.That(context.AnalysisWarnings, Is.Empty);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        var image = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        foreach (var binary in new[] { image, Recompile(image) })
+        {
+            var run = System.Reflection.Assembly.Load(binary).GetType("Tests.Calls")!.GetMethod("Run")!.MakeGenericMethod(typeof(string), typeof(object));
+            var failure = Assert.Throws<TargetInvocationException>(() => run.Invoke(null, [null]));
+            Assert.That(failure!.InnerException, Is.TypeOf<NullReferenceException>());
+            var marker = new object();
+            var values = new Dictionary<string, object> { [new string('k', 3)] = marker };
+            var actual = (Dictionary<string, object>.Enumerator)run.Invoke(null, [values])!;
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            Assert.That(actual.GetType().GetField("_dictionary", flags)!.GetValue(actual), Is.SameAs(values));
+            Assert.That(actual.Current.Key, Is.Null);
+            Assert.That(actual.Current.Value, Is.Null);
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            Assert.That(actual.MoveNext(), Is.True);
+            Assert.That(actual.Current.Key, Is.SameAs(values.Keys.Single()));
+            Assert.That(actual.Current.Value, Is.SameAs(marker));
+            values.Add("later", new object());
+            Assert.Throws<System.InvalidOperationException>(() => actual.MoveNext());
+        }
+    }
+
+    [TestCase("shared storage")]
+    [TestCase("nonzero word")]
+    [TestCase("missing final kind")]
+    [TestCase("observed storage")]
+    public void WordInitializationRequiresCompletePrivateState(string reason)
+    {
+        var fixture = Fixture(true, false, true);
+        AddWordZeros(fixture);
+        var graph = fixture.Context.ControlFlowGraph!;
+        if (reason == "shared storage") fixture.Local.Register.IsStorage = false;
+        if (reason == "nonzero word") fixture.Index.SetOperand(1, new Immediate(1));
+        if (reason == "missing final kind")
+            foreach (var block in graph.Blocks) block.Instructions.RemoveAll(instruction => instruction is { OpCode: OpCode.Move,
+                Operands: [MemoryOperand { Addend: 32, WidthBits: 32 }, Immediate { Value: 2 }] });
+        if (reason == "observed storage")
+        {
+            var block = graph.FindBlockByInstruction(fixture.Read)!;
+            block.Instructions.Insert(block.Instructions.IndexOf(fixture.Read), new Instruction(-1, OpCode.Move,
+                new LocalVariable("observed", new Register(null, "observed")), new AddressOf(fixture.Local)));
+        }
+        Assert.That(NativeCollectionEnumeratorInitialization.Run(fixture.Context, _ => fixture.Plan), Is.False);
+        Assert.That(fixture.Read.OpCode, Is.EqualTo(OpCode.Move));
+    }
 
     private Input Fixture(bool dictionary, bool resolved, bool split, bool scalarKey = false)
     {

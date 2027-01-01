@@ -350,6 +350,7 @@ public static class LocalVariables
                 changed |= NativeInterfaceCallRecovery.Run(method);
                 changed |= NativeReferenceValueCopies.Run(method);
                 changed |= StructArrayFieldRecovery.Run(method);
+                changed |= NativeCollectionEnumeratorInitialization.Run(method);
                 changed |= MetadataResolver.ResolveFieldOffsets(method, deferWideStructChunks: deferWide);
                 changed |= NativeSpanDataRecovery.Run(method);
                 changed |= NativeListEnumeratorRecovery.Run(method);

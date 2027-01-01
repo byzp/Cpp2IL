@@ -431,14 +431,14 @@ public static class MetadataResolver
                         if (memory.Addend < 0 && offset == 0 && addressedField.Offset == storage.Offset
                             && TryResolveScalarHeader(addressedField.Local, memory) is { } header)
                         {
-                            instruction.SetOperand(i, ResolveFieldAccess(header, memory, i == 0 && instruction.OpCode == OpCode.Move)!);
+                            instruction.SetOperand(i, ResolveFieldAccess(header, memory, i == 0 && instruction.OpCode == OpCode.Move, method)!);
                             changed = true;
                             continue;
                         }
                         if (offset != storage.Offset && NativeScalarValueLayout.Width(storage.FieldType) != null)
                             throw new DecompilerException("Cannot recover an interior native address as a complete scalar field");
                         if (ResolveFieldAccess(new FieldReference(storage, addressedField.Local, offset),
-                            memory, i == 0 && instruction.OpCode == OpCode.Move) is { } addressedAccess)
+                            memory, i == 0 && instruction.OpCode == OpCode.Move, method) is { } addressedAccess)
                         {
                             instruction.SetOperand(i, addressedAccess);
                             changed = true;
@@ -450,7 +450,7 @@ public static class MetadataResolver
                     {
                         if (deferWideStructChunks && ShouldDeferWideStructChunk(local, memory, resolved, deferredSpans, method))
                             continue;
-                        if (ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move) is { } access)
+                        if (ResolveFieldAccess(resolved, memory, i == 0 && instruction.OpCode == OpCode.Move, method) is { } access)
                         {
                             instruction.SetOperand(i, access);
                             changed = true;
@@ -1985,7 +1985,7 @@ public static class MetadataResolver
         return widthBytes >= 8 ? raw : raw & ((1UL << (widthBytes * 8)) - 1UL);
     }
 
-    private static FieldReference? ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store)
+    private static FieldReference? ResolveFieldAccess(FieldReference field, MemoryOperand memory, bool store, MethodAnalysisContext method)
     {
         if (field.Field is NativeScalarFieldAccessAnalysisContext previous)
             field = new FieldReference(previous.Storage, field.Local, field.Offset);
@@ -2020,7 +2020,7 @@ public static class MetadataResolver
                 // Keep a native vector chunk of a larger value as its exact
                 // memory access. Later copy/slice proofs can use that chunk;
                 // it is not a complete 16-byte value of the owner's type.
-                if (dt.IsValueType && TypeSizes.UnboxedSize(dt, ptrSize) > 16)
+                if (dt.IsValueType && TypeSizes.UnboxedSizeInCaller(dt, ptrSize, method) > 16)
                     return null;
                 // Keep non-generic ByRef/Pointer *parameters* (ParameterIndex != null) on strict dense Create(dt)
                 // so MixedAggregateLayoutTests invariants stay enforced; allow CreateWholeValue for value-type
