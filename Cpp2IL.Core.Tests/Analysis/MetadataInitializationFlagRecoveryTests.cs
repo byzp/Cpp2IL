@@ -36,6 +36,36 @@ public unsafe class MetadataInitializationFlagRecoveryTests
         Assert.That(MetadataInitializationFlagRecovery.Find(Decode(Program), 0x3000), Is.EqualTo(Flag));
     }
 
+    [TestCase("valid")]
+    [TestCase("wrong home")]
+    [TestCase("wrong register")]
+    [TestCase("narrow save")]
+    [TestCase("missing save")]
+    public void PublicationMayPrecedeOnlyAnExactPrivateIncomingArgumentRestore(string reason)
+    {
+        var original = Hex(Program); var prefix = Hex("4c 89 44 24 18"); var reload = Hex("4c 8b 44 24 40");
+        if (reason == "wrong home") reload[4] += 8;
+        if (reason == "wrong register") reload[0] = 0x48;
+        if (reason == "narrow save") prefix[0] = 0x44;
+        if (reason == "missing save") Array.Fill(prefix, (byte)0x90);
+        var output = prefix.Concat(original.Take(0x25)).Concat(reload).Concat(original.Skip(0x25)).ToArray();
+        var decoder = Iced.Intel.Decoder.Create(64, new Iced.Intel.ByteArrayCodeReader(original));
+        while (decoder.IP < (ulong)original.Length)
+        {
+            var instruction = decoder.Decode(); var constants = decoder.GetConstantOffsets(instruction);
+            var offset = (int)instruction.IP + prefix.Length + (instruction.IP >= 0x25 ? reload.Length : 0);
+            var next = offset + instruction.Length;
+            if (instruction.IsIPRelativeMemoryOperand)
+                BitConverter.GetBytes(checked((int)instruction.IPRelativeMemoryAddress - next)).CopyTo(output, offset + constants.DisplacementOffset);
+            if (instruction.Mnemonic == Iced.Intel.Mnemonic.Call)
+                BitConverter.GetBytes(checked((int)instruction.NearBranchTarget - next)).CopyTo(output, offset + constants.ImmediateOffset);
+            if (instruction.Mnemonic == Iced.Intel.Mnemonic.Jne)
+                output[offset + constants.ImmediateOffset] = checked((byte)((int)instruction.NearBranchTarget + prefix.Length + reload.Length - next));
+        }
+        var body = Decode(Convert.ToHexString(output));
+        Assert.That(MetadataInitializationFlagRecovery.Find(body, 0x3000), Is.EqualTo(reason == "valid" ? Flag : 0));
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void IndependentInlinedGuardsEachRequireACompletePublicationProtocol(bool brokenSecondFence)

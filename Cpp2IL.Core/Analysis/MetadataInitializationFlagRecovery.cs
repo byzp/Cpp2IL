@@ -207,6 +207,40 @@ internal static class MetadataInitializationFlagRecovery
         return null;
     }
 
+    // Initializer calls clobber volatile argument registers. A compiler may
+    // publish the flag, restore a saved incoming argument, then join its fast
+    // path. Discover only that complete private stack restore; leave it in the
+    // native graph with every original initialization effect.
+    private static bool HasPrivateArgumentReload(IReadOnlyList<Instruction> body, int testIndex, int reloadIndex, ulong merge)
+    {
+        if (reloadIndex >= body.Count || body[reloadIndex] is not { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register,
+                Op1Kind: OpKind.Memory, MemoryBase: Register.RSP, MemoryIndex: Register.None } reload
+            || reload.Op0Register.GetSize() != 8 || reload.MemorySize.GetSize() != 8 || reload.NextIP != merge
+            || reload.SegmentPrefix != Register.None) return false;
+        var displacement = 0L; var saved = false; var savedAddress = 0L;
+        for (var index = 0; index < testIndex; index++)
+        {
+            var instruction = body[index];
+            if (instruction.FlowControl != FlowControl.Next || instruction.IsInvalid) return false;
+            if (instruction.Mnemonic == Mnemonic.Push && instruction.Op0Kind == OpKind.Register)
+            { displacement -= 8; continue; }
+            if (instruction.Mnemonic is Mnemonic.Sub or Mnemonic.Add && instruction.Op0Register == Register.RSP
+                && instruction.Op1Kind.IsImmediate())
+            { displacement += instruction.Mnemonic == Mnemonic.Sub ? -(long)instruction.GetImmediate(1) : (long)instruction.GetImmediate(1); continue; }
+            if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == reload.Op0Register.GetFullRegister()) return false;
+            if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == Register.RSP) return false;
+            if (instruction.Mnemonic == Mnemonic.Lea && instruction.MemoryBase == Register.RSP) return false;
+            if (instruction.Op0Kind != OpKind.Memory) continue;
+            if (instruction.MemoryBase != Register.RSP || instruction.MemoryIndex != Register.None) return false;
+            var address = displacement + (long)instruction.MemoryDisplacement64;
+            if (saved && address < savedAddress + 8 && address + instruction.MemorySize.GetSize() > savedAddress) return false;
+            if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op1Kind == OpKind.Register
+                && instruction.Op1Register == reload.Op0Register && instruction.MemorySize.GetSize() == 8)
+            { saved = true; savedAddress = address; }
+        }
+        return saved && savedAddress == displacement + (long)reload.MemoryDisplacement64;
+    }
+
     private static bool IsFlagTestCandidate(Instruction instruction, HashSet<Register> zeroRegs)
     {
         // Standard: cmp byte ptr [rip+flag], 0  OR  cmp byte ptr [rip+flag], zeroReg8
@@ -275,7 +309,8 @@ internal static class MetadataInitializationFlagRecovery
                 && (instruction.Op1Kind.IsImmediate() && instruction.GetImmediate(1) == 1
                     || oneReg != Register.None && instruction.Op1Kind == OpKind.Register && instruction.Op1Register.GetSize() == 1
                         && instruction.Op1Register.GetFullRegister() == oneReg))
-                return called && fenced && !pendingCall && instruction.NextIP == merge ? (flag, slots) : null;
+                return called && fenced && !pendingCall
+                    && (instruction.NextIP == merge || HasPrivateArgumentReload(body, index, current + 1, merge)) ? (flag, slots) : null;
             if (instruction.FlowControl == FlowControl.Call)
             {
                 if (pendingCall || instruction.Op0Kind != OpKind.NearBranch64) return null;

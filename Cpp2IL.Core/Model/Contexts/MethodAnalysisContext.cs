@@ -573,6 +573,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
         DeadCodeEliminator.Run(this);
+        NativeKeyEnumeratorRecovery.Run(this);
         NativeReferenceValueCopies.Run(this);
         NativeNullCheckRecovery.Run(this);
         ThrowHelperRecovery.RecoverLateStackResetRaisers(this);
