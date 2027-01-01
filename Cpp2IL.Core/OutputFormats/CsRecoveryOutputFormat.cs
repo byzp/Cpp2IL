@@ -140,6 +140,9 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
         UseNestedDirectoriesForNamespaces = true,
         ThrowOnAssemblyResolveErrors = false,
         UsingDeclarations = false,
+        // Recovered goto targets can use a cast local outside the condition
+        // that assigned it. Pattern syntax would restrict that local's scope.
+        PatternMatching = false,
         AlwaysUseGlobal = true,
         UsePrimaryConstructorSyntax = false,
         UsePrimaryConstructorSyntaxForNonRecordTypes = false,
