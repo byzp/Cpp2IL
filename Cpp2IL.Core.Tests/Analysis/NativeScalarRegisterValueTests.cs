@@ -71,6 +71,80 @@ public unsafe class NativeScalarRegisterValueTests
         }
     }
 
+    [TestCase("byte", "4438c2", "4138d0")]
+    [TestCase("bool", "4438c2", "4138d0")]
+    [TestCase("word", "664439c2", "664139d0")]
+    [TestCase("color", "4439c2", "4139d0")]
+    [TestCase("long", "4c39c2", "4939d0")]
+    [TestCase("nested-generic", "4c39c2", "4939d0")]
+    public void IntegerFlagsReadScalarPayloadsWithoutNumericConversions(string kind, string forward, string reverse)
+    {
+        RequireNative();
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixture = BuildModel(app, kind);
+        var size = NativeScalarValueLayout.RequireCopy(fixture.Value, 1);
+        foreach (var comparison in new[] { forward, reverse })
+        foreach (var test in new[] { false, true })
+        foreach (var condition in new[] { "94", "92", "98", "90", "9a", "9c" })
+        {
+            var operation = test ? comparison.Replace("38", "84").Replace("39", "85") : comparison;
+            var program = operation + "0f" + condition + "c00fb6c0c3";
+            foreach (var owner in fixture.Module.TopLevelTypes.Where(type => type.Name == "Calls").ToArray())
+                fixture.Module.TopLevelTypes.Remove(owner);
+            Compile(app, fixture.Assembly, fixture.Module, fixture.Value, app.SystemTypes.SystemInt64Type, program);
+            var image = MetadataInitializationFlagRecoveryTests.Serialize(fixture.Assembly);
+            using var cpu = new X86PointerMemoryTests.NativeProgram(Convert.FromHexString(program));
+            var native = Marshal.GetDelegateForFunctionPointer<NativeCall>(cpu.Address);
+            foreach (var binary in new[] { image, NativeScalarStackStorageTests.Recompile(image) })
+            {
+                var method = R.Assembly.Load(binary).GetType("Tests.Calls")!.GetMethod("Run")!;
+                var type = method.GetParameters()[1].ParameterType;
+                var create = (Func<ulong, object>)typeof(NativeScalarRegisterValueTests).GetMethod(nameof(CreateBits), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(type).CreateDelegate(typeof(Func<ulong, object>));
+                var read = (Func<object, ulong>)typeof(NativeScalarRegisterValueTests).GetMethod(nameof(ReadBits), BindingFlags.Static | BindingFlags.NonPublic)!
+                    .MakeGenericMethod(type).CreateDelegate(typeof(Func<object, ulong>));
+                Assert.That(typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))!.MakeGenericMethod(type).Invoke(null, null), Is.EqualTo(size));
+                var mask = size == 8 ? ulong.MaxValue : (1UL << (size * 8)) - 1;
+                var samples = FlagValues(size).ToArray();
+                var right = samples.Take(16).Concat(samples.TakeLast(8)).Distinct().ToArray();
+                foreach (var bits in samples)
+                foreach (var other in right)
+                {
+                    var argument = create(bits);
+                    var expected = native(null, bits, other);
+                    var actual = unchecked((ulong)(long)method.Invoke(null, [R.Pointer.Box(null, typeof(byte*)), argument, other])!);
+                    Assert.That(actual, Is.EqualTo(expected), $"{kind} {program} {bits:X16} {other:X16}");
+                    Assert.That(read(argument), Is.EqualTo(bits & mask));
+                }
+            }
+        }
+    }
+
+    [TestCase("reference")]
+    [TestCase("padding")]
+    [TestCase("byte")]
+    public void IntegerFlagsCannotReadReferencesPaddingOrUndefinedHighRegisterBits(string kind)
+    {
+        var app = TestGameLoader.LoadSimple2019Game();
+        new AsmResolverDllOutputFormatEmpty().BuildAssemblies(app);
+        var fixture = BuildModel(app, kind);
+        Assert.That(() => Compile(app, fixture.Assembly, fixture.Module, fixture.Value, app.SystemTypes.SystemInt64Type,
+            "4c39c20f94c00fb6c0c3"), Throws.TypeOf<DecompilerException>());
+    }
+
+    private static IEnumerable<ulong> FlagValues(int size)
+    {
+        if (size == 1) return Enumerable.Range(0, 256).Select(value => (ulong)value);
+        var mask = size == 8 ? ulong.MaxValue : (1UL << (size * 8)) - 1;
+        var values = new List<ulong> { 0, 1, 2, mask, mask - 1, mask >> 1, (mask >> 1) + 1,
+            0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff };
+        for (var bit = 0; bit < size * 8; bit++) { values.Add(1UL << bit); values.Add(~(1UL << bit)); }
+        var random = new Random(3817);
+        for (var sample = 0; sample < 128; sample++) values.Add(unchecked((ulong)random.NextInt64()));
+        return values.Select(value => value & mask).Distinct();
+    }
+
     [Test]
     public void LargerValueParametersReadTheirAddressedFieldsBeforeArithmetic()
     {

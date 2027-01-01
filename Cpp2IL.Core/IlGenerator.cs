@@ -2214,8 +2214,8 @@ public static class IlGenerator
             return local;
         }
         var a = Temporary(); var b = Temporary();
-        LoadIntegerBits(left, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, a);
-        LoadIntegerBits(right, method, locals, writeLine); Normalize(); il.Add(CilOpCodes.Stloc, b);
+        Load(left); il.Add(CilOpCodes.Stloc, a);
+        Load(right); il.Add(CilOpCodes.Stloc, b);
         if (flag == IntegerFlag.Carry)
         {
             il.Add(CilOpCodes.Ldloc, a); il.Add(CilOpCodes.Ldloc, b); il.Add(CilOpCodes.Clt_Un);
@@ -2257,6 +2257,14 @@ public static class IlGenerator
                 break;
         }
 
+        void Load(IOperand operand)
+        {
+            // CMP/TEST consume physical register bits. A scalar aggregate
+            // must pass the same layout and defined-byte proof as extraction.
+            if (!TryLoadScalarRegisterBits(operand, width, method, locals, writeLine))
+                LoadIntegerBits(operand, method, locals, writeLine);
+            Normalize();
+        }
         void Normalize()
         {
             if (width != 64)
