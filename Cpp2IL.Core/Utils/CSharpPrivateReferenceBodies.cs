@@ -27,10 +27,24 @@ internal static class CSharpPrivateReferenceBodies
         {
             if (method.CilMethodBody is not { ExceptionHandlers.Count: 0 } body || method.Signature == null || method.Name == ".ctor"
                 || method.Signature.GenericParameterCount != 0 || method.DeclaringType!.GenericParameters.Count != 0) continue;
-            var hidden = body.LocalVariables.Select(local => Resolve(local.VariableType))
-                .Concat(body.Instructions.Select(instruction => instruction.Operand is ITypeDescriptor type ? Resolve(type) : null))
+            var hidden = body.LocalVariables.SelectMany(local => Types(local.VariableType))
+                .Concat(body.Instructions.SelectMany(instruction => instruction.Operand switch
+                {
+                    // Unrelated static fields must keep compiler delegate-cache patterns intact.
+                    IFieldDescriptor field => (instruction.OpCode.Code is CilCode.Ldfld or CilCode.Stfld or CilCode.Ldflda
+                        ? Types(field.DeclaringType) : []).Concat(Types(field.Signature?.FieldType)),
+                    MethodSpecification specification => Types(specification.Method?.DeclaringType)
+                        .Concat(Types(specification.Method?.Signature?.ReturnType))
+                        .Concat(specification.Method?.Signature?.ParameterTypes.SelectMany(Types) ?? [])
+                        .Concat(specification.Signature?.TypeArguments.SelectMany(Types) ?? []),
+                    IMethodDescriptor called => Types(called.DeclaringType).Concat(Types(called.Signature?.ReturnType))
+                        .Concat(called.Signature?.ParameterTypes.SelectMany(Types) ?? []),
+                    ITypeDescriptor type => Types(type),
+                    _ => [],
+                })).Select(Resolve)
                 .OfType<TypeDefinition>().Where(type => Private(type, method.DeclaringType)).Distinct().ToArray();
-            if (hidden.Length == 0 || hidden.Any(type => type.GenericParameters.Count != 0 || type.BaseType?.FullName is "System.ValueType" or "System.Enum")) continue;
+            if (hidden.Length == 0 || hidden.Any(type => Parents(type).Any(parent => parent.GenericParameters.Count != 0)
+                || type.BaseType?.FullName is "System.ValueType" or "System.Enum")) continue;
             bool Erased(TypeSignature type) => hidden.Any(target => SignatureComparer.Default.Equals(type, target));
             bool Mention(TypeSignature type) => hidden.Any(target => type.FullName.Contains(target.FullName));
             bool Supported(TypeSignature type) => !Mention(type) || Erased(type);
@@ -75,7 +89,7 @@ internal static class CSharpPrivateReferenceBodies
                     var address = opcode.Code is CilCode.Ldflda or CilCode.Ldsflda;
                     var result = write ? storage.CorLibTypeFactory.Void : address ? new ByReferenceTypeSignature(Import(signature)) : Import(signature);
                     var arguments = new List<TypeSignature>(); if (instance) arguments.Add(storage.CorLibTypeFactory.Object); if (write) arguments.Add(Import(signature));
-                    var bridge = Bridge("field\0" + opcode.Code + "\0" + Scope(field.DeclaringType!) + "\0" + field.FullName, result, arguments, (il, parameters) =>
+                    var bridge = Bridge("field\0" + opcode.Code + "\0" + Scope(field.DeclaringType!) + "\0" + field.FullName + "\0" + Scope(signature), result, arguments, (il, parameters) =>
                     {
                         var index = 0;
                         if (instance) { il.Add(CilOpCodes.Ldarg, parameters.GetBySignatureIndex(index++)); il.Add(CilOpCodes.Castclass, storage.DefaultImporter.ImportType(owner)); }
@@ -118,7 +132,8 @@ internal static class CSharpPrivateReferenceBodies
                         var result = opcode == CilOpCodes.Newobj ? Import(owner.ToTypeSignature(false)) : Import(signature.ReturnType);
                         var arguments = new List<TypeSignature>(); if (instance) arguments.Add(storage.CorLibTypeFactory.Object);
                         arguments.AddRange(signature.ParameterTypes.Select(Import));
-                        var bridge = Bridge("method\0" + opcode.Code + "\0" + Scope(called.DeclaringType!) + "\0" + called.FullName, result, arguments, (il, parameters) =>
+                        var bridge = Bridge("method\0" + opcode.Code + "\0" + Scope(called.DeclaringType!) + "\0" + called.FullName
+                            + "\0" + Scope(signature.ReturnType) + "\0" + string.Join("\0", signature.ParameterTypes.Select(Scope)), result, arguments, (il, parameters) =>
                         {
                             var index = 0;
                             if (instance) { il.Add(CilOpCodes.Ldarg, parameters.GetBySignatureIndex(index++)); il.Add(CilOpCodes.Castclass, storage.DefaultImporter.ImportType(owner)); }
@@ -200,7 +215,15 @@ internal static class CSharpPrivateReferenceBodies
 
             MethodDefinition Bridge(string key, TypeSignature result, IEnumerable<TypeSignature> arguments, Action<CilInstructionCollection, ParameterCollection> emit, TypeDefinition owner)
             {
-                if (bridges.TryGetValue(key, out var existing)) return existing;
+                var parameters = arguments.ToArray();
+                var signature = MethodSignature.CreateStatic(result, parameters);
+                key += "\0" + Scope(result) + "\0" + string.Join("\0", parameters.Select(Scope));
+                if (bridges.TryGetValue(key, out var existing))
+                {
+                    if (!SignatureComparer.Default.Equals(existing.Signature, signature))
+                        throw new InvalidOperationException("Private reference bridge signature collision.");
+                    return existing;
+                }
                 var helper = storage.GetAllTypes().SingleOrDefault(type => type.FullName == HelperType);
                 if (helper == null)
                 {
@@ -208,17 +231,39 @@ internal static class CSharpPrivateReferenceBodies
                         | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit, storage.CorLibTypeFactory.Object.Type); storage.TopLevelTypes.Add(helper);
                 }
                 var name = CSharpExistingObjectConstructors.BridgeName(key, []);
-                var bridge = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static, MethodSignature.CreateStatic(result, arguments));
+                var bridge = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static, signature);
                 helper.Methods.Add(bridge); bridge.CilMethodBody = new CilMethodBody(); emit(bridge.CilMethodBody.Instructions, bridge.Parameters);
                 FrameworkMethodAccessors.AllowAccess(storage, owner.DeclaringModule!.Assembly!.Name!); bridges.Add(key, bridge); return bridge;
             }
         }
         TypeDefinition? Resolve(ITypeDescriptor? type) => type == null ? null : declarations[type.FullName].SingleOrDefault(candidate => SignatureComparer.Default.Equals(type, candidate));
+        IEnumerable<ITypeDescriptor> Types(ITypeDescriptor? type)
+        {
+            if (type == null) yield break;
+            yield return type;
+            if (type is TypeSpecification specification)
+                foreach (var item in Types(specification.Signature)) yield return item;
+            if (type is GenericInstanceTypeSignature generic)
+            {
+                foreach (var item in Types(generic.GenericType)) yield return item;
+                foreach (var argument in generic.TypeArguments)
+                    foreach (var item in Types(argument)) yield return item;
+            }
+            if (type is TypeSpecificationSignature wrapper)
+                foreach (var item in Types(wrapper.BaseType)) yield return item;
+        }
     }
 
     private static bool Reference(TypeSignature type) => type.ElementType is ElementType.Object or ElementType.String or ElementType.Class or ElementType.Array or ElementType.SzArray
         || type is GenericInstanceTypeSignature { IsValueType: false };
-    private static string Scope(ITypeDescriptor type) => type.Scope?.GetAssembly()?.FullName + "\0" + type.FullName;
+    private static string Scope(ITypeDescriptor? type) => type switch
+    {
+        null => "null",
+        TypeSpecification specification => Scope(specification.Signature),
+        GenericInstanceTypeSignature generic => Scope(generic.GenericType) + "\0<" + string.Join("\0", generic.TypeArguments.Select(Scope)) + ">",
+        TypeSpecificationSignature wrapper => wrapper.ElementType + "\0" + wrapper.FullName + "\0" + Scope(wrapper.BaseType),
+        _ => type.Scope?.GetAssembly()?.FullName + "\0" + type.FullName,
+    };
     private static CilLocalVariable? Local(CilInstruction instruction, CilMethodBody body) => instruction.Operand as CilLocalVariable
         ?? (instruction.OpCode.Code switch { CilCode.Ldloc_0 or CilCode.Stloc_0 => 0, CilCode.Ldloc_1 or CilCode.Stloc_1 => 1, CilCode.Ldloc_2 or CilCode.Stloc_2 => 2, CilCode.Ldloc_3 or CilCode.Stloc_3 => 3, _ => -1 } is var index
             && index >= 0 && index < body.LocalVariables.Count ? body.LocalVariables[index] : null);
@@ -227,6 +272,6 @@ internal static class CSharpPrivateReferenceBodies
         for (var current = type; current != null; current = current.DeclaringType)
             if (current.IsNestedPrivate && !Parents(caller).Contains(current.DeclaringType)) return true;
         return false;
-        static IEnumerable<TypeDefinition> Parents(TypeDefinition type) { for (var current = type; current != null; current = current.DeclaringType) yield return current; }
     }
+    private static IEnumerable<TypeDefinition> Parents(TypeDefinition type) { for (var current = type; current != null; current = current.DeclaringType) yield return current; }
 }

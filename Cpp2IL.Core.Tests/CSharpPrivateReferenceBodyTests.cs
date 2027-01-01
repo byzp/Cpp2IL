@@ -53,6 +53,104 @@ public class CSharpPrivateReferenceBodyTests
         public class Calls {}
         """;
 
+    private const string ChainedSource = """
+        public static class Records { public static int Trace; public static object Published; }
+        public class Owner {
+            private class A {
+                public B Next;
+                public B Read() { Records.Trace++; return Next; }
+            }
+            private class B { public int Value; }
+            public static object Create(bool empty) { return new A { Next = empty ? null : new B { Value = 11 } }; }
+            public static int Both(object candidate, int value) {
+                A first = (A)candidate;
+                B next = first.Next;
+                next.Value = value;
+                Records.Published = next;
+                return next.Value;
+            }
+            public static object Single(object candidate) {
+                A first = (A)candidate;
+                object next = first.Next;
+                return next;
+            }
+        }
+        public class Calls {}
+        """;
+
+    [TestCase("field", "success")]
+    [TestCase("field", "null")]
+    [TestCase("field", "wrong type")]
+    [TestCase("field", "empty")]
+    [TestCase("method", "success")]
+    [TestCase("method", "null")]
+    [TestCase("method", "wrong type")]
+    [TestCase("method", "empty")]
+    public void ReferencedPrivateTypesAndBridgeSignaturesDoNotDependOnCallerOrder(string member, string mode)
+    {
+        var source = member == "field" ? ChainedSource : ChainedSource.Replace("first.Next", "first.Read()", StringComparison.Ordinal);
+        var bytes = Compile(source);
+        string[]? expectedBridges = null;
+        foreach (var reverse in new[] { false, true })
+        {
+            var module = ModuleDefinition.FromBytes(bytes); var owner = module.GetAllTypes().Single(type => type.Name == "Owner");
+            var calls = module.GetAllTypes().Single(type => type.Name == "Calls");
+            var privateTypes = owner.NestedTypes.Select(type => type.FullName).ToArray();
+            var methods = new[] { "Both", "Single" }.Select(name => owner.Methods.Single(method => method.Name == name)).ToArray();
+            foreach (var method in reverse ? methods.Reverse() : methods) { owner.Methods.Remove(method); calls.Methods.Add(method); }
+            var single = methods.Single(method => method.Name == "Single");
+            Assert.That(single.CilMethodBody!.LocalVariables.Any(local => local.VariableType.FullName == owner.NestedTypes.Single(type => type.Name == "B").FullName), Is.False);
+            FrameworkMethodAccessors.AllowAccess(module, module.Assembly!.Name!);
+            var original = Image(module); var bodies = owner.NestedTypes.SelectMany(type => type.Methods).ToDictionary(method => method.FullName, Body);
+            var storage = Storage(module); var report = new List<string>(); CSharpPrivateReferenceBodies.Restore([module, storage], storage, report);
+            Assert.That(report, Has.Count.EqualTo(2), string.Join("\n", report));
+            Assert.That(report.All(line => line.Contains("represented exact", StringComparison.Ordinal)), Is.True, string.Join("\n", report));
+            foreach (var type in owner.NestedTypes)
+            {
+                Assert.That(type.IsNestedPrivate, Is.True);
+                foreach (var method in type.Methods) Assert.That(Body(method), Is.EqualTo(bodies[method.FullName]));
+            }
+            var bridges = storage.GetAllTypes().Single(type => type.FullName == CSharpPrivateReferenceBodies.HelperType).Methods;
+            var signatures = bridges.Select(method => method.FullName + "\n" + Body(method)).Order(StringComparer.Ordinal).ToArray();
+            if (expectedBridges == null) expectedBridges = signatures; else Assert.That(signatures, Is.EqualTo(expectedBridges));
+            Assert.That(bridges.Any(method => privateTypes.Contains(method.Signature!.ReturnType.FullName)), Is.False);
+            var read = bridges.Where(method => method.CilMethodBody!.Instructions.Any(instruction => member == "field"
+                ? instruction.Operand is IFieldDescriptor field && field.Name == "Next"
+                : instruction.Operand is IMethodDescriptor called && called.Name == "Read")).ToArray();
+            Assert.That(read, Has.Length.EqualTo(1)); Assert.That(read[0].Signature!.ReturnType.FullName, Is.EqualTo("System.Object"));
+            var reference = Image(storage); var restored = Image(module); var rebuilt = Compile(Decompile(module, reference), reference, module.Assembly!.Name!);
+            var outcomes = new List<(int Trace, int? Value, int? Result, bool Identity, bool Published, Type? SingleError, Type? BothError)>();
+            foreach (var image in new[] { original, restored, rebuilt })
+            {
+                var loader = new AssemblyLoadContext(Guid.NewGuid().ToString("N"), true);
+                try
+                {
+                    var library = loader.LoadFromStream(new MemoryStream(reference)); loader.Resolving += (_, name) => name.Name == storage.Assembly!.Name ? library : null;
+                    var loaded = loader.LoadFromStream(new MemoryStream(image)); var records = loaded.GetType("Records")!;
+                    var target = loaded.GetType("Calls")!;
+                    var candidate = mode == "null" ? null : mode == "wrong type" ? new object() : loaded.GetType("Owner")!.GetMethod("Create")!.Invoke(null, [mode == "empty"]);
+                    object? first = null, last = null; int? result = null; Type? singleError = null, bothError = null;
+                    try { first = target.GetMethod("Single")!.Invoke(null, [candidate]); }
+                    catch (TargetInvocationException error) { singleError = error.InnerException!.GetType(); }
+                    try { result = (int)target.GetMethod("Both")!.Invoke(null, [candidate, 23])!; }
+                    catch (TargetInvocationException error) { bothError = error.InnerException!.GetType(); }
+                    try { last = target.GetMethod("Single")!.Invoke(null, [candidate]); }
+                    catch (TargetInvocationException error) { Assert.That(error.InnerException!.GetType(), Is.EqualTo(singleError)); }
+                    outcomes.Add(((int)records.GetField("Trace")!.GetValue(null)!, first == null ? null : (int?)first.GetType().GetField("Value")!.GetValue(first), result,
+                        ReferenceEquals(first, last), ReferenceEquals(first, records.GetField("Published")!.GetValue(null)), singleError, bothError));
+                }
+                finally { loader.Unload(); }
+            }
+            foreach (var outcome in outcomes.Skip(1)) Assert.That(outcome, Is.EqualTo(outcomes[0]));
+            Assert.That(outcomes[0].Identity, Is.True);
+            Assert.That(outcomes[0].Trace, Is.EqualTo(member == "method" && mode is "success" or "empty" ? 3 : 0));
+            if (mode == "success") { Assert.That(outcomes[0].Result, Is.EqualTo(23)); Assert.That(outcomes[0].Value, Is.EqualTo(23)); Assert.That(outcomes[0].Published, Is.True); }
+            if (mode == "null") { Assert.That(outcomes[0].SingleError, Is.EqualTo(typeof(NullReferenceException))); Assert.That(outcomes[0].BothError, Is.EqualTo(typeof(NullReferenceException))); }
+            if (mode == "wrong type") { Assert.That(outcomes[0].SingleError, Is.EqualTo(typeof(InvalidCastException))); Assert.That(outcomes[0].BothError, Is.EqualTo(typeof(InvalidCastException))); }
+            if (mode == "empty") { Assert.That(outcomes[0].SingleError, Is.Null); Assert.That(outcomes[0].BothError, Is.EqualTo(typeof(NullReferenceException))); }
+        }
+    }
+
     [TestCase("success")]
     [TestCase("null")]
     [TestCase("wrong type")]
@@ -108,11 +206,22 @@ public class CSharpPrivateReferenceBodyTests
     [TestCase("value type")]
     [TestCase("private signature")]
     [TestCase("private array")]
+    [TestCase("private generic local")]
+    [TestCase("generic declaring type")]
+    [TestCase("private generic argument")]
     [TestCase("volatile prefix")]
     [TestCase("caller inspection")]
     public void UnprovenPrivateOperationsKeepTheirOriginalBodyAndLocalTypes(string reason)
     {
-        var module = ModuleDefinition.FromBytes(Compile(Source)); var owner = module.GetAllTypes().Single(type => type.Name == "Owner"); var hidden = owner.NestedTypes.Single(type => type.Name == "Hidden");
+        var source = Source;
+        if (reason == "private generic local") source = source.Replace("public static object Create()", "private class Container<T> {} public static object Create()", StringComparison.Ordinal)
+            .Replace("object identity =", "Container<int> other = null; Records.Published = other; object identity =", StringComparison.Ordinal);
+        if (reason == "generic declaring type") source = source.Replace("public static object Create()", "private class Container<T> { public class Inner {} } public static object Create()", StringComparison.Ordinal)
+            .Replace("object identity =", "Container<int>.Inner other = null; Records.Published = other; object identity =", StringComparison.Ordinal);
+        if (reason == "private generic argument") source = source.Replace("public static object Create()", "private class Container<T> { public class Inner {} } public static object Create()", StringComparison.Ordinal)
+            .Replace("public static T Identity<T>", "public static object Marker<T>(object value) { return value; } public static T Identity<T>", StringComparison.Ordinal)
+            .Replace("object identity =", "PublicApi.Marker<Container<int>.Inner>(null); object identity =", StringComparison.Ordinal);
+        var module = ModuleDefinition.FromBytes(Compile(source)); var owner = module.GetAllTypes().Single(type => type.Name == "Owner"); var hidden = owner.NestedTypes.Single(type => type.Name == "Hidden");
         var calls = module.GetAllTypes().Single(type => type.Name == "Calls"); var run = owner.Methods.Single(method => method.Name == "Run"); owner.Methods.Remove(run); calls.Methods.Add(run);
         if (reason == "visible type") hidden.IsNestedPublic = true;
         if (reason == "value type") hidden.BaseType = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "ValueType");
