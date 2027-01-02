@@ -1820,7 +1820,6 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             var quotient = new ISIL.Register(null, "TEMP_DIV_QUOTIENT");
             var remainder = new ISIL.Register(null, "TEMP_DIV_REMAINDER");
             var product = new ISIL.Register(null, "TEMP_DIV_PRODUCT");
-            var mask = width == 64 ? -1L : (1L << width) - 1;
             // Snapshot both halves and the divisor before changing either
             // output, including AL/AH, AX/DX and aliased divisor registers.
             Add(instruction.IP, ISIL.OpCode.Move, low, accumulator);
@@ -1831,9 +1830,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 Add(instruction.IP, ISIL.OpCode.ShiftRight, divisor, divisor, Imm(8));
             if (width != 64)
             {
-                Add(instruction.IP, ISIL.OpCode.And, low, low, Imm(mask));
-                Add(instruction.IP, ISIL.OpCode.And, high, high, Imm(mask));
-                Add(instruction.IP, ISIL.OpCode.And, divisor, divisor, Imm(mask));
+                // Read only the defined dividend/divisor bits. An untyped
+                // AND can otherwise consume undefined aggregate padding or
+                // narrow argument high bits before division sees its width.
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, low, low, Imm(width), Imm(0), Imm(0));
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, high, high, Imm(width), Imm(0), Imm(0));
+                Add(instruction.IP, ISIL.OpCode.IntegerExtract, divisor, divisor, Imm(width), Imm(0), Imm(0));
             }
             Add(instruction.IP, signed ? ISIL.OpCode.DivideWideSigned : ISIL.OpCode.DivideWideUnsigned,
                 quotient, low, high, divisor, Imm(width));

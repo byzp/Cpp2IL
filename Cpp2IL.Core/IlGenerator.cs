@@ -1130,14 +1130,22 @@ public static class IlGenerator
 
             case OpCode.DivideWideUnsigned:
             case OpCode.DivideWideSigned:
-                for (var operand = 1; operand <= 3; operand++)
-                {
-                    LoadOperand(instruction.Operands[operand], method, locals, writeLine);
-                    instructions.Add(CilOpCodes.Conv_U8);
-                }
                 var divisionWidth = (int)((Immediate)instruction.Operands[4]).Value;
                 if (divisionWidth is not (8 or 16 or 32 or 64))
                     throw new DecompilerException("Invalid double-width integer division width");
+                for (var operand = 1; operand <= 3; operand++)
+                {
+                    // DIV/IDIV consume the dividend and divisor register bits,
+                    // including values carried by a small native aggregate.
+                    var source = instruction.Operands[operand];
+                    if (!TryLoadScalarRegisterBits(source, divisionWidth, method, locals, writeLine))
+                    {
+                        if (DestinationType(source) is { } sourceType && !IsNativeIntegerType(sourceType))
+                            throw new DecompilerException("Cannot prove native integer division operand bits");
+                        LoadIntegerBits(source, method, locals, writeLine);
+                    }
+                    instructions.Add(CilOpCodes.Conv_U8);
+                }
                 instructions.Add(CilOpCodes.Ldc_I4, divisionWidth);
                 instructions.Add(CilOpCodes.Call, IntegerDivisionEmitter.GetMethod(module, instruction.OpCode == OpCode.DivideWideSigned));
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
@@ -2072,9 +2080,11 @@ public static class IlGenerator
     }
 
     private static bool IsNativeIntegerValue(IOperand operand) => operand is Immediate
-        || operand is LocalVariable { Type: { } type } && (type is PointerTypeAnalysisContext || type.IsEnumType
-            || type.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
-                or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr");
+        || operand is LocalVariable { Type: { } type } && IsNativeIntegerType(type);
+
+    private static bool IsNativeIntegerType(TypeAnalysisContext type) => type is PointerTypeAnalysisContext || type.IsEnumType
+        || type.FullName is "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16"
+            or "System.Char" or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
 
     private static bool IsNativeScalarAggregate(IOperand operand) => DestinationType(operand) is
         { IsValueType: true, IsEnumType: false } value && NativeScalarValueLayout.Width(value) == null
