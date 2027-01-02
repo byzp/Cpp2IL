@@ -75,6 +75,8 @@ public class StackAnalyzer
             NativeStackWideSpills.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
             NativeScalarStackStorage.Bind(method, analyzer._instructionState.ToDictionary(pair => pair.Key, pair => pair.Value.Size));
         }
+        NativeAddressedValueArguments.Capture(method,
+            instruction => analyzer._instructionState.TryGetValue(instruction, out var state) ? state.Size : null);
         ReplaceStackWithRegisters(method);
 
         graph.RemoveNops();

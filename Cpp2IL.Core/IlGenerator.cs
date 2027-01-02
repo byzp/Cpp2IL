@@ -49,6 +49,7 @@ public static class IlGenerator
             GenerationDiagnostics.Remove(definition);
             return;
         }
+        NativeAddressedValueArguments.Recover(context);
         NativeScalarStackStorage.VerifyInitialized(context);
         if (NativeReturnBufferMethods.UsesBuffer(context)) NativeReturnBufferMethods.Generate(context, definition);
         else GenerateIlDirect(context, definition);
