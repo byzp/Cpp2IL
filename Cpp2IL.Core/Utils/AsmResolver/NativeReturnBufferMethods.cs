@@ -55,12 +55,23 @@ internal static class NativeReturnBufferMethods
 
     internal static IMethodDescriptor GetDescriptor(MethodAnalysisContext method)
     {
-        if (method is not ConcreteGenericMethodAnalysisContext concrete) return GetDefinition(method);
+        if (method is not ConcreteGenericMethodAnalysisContext concrete) return SelfDescriptor(GetDefinition(method));
         var definition = GetDefinition(concrete.BaseMethodContext);
         var reference = new MemberReference(concrete.TypeGenericParameters.Count == 0 ? definition.DeclaringType
             : concrete.DeclaringType!.ToTypeSignature().ToTypeDefOrRef(), definition.Name, definition.Signature);
         return concrete.MethodGenericParameters.Count == 0 ? reference
             : reference.MakeGenericInstanceMethod(concrete.MethodGenericParameters.Select(type => type.ToTypeSignature()));
+    }
+
+    private static IMethodDefOrRef SelfDescriptor(MethodDefinition definition)
+    {
+        var owner = definition.DeclaringType!;
+        if (owner.GenericParameters.Count == 0) return definition;
+        // A call within a generic owner still needs that owner's type arguments.
+        // A bare MethodDef makes the decompiler target the unbound definition.
+        var receiver = new GenericInstanceTypeSignature(owner, owner.IsValueType,
+            owner.GenericParameters.Select((_, index) => new GenericParameterSignature(GenericParameterType.Type, index)));
+        return new MemberReference(receiver.ToTypeDefOrRef(), definition.Name, definition.Signature);
     }
 
     internal static void Prepare(ApplicationAnalysisContext app, Func<MethodDefinition, bool> shouldRecover)
@@ -144,8 +155,8 @@ internal static class NativeReturnBufferMethods
         if (original.Signature.HasThis) il.Add(CilOpCodes.Ldarg_0);
         il.Add(CilOpCodes.Ldloca, value);
         foreach (var parameter in original.Parameters.Where(parameter => !ReferenceEquals(parameter, original.Parameters.ThisParameter))) il.Add(CilOpCodes.Ldarg, parameter);
-        IMethodDescriptor target = native;
-        if (method.GenericParameters.Count != 0) target = native.MakeGenericInstanceMethod(method.GenericParameters.Select(parameter => parameter.ToTypeSignature()));
+        IMethodDescriptor target = SelfDescriptor(native);
+        if (method.GenericParameters.Count != 0) target = ((IMethodDefOrRef)target).MakeGenericInstanceMethod(method.GenericParameters.Select(parameter => parameter.ToTypeSignature()));
         var explicitDeclaration = method.Overrides.FirstOrDefault(declaration => declaration.Name != method.Name
             && (declaration is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext : declaration).GetExtraData<MethodDefinition>(Key) != null);
         if (explicitDeclaration != null)
