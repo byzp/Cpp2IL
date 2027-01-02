@@ -3,6 +3,7 @@ using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -20,11 +21,14 @@ namespace Cpp2IL.Core.Analysis;
 /// </summary>
 public static class DeadCodeEliminator
 {
-    public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!);
+    public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!, method.AppContext.Binary);
+
+    public static void Run(ISILControlFlowGraph cfg) => Run(cfg, null);
 
     // O(N) worklist DCE for SSA form, plus unread local-storage store removal and pure cycle cleanup.
-    public static void Run(ISILControlFlowGraph cfg)
+    internal static void Run(ISILControlFlowGraph cfg, Il2CppBinary? binary)
     {
+        bool CanFault(IOperand operand) => MayFault(operand, binary);
         var changed = true;
         while (changed)
         {
@@ -62,7 +66,7 @@ public static class DeadCodeEliminator
                 {
                     var instruction = insns[ii];
                     if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsLocalStorage: true, Base: LocalVariable storage }, var value] }
-                        && !readStorage.Contains(storage.Register.Name) && !MayFault(value))
+                        && !readStorage.Contains(storage.Register.Name) && !CanFault(value))
                     {
                         instruction.OpCode = OpCode.Nop;
                         instruction.SetOperands();
@@ -96,7 +100,7 @@ public static class DeadCodeEliminator
                             defOf.Remove(destination);
                             multiDef.Add(destination);
                         }
-                        else if (IsRemovable(instruction.OpCode) && !instruction.Operands.Any(MayFault))
+                        else if (IsRemovable(instruction.OpCode) && !instruction.Operands.Any(CanFault))
                         {
                             defOf[destination] = instruction;
                         }
@@ -145,15 +149,18 @@ public static class DeadCodeEliminator
                 }
             }
 
-            changed |= RemoveUnusedCycles(cfg);
+            changed |= RemoveUnusedCycles(cfg, binary);
         }
     }
 
-    public static void RunPostSsa(MethodAnalysisContext method) => RunPostSsa(method.ControlFlowGraph!);
+    public static void RunPostSsa(MethodAnalysisContext method) => RunPostSsa(method.ControlFlowGraph!, method.AppContext.Binary);
+
+    public static void RunPostSsa(ISILControlFlowGraph cfg) => RunPostSsa(cfg, null);
 
     // Bitset backward liveness DCE for post-SSA graphs.
-    public static void RunPostSsa(ISILControlFlowGraph cfg)
+    internal static void RunPostSsa(ISILControlFlowGraph cfg, Il2CppBinary? binary)
     {
+        bool CanFault(IOperand operand) => MayFault(operand, binary);
         var blocks = cfg.Blocks;
         var blockCount = blocks.Count;
         if (blockCount == 0)
@@ -296,7 +303,7 @@ public static class DeadCodeEliminator
                         continue;
 
                     var destination = instruction.Destination as LocalVariable;
-                    if (destination != null && IsRemovable(instruction.OpCode) && !instruction.Operands.Any(MayFault))
+                    if (destination != null && IsRemovable(instruction.OpCode) && !instruction.Operands.Any(CanFault))
                     {
                         var isLive = localToId.TryGetValue(destination, out var destId)
                             && (scratch[destId >> 6] & (1UL << (destId & 63))) != 0;
@@ -323,8 +330,9 @@ public static class DeadCodeEliminator
         }
     }
 
-    private static bool RemoveUnusedCycles(ISILControlFlowGraph cfg)
+    private static bool RemoveUnusedCycles(ISILControlFlowGraph cfg, Il2CppBinary? binary)
     {
+        bool CanFault(IOperand operand) => MayFault(operand, binary);
         var instructions = cfg.Blocks.SelectMany(block => block.Instructions).Where(instruction => instruction.OpCode != OpCode.Nop).ToArray();
         var definitions = new Dictionary<LocalVariable, List<Instruction>>();
         var live = new HashSet<Instruction>();
@@ -338,7 +346,7 @@ public static class DeadCodeEliminator
             }
             // Keep every effect, potentially faulting operand and control-flow
             // operation, then keep all definitions supplying their actual reads.
-            if (!IsRemovable(instruction.OpCode) || instruction.Destination is not LocalVariable || instruction.Operands.Any(MayFault))
+            if (!IsRemovable(instruction.OpCode) || instruction.Destination is not LocalVariable || instruction.Operands.Any(CanFault))
             { live.Add(instruction); pending.Enqueue(instruction); }
         }
         while (pending.Count != 0)
@@ -406,12 +414,17 @@ public static class DeadCodeEliminator
 
     // Loads and managed addresses can throw even if their result is unused.
     // Static field loads can also run a type initializer. Keep them in order.
-    internal static bool MayFault(IOperand operand) => operand switch
+    internal static bool MayFault(IOperand operand) => MayFault(operand, null);
+
+    private static bool MayFault(IOperand operand, Il2CppBinary? binary) => operand switch
     {
         MemoryOperand { IsLocalStorage: true } => false,
+        // A complete aligned read from immutable image bytes cannot fault or
+        // observe a runtime write. Keep every live read and all unproven loads.
+        MemoryOperand memory when binary != null && NativeReadOnlyValueConstants.TryRead(memory, binary, out _) => false,
         AddressOf { Target: MemoryOperand { Base: LocalVariable { Register.IsStorage: true }, Index: null, Scale: 0 } } => false,
         MemoryOperand or FieldReference or ArrayAccess or ArrayLength => true,
-        AddressOf address => MayFault(address.Target),
+        AddressOf address => MayFault(address.Target, binary),
         _ => false,
     };
 

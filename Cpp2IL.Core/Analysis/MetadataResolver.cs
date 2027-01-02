@@ -2146,11 +2146,26 @@ public static class MetadataResolver
         {
             var containing = new List<FieldAnalysisContext>();
             for (var candidate = owner; candidate != null; candidate = candidate.BaseType)
+            {
+                if (staticOwner == null && candidate is GenericInstanceTypeAnalysisContext genericBase)
+                {
+                    // A non-generic derived type can inherit its value storage
+                    // from a closed generic base. Its context has no copied
+                    // field list; use the complete instantiated native layout.
+                    if (!MetadataValueProof.IsClosedClassToken(genericBase)
+                        || !GenericInstanceFieldLayout.TryCollectFieldsInRange(genericBase, offset, offset + 1, out var inherited))
+                        return null;
+                    containing.AddRange(inherited.Where(entry => entry.Offset < offset
+                        && entry.Field.FieldType.IsValueType && NativeScalarValueLayout.Width(entry.Field.FieldType) == null
+                        && entry.Size is > 0 and <= 4096 && offset - entry.Offset < entry.Size).Select(entry => entry.Field));
+                    break;
+                }
                 containing.AddRange(candidate.Fields.Where(member => member.IsStatic == (staticOwner != null)
                     && (member.Attributes & FieldAttributes.Literal) == 0 && member.Offset >= 0 && member.Offset < offset
                     && member.FieldType.IsValueType && NativeScalarValueLayout.Width(member.FieldType) == null
                     && TypeSizes.UnboxedSize(member.FieldType, owner.AppContext.Binary.PointerSizeBytes) is > 0 and <= 4096
                     && offset - member.Offset < TypeSizes.UnboxedSize(member.FieldType, owner.AppContext.Binary.PointerSizeBytes)));
+            }
             if (containing.Count == 1) field = containing[0];
         }
         else if (field == null && allowInterior && staticOwner == null

@@ -128,6 +128,21 @@ public class PeImageMemoryTests
         Assert.That(Cpp2IL.Core.Analysis.NativeReadOnlyValueConstants.TryRead(memory, pe, out var bytes), Is.EqualTo(expected));
         if (expected) Assert.That(bytes, Is.EqualTo(Enumerable.Repeat((byte)0xa5, 16).ToArray()));
         else Assert.That(bytes, Is.Empty);
+        foreach (var postSsa in new[] { false, true })
+        {
+            var value = new Cpp2IL.Core.ISIL.LocalVariable("unused", new Cpp2IL.Core.ISIL.Register(null, "unused"));
+            var load = new Cpp2IL.Core.ISIL.Instruction(0, Cpp2IL.Core.ISIL.OpCode.Move, value, memory);
+            var graph = new Cpp2IL.Core.Graphs.ISILControlFlowGraph([load, new(1, Cpp2IL.Core.ISIL.OpCode.Return)]);
+            if (postSsa) Cpp2IL.Core.Analysis.DeadCodeEliminator.RunPostSsa(graph, pe);
+            else Cpp2IL.Core.Analysis.DeadCodeEliminator.Run(graph, pe);
+            Assert.That(load.OpCode == Cpp2IL.Core.ISIL.OpCode.Nop, Is.EqualTo(expected));
+
+            load = new Cpp2IL.Core.ISIL.Instruction(0, Cpp2IL.Core.ISIL.OpCode.Move, value, memory);
+            graph = new Cpp2IL.Core.Graphs.ISILControlFlowGraph([load, new(1, Cpp2IL.Core.ISIL.OpCode.Return, value)]);
+            if (postSsa) Cpp2IL.Core.Analysis.DeadCodeEliminator.RunPostSsa(graph, pe);
+            else Cpp2IL.Core.Analysis.DeadCodeEliminator.Run(graph, pe);
+            Assert.That(load.OpCode, Is.EqualTo(Cpp2IL.Core.ISIL.OpCode.Move), "live constants remain at their original native read");
+        }
     }
     [TestCase(false)]
     [TestCase(true)]
