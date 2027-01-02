@@ -98,6 +98,15 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
             // are compiler/runtime primitives. Ship the recovered framework as references.
             if (IsFrameworkAssembly(name))
                 continue;
+            // These injected bridges retain CIL operations that C# cannot
+            // express, including calls on existing constructor receivers and
+            // addresses of compiler-named fields. Keep their exact DLL bodies
+            // as references instead of decompiling them into recursive wrappers.
+            if (name == "Cpp2IL.NativeReferences")
+            {
+                sourceReport.WriteLine($"{name}\tReferenceOnly\tPreserved injected CIL bridges in References/{name}.dll");
+                continue;
+            }
 
             Logger.InfoNewline($"Exporting C# project {name}...", "CsRecovery");
             var projectRoot = Path.Combine(sourcesRoot, name);
@@ -209,13 +218,15 @@ public class CsRecoveryOutputFormat : Cpp2IlOutputFormat
                 var instruction = pending.Pop();
                 if (instruction is ICSharpCode.Decompiler.IL.ILFunction current)
                 {
-                    var reserved = new HashSet<string>(current.Parameters.Select(p => p.Name));
+                    var parameterNames = current.Parameters.Select((parameter, index) =>
+                        string.IsNullOrEmpty(parameter.Name) ? "P_" + index : parameter.Name).ToArray();
+                    var reserved = new HashSet<string>(parameterNames);
                     foreach (var variable in current.Variables)
                     {
                         if (variable.Kind == ICSharpCode.Decompiler.IL.VariableKind.Parameter)
                         {
                             if (variable.Index is { } index && index >= 0 && index < current.Parameters.Count)
-                                variable.Name = current.Parameters[index].Name;
+                                variable.Name = parameterNames[index];
                             if (current.Method?.AccessorKind is System.Reflection.MethodSemanticsAttributes.Setter
                                 or System.Reflection.MethodSemanticsAttributes.Adder or System.Reflection.MethodSemanticsAttributes.Remover
                                 && variable.Index == current.Parameters.Count - 1)
