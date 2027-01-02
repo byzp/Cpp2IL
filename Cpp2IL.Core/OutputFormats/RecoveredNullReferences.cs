@@ -4,6 +4,7 @@ using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Transforms;
 using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.Semantics;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Cpp2IL.Core.OutputFormats;
 
@@ -14,6 +15,28 @@ internal sealed class RecoveredNullReferences : IAstTransform
 {
     public void Run(AstNode root, TransformContext context)
     {
+        foreach (var assignment in root.DescendantsAndSelf.OfType<AssignmentExpression>().ToArray())
+        {
+            // A legacy stind.ref of ldnull into pointer storage makes ILSpy
+            // invent Unsafe.As<T*, null>. Both generic arguments are illegal
+            // in C#. The store writes a zero pointer; assigning null directly
+            // to the original pointer lvalue retains its evaluation and bytes.
+            if (assignment.Operator != AssignmentOperatorType.Assign
+                || assignment.Right is not NullReferenceExpression
+                || assignment.Annotation<StObj>() is not
+                    { Type.FullName: "System.Object", Value: LdNull, IsVolatile: false, UnalignedPrefix: 0 }
+                || assignment.Left is not InvocationExpression { Arguments.Count: 1 } call
+                || call.Annotation<ILInstruction>() != null || call.GetResolveResult() is InvocationResolveResult
+                || call.Target is not MemberReferenceExpression
+                    { MemberName: "As", TypeArguments.Count: 2, Target: TypeReferenceExpression target } member
+                || target.Type.GetResolveResult() is not TypeResolveResult { Type.FullName: "System.Runtime.CompilerServices.Unsafe" }
+                || member.TypeArguments.First().GetResolveResult()?.Type is not PointerType pointer
+                || member.TypeArguments.Last().GetResolveResult()?.Type.Kind != TypeKind.Null
+                || call.Arguments.First() is not DirectionExpression { FieldDirection: FieldDirection.Ref } argument
+                || argument.GetResolveResult()?.Type is not ByReferenceType { ElementType: PointerType source }
+                || !source.Equals(pointer)) continue;
+            assignment.Left = argument.Expression.Detach();
+        }
         foreach (var call in root.DescendantsAndSelf.OfType<InvocationExpression>())
         {
             if (call.Target is not MemberReferenceExpression
