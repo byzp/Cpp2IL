@@ -527,6 +527,25 @@ public static class IlGenerator
                     break;
                 }
 
+                if (instruction.Operands[0] is MemoryOperand { IsFloatingPoint: false, WidthBits: 8 or 16 or 32 or 64 } scalarMemory
+                    && NativeMemoryStorageType(scalarMemory) is { } physical && NativeScalarValueLayout.Width(physical) != null
+                    && DestinationType(instruction.Operands[1]) is { IsValueType: true, IsEnumType: false } scalarValue
+                    && scalarValue.AppContext.Binary is LibCpp2IL.PE.PE { is32Bit: false }
+                    && scalarValue.AppContext.InstructionSet is InstructionSets.X86InstructionSet
+                    && NativeScalarValueLayout.Width(scalarValue) == null)
+                {
+                    // A native store consumes register bits, even when that
+                    // register carries a small value type. Copy only the
+                    // proven prefix; converting the whole struct is invalid
+                    // CIL and does not describe the native byte write.
+                    if (NativeScalarValueLayout.TryGetAutoLayoutFieldPlan(scalarValue, true, out var plan)
+                        && plan.DefinedBytes.Take(scalarMemory.WidthBits / 8).Any(defined => !defined))
+                        throw new DecompilerException("Cannot prove padding bytes in a native scalar store");
+                    LoadScalarStackBits(instruction.Operands[1], scalarMemory.WidthBits / 8, method, locals, writeLine);
+                    StoreToOperand(scalarMemory, method, locals, writeLine);
+                    break;
+                }
+
                 if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } byRefTarget } byRefMemory)
                 {
                     if (NativeIntegerReferenceMemoryType(byRefMemory) != null)

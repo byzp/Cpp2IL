@@ -351,7 +351,7 @@ public unsafe class NativeScalarRegisterValueTests
         return (assembly, module, value, model);
     }
 
-    private static MethodDefinition Compile(ApplicationAnalysisContext app, AssemblyDefinition assembly, ModuleDefinition module, TypeAnalysisContext value, TypeAnalysisContext result, string program, bool binaryValues = false)
+    internal static MethodDefinition Compile(ApplicationAnalysisContext app, AssemblyDefinition assembly, ModuleDefinition module, TypeAnalysisContext value, TypeAnalysisContext result, string program, bool binaryValues = false)
     {
         var pointer = new PointerTypeAnalysisContext(app.SystemTypes.SystemByteType);
         TypeAnalysisContext[] parameters = binaryValues ? [value, value] : [pointer, value, app.SystemTypes.SystemUInt64Type];
