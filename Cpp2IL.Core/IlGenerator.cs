@@ -23,6 +23,16 @@ public static class IlGenerator
     private const string NoteIssueMethodName = "NoteDecompilerIssue";
     private static readonly ConditionalWeakTable<MethodDefinition, List<string>> GenerationDiagnostics = new();
 
+    private static CorLibTypeFactory OriginalCoreFactory(MethodAnalysisContext context)
+    {
+        // Imports and deserialized modules can infer the host core library.
+        // The emitted System.Object declaration identifies the input framework.
+        var core = context.AppContext.SystemTypes.SystemObjectType
+            .GetExtraData<TypeDefinition>("AsmResolverType")?.DeclaringModule?.Assembly
+            ?? throw new DecompilerException("Cannot determine the original core assembly for a runtime call");
+        return new CorLibTypeFactory(new AssemblyReference(core));
+    }
+
     public static void InjectHelpersType(ApplicationAnalysisContext appContext)
     {
         var helpersType = appContext.InjectTypeIntoAllAssemblies(
@@ -750,29 +760,26 @@ public static class IlGenerator
                 break;
 
             case OpCode.MemoryBarrier:
-                var memoryBarrier = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Threading", "Thread")
-                    .CreateMemberReference("MemoryBarrier", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void));
+                var barrierFactory = OriginalCoreFactory(context);
+                var memoryBarrier = barrierFactory.CorLibScope.CreateTypeReference("System.Threading", "Thread")
+                    .CreateMemberReference("MemoryBarrier", MethodSignature.CreateStatic(barrierFactory.Void));
                 instructions.Add(CilOpCodes.Call, memoryBarrier);
                 break;
 
             case OpCode.RunClassConstructor:
                 var initializedType = (TypeAnalysisContext)instruction.Operands[0];
                 instructions.Add(CilOpCodes.Ldtoken, initializedType.ToTypeSignature().ToTypeDefOrRef());
-                var classInitializer = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
-                    .CreateMemberReference("RunClassConstructor", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
-                        [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+                var initializerFactory = OriginalCoreFactory(context);
+                var classInitializer = initializerFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                    .CreateMemberReference("RunClassConstructor", MethodSignature.CreateStatic(initializerFactory.Void,
+                        [initializerFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
                 instructions.Add(CilOpCodes.Call, classInitializer);
                 break;
 
             case OpCode.Newobj:
                 var allocatedType = ObjectAllocationRecovery.ResolveType(context, instruction);
                 ObjectAllocationRecovery.RequireInitializedHierarchy(context, instruction, allocatedType);
-                // The inferred module factory can follow a host import. Allocation
-                // APIs must belong to the core assembly in the recovered graph.
-                var allocationCore = context.AppContext.SystemTypes.SystemObjectType
-                    .GetExtraData<TypeDefinition>("AsmResolverType")?.DeclaringModule?.Assembly
-                    ?? throw new DecompilerException("Cannot determine the original core assembly for object allocation");
-                var allocationFactory = new CorLibTypeFactory(new AssemblyReference(allocationCore));
+                var allocationFactory = OriginalCoreFactory(context);
                 if (instruction.NativeAllocatorInitializesClass)
                 {
                     // The native API runs this cctor within allocation. CLR

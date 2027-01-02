@@ -80,6 +80,45 @@ public class ObjectAllocationRecoveryTests
         }
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void RuntimeCallsKeepTheirOriginalFrameworkAndInitializerFailureOrder(bool misleadingCore, bool throws)
+    {
+        var fixture = new Fixture(app, false, false);
+        fixture.AddClassInitializer(throws);
+        if (misleadingCore)
+        {
+            var host = new AssemblyReference("System.Private.CoreLib", new Version(99, 0, 0, 0));
+            fixture.Module.AssemblyReferences.Add(host);
+            typeof(ModuleDefinition).GetProperty(nameof(ModuleDefinition.CorLibTypeFactory))!
+                .SetValue(fixture.Module, new CorLibTypeFactory(host));
+        }
+        var argument = new LocalVariable("argument", new Register(null, "argument"), app.SystemTypes.SystemInt32Type);
+        var context = fixture.Context([
+            new Instruction(0, OpCode.RunClassConstructor, fixture.Owner),
+            new Instruction(1, OpCode.MemoryBarrier),
+            new Instruction(2, OpCode.Call, fixture.Record, argument),
+            fixture.Allocation(), fixture.Return()], argument);
+        foreach (var binary in fixture.Compile(context, true, originalFramework: true))
+        {
+            if (throws)
+            {
+                var failure = Assert.Throws<TargetInvocationException>(() => fixture.Run(binary, 123));
+                Assert.That(failure!.InnerException, Is.TypeOf<TypeInitializationException>());
+                Assert.That(failure.InnerException!.InnerException, Is.TypeOf<InvalidOperationException>()
+                    .With.Message.EqualTo("original static constructor failure"));
+                Assert.That(fixture.Trace(binary), Is.EqualTo(1));
+            }
+            else
+            {
+                Assert.That(fixture.Value(fixture.Run(binary, 123)!), Is.Zero);
+                Assert.That(fixture.Trace(binary), Is.EqualTo(12));
+            }
+        }
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void OriginalFrameworkAllocationKeepsLateArgumentEffectsBeforeExceptionConstruction(bool misleadingCore)
@@ -875,6 +914,22 @@ public class ObjectAllocationRecoveryTests
         // the small native fixture also strips AssemblyVersion and class-init APIs.
         typeof(CSharpMetadataRestorer).GetMethod("RestoreCompilerAttributes", BindingFlags.NonPublic | BindingFlags.Static)!
             .Invoke(null, [referenceCore, new List<string>()]);
+        var recovered = ModuleDefinition.FromBytes(image);
+        foreach (var target in recovered.GetAllTypes().SelectMany(type => type.Methods)
+                     .Where(method => method.CilMethodBody != null).SelectMany(method => method.CilMethodBody!.Instructions)
+                     .Where(instruction => instruction.OpCode == CilOpCodes.Call).Select(instruction => instruction.Operand)
+                     .OfType<IMethodDescriptor>().Where(target => target.DeclaringType?.FullName is
+                         "System.Threading.Thread" or "System.Runtime.CompilerServices.RuntimeHelpers"))
+        {
+            // A host CLR can unify core identities and mask a missing original API.
+            // Resolve the complete call contract against the actual reference graph.
+            var declarations = referenceCore.GetAllTypes().Where(type => type.FullName == target.DeclaringType!.FullName)
+                .SelectMany(type => type.Methods).Where(method => method.Name == target.Name).ToArray();
+            Assert.That(SignatureComparer.Default.Equals(target.DeclaringType!.Scope?.GetAssembly(), referenceCore.Assembly),
+                Is.True, "Runtime call refers to a core assembly outside the original framework: " + target.FullName);
+            Assert.That(declarations.Any(method => SignatureComparer.Default.Equals(method, target)), Is.True,
+                "Runtime call has no matching original framework declaration: " + target.FullName);
+        }
         using var restoredCoreStream = new MemoryStream(); referenceCore.Assembly!.WriteManifest(restoredCoreStream);
         var coreBytes = restoredCoreStream.ToArray();
         var directory = Path.Combine(Path.GetTempPath(), "cpp2il-original-allocation-" + Guid.NewGuid().ToString("N"));
