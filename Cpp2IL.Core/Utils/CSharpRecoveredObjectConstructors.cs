@@ -121,7 +121,7 @@ internal static class CSharpRecoveredObjectConstructors
     private sealed class BodyProof(ILookup<string, TypeDefinition> declarations, ModuleDefinition storage)
     {
         private sealed record Entry(MethodDefinition Method, GenericInstanceTypeSignature? Owner) { internal int State; }
-        private readonly List<Entry> entries = [];
+        private readonly Dictionary<MethodDefinition, List<Entry>> entries = [];
         private readonly AssemblyReference core = storage.CorLibTypeFactory.CorLibScope switch
         {
             AssemblyReference reference => reference,
@@ -133,9 +133,10 @@ internal static class CSharpRecoveredObjectConstructors
 
         private bool Prove(MethodDefinition method, GenericInstanceTypeSignature? owner)
         {
-            var existing = entries.FirstOrDefault(entry => entry.Method == method && SignatureComparer.Default.Equals(entry.Owner, owner));
+            if (!entries.TryGetValue(method, out var contexts)) entries.Add(method, contexts = []);
+            var existing = contexts.FirstOrDefault(entry => SignatureComparer.Default.Equals(entry.Owner, owner));
             if (existing != null) return existing.State == 1;
-            var entry = new Entry(method, owner); entries.Add(entry);
+            var entry = new Entry(method, owner); contexts.Add(entry);
             var result = Body(method, owner); entry.State = result ? 1 : -1; return result;
         }
 
@@ -149,11 +150,11 @@ internal static class CSharpRecoveredObjectConstructors
             for (var index = 0; index < body.Instructions.Count; index++)
             {
                 var instruction = body.Instructions[index];
-                if (instruction.OpCode.Code is CilCode.Calli or CilCode.Callvirt or CilCode.Jmp or CilCode.Ldftn or CilCode.Ldvirtftn or CilCode.Tailcall or CilCode.Localloc) return false;
+                if (instruction.OpCode.Code is CilCode.Calli or CilCode.Jmp or CilCode.Ldftn or CilCode.Ldvirtftn or CilCode.Tailcall or CilCode.Localloc) return false;
                 if (instruction.OpCode == CilOpCodes.Ldstr && instruction.Operand is string text && text.StartsWith("Decompilation failed:", StringComparison.Ordinal)) return false;
                 if (instruction.Operand is IFieldDescriptor field && instruction.OpCode.Code is CilCode.Ldsfld or CilCode.Ldsflda or CilCode.Stsfld)
                     if (!Initialize(field.DeclaringType, context)) return false;
-                if (instruction.OpCode.Code is not (CilCode.Call or CilCode.Newobj)) continue;
+                if (instruction.OpCode.Code is not (CilCode.Call or CilCode.Callvirt or CilCode.Newobj)) continue;
                 if (instruction.Operand is not IMethodDescriptor target || target is MethodSpecification || target.DeclaringType == null) return false;
                 var resolved = Resolve(target.DeclaringType, context);
                 if (resolved == null) return false;
@@ -163,6 +164,12 @@ internal static class CSharpRecoveredObjectConstructors
                 var candidates = definition.Methods.Where(candidate => candidate.Name == target.Name && candidate.Signature != null
                     && SignatureComparer.Default.Equals(candidate.Signature.InstantiateGenericTypes(calledContext), signature)).ToArray();
                 if (candidates is not [var called]) return false;
+                // callvirt also supplies a null check for nonvirtual methods.
+                // Keep that instruction, proving only dispatch that cannot
+                // select an unexamined override on another receiver type.
+                if (instruction.OpCode == CilOpCodes.Callvirt
+                    && (called.IsStatic || called.IsAbstract || called.Name == ".ctor" || called.Name == ".cctor"
+                        || called.IsVirtual && !called.IsFinal && !definition.IsSealed)) return false;
                 if (Core(definition))
                 {
                     if (KnownCall(called)) continue;

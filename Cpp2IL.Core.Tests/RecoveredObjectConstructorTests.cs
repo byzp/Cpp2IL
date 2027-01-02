@@ -34,6 +34,12 @@ public class RecoveredObjectConstructorTests
     [TestCase("module initializer")]
     [TestCase("deferred element cctor")]
     [TestCase("native callee")]
+    [TestCase("nonvirtual dispatch")]
+    [TestCase("final dispatch")]
+    [TestCase("sealed dispatch")]
+    [TestCase("open virtual dispatch")]
+    [TestCase("inspected nonvirtual dispatch")]
+    [TestCase("inspected final dispatch")]
     public void ExistingReceiverCallsKeepGenericBaseStateArgumentsAndFailures(string scenario)
     {
         var code = """
@@ -49,6 +55,7 @@ public class RecoveredObjectConstructorTests
             }
             public class Base<T> : System.Collections.Generic.Dictionary<string,T> {
                 BASECCTOR
+                BASEMETHOD
                 public System.Collections.Generic.List<T> Items;
                 public Base() BASEINITIALIZER {
                     System.Threading.Thread.MemoryBarrier();
@@ -58,6 +65,7 @@ public class RecoveredObjectConstructorTests
             public class Outer {
                 public class Value : Base<string> {
                     OWNCCTOR
+                    EXTRAMETHOD
                     public int Count;
                     public string Name;
                     public Value(int mode, string text) {
@@ -80,7 +88,17 @@ public class RecoveredObjectConstructorTests
                 _ => "",
             }).Replace("OWNCCTOR", scenario == "own cctor" ? "static Value() { Records.Initializations++; }" : "")
             .Replace("INSPECT", scenario == "inspected caller" ? "Records.Caller = System.Reflection.Assembly.GetCallingAssembly();" : "")
-            .Replace("BASEINITIALIZER", scenario == "copy constructor" ? ": base(new System.Collections.Generic.Dictionary<string,T>())" : "");
+            .Replace("BASEINITIALIZER", scenario == "copy constructor" ? ": base(new System.Collections.Generic.Dictionary<string,T>())" : "")
+            .Replace("BASEMETHOD", scenario is "final dispatch" or "sealed dispatch" or "inspected final dispatch"
+                ? "public virtual int CopyCount(int value) { return value + 100; }" : "")
+            .Replace("EXTRAMETHOD", scenario.EndsWith("dispatch", StringComparison.Ordinal)
+                ? "public " + (scenario is "final dispatch" or "inspected final dispatch" ? "sealed override "
+                    : scenario == "sealed dispatch" ? "override " : scenario == "open virtual dispatch" ? "virtual " : "")
+                    + "int CopyCount(int value) { "
+                    + (scenario.StartsWith("inspected", StringComparison.Ordinal) ? "Records.Caller = System.Reflection.Assembly.GetCallingAssembly(); " : "")
+                    + "return value; }" : "");
+        if (scenario.EndsWith("dispatch", StringComparison.Ordinal)) code = code.Replace("Count = mode;", "Count = CopyCount(mode);");
+        if (scenario == "sealed dispatch") code = code.Replace("public class Value :", "public sealed class Value :");
         if (scenario == "constructor caller") code = code.Replace("public static class Calls", "public class Calls")
             .Replace("public static void Initialize(Outer.Value value, int mode, string text)", "public Calls(Outer.Value value, int mode, string text)");
         if (scenario == "null tolerant") code = code.Replace("public class Value : Base<string>", "public class Value")
@@ -96,6 +114,12 @@ public class RecoveredObjectConstructorTests
             module.CustomAttributes.Remove(attribute);
         var valueType = module.GetAllTypes().Single(type => type.FullName == "Outer+Value");
         var ctor = valueType.Methods.Single(method => method.Name == ".ctor");
+        if (scenario.EndsWith("dispatch", StringComparison.Ordinal))
+        {
+            var dispatch = ctor.CilMethodBody!.Instructions.Single(instruction => instruction.Operand is IMethodDescriptor { Name: var member } && member == "CopyCount");
+            dispatch.OpCode = CilOpCodes.Callvirt;
+            dispatch.Operand = valueType.Methods.Single(method => method.Name == "CopyCount");
+        }
         var records = module.GetAllTypes().Single(type => type.Name == "Records");
         if (scenario == "module initializer")
         {
@@ -132,7 +156,8 @@ public class RecoveredObjectConstructorTests
         var targetBody = ctor.CilMethodBody!.Instructions.Select(instruction => instruction.ToString()).ToArray();
         CSharpRecoveredObjectConstructors.Restore([module, core, storage], storage, []);
         Assert.That(ctor.CilMethodBody.Instructions.Select(instruction => instruction.ToString()), Is.EqualTo(targetBody));
-        if (scenario is "inspected caller" or "inspected generic cctor" or "copy constructor" or "wrong generic scope" or "nonpublic target" or "fake core type" or "module initializer" or "native callee")
+        if (scenario is "inspected caller" or "inspected generic cctor" or "copy constructor" or "wrong generic scope" or "nonpublic target" or "fake core type" or "module initializer" or "native callee"
+            or "open virtual dispatch" or "inspected nonvirtual dispatch" or "inspected final dispatch")
         {
             Assert.That(storage.GetAllTypes().Any(type => type.FullName == CSharpExistingObjectConstructors.HelperType), Is.False);
             Assert.That(initialize.CilMethodBody.Instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call && instruction.Operand is IMethodDescriptor { Name: var member } && member == ".ctor").Operand, Is.SameAs(ctor));
