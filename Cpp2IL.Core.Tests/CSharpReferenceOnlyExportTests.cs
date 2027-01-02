@@ -19,6 +19,140 @@ namespace Cpp2IL.Core.Tests;
 
 public class CSharpReferenceOnlyExportTests
 {
+    [TestCase("System.Numerics", true)]
+    [TestCase("OrdinaryOperators", false)]
+    public void OnlySourceComparisonDeclarationsNeedNormalization(string name, bool framework)
+    {
+        using var fixture = new Fixture();
+        var module = fixture.CompileInput(name, "public struct Value { public static bool op_Equality(Value left, Value right) => true; }");
+        var original = module.GetAllTypes().Single(type => type.Name == "Value").Methods.Single();
+        original.IsSpecialName = true;
+        fixture.Save(module);
+        var bytes = File.ReadAllBytes(Path.Combine(fixture.Input, name + ".dll"));
+        CSharpMetadataRestorer.Restore(fixture.Input, fixture.References, preserveMethodBodies: true);
+        Assert.That(File.ReadAllBytes(Path.Combine(fixture.Input, name + ".dll")), Is.EqualTo(bytes));
+        var normalized = ModuleDefinition.FromFile(Path.Combine(fixture.References, name + ".dll"))
+            .GetAllTypes().Single(type => type.Name == "Value").Methods.Single();
+        Assert.That(normalized.IsSpecialName, Is.EqualTo(framework));
+        Assert.That(normalized.FullName, Is.EqualTo(original.FullName));
+        Assert.That(normalized.CilMethodBody!.Instructions.Select(instruction => instruction.OpCode),
+            Is.EqualTo(original.CilMethodBody!.Instructions.Select(instruction => instruction.OpCode)));
+        Assert.That(normalized.CustomAttributes.Count, Is.EqualTo(framework ? 0 : 1));
+    }
+
+    [TestCase("op_Equality", false, false, false)]
+    [TestCase("op_Inequality", false, false, false)]
+    [TestCase("op_LessThan", false, false, false)]
+    [TestCase("op_GreaterThan", false, false, false)]
+    [TestCase("op_LessThanOrEqual", false, false, false)]
+    [TestCase("op_GreaterThanOrEqual", false, false, false)]
+    [TestCase("op_True", false, false, false)]
+    [TestCase("op_False", false, false, false)]
+    [TestCase("op_Equality", true, false, false)]
+    [TestCase("op_Equality", false, true, false)]
+    [TestCase("op_Equality", true, true, false)]
+    [TestCase("op_Equality", false, false, true)]
+    [TestCase("op_Equality", true, true, true)]
+    public void ComparisonMethodsKeepOriginalNamesFlagsAndExecutionAcrossRecompiledProjects(string name, bool generic, bool vectorResult, bool paired)
+    {
+        using var fixture = new Fixture();
+        var unary = name is "op_True" or "op_False";
+        var owner = generic ? "Value<T>" : "Value";
+        var closed = generic ? "Value<int>" : "Value";
+        var result = vectorResult ? "Result" : "bool";
+        var condition = unary ? "left.Bits > 0" : "left.Bits < right.Bits";
+        var returned = vectorResult ? "new Result { Bits = " + condition + " ? 1 : 0 }" : condition;
+        var partner = paired ? "public static " + result + " op_Inequality(" + owner + " left, " + owner + " right) => " + returned + ";" : "";
+        var declarations = $$"""
+            public struct Result { public int Bits; }
+            public struct {{owner}} {
+                public int Bits;
+                public static int Trace;
+                public static bool Fail;
+                public static {{result}} {{name}}({{owner}} left{{(unary ? "" : ", " + owner + " right")}}) {
+                    Trace = Trace * 10 + 3;
+                    if (Fail) throw new System.InvalidOperationException("operator failure");
+                    return {{returned}};
+                }
+                {{partner}}
+                public static {{owner}} Next(int bits, int tag) {
+                    Trace = Trace * 10 + tag;
+                    return new {{owner}} { Bits = bits };
+                }
+            }
+            """;
+        var operators = fixture.CompileInput("NamedOperators", declarations);
+        fixture.Save(operators);
+        var arguments = closed + ".Next(left, 1)" + (unary ? "" : ", " + closed + ".Next(right, 2)");
+        var consumerSource = $$"""
+            public static class Calls {
+                public static int Run(int left, int right, bool fail) {
+                    {{closed}}.Trace = 0;
+                    {{closed}}.Fail = fail;
+                    var value = {{closed}}.{{name}}({{arguments}});
+                    return {{closed}}.Trace * 10 + {{(vectorResult ? "value.Bits" : "(value ? 1 : 0)")}};
+                }
+                public static int Trace() => {{closed}}.Trace;
+            }
+            """;
+        fixture.Save(fixture.CompileInput("OperatorCalls", consumerSource));
+        var type = operators.GetAllTypes().Single(type => type.Name!.ToString().StartsWith("Value", StringComparison.Ordinal));
+        foreach (var method in type.Methods.Where(method => method.Name!.ToString().StartsWith("op_", StringComparison.Ordinal))) method.IsSpecialName = true;
+        fixture.Save(operators);
+        var inputs = Directory.GetFiles(fixture.Input, "*.dll").ToDictionary(path => Path.GetFileName(path)!, File.ReadAllBytes);
+        CsRecoveryOutputFormat.ExportAssemblies(fixture.Input, fixture.Sources);
+        foreach (var input in inputs) Assert.That(File.ReadAllBytes(Path.Combine(fixture.Input, input.Key!)), Is.EqualTo(input.Value));
+        var normalized = ModuleDefinition.FromFile(Path.Combine(fixture.References, "NamedOperators.dll"));
+        var normalizedType = normalized.GetAllTypes().Single(candidate => candidate.FullName == type.FullName);
+        Assert.That(normalizedType.Methods.Select(method => method.Name!.ToString()), Is.EqualTo(type.Methods.Select(method => method.Name!.ToString())));
+        var originalMethod = type.Methods.Single(method => method.Name == name);
+        var normalizedMethod = normalizedType.Methods.Single(method => method.Name == name);
+        Assert.That(normalizedMethod.IsSpecialName, Is.EqualTo(paired));
+        Assert.That(normalizedMethod.Signature!.ToString(), Is.EqualTo(originalMethod.Signature!.ToString()));
+        Assert.That(normalizedMethod.CilMethodBody!.Instructions.Select(instruction => (instruction.OpCode, instruction.Operand?.ToString())),
+            Is.EqualTo(originalMethod.CilMethodBody!.Instructions.Select(instruction => (instruction.OpCode, instruction.Operand?.ToString()))));
+        var rebuiltOwner = fixture.Compile("NamedOperators");
+        var rebuiltCalls = fixture.Compile("OperatorCalls");
+        var rebuiltMethod = ModuleDefinition.FromBytes(rebuiltOwner).GetAllTypes().Single(candidate => candidate.FullName == type.FullName)
+            .Methods.Single(method => method.Name == name);
+        Assert.That(rebuiltMethod.IsSpecialName, Is.True);
+        Assert.That(rebuiltMethod.Signature!.ToString(), Is.EqualTo(originalMethod.Signature!.ToString()));
+        var repeated = Path.Combine(Path.GetDirectoryName(fixture.Input)!, "Repeated");
+        CSharpMetadataRestorer.Restore(fixture.References, repeated, preserveMethodBodies: true);
+        var repeat = ModuleDefinition.FromFile(Path.Combine(repeated, "NamedOperators.dll")).GetAllTypes().Single(candidate => candidate.FullName == type.FullName)
+            .Methods.Single(method => method.Name == name);
+        Assert.That(repeat.IsSpecialName, Is.EqualTo(normalizedMethod.IsSpecialName));
+        Assert.That(repeat.CustomAttributes.Count(attribute => attribute.Constructor?.DeclaringType?.FullName == "System.Runtime.CompilerServices.SpecialNameAttribute"),
+            Is.EqualTo(paired ? 0 : 1));
+        foreach (var state in new[] { (Left: 1, Right: 2, Fail: false), (Left: 2, Right: 1, Fail: false), (Left: -1, Right: -1, Fail: false), (Left: 1, Right: 2, Fail: true) })
+        {
+            var outcomes = new System.Collections.Generic.List<(object? Value, Type? Failure, string? Message, object? Trace)>();
+            foreach (var images in new[] {
+                         (Owner: inputs["NamedOperators.dll"], Calls: inputs["OperatorCalls.dll"]),
+                         (Owner: File.ReadAllBytes(Path.Combine(fixture.References, "NamedOperators.dll")), Calls: File.ReadAllBytes(Path.Combine(fixture.References, "OperatorCalls.dll"))),
+                         (Owner: rebuiltOwner, Calls: rebuiltCalls) })
+            {
+                var loader = new AssemblyLoadContext("OperatorExport" + Guid.NewGuid().ToString("N"), true);
+                try
+                {
+                    var loadedOwner = loader.LoadFromStream(new MemoryStream(images.Owner));
+                    loader.Resolving += (_, requested) => requested.Name == "NamedOperators" ? loadedOwner : null;
+                    var api = loader.LoadFromStream(new MemoryStream(images.Calls)).GetType("Calls")!;
+                    object? value = null;
+                    Exception? failure = null;
+                    try { value = api.GetMethod("Run")!.Invoke(null, [state.Left, state.Right, state.Fail]); }
+                    catch (TargetInvocationException error) { failure = error.InnerException; }
+                    outcomes.Add((value, failure?.GetType(), failure?.Message, api.GetMethod("Trace")!.Invoke(null, null)));
+                }
+                finally { loader.Unload(); }
+            }
+            Assert.That(outcomes[1], Is.EqualTo(outcomes[0]), state.ToString());
+            Assert.That(outcomes[2], Is.EqualTo(outcomes[0]), state.ToString());
+            Assert.That(outcomes[0].Trace, Is.EqualTo(unary ? 13 : 123));
+            Assert.That(outcomes[0].Failure, Is.EqualTo(state.Fail ? typeof(InvalidOperationException) : null));
+        }
+    }
+
     [Test]
     public void InjectedConstructorBridgeStaysExecutableWhileOriginalProjectRecompiles()
     {
@@ -279,6 +413,18 @@ public class CSharpReferenceOnlyExportTests
         }
 
         internal void Save(ModuleDefinition module) => module.Write(Path.Combine(Input, module.Name!));
+
+        internal ModuleDefinition CompileInput(string name, string source)
+        {
+            var references = Directory.GetFiles(Input, "*.dll").Where(path => Path.GetFileNameWithoutExtension(path) != name)
+                .Select(path => MetadataReference.CreateFromFile(path));
+            var compilation = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], references,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+            using var image = new MemoryStream();
+            var emitted = compilation.Emit(image);
+            Assert.That(emitted.Success, Is.True, string.Join('\n', emitted.Diagnostics));
+            return ModuleDefinition.FromBytes(image.ToArray());
+        }
 
         internal byte[] Compile(string name)
         {

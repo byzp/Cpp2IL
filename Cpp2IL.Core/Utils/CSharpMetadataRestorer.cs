@@ -35,7 +35,8 @@ public static class CSharpMetadataRestorer
                             throw new InvalidOperationException($"Cannot preserve {method.FullName}: unresolved member token at IL_{instruction.Offset:X4} ({instruction.OpCode}).");
         var report = new List<string>();
         var renamed = new Dictionary<(string Type, string Name), List<(MethodSignature Signature, string Name)>>();
-        RestoreCompilerAttributes(modules.Single(m => m.Assembly!.Name == "mscorlib"), report);
+        var corlib = modules.Single(m => m.Assembly!.Name == "mscorlib");
+        RestoreCompilerAttributes(corlib, report);
         RestoreNativeReferenceApis(modules, report);
         if (preserveMethodBodies && modules.FirstOrDefault(module => module.Assembly!.Name == "System.Cpp2IL.FrameworkMethods") is { } numericStorage)
             CSharpNumericFrameworkCalls.Restore(modules, numericStorage, report);
@@ -90,6 +91,8 @@ public static class CSharpMetadataRestorer
             {
                 NormalizeParameterMetadata(type, report);
                 RenamePrivateReturnOverloads(type, module, report);
+                if (preserveMethodBodies)
+                    RestoreUnpairedOperators(type, module, corlib, report);
                 foreach (var method in type.Methods.Where(m => m.IsSpecialName && m.Name!.ToString().StartsWith("op_", StringComparison.Ordinal)
                              && m.Signature!.ParameterTypes.Any(p => p is ByReferenceTypeSignature)))
                 {
@@ -247,6 +250,48 @@ public static class CSharpMetadataRestorer
                 continue;
             current.Attributes = (current.Attributes & ~TypeAttributes.VisibilityMask) | visibility;
             report.Add($"{current.DeclaringModule!.Name}: {current.FullName}: exposed type required by CLR member signature for C#");
+        }
+    }
+
+    private static void RestoreUnpairedOperators(TypeDefinition type, ModuleDefinition module, ModuleDefinition corlib, List<string> report)
+    {
+        // Reference-only framework DLLs can expose a single CLR operator;
+        // C# imposes pairing on source declarations, not referenced methods.
+        if (CsRecoveryOutputFormat.IsFrameworkAssembly(module.Assembly!.Name!)) return;
+        var operators = type.Methods.Where(method => method.IsSpecialName && method.IsPublic && method.IsStatic).ToArray();
+        foreach (var method in operators)
+        {
+            var partner = method.Name!.ToString() switch
+            {
+                "op_Equality" => "op_Inequality",
+                "op_Inequality" => "op_Equality",
+                "op_LessThan" => "op_GreaterThan",
+                "op_GreaterThan" => "op_LessThan",
+                "op_LessThanOrEqual" => "op_GreaterThanOrEqual",
+                "op_GreaterThanOrEqual" => "op_LessThanOrEqual",
+                "op_True" => "op_False",
+                "op_False" => "op_True",
+                _ => null,
+            };
+            if (partner == null || method.Signature is not { GenericParameterCount: 0 } signature
+                || signature.ParameterTypes.Count != (partner is "op_True" or "op_False" ? 1 : 2)
+                || signature.ParameterTypes.Any(parameter => parameter is ByReferenceTypeSignature)
+                || signature.ReturnType is ByReferenceTypeSignature
+                || operators.Any(candidate => candidate.Name == partner && SignatureComparer.Default.Equals(candidate.Signature, signature)))
+                continue;
+
+            // An explicit SpecialName attribute lets C# emit the original CLR
+            // flag on the named method. Keep its name, signature, body and all
+            // call tokens; do not infer behavior for a stripped partner.
+            method.IsSpecialName = false;
+            if (!method.CustomAttributes.Any(attribute => attribute.Constructor?.DeclaringType?.FullName == "System.Runtime.CompilerServices.SpecialNameAttribute"))
+            {
+                var attributeType = new TypeReference(module, new AssemblyReference(corlib.Assembly!),
+                    "System.Runtime.CompilerServices", "SpecialNameAttribute");
+                method.CustomAttributes.Add(new CustomAttribute(attributeType.CreateMemberReference(".ctor",
+                    MethodSignature.CreateInstance(module.CorLibTypeFactory.Void))));
+            }
+            report.Add($"{module.Name}: {method.FullName}: represented unpaired CLR operator as original named method");
         }
     }
 
