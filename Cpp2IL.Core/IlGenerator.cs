@@ -2186,12 +2186,20 @@ public static class IlGenerator
             il.Add(CilOpCodes.Ldc_I4_0);
             return;
         }
+        // A Win64 by-value argument with exactly one reference field arrives
+        // as that reference's register-sized carrier. Keep the argument a
+        // managed value everywhere else, and project only this proven read.
+        var sameReferenceOperand = ReferenceEquals(left, right) || left.Equals(right);
+        left = ReferenceArgument(left);
+        right = sameReferenceOperand ? left : ReferenceArgument(right);
         var referenceType = ManagedReference(left is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(left))
             ?? ManagedReference(right is StringLiteral ? context.AppContext.SystemTypes.SystemStringType : DestinationType(right));
         if (referenceType is GenericParameterTypeAnalysisContext)
             referenceType = context.AppContext.SystemTypes.SystemObjectType;
         if (referenceType != null)
         {
+            if (!IsReferenceOperand(left) || !IsReferenceOperand(right))
+                throw new DecompilerException("Cannot compare a managed reference with native scalar or value storage");
             if (width == 64 && !test && flag == IntegerFlag.Carry && IsZeroConstant(left))
             {
                 // The borrow from 0 - address depends only on nullness, so
@@ -2293,6 +2301,28 @@ public static class IlGenerator
         {
             il.Add(CilOpCodes.Ldc_I8, 0L); il.Add(CilOpCodes.Ceq); il.Add(CilOpCodes.Ldc_I4_0); il.Add(CilOpCodes.Ceq);
         }
+        IOperand ReferenceArgument(IOperand operand)
+        {
+            if (DestinationType(operand) is not { IsValueType: true } value
+                || !NativeReferenceValueCopies.ContainsReferences(value)) return operand;
+            if (width != 64 || !(flag == IntegerFlag.Zero || !test && flag == IntegerFlag.Carry && IsZeroConstant(left))
+                || context.AppContext.Binary is not LibCpp2IL.PE.PE { is32Bit: false }
+                || context.AppContext.InstructionSet is not InstructionSets.X86InstructionSet
+                || operand is not LocalVariable { ParameterIndex: { } index, IsThis: false } argument
+                || argument.Register.IsStorage || argument.Register.IsNativeValueStorage
+                || index < 0 || index >= context.Parameters.Count
+                || !NativeMethodInfoDispatchRecovery.SameType(value, context.Parameters[index].ParameterType)
+                || Utils.TypeSizes.UnboxedSize(value, 8) != 8
+                || value.Fields.Where(field => !field.IsStatic && (field.Attributes & System.Reflection.FieldAttributes.Literal) == 0).ToArray()
+                    is not [var field]
+                || field.Offset != 0 || ManagedReference(field.FieldType) == null
+                || field.BackingData?.Field.RawFieldType is not { NumMods: 0, Byref: 0 })
+                throw new DecompilerException("Cannot prove a single-reference native value argument comparison");
+            NativeStackValueArguments.RequireStorageLayout(value, emitted: true, allowReferences: true);
+            return new FieldReference(field, argument, 0);
+        }
+        bool IsReferenceOperand(IOperand operand) => operand is StringLiteral || IsZeroConstant(operand)
+            || ManagedReference(DestinationType(operand)) != null;
         static TypeAnalysisContext? ManagedReference(TypeAnalysisContext? type) => type is { IsValueType: false }
             && type is not (RuntimeClassTypeAnalysisContext or RuntimeTypeMetadataAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
                 or StaticFieldStorageTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
