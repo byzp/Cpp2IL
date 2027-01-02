@@ -127,7 +127,7 @@ internal static class NativeAddressedValueArguments
     }
 
     private static bool CompleteSource(IOperand source, Block block, int before, TypeAnalysisContext expected,
-        MethodAnalysisContext method, HashSet<LocalVariable> active)
+        MethodAnalysisContext method, HashSet<(LocalVariable Local, Block Block, int Before)> active)
     {
         if (source is FieldReference { Field: NativeAggregateFieldAnalysisContext aggregate })
         {
@@ -137,7 +137,9 @@ internal static class NativeAddressedValueArguments
         }
         if (source is not LocalVariable local || local.Type == null
             || !NativeMethodInfoDispatchRecovery.SameType(local.Type, expected) || local.IsThis
-            || local.Register.LocalStorageSizeBytes != 0 || !active.Add(local)) return false;
+            || local.Register.LocalStorageSizeBytes != 0) return false;
+        var state = (local, block, before);
+        if (!active.Add(state)) return false;
         try
         {
             if (local.ParameterIndex is { } parameter)
@@ -152,9 +154,13 @@ internal static class NativeAddressedValueArguments
                 return definition.OpCode == OpCode.Call && definition.Operands[0] is MethodAnalysisContext target
                     && NativeMethodInfoDispatchRecovery.SameType(target.ReturnType, expected);
             }
-            return false;
+            // SSA removal can place a complete value in each incoming block.
+            // Every path must establish it before the private native copy;
+            // an entry path without a definition or an unproven cycle refuses.
+            return block.Predecessors.Count != 0 && block.Predecessors.All(predecessor =>
+                CompleteSource(local, predecessor, predecessor.Instructions.Count, expected, method, active));
         }
-        finally { active.Remove(local); }
+        finally { active.Remove(state); }
     }
 
     private static bool IsCopy(Instruction instruction, LocalVariable local)
