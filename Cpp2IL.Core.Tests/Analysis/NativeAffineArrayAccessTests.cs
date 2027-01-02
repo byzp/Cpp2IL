@@ -171,6 +171,66 @@ public class NativeAffineArrayAccessTests
         Assert.That(store.Operands[0], Is.SameAs(original));
     }
 
+    [TestCase("insert32")]
+    [TestCase("insert64")]
+    [TestCase("extract32 unsigned")]
+    [TestCase("extract32 signed")]
+    [TestCase("extract64")]
+    public void ArrayLengthBitOperationsRetainTheCheckedStore(string form)
+    {
+        var fixture = Fixture("long", false);
+        var length = fixture.Context.ControlFlowGraph!.Instructions.Single(instruction => instruction is { OpCode: OpCode.Move, Operands: [_, ArrayLength] });
+        ((LocalVariable)length.Destination!).Type = app.SystemTypes.SystemInt64Type;
+        var arrayLength = length.Operands[1];
+        var width = form.Contains("64") ? 64 : 32;
+        if (form.StartsWith("insert", StringComparison.Ordinal))
+        {
+            length.OpCode = OpCode.IntegerInsert;
+            length.SetOperands(length.Operands[0], new Immediate(long.MinValue), arrayLength, new Immediate(width), new Immediate(0));
+        }
+        else
+        {
+            length.OpCode = OpCode.IntegerExtract;
+            length.SetOperands(length.Operands[0], arrayLength, new Immediate(width), new Immediate(0), new Immediate(form.EndsWith(" signed", StringComparison.Ordinal) ? 1 : 0));
+        }
+        ArrayRecovery.Run(fixture.Context);
+        Assert.That(fixture.Store.Destination, Is.TypeOf<ArrayAccess>());
+        DeadCodeEliminator.Run(fixture.Context);
+        IlGenerator.GenerateIl(fixture.Context, fixture.Method);
+        Assert.That(fixture.Context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        var cil = MetadataInitializationFlagRecoveryTests.Serialize(fixture.Assembly);
+        var source = MetadataInitializationFlagRecoveryTests.Recompile([fixture.Assembly], [cil])[0];
+        foreach (var image in new[] { cil, source })
+        {
+            var run = Assembly.Load(image).GetType("Tests.Calls")!.GetMethod("Run")!;
+            foreach (var size in new[] { 0, 1, 4 })
+            foreach (var index in new[] { -1, 0, 3, 4, int.MinValue, int.MaxValue })
+            foreach (var value in new[] { 0L, -1L, long.MinValue, long.MaxValue })
+            {
+                var array = new long[size];
+                Assert.That(run.Invoke(null, [array, index, value]), Is.EqualTo((uint)index < size ? 7 : -101));
+                for (var slot = 0; slot < size; slot++) Assert.That(array[slot], Is.EqualTo(slot == index ? value : 0));
+            }
+            Assert.That(run.Invoke(null, [null, 0, 7L]), Is.EqualTo(-102));
+        }
+    }
+
+    [TestCase(16, 0)]
+    [TestCase(32, 8)]
+    [TestCase(64, 8)]
+    public void PartialLengthBitsCannotProveAnElementBound(int width, int position)
+    {
+        var fixture = Fixture("long", false);
+        var length = fixture.Context.ControlFlowGraph!.Instructions.Single(instruction => instruction is { OpCode: OpCode.Move, Operands: [_, ArrayLength] });
+        ((LocalVariable)length.Destination!).Type = app.SystemTypes.SystemInt64Type;
+        var value = length.Operands[1];
+        length.OpCode = OpCode.IntegerExtract;
+        length.SetOperands(length.Operands[0], value, new Immediate(width), new Immediate(position), new Immediate(0));
+        var original = fixture.Store.Operands[0];
+        ArrayRecovery.Run(fixture.Context);
+        Assert.That(fixture.Store.Operands[0], Is.SameAs(original));
+    }
+
     private (AssemblyDefinition Assembly, MethodDefinition Method, MethodAnalysisContext Context, Instruction Store, int Width) Fixture(string kind, bool allocate)
     {
         var element = kind == "int" ? app.SystemTypes.SystemInt32Type : kind == "long" ? app.SystemTypes.SystemInt64Type

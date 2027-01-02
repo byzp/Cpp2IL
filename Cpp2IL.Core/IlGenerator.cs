@@ -2079,7 +2079,7 @@ public static class IlGenerator
             il.Add(CilOpCodes.Or);
     }
 
-    private static bool IsNativeIntegerValue(IOperand operand) => operand is Immediate
+    private static bool IsNativeIntegerValue(IOperand operand) => operand is Immediate or ArrayLength
         || operand is LocalVariable { Type: { } type } && IsNativeIntegerType(type);
 
     private static bool IsNativeIntegerType(TypeAnalysisContext type) => type is PointerTypeAnalysisContext || type.IsEnumType

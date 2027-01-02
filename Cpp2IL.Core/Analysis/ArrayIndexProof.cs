@@ -176,7 +176,11 @@ internal sealed class ArrayIndexProof
             || arrayCopy && copy.Type is SzArrayTypeAnalysisContext && destination.Type is SzArrayTypeAnalysisContext)
             ? state.Aliases(copy).Where(alias => !ReferenceEquals(alias, destination)).ToArray() : [];
         var copiedBounds = copy == null ? [] : state.Bounds.Where(pair => ReferenceEquals(pair.Array, copy) || ReferenceEquals(pair.Index, copy)).ToArray();
-        var length = instruction is { OpCode: OpCode.Move, Operands: [_, ArrayLength { Array: var array }] } ? array
+        // Native length loads can still be wrapped in register bit operations
+        // after array recovery. The recognized low/full-word copies preserve
+        // the entire managed length, including the array that supplied it.
+        var length = source is ArrayLength { Array: var array }
+            && instruction.OpCode is OpCode.Move or OpCode.IntegerInsert or OpCode.IntegerExtract ? array
             : copy != null && state.Lengths.TryGetValue(copy, out var copiedLength) ? copiedLength : null;
         var predicate = PredicateFor(instruction, state);
         var narrow = instruction is { OpCode: OpCode.IntegerExtract, Operands: [_, _, Immediate { Value: 32 }, Immediate { Value: 0 }, Immediate] }
