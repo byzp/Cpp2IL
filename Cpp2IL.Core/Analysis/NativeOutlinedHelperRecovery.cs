@@ -990,6 +990,7 @@ internal static class NativeOutlinedHelperRecovery
         ?? ProveUcrtCosf(app, address)
         ?? ProveUcrtExpf(app, address)
         ?? ProveIl2CppRoundf(app, address)
+        ?? NativeDoubleRoundingRecovery.Find(app, address)
         ?? ProveUcrtSqrtf(app, address)
         ?? ProveSingleIsNaNHelper(app, address)
         ?? ProveFloorOrCeilToIntHelper(app, address)
@@ -1170,11 +1171,13 @@ internal static class NativeOutlinedHelperRecovery
                         if (kinds.Length == 1) kernelKind = kinds[0];
                     }
                     kernelKind ??= ClassifyUcrtFloorOrCeilDouble(pe, ins.NearBranchTarget);
+                    if (kernelKind == null && NativeDoubleRoundingRecovery.Find(app, ins.NearBranchTarget) != null) kernelKind = "Round";
                     return kernelKind != null;
                 default: return false;
             }
         })) return null;
-        return FindMathfFloatToIntMethod(app, kernelKind == "Floor" ? "FloorToInt" : "CeilToInt");
+        return kernelKind == "Round" ? NativeDoubleRoundingRecovery.GetIntegerTarget(app)
+            : FindMathfFloatToIntMethod(app, kernelKind == "Floor" ? "FloorToInt" : "CeilToInt");
     }
 
     internal static bool IsRoundDigitsWrapper(IReadOnlyList<NativeIns> body, Func<int, NativeIns, bool> externalOperand) =>

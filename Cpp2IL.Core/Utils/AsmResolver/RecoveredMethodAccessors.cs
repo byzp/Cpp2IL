@@ -40,6 +40,8 @@ internal static class RecoveredMethodAccessors
         MethodAnalysisContext? context = null, Instruction? instruction = null)
     {
         if (NativeSingleRoundingRecovery.IsTarget(target)) return NativeSingleRoundingEmitter.GetPrepared(caller.DeclaringModule!);
+        if (NativeDoubleRoundingRecovery.IsDoubleTarget(target)) return NativeSingleRoundingEmitter.GetPreparedDouble(caller.DeclaringModule!);
+        if (NativeDoubleRoundingRecovery.IsIntegerTarget(target)) return NativeSingleRoundingEmitter.GetPreparedInteger(caller.DeclaringModule!);
         if (NativeSequenceEqualProof.TryProve(target)) return NativeSequenceEqualEmitter.GetPrepared(caller.DeclaringModule!);
         var declaration = target is ConcreteGenericMethodAnalysisContext concrete ? concrete.BaseMethodContext : target;
         var original = declaration.GetExtraData<MethodDefinition>("AsmResolverMethod");
