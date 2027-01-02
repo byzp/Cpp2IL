@@ -44,6 +44,8 @@ public static class CSharpMetadataRestorer
         if (preserveMethodBodies)
             CSharpValueTypeMethodAccessors.Restore(modules, report);
         if (preserveMethodBodies)
+            CSharpPointerFieldWrites.Restore(modules, modules.Single(module => module.Assembly!.Name == "Cpp2IL.NativeReferences"), report);
+        if (preserveMethodBodies)
             // Prove the original bodies before other passes bridge constructor calls.
             CSharpEquivalentBaseConstructors.Restore(modules, report);
         if (preserveMethodBodies)
@@ -152,7 +154,7 @@ public static class CSharpMetadataRestorer
         {
             // These source-only bridges must not make their original private
             // owners or field types public merely by mentioning them.
-            foreach (var method in type.FullName == CSharpAutomaticPropertyStorage.HelperType
+            foreach (var method in type.FullName is CSharpAutomaticPropertyStorage.HelperType or CSharpPointerFieldWrites.HelperType
                          ? Enumerable.Empty<MethodDefinition>() : type.Methods.Where(m => !m.IsPrivate))
             {
                 if (method.Signature is { } signature)
