@@ -310,7 +310,7 @@ public unsafe class NativeScalarStackStorageTests
         using var pe = new PEFile("ScalarStack.dll", new MemoryStream(image));
         var source = new CSharpDecompiler(pe, resolver, new DecompilerSettings { ThrowOnAssemblyResolveErrors = false }).DecompileWholeModuleAsString();
         var compilation = CSharpCompilation.Create("ScalarStackSource" + Guid.NewGuid().ToString("N"), [CSharpSyntaxTree.ParseText(source)],
-            new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(file => MetadataReference.CreateFromFile(Path.Combine(runtime, file))),
+            new[] { "System.Private.CoreLib.dll", "System.Runtime.dll", "System.Runtime.Serialization.Formatters.dll" }.Select(file => MetadataReference.CreateFromFile(Path.Combine(runtime, file))),
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
         using var output = new MemoryStream(); var emitted = compilation.Emit(output);
         Assert.That(emitted.Success, Is.True, string.Join(Environment.NewLine, emitted.Diagnostics) + Environment.NewLine + source);

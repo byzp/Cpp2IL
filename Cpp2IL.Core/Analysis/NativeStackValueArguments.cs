@@ -641,8 +641,11 @@ internal static class NativeStackValueArguments
         var klassOffset = Il2CppRuntimeOffsets.MethodInfoKlass(app);
         var methodRgctxOffset = Il2CppRuntimeOffsets.MethodInfoRgctx(app);
         var rgctxOffset = Il2CppRuntimeOffsets.ClassRgctx(app);
+        var vtableOffset = Il2CppRuntimeOffsets.ClassVTable(app);
+        HashSet<ulong>? allocators = null;
+        var damagedVirtualMetadata = false;
 
-        // Track register -> object (MethodAnalysisContext | TypeAnalysisContext | RgctxTable | FuncPtr(MethodAnalysisContext))
+        // Track method/class metadata, allocated instance identities and their virtual entries.
         // Use optimistic lattice-top for unvisited blocks so loop-invariant MethodInfo*/Il2CppClass* survive back-edges.
         var outputs = new Dictionary<Graphs.Block, Dictionary<int, object>>();
         var visited = new HashSet<Graphs.Block>();
@@ -674,7 +677,14 @@ internal static class NativeStackValueArguments
             {
                 if (ins.OpCode == OpCode.IndirectCall && ins.Operands.Count >= 2)
                 {
-                    if (ins.Operands[0] is Register fnReg
+                    // Bind the complete value argument before SSA can discard
+                    // its scalar stack writes. Keep the indirect call intact:
+                    // later metadata resolution still performs virtual dispatch.
+                    if (!damagedVirtualMetadata && VirtualTarget(ins, state) is { } virtualTarget)
+                    {
+                        result[ins] = virtualTarget;
+                    }
+                    else if (ins.Operands[0] is Register fnReg
                         && state.TryGetValue(fnReg.Number, out var val) && val is FuncPtr fp)
                     {
                         result[ins] = fp.Method;
@@ -743,8 +753,61 @@ internal static class NativeStackValueArguments
                 (RgctxBox ra, RgctxBox rb) => NativeMethodInfoDispatchRecovery.SameType(ra.Owner, rb.Owner),
                 (MethodAnalysisContext ma, MethodAnalysisContext mb) => NativeMethodInfoDispatchRecovery.SameMethod(ma, mb),
                 (TypeAnalysisContext ta, TypeAnalysisContext tb) => NativeMethodInfoDispatchRecovery.SameType(ta, tb),
+                (AllocatedObject oa, AllocatedObject ob) => ReferenceEquals(oa.Origin, ob.Origin)
+                    && NativeMethodInfoDispatchRecovery.SameType(oa.Type, ob.Type),
+                (AllocatedClass ca, AllocatedClass cb) => SameAbstractValue(ca.Instance, cb.Instance),
+                (VirtualEntry va, VirtualEntry vb) => SameAbstractValue(va.Instance, vb.Instance)
+                    && NativeMethodInfoDispatchRecovery.SameMethod(va.Method, vb.Method),
                 _ => false,
             };
+        }
+
+        MethodAnalysisContext? VirtualTarget(ISIL.Instruction call, Dictionary<int, object> state)
+        {
+            VirtualEntry? entry = null;
+            if (call.Operands[0] is Register pointer && state.TryGetValue(pointer.Number, out var value))
+                entry = value as VirtualEntry;
+            else if (call.Operands[0] is MemoryOperand memory)
+                entry = VirtualLoad(memory, state);
+            if (entry == null || call.Operands.Count <= 2 || call.Operands[2] is not Register receiver
+                || !state.TryGetValue(receiver.Number, out var instance) || instance is not AllocatedObject
+                || !SameAbstractValue(instance, entry.Instance)) return null;
+            var target = entry.Method;
+            var convention = app.InstructionSet.CallingConventionResolver;
+            if (!target.IsVirtual || target.IsStatic || target.DeclaringType is not { IsValueType: false }
+                || target.GenericParameters.Count != 0 || !IsAllowedIndirectTarget(method, target)
+                || convention == null || convention.ReturnsViaHiddenBufferInCaller(target, method)
+                || !convention.HasRawArgumentLayout(call, app) || !convention.HasCompleteRawArguments(call, target)) return null;
+            return target;
+        }
+
+        VirtualEntry? VirtualLoad(MemoryOperand memory, Dictionary<int, object> state)
+        {
+            if (ptrSize != 8 || app.InstructionSet is not Cpp2IL.Core.InstructionSets.X86InstructionSet
+                || memory is not { Base: Register klass, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false,
+                    SignExtend: false, ClearUpper32: false, IsLocalStorage: false, RequiredAlignment: 0 }
+                || !state.TryGetValue(klass.Number, out var value) || value is not AllocatedClass owner) return null;
+            var offset = memory.Addend - vtableOffset;
+            if (offset < 0 || offset % 16 != 0 || offset / 16 > int.MaxValue
+                || MetadataResolver.ResolveVTableSlot(app, owner.Instance.Type, (int)(offset / 16)) is not { } target) return null;
+            return new(owner.Instance, target);
+        }
+
+        AllocatedObject? Allocation(ISIL.Instruction instruction, Dictionary<int, object> state)
+        {
+            if (ptrSize != 8 || app.InstructionSet is not Cpp2IL.Core.InstructionSets.X86InstructionSet) return null;
+            TypeAnalysisContext? type = null;
+            if (instruction is { OpCode: OpCode.Newobj, Operands: [Register, TypeAnalysisContext direct] }) type = direct;
+            else if (instruction is { OpCode: OpCode.Call, IsNonReturning: false, IsVirtualCall: false, HasNativeReturnBuffer: false,
+                         Operands: [Immediate address, Register { Name: "rax" }, Register argument, ..] }
+                     && app.InstructionSet.CallingConventionResolver?.HasRawArgumentLayout(instruction, app) == true)
+            {
+                allocators ??= new HashSet<ulong>(app.GetOrCreateKeyFunctionAddresses().Pairs.Where(pair => pair.Key is "il2cpp_object_new"
+                    or "il2cpp_vm_object_new" or "il2cpp_codegen_object_new").Select(pair => pair.Value).Where(value => value != 0));
+                if (allocators.Contains(address.UnsignedValue) && state.TryGetValue(argument.Number, out var token)) type = token as TypeAnalysisContext;
+            }
+            if (type is RuntimeClassTypeAnalysisContext runtime) type = runtime.RepresentedType;
+            return type != null && ObjectAllocationRecovery.CanAllocate(type, method) ? new(type, instruction) : null;
         }
 
         static bool IsAllowedIndirectTarget(MethodAnalysisContext caller, MethodAnalysisContext mi)
@@ -782,10 +845,13 @@ internal static class NativeStackValueArguments
             if (ins.Destination is MemoryOperand { Base: Register writtenBase }
                 && state.ContainsKey(writtenBase.Number))
             {
+                // A changed class table invalidates every virtual signature in
+                // this method, including a later reload of the same type token.
+                damagedVirtualMetadata |= state[writtenBase.Number] is not AllocatedObject;
                 state.Clear();
                 return;
             }
-            object? produced = null;
+            object? produced = Allocation(ins, state);
             if (ins is { OpCode: OpCode.Move, Operands: [Register, var src] })
             {
                 if (src is Register srcReg && state.TryGetValue(srcReg.Number, out var copied))
@@ -809,7 +875,16 @@ internal static class NativeStackValueArguments
                 else if (src is MemoryOperand { Base: Register baseReg, Index: null, Scale: 0, WidthBits: 64, IsFloatingPoint: false } mem
                     && state.TryGetValue(baseReg.Number, out var baseVal))
                 {
-                    if (baseVal is MethodAnalysisContext mi && mem.Addend is 0 or 8)
+                    if (baseVal is AllocatedObject allocated && mem.Addend == 0
+                        && !mem.SignExtend && !mem.ClearUpper32 && !mem.IsLocalStorage && mem.RequiredAlignment == 0)
+                    {
+                        produced = new AllocatedClass(allocated);
+                    }
+                    else if (baseVal is AllocatedClass)
+                    {
+                        produced = VirtualLoad(mem, state);
+                    }
+                    else if (baseVal is MethodAnalysisContext mi && mem.Addend is 0 or 8)
                     {
                         if (IsAllowedIndirectTarget(method, mi) && IsAllowedEntry(mi, mem.Addend))
                             produced = new FuncPtr(mi);
@@ -843,20 +918,28 @@ internal static class NativeStackValueArguments
                     }
                 }
             }
+            if (ins.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
+                foreach (var name in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
+                    state.Remove(new Register(null, name).Number);
+            if (produced is AllocatedObject fresh && ins.OpCode is OpCode.Newobj or OpCode.Call)
+                foreach (var pair in state.ToArray())
+                    if (pair.Value is AllocatedObject old && ReferenceEquals(old.Origin, fresh.Origin)
+                        || pair.Value is AllocatedClass oldClass && ReferenceEquals(oldClass.Instance.Origin, fresh.Origin)
+                        || pair.Value is VirtualEntry oldEntry && ReferenceEquals(oldEntry.Instance.Origin, fresh.Origin)) state.Remove(pair.Key);
             if (ins.Destination is Register dst)
             {
                 state.Remove(dst.Number);
                 if (produced != null) state[dst.Number] = produced;
             }
-            if (ins.OpCode is OpCode.Call or OpCode.CallVoid or OpCode.IndirectCall)
-                foreach (var name in new[] { "rax", "rcx", "rdx", "r8", "r9", "r10", "r11" })
-                    state.Remove(new Register(null, name).Number);
         }
     }
 
     private sealed class FuncPtr(MethodAnalysisContext m) { internal readonly MethodAnalysisContext Method = m; }
     private sealed class RgctxBox(TypeAnalysisContext t) { internal readonly TypeAnalysisContext Owner = t; }
     private sealed class MethodRgctxBox(MethodAnalysisContext m) { internal readonly MethodAnalysisContext Owner = m; }
+    private sealed record AllocatedObject(TypeAnalysisContext Type, ISIL.Instruction Origin);
+    private sealed record AllocatedClass(AllocatedObject Instance);
+    private sealed record VirtualEntry(AllocatedObject Instance, MethodAnalysisContext Method);
 
     internal static void RequireLayout(TypeAnalysisContext type, bool emitted)
         => RequireLayout(type, emitted, false);
