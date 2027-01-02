@@ -57,6 +57,7 @@ public class PrivateFieldStorageTests
                 var loader = new AssemblyLoadContext("PrivateStorage" + Guid.NewGuid().ToString("N"), true);
                 try
                 {
+                    LoadReferenceHelpers(loader, directory);
                     var owner = loader.LoadFromStream(new MemoryStream(pair.Item1));
                     loader.Resolving += (_, name) => name.Name == owner.GetName().Name ? owner : null;
                     var caller = loader.LoadFromStream(new MemoryStream(pair.Item2));
@@ -160,13 +161,22 @@ public class PrivateFieldStorageTests
         // capture names before writing the production source files.
         if (escapeIdentifiers) decompiler.AstTransforms.Add(new EscapeInvalidIdentifiers());
         var source = decompiler.DecompileWholeModuleAsString();
-        var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }.Select(file => MetadataReference.CreateFromFile(Path.Combine(runtime, file)))
-            .Concat(dependencies.Select(bytes => MetadataReference.CreateFromImage(bytes)));
+        var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll", "mscorlib.dll" }.Select(file => MetadataReference.CreateFromFile(Path.Combine(runtime, file)))
+            .Concat(dependencies.Select(bytes => MetadataReference.CreateFromImage(bytes)))
+            .Concat(ReferenceHelpers(directory).Select(file => MetadataReference.CreateFromFile(file)));
         var compilation = CSharpCompilation.Create(name, [CSharpSyntaxTree.ParseText(source)], references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
         using var output = new MemoryStream(); var result = compilation.Emit(output);
         Assert.That(result.Success, Is.True, string.Join(Environment.NewLine, result.Diagnostics) + Environment.NewLine + source);
         return output.ToArray();
+    }
+
+    internal static IEnumerable<string> ReferenceHelpers(string directory) => Directory.GetFiles(directory, "*.dll")
+        .Where(file => Path.GetFileNameWithoutExtension(file) is "System.Cpp2IL.FrameworkMethods" or "Cpp2IL.NativeReferences");
+
+    internal static void LoadReferenceHelpers(AssemblyLoadContext loader, string directory)
+    {
+        foreach (var file in ReferenceHelpers(directory)) loader.LoadFromStream(new MemoryStream(File.ReadAllBytes(file)));
     }
 
     private sealed class NativeMethod : InjectedMethodAnalysisContext
@@ -181,7 +191,8 @@ public class PrivateFieldStorageTests
     {
         protected override List<AssemblyDefinition> PrepareAssemblies(ApplicationAnalysisContext app)
         {
-            var assemblies = base.PrepareAssemblies(app).Where(assembly => assembly.Name is not null && (assembly.Name == "UnityEngine.PrivateStorage" || assembly.Name == "PrivateStorageCalls")).ToList();
+            var assemblies = base.PrepareAssemblies(app).Where(assembly => assembly.Name is not null && (assembly.Name == "UnityEngine.PrivateStorage"
+                || assembly.Name == "PrivateStorageCalls" || assembly.Name == "System.Cpp2IL.FrameworkMethods" || assembly.Name == "Cpp2IL.NativeReferences")).ToList();
             var calls = assemblies.Single(assembly => assembly.Name == "PrivateStorageCalls").ManifestModule!.GetAllTypes().Single(type => type.Name == "Calls");
             var address = calls.Methods.Single(method => method.Name == "Address");
             var setter = new MethodDefinition("SetThroughAddress", A.MethodAttributes.Public | A.MethodAttributes.Static,

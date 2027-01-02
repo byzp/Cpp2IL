@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
 using System.Runtime.InteropServices;
 using AsmResolver.DotNet;
 using Cpp2IL.Core.Analysis;
@@ -61,26 +62,32 @@ public class NestedPrivateFieldStorageTests
             {
                 foreach (var image in new[] { original, source })
                 {
-                    var loaded = Assembly.Load(image);
-                    var type = loaded.GetType(holder.FullName)!; var calls = loaded.GetType(caller.FullName)!;
-                    var storage = type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Single();
-                    Assert.That(storage.IsPrivate, Is.True);
-                    if (holder != outer) Assert.That(type.IsNestedPrivate, Is.True);
-                    var instance = RuntimeHelpers.GetUninitializedObject(type);
-                    var get = calls.GetMethod("Read", BindingFlags.NonPublic | BindingFlags.Static)!;
-                    var set = calls.GetMethod("Write", BindingFlags.NonPublic | BindingFlags.Static)!;
-                    foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
+                    var loader = new AssemblyLoadContext(Guid.NewGuid().ToString("N"), true);
+                    try
                     {
-                        Marshal.WriteInt64(memory, 0, 0x10203040L); Marshal.WriteInt64(memory, 16, value); Marshal.WriteInt64(memory, 24, 0x50607080L);
-                        storage.SetValue(instance, value);
-                        Assert.That(get.Invoke(null, [instance]), Is.EqualTo(nativeRead(memory, 0)));
-                        Assert.That(set.Invoke(null, [instance, ~value]), Is.EqualTo(nativeWrite(memory, ~value)));
-                        Assert.That(storage.GetValue(instance), Is.EqualTo(Marshal.ReadInt64(memory, 16)));
-                        Assert.That(Marshal.ReadInt64(memory, 0), Is.EqualTo(0x10203040L));
-                        Assert.That(Marshal.ReadInt64(memory, 24), Is.EqualTo(0x50607080L));
+                        PrivateFieldStorageTests.LoadReferenceHelpers(loader, directory);
+                        var loaded = loader.LoadFromStream(new MemoryStream(image));
+                        var type = loaded.GetType(holder.FullName)!; var calls = loaded.GetType(caller.FullName)!;
+                        var storage = type.GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Single();
+                        Assert.That(storage.IsPrivate, Is.True);
+                        if (holder != outer) Assert.That(type.IsNestedPrivate, Is.True);
+                        var instance = RuntimeHelpers.GetUninitializedObject(type);
+                        var get = calls.GetMethod("Read", BindingFlags.NonPublic | BindingFlags.Static)!;
+                        var set = calls.GetMethod("Write", BindingFlags.NonPublic | BindingFlags.Static)!;
+                        foreach (var value in new[] { 0L, 1L, -1L, long.MinValue, long.MaxValue, 0x123456789abcdefL })
+                        {
+                            Marshal.WriteInt64(memory, 0, 0x10203040L); Marshal.WriteInt64(memory, 16, value); Marshal.WriteInt64(memory, 24, 0x50607080L);
+                            storage.SetValue(instance, value);
+                            Assert.That(get.Invoke(null, [instance]), Is.EqualTo(nativeRead(memory, 0)));
+                            Assert.That(set.Invoke(null, [instance, ~value]), Is.EqualTo(nativeWrite(memory, ~value)));
+                            Assert.That(storage.GetValue(instance), Is.EqualTo(Marshal.ReadInt64(memory, 16)));
+                            Assert.That(Marshal.ReadInt64(memory, 0), Is.EqualTo(0x10203040L));
+                            Assert.That(Marshal.ReadInt64(memory, 24), Is.EqualTo(0x50607080L));
+                        }
+                        Assert.That(Assert.Throws<TargetInvocationException>(() => get.Invoke(null, [null]))!.InnerException, Is.TypeOf<NullReferenceException>());
+                        Assert.That(Assert.Throws<TargetInvocationException>(() => set.Invoke(null, [null, 1L]))!.InnerException, Is.TypeOf<NullReferenceException>());
                     }
-                    Assert.That(Assert.Throws<TargetInvocationException>(() => get.Invoke(null, [null]))!.InnerException, Is.TypeOf<NullReferenceException>());
-                    Assert.That(Assert.Throws<TargetInvocationException>(() => set.Invoke(null, [null, 1L]))!.InnerException, Is.TypeOf<NullReferenceException>());
+                    finally { loader.Unload(); }
                 }
             }
             finally { Marshal.FreeHGlobal(memory); }
@@ -98,7 +105,8 @@ public class NestedPrivateFieldStorageTests
     private sealed class Output(string name) : AsmResolverDllOutputFormatIlRecovery
     {
         protected override List<AssemblyDefinition> PrepareAssemblies(ApplicationAnalysisContext app)
-            => base.PrepareAssemblies(app).Where(assembly => assembly.Name == name).ToList();
+            => base.PrepareAssemblies(app).Where(assembly => assembly.Name == name || assembly.Name == "System.Cpp2IL.FrameworkMethods"
+                || assembly.Name == "Cpp2IL.NativeReferences").ToList();
     }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate long NativeAccess(IntPtr owner, long value);
 }

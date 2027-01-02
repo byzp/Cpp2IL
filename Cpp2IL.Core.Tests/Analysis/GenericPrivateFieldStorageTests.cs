@@ -83,6 +83,7 @@ public class GenericPrivateFieldStorageTests
                     var loader = new AssemblyLoadContext("GenericStorage" + Guid.NewGuid().ToString("N"), true);
                     try
                     {
+                        PrivateFieldStorageTests.LoadReferenceHelpers(loader, directory);
                         var ownerAssembly = loader.LoadFromStream(new MemoryStream(pair.Item1));
                         loader.Resolving += (_, name) => name.Name == ownerAssembly.GetName().Name ? ownerAssembly : null;
                         var callAssembly = loader.LoadFromStream(new MemoryStream(pair.Item2));
@@ -155,7 +156,8 @@ public class GenericPrivateFieldStorageTests
     {
         protected override List<AssemblyDefinition> PrepareAssemblies(ApplicationAnalysisContext app)
         {
-            var assemblies = base.PrepareAssemblies(app).Where(assembly => assembly.Name == "GenericStorageOwners" || assembly.Name == "GenericStorageCalls").ToList();
+            var assemblies = base.PrepareAssemblies(app).Where(assembly => assembly.Name == "GenericStorageOwners" || assembly.Name == "GenericStorageCalls"
+                || assembly.Name == "System.Cpp2IL.FrameworkMethods" || assembly.Name == "Cpp2IL.NativeReferences").ToList();
             var calls = assemblies.Single(assembly => assembly.Name == "GenericStorageCalls").ManifestModule!.GetAllTypes().Single(type => type.Name == "Calls");
             var address = calls.Methods.Single(method => method.Name == "Address");
             var setter = new MethodDefinition("SetThroughAddress", A.MethodAttributes.Public | A.MethodAttributes.Static,
