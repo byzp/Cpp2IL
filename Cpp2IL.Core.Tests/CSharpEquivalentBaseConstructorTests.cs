@@ -54,8 +54,20 @@ public class CSharpEquivalentBaseConstructorTests
     [TestCase("constructor failure", true)]
     [TestCase("dependency failure", true)]
     public void CompleteBodyDelegationRetainsInitializationPublicationReferencesAndFailures(string mode, bool hoistedInitialization)
+        => VerifyDelegation(mode, hoistedInitialization, missingAncestorCall: false);
+
+    [TestCase("success", false)]
+    [TestCase("constructor failure", false)]
+    [TestCase("dependency failure", false)]
+    [TestCase("success", true)]
+    [TestCase("constructor failure", true)]
+    [TestCase("dependency failure", true)]
+    public void AnInlinedTrivialAncestorRetainsTheCompleteParameterizedBaseEffects(string mode, bool hoistedInitialization)
+        => VerifyDelegation(mode, hoistedInitialization, missingAncestorCall: true);
+
+    private static void VerifyDelegation(string mode, bool hoistedInitialization, bool missingAncestorCall)
     {
-        var (module, original, target) = Fixture(hoistedInitialization);
+        var (module, original, target) = Fixture(hoistedInitialization, missingAncestorCall);
         var raw = Image(module);
         var targetBody = Body(target);
         Assert.That(CSharpEquivalentBaseConstructors.Equivalent(original, target), Is.True, Body(original) + "\nBASE\n" + targetBody);
@@ -96,10 +108,11 @@ public class CSharpEquivalentBaseConstructorTests
         if (mode != "success") Assert.That(results[0].Inner, Is.SameAs<Exception>(mode == "constructor failure" ? marker : dependencyMarker));
     }
 
-    [Test]
-    public void NullReceiverRetainsInitializationAndWritesBeforeTheFirstFieldFault()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void NullReceiverRetainsInitializationAndWritesBeforeTheFirstFieldFault(bool missingAncestorCall)
     {
-        var (module, _, _) = Fixture(); var raw = Image(module);
+        var (module, _, _) = Fixture(missingAncestorCall: missingAncestorCall); var raw = Image(module);
         CSharpEquivalentBaseConstructors.Restore([module], []);
         foreach (var bytes in new[] { raw, Image(module), Recompile(module) })
         {
@@ -136,8 +149,23 @@ public class CSharpEquivalentBaseConstructorTests
     [TestCase("unknown class handle")]
     [TestCase("foreign field scope")]
     public void DifferentEffectsInitializationOrAccessCannotBeDelegated(string reason)
+        => VerifyRefusal(reason, missingAncestorCall: false);
+
+    [TestCase("effect")]
+    [TestCase("branch")]
+    [TestCase("private")]
+    [TestCase("class initializer")]
+    [TestCase("synchronized")]
+    [TestCase("caller inspection")]
+    [TestCase("static field initialization")]
+    [TestCase("virtual dispatch")]
+    [TestCase("foreign field scope")]
+    public void AnInlinedAncestorDoesNotRelaxCompleteBodyOrContextProofs(string reason)
+        => VerifyRefusal(reason, missingAncestorCall: true);
+
+    private static void VerifyRefusal(string reason, bool missingAncestorCall)
     {
-        var (module, derived, target) = Fixture();
+        var (module, derived, target) = Fixture(missingAncestorCall: missingAncestorCall);
         if (reason == "effect") derived.CilMethodBody!.Instructions.First(instruction => instruction.OpCode == CilOpCodes.Ldc_I4_2).OpCode = CilOpCodes.Ldc_I4_3;
         if (reason == "branch")
         {
@@ -220,7 +248,8 @@ public class CSharpEquivalentBaseConstructorTests
         Assert.That(CSharpEquivalentBaseConstructors.Equivalent(derived, target), Is.True);
     }
 
-    private static (ModuleDefinition Module, MethodDefinition Derived, MethodDefinition Base) Fixture(bool hoistedInitialization = false)
+    private static (ModuleDefinition Module, MethodDefinition Derived, MethodDefinition Base) Fixture(bool hoistedInitialization = false,
+        bool missingAncestorCall = false)
     {
         var module = ModuleDefinition.FromBytes(Compile(Source));
         // The compiler-only scaffold attribute is absent from recovered input.
@@ -233,6 +262,15 @@ public class CSharpEquivalentBaseConstructorTests
         foreach (var instruction in target.CilMethodBody!.Instructions.Where(instruction => instruction.Operand is IMethodDescriptor method
             && method.DeclaringType?.FullName == "System.Type" && method.Name?.ToString() is "GetTypeFromHandle" or "get_TypeHandle").ToArray())
             target.CilMethodBody.Instructions.Remove(instruction);
+        if (missingAncestorCall)
+        {
+            var instructions = target.CilMethodBody.Instructions;
+            var call = instructions.Single(instruction => instruction.OpCode == CilOpCodes.Call
+                && instruction.Operand is IMethodDescriptor { DeclaringType.FullName: "System.Object", Name: var name } && name == ".ctor");
+            var index = instructions.IndexOf(call);
+            Assert.That(instructions[index - 1].OpCode, Is.EqualTo(CilOpCodes.Ldarg_0));
+            instructions.RemoveAt(index); instructions.RemoveAt(index - 1);
+        }
         if (hoistedInitialization)
         {
             var instructions = target.CilMethodBody.Instructions;

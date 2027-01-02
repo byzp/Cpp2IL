@@ -31,13 +31,15 @@ internal static class CSharpEquivalentBaseConstructors
             foreach (var method in owner.Methods.Where(Constructor))
             {
                 // Existing direct base calls already have a C# initializer.
-                // Only a surviving ancestor constructor call establishes the
-                // inlined chain that this source repair needs to express.
+                // Native inlining can also remove a trivial ancestor call.
+                // A parameterized constructor still needs its exact base call
+                // expressed in C#, even when no ancestor call survives.
                 var calls = method.CilMethodBody!.Instructions.Where(instruction => instruction.OpCode == CilOpCodes.Call
                     && instruction.Operand is IMethodDescriptor { Name: var name } && name == ".ctor")
                     .Select(instruction => (IMethodDescriptor)instruction.Operand!).ToArray();
-                if (!calls.Any(call => SignatureComparer.Default.Equals(call.DeclaringType, parent.BaseType))
-                    || calls.Any(call => SignatureComparer.Default.Equals(call.DeclaringType, parent))) continue;
+                if (calls.Any(call => SignatureComparer.Default.Equals(call.DeclaringType, parent))
+                    || method.Signature!.ParameterTypes.Count == 0
+                    && !calls.Any(call => SignatureComparer.Default.Equals(call.DeclaringType, parent.BaseType))) continue;
                 var matches = parent.Methods.Where(candidate => Constructor(candidate) && Accessible(candidate, method)
                     && SignatureComparer.Default.Equals(candidate.Signature, method.Signature) && Equivalent(method, candidate)
                     && ContextIndependent(candidate, byName, new HashSet<MethodDefinition>())).ToArray();
