@@ -767,15 +767,21 @@ public static class IlGenerator
             case OpCode.Newobj:
                 var allocatedType = ObjectAllocationRecovery.ResolveType(context, instruction);
                 ObjectAllocationRecovery.RequireInitializedHierarchy(context, instruction, allocatedType);
+                // The inferred module factory can follow a host import. Allocation
+                // APIs must belong to the core assembly in the recovered graph.
+                var allocationCore = context.AppContext.SystemTypes.SystemObjectType
+                    .GetExtraData<TypeDefinition>("AsmResolverType")?.DeclaringModule?.Assembly
+                    ?? throw new DecompilerException("Cannot determine the original core assembly for object allocation");
+                var allocationFactory = new CorLibTypeFactory(new AssemblyReference(allocationCore));
                 if (instruction.NativeAllocatorInitializesClass)
                 {
                     // The native API runs this cctor within allocation. CLR
                     // allocators can defer BeforeFieldInit types; retain the
                     // managed initialization effects at the original position.
                     instructions.Add(CilOpCodes.Ldtoken, allocatedType.ToTypeSignature().ToTypeDefOrRef());
-                    var allocationInitializer = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
-                        .CreateMemberReference("RunClassConstructor", MethodSignature.CreateStatic(module.CorLibTypeFactory.Void,
-                            [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+                    var allocationInitializer = allocationFactory.CorLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+                        .CreateMemberReference("RunClassConstructor", MethodSignature.CreateStatic(allocationFactory.Void,
+                            [allocationFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
                     instructions.Add(CilOpCodes.Call, allocationInitializer);
                 }
                 if (constructorCalls.TryGetValue(instruction, out var constructorCall) && constructorCall.Operands[0] is MethodAnalysisContext constructor)
@@ -847,10 +853,14 @@ public static class IlGenerator
                 }
                 else
                 {
-                    LoadOperand(allocatedType, method, locals, writeLine, context.AppContext.SystemTypes.SystemTypeType);
-                    var allocator = module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System.Runtime.Serialization", "FormatterServices")
-                        .CreateMemberReference("GetUninitializedObject", MethodSignature.CreateStatic(module.CorLibTypeFactory.Object,
-                            [module.CorLibTypeFactory.CorLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false)]));
+                    var allocationType = allocationFactory.CorLibScope.CreateTypeReference("System", "Type");
+                    instructions.Add(CilOpCodes.Ldtoken, allocatedType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Call, allocationType.CreateMemberReference("GetTypeFromHandle",
+                        MethodSignature.CreateStatic(allocationType.ToTypeSignature(false),
+                            [allocationFactory.CorLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)])));
+                    var allocator = allocationFactory.CorLibScope.CreateTypeReference("System.Runtime.Serialization", "FormatterServices")
+                        .CreateMemberReference("GetUninitializedObject", MethodSignature.CreateStatic(allocationFactory.Object,
+                            [allocationType.ToTypeSignature(false)]));
                     instructions.Add(CilOpCodes.Call, allocator);
                     instructions.Add(CilOpCodes.Castclass, allocatedType.ToTypeSignature().ToTypeDefOrRef());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);

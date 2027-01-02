@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.Loader;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
@@ -12,12 +13,14 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.OutputFormats;
+using Cpp2IL.Core.Utils;
 using Cpp2IL.Core.Utils.AsmResolver;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using AssemblyReference = AsmResolver.DotNet.AssemblyReference;
 using IlAttributes = AsmResolver.PE.DotNet.Metadata.Tables;
 
 namespace Cpp2IL.Core.Tests.Analysis;
@@ -48,6 +51,117 @@ public class ObjectAllocationRecoveryTests
             Assert.That(first.GetType().FullName, Is.EqualTo("Tests.Allocated"));
             Assert.That(fixture.Value(first), Is.Zero);
             Assert.That(fixture.Trace(assembly), Is.Zero);
+        }
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void AllocationCompilesAgainstTheOriginalFrameworkDespiteAMisleadingModuleFactory(bool initializesClass, bool throws)
+    {
+        var fixture = new Fixture(app, false, throws);
+        if (initializesClass) fixture.AddClassInitializer();
+        var host = new AssemblyReference("System.Private.CoreLib", new Version(99, 0, 0, 0));
+        fixture.Module.AssemblyReferences.Add(host);
+        typeof(ModuleDefinition).GetProperty(nameof(ModuleDefinition.CorLibTypeFactory))!
+            .SetValue(fixture.Module, new CorLibTypeFactory(host));
+        var allocation = fixture.Allocation();
+        allocation.NativeAllocatorInitializesClass = initializesClass;
+        var context = fixture.Context([allocation, fixture.Return()]);
+        foreach (var binary in fixture.Compile(context, true, originalFramework: true))
+        {
+            var first = fixture.Run(binary, 123)!;
+            var second = fixture.Run(binary, 456)!;
+            Assert.That(first, Is.Not.Null.And.Not.SameAs(second));
+            Assert.That(first.GetType().FullName, Is.EqualTo("Tests.Allocated"));
+            Assert.That(fixture.Value(first), Is.Zero);
+            Assert.That(fixture.Trace(binary), Is.EqualTo(initializesClass ? 1 : 0));
+        }
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void OriginalFrameworkAllocationKeepsLateArgumentEffectsBeforeExceptionConstruction(bool misleadingCore)
+    {
+        var core = app.SystemTypes.SystemObjectType.GetExtraData<TypeDefinition>("AsmResolverType")!.DeclaringModule!;
+        var exception = app.AssembliesByName["mscorlib"].GetTypeByFullName("System.ArgumentOutOfRangeException")!;
+        var constructor = exception.Methods.Single(method => method.Name == ".ctor" && (method.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public
+            && method.Parameters.Count == 2 && method.Parameters.All(parameter => parameter.ParameterType.FullName == "System.String"));
+        var assembly = new AssemblyDefinition("LateException" + Guid.NewGuid().ToString("N"), new Version(1, 0, 0, 0));
+        var module = new ModuleDefinition("LateException.dll", new AssemblyReference(core.Assembly!)); assembly.Modules.Add(module);
+        var factory = module.CorLibTypeFactory;
+        var calls = new TypeDefinition("Tests", "Calls", IlAttributes.TypeAttributes.Public, factory.Object.Type); module.TopLevelTypes.Add(calls);
+        var seen = new FieldDefinition("Seen", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, exception.ToTypeSignature()); calls.Fields.Add(seen);
+        var trace = new FieldDefinition("Trace", IlAttributes.FieldAttributes.Public | IlAttributes.FieldAttributes.Static, factory.Int32); calls.Fields.Add(trace);
+        var record = new MethodDefinition("Record", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(factory.String, [exception.ToTypeSignature(), factory.Boolean])); calls.Methods.Add(record);
+        record.CilMethodBody = new CilMethodBody();
+        var il = record.CilMethodBody.Instructions;
+        il.Add(CilOpCodes.Ldarg_0); il.Add(CilOpCodes.Stsfld, seen); il.Add(CilOpCodes.Ldc_I4_1); il.Add(CilOpCodes.Stsfld, trace);
+        var success = new CilInstruction(CilOpCodes.Ldstr, "late message");
+        il.Add(CilOpCodes.Ldarg_1); il.Add(CilOpCodes.Brfalse, success.CreateLabel());
+        il.Add(CilOpCodes.Ldstr, "argument failure");
+        il.Add(CilOpCodes.Newobj, factory.CorLibScope.CreateTypeReference("System", "InvalidOperationException")
+            .CreateMemberReference(".ctor", MethodSignature.CreateInstance(factory.Void, [factory.String])));
+        il.Add(CilOpCodes.Throw); il.Add(success); il.Add(CilOpCodes.Ret);
+        var recordContext = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Record", app.SystemTypes.SystemStringType,
+            MethodAttributes.Public | MethodAttributes.Static, [exception, app.SystemTypes.SystemBooleanType]); recordContext.PutExtraData("AsmResolverMethod", record);
+        var instance = new LocalVariable("instance", new Register(null, "instance"), exception);
+        var name = new LocalVariable("name", new Register(null, "name"), app.SystemTypes.SystemStringType) { ParameterIndex = 0 };
+        var fail = new LocalVariable("fail", new Register(null, "fail"), app.SystemTypes.SystemBooleanType) { ParameterIndex = 1 };
+        var message = new LocalVariable("message", new Register(null, "message"), app.SystemTypes.SystemStringType);
+        var allocation = new Instruction(0, OpCode.Newobj, instance, exception);
+        var constructorCall = new Instruction(2, OpCode.CallVoid, constructor, instance, name, message);
+        var context = new InjectedMethodAnalysisContext(app.SystemTypes.SystemObjectType, "Run", exception, MethodAttributes.Public | MethodAttributes.Static,
+            [app.SystemTypes.SystemStringType, app.SystemTypes.SystemBooleanType]) {
+            Locals = [instance, name, fail, message], ParameterLocals = [name, fail],
+            ControlFlowGraph = new ISILControlFlowGraph([allocation, new Instruction(1, OpCode.Call, recordContext, message, instance, fail),
+                constructorCall, new Instruction(3, OpCode.Return, instance)])
+        };
+        Assert.That(ObjectAllocationRecovery.FindConstructorCall(context, allocation, exception), Is.Null);
+        var run = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
+            MethodSignature.CreateStatic(exception.ToTypeSignature(), [factory.String, factory.Boolean])); calls.Methods.Add(run);
+        if (misleadingCore)
+        {
+            var host = new AssemblyReference("System.Private.CoreLib", new Version(99, 0, 0, 0)); module.AssemblyReferences.Add(host);
+            typeof(ModuleDefinition).GetProperty(nameof(ModuleDefinition.CorLibTypeFactory))!.SetValue(module, new CorLibTypeFactory(host));
+        }
+        IlGenerator.GenerateIl(context, run);
+        Assert.That(context.GetExtraData<string[]>("IlGenerationIssues"), Is.Null.Or.Empty);
+        Assert.That(constructorCall.OpCode, Is.EqualTo(OpCode.CallVoid));
+        var original = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var storageAssembly = new AssemblyDefinition("Cpp2IL.NativeReferences", new Version(1, 0, 0, 0));
+        var storage = new ModuleDefinition("Cpp2IL.NativeReferences.dll", new AssemblyReference(core.Assembly!)); storageAssembly.Modules.Add(storage);
+        CSharpExistingObjectConstructors.Restore([module, core, storage], storage, []);
+        var storageImage = MetadataInitializationFlagRecoveryTests.Serialize(storageAssembly);
+        var bridged = MetadataInitializationFlagRecoveryTests.Serialize(assembly);
+        var rebuilt = RecompileOriginalFramework(bridged, core.Assembly!, storageImage);
+        foreach (var parameter in new[] { "value", "", null })
+        foreach (var failArgument in new[] { false, true })
+        {
+            var results = new List<(Type? Failure, string? FailureMessage, string? Message, string? Parameter, int HResult)>();
+            foreach (var image in new[] { original, bridged, rebuilt })
+            {
+                var loader = new AssemblyLoadContext("LateException" + Guid.NewGuid().ToString("N"), true);
+                try
+                {
+                    loader.LoadFromStream(new MemoryStream(storageImage));
+                    var type = loader.LoadFromStream(new MemoryStream(image)).GetType("Tests.Calls")!;
+                    Exception? failure = null; object? result = null;
+                    try { result = type.GetMethod("Run")!.Invoke(null, [parameter, failArgument]); }
+                    catch (TargetInvocationException error) { failure = error.InnerException; }
+                    var observed = (ArgumentOutOfRangeException)type.GetField("Seen")!.GetValue(null)!;
+                    Assert.That(observed, Is.Not.Null);
+                    Assert.That(type.GetField("Trace")!.GetValue(null), Is.EqualTo(1));
+                    Assert.That(failure?.GetType(), Is.EqualTo(failArgument ? typeof(InvalidOperationException) : null));
+                    if (!failArgument) { Assert.That(result, Is.SameAs(observed)); Assert.That(observed.ParamName, Is.EqualTo(parameter)); }
+                    GC.Collect(); Assert.That(type.GetField("Seen")!.GetValue(null), Is.SameAs(observed));
+                    results.Add((failure?.GetType(), failure?.Message, observed.Message, observed.ParamName, observed.HResult));
+                }
+                finally { loader.Unload(); }
+            }
+            Assert.That(results[1], Is.EqualTo(results[0])); Assert.That(results[2], Is.EqualTo(results[0]));
         }
     }
 
@@ -753,6 +867,40 @@ public class ObjectAllocationRecoveryTests
         Assert.That(() => IlGenerator.GenerateIl(context, methodDef), Throws.TypeOf<DecompilerException>().With.Message.Contains("delegate allocation"));
     }
 
+    private static byte[] RecompileOriginalFramework(byte[] image, AssemblyDefinition core, byte[]? storage = null)
+    {
+        using var coreStream = new MemoryStream(); core.WriteManifest(coreStream);
+        var referenceCore = ModuleDefinition.FromBytes(coreStream.ToArray());
+        // Use the same compiler metadata restoration as the source exporter;
+        // the small native fixture also strips AssemblyVersion and class-init APIs.
+        typeof(CSharpMetadataRestorer).GetMethod("RestoreCompilerAttributes", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [referenceCore, new List<string>()]);
+        using var restoredCoreStream = new MemoryStream(); referenceCore.Assembly!.WriteManifest(restoredCoreStream);
+        var coreBytes = restoredCoreStream.ToArray();
+        var directory = Path.Combine(Path.GetTempPath(), "cpp2il-original-allocation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(directory, "mscorlib.dll"), coreBytes);
+            var references = new List<MetadataReference> { MetadataReference.CreateFromImage(coreBytes) };
+            if (storage != null)
+            {
+                File.WriteAllBytes(Path.Combine(directory, "Cpp2IL.NativeReferences.dll"), storage);
+                references.Add(MetadataReference.CreateFromImage(storage));
+            }
+            var resolver = new UniversalAssemblyResolver(Path.Combine(directory, "Allocation.dll"), false, ".NETFramework,Version=v4.7.2");
+            resolver.AddSearchDirectory(directory);
+            using var pe = new PEFile("Allocation.dll", new MemoryStream(image));
+            var source = new CSharpDecompiler(pe, resolver, CsRecoveryOutputFormat.CreateDecompilerSettings()).DecompileWholeModuleAsString();
+            var compilation = CSharpCompilation.Create("OriginalAllocationSource" + Guid.NewGuid().ToString("N"),
+                [CSharpSyntaxTree.ParseText(source)], references, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var output = new MemoryStream(); var emit = compilation.Emit(output);
+            Assert.That(emit.Success, Is.True, string.Join(Environment.NewLine, emit.Diagnostics) + Environment.NewLine + source);
+            return output.ToArray();
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     private sealed class Fixture
     {
         private readonly ApplicationAnalysisContext app;
@@ -904,7 +1052,7 @@ public class ObjectAllocationRecoveryTests
         public int Trace(Assembly loaded) => (int)loaded.GetType("Tests.Effects")!.GetField("Trace")!.GetValue(null)!;
         public object? Run(Assembly loaded, int value) => loaded.GetType("Tests.Caller")!.GetMethod("Run")!.Invoke(null, [value]);
 
-        public Assembly[] Compile(MethodAnalysisContext context, bool csharp)
+        public Assembly[] Compile(MethodAnalysisContext context, bool csharp, bool originalFramework = false)
         {
             var caller = new TypeDefinition("Tests", "Caller", IlAttributes.TypeAttributes.Public, Module.CorLibTypeFactory.Object.Type); Module.TopLevelTypes.Add(caller);
             var method = new MethodDefinition("Run", IlAttributes.MethodAttributes.Public | IlAttributes.MethodAttributes.Static,
@@ -914,6 +1062,9 @@ public class ObjectAllocationRecoveryTests
             using var stream = new MemoryStream(); assembly.WriteManifest(stream); var bytes = stream.ToArray();
             var direct = Assembly.Load(bytes);
             if (!csharp) return [direct];
+            if (originalFramework)
+                return [direct, Assembly.Load(RecompileOriginalFramework(bytes,
+                    app.SystemTypes.SystemObjectType.GetExtraData<TypeDefinition>("AsmResolverType")!.DeclaringModule!.Assembly!))];
             var root = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
             var resolver = new UniversalAssemblyResolver("Allocation.dll", false, ".NETCoreApp,Version=v10.0"); resolver.AddSearchDirectory(root);
             using var pe = new PEFile("Allocation.dll", new MemoryStream(bytes));
