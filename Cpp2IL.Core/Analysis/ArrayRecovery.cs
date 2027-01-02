@@ -26,6 +26,7 @@ public static class ArrayRecovery
     {
         var (hasStructArrayMem, hasNewArr) = RecoverAccesses(method);
         NativeConstantArrayAccesses.Run(method);
+        NativeAffineArrayAccesses.Run(method);
         NativeStructArrayAddresses.Run(method);
         if (hasStructArrayMem)
             RecoverStructElementAddresses(method);
