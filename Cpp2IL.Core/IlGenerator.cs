@@ -3400,6 +3400,16 @@ public static class IlGenerator
                     method.CilMethodBody.Instructions.Add(CilOpCodes.Call, helper);
                     copyType = access.FieldType.ToTypeSignature();
                 }
+                else if (NativePropertyFieldReads.StorageHelper(component, false) is { } reader)
+                {
+                    // A prepared typed reader also covers private fields in
+                    // closed framework values. Copy their exact stored value
+                    // before reading its consumed bits, including flag bits
+                    // that a public property may remove.
+                    RequireScalarCopyRange(component.FieldType, access.ByteOffset, access.WidthBytes);
+                    method.CilMethodBody.Instructions.Add(CilOpCodes.Call, reader);
+                    copyType = component.FieldType.ToTypeSignature();
+                }
                 else throw new DecompilerException("Cannot recover an inaccessible private scalar field address");
                 var copy = new CilLocalVariable(copyType);
                 method.CilMethodBody.LocalVariables.Add(copy);
